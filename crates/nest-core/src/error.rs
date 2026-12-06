@@ -45,6 +45,47 @@ pub enum NestError {
     )]
     AmbiguousPeer { name: String, matches: Vec<String> },
 
+    /// An invite code failed local checks; nothing was sent. `reason` is a
+    /// fixed text and never contains any part of the code.
+    #[error("invalid invite code: {reason}")]
+    InvalidInvite { reason: &'static str },
+
+    /// The Rayfish socket failed the ownership check done before every
+    /// change (root-owned, a real socket, not a symlink). Nothing was sent.
+    #[error(
+        "refusing to send a change to Rayfish: {} {reason}. The Rayfish daemon socket \
+         must be a socket owned by root; check your Rayfish install or {}",
+        socket.display(), crate::config::NEST_RAY_SOCKET_ENV
+    )]
+    RaySocketUntrusted { socket: PathBuf, reason: String },
+
+    /// No network of this node has that name. `known` lists the names it has.
+    #[error(
+        "no network named {name:?} on this machine{}",
+        if known.is_empty() {
+            "; it has no networks yet".to_owned()
+        } else {
+            format!("; its networks: {}", known.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>().join(", "))
+        }
+    )]
+    UnknownNetwork { name: String, known: Vec<String> },
+
+    /// Kick of a machine that holds the network key (coordinator decision A,
+    /// plan §11.10): Rayfish cannot revoke a key once granted
+    /// (rf:src/daemon/mesh/runtime.rs:565).
+    #[error(
+        "{machine} is a coordinator of {network:?}: it holds the network key, and Rayfish \
+         cannot take a key back, so a kick would not remove its access. To lock it out, \
+         re-create the network: create a new network, invite the machines you still trust, \
+         then delete the old one"
+    )]
+    CoordinatorKick { machine: String, network: String },
+
+    /// A bad argument caught before anything was sent (e.g. `reusable` with
+    /// `hostname`, an unknown request id).
+    #[error("{0}")]
+    Usage(String),
+
     #[error("peer {peer} is offline or unreachable")]
     PeerOffline { peer: String },
 
