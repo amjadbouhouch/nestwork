@@ -576,11 +576,17 @@ async fn exec_reports_exit_signal() {
     let s = ssh::connect_with(home.paths(), &peer(&srv), as_alice())
         .await
         .unwrap();
-    for (cmd, sig) in [("kill -9 $$", "KILL"), ("sh -c 'kill -TERM $$'", "TERM")] {
+    for (cmd, sig) in [("kill -9 $$", "KILL"), ("kill -TERM $$", "TERM")] {
         let out = s.exec(cmd, 64, T).await.unwrap();
         assert_eq!(out.exit_signal.as_deref(), Some(sig), "{cmd}: {out:?}");
         assert_eq!(out.exit_status, None, "{cmd}");
     }
+    // A child killed inside a shell that survives is a normal exit (status 143).
+    let nested = s
+        .exec("sh -c 'kill -TERM $$'; exit 143", 64, T)
+        .await
+        .unwrap();
+    assert_eq!((nested.exit_status, nested.exit_signal), (Some(143), None));
     let ok = s.exec("exit 0", 64, T).await.unwrap();
     assert_eq!((ok.exit_status, ok.exit_signal), (Some(0), None));
 }
