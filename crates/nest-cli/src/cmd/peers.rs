@@ -6,6 +6,7 @@
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
+use nest_core::ray::model::clean_name;
 use nest_core::ray::{Machine, Online, Overview, RayClient};
 
 /// List machines on your networks with online state
@@ -49,11 +50,15 @@ pub fn render_text(o: &Overview) -> String {
     ];
     for m in &o.machines {
         rows.push(vec![
-            m.name().to_owned(),
+            m.display_name(),
             m.state.to_string(),
             m.conn.map_or("-".into(), |c| c.to_string()),
             m.rtt_ms.map_or("-".into(), |r| format!("{r:.1}ms")),
-            m.network_names().join(", "),
+            m.network_names()
+                .iter()
+                .map(|n| clean_name(n))
+                .collect::<Vec<_>>()
+                .join(", "),
             m.short_id.clone(),
             notes(m),
         ]);
@@ -106,6 +111,7 @@ pub fn table(rows: &[Vec<String>]) -> String {
 }
 
 /// `peers --json`: `{"machines": [...]}`, pretty-printed, stable key order.
+/// Strings are cleaned of control characters but not cut to the display cap.
 pub fn render_json(o: &Overview) -> String {
     let machines = o.machines.iter().map(machine_json).collect();
     let mut out = String::new();

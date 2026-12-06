@@ -6,7 +6,8 @@
 //!
 //! Hostnames and other strings come from peers and the daemon, so they are
 //! hostile input: [`clean_text`] strips control characters before anything is
-//! shown in a terminal.
+//! stored. Stored text is cleaned but not shortened (only bounded at
+//! [`MAX_TEXT_CHARS`]); display code cuts names with [`clean_name`].
 
 use std::fmt;
 use std::net::Ipv6Addr;
@@ -16,8 +17,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{NestError, Result};
 
-/// Longest hostname we display; longer names are cut with `…`.
+/// Longest name (hostname, network) we display; longer ones are cut with `…`.
 pub const MAX_NAME_CHARS: usize = 63;
+
+/// Longest daemon message or failure reason we pass on.
+pub const MAX_MESSAGE_CHARS: usize = 300;
+
+/// Hard bound on any stored daemon/peer string (memory guard, not a display cut).
+pub const MAX_TEXT_CHARS: usize = 4096;
 
 /// Coarse liveness as Nestwork shows it.
 ///
@@ -123,9 +130,16 @@ impl Machine {
         self.hostname.as_deref().unwrap_or(&self.short_id)
     }
 
-    /// Mesh address to dial: the one on the first network.
-    pub fn ipv6(&self) -> Ipv6Addr {
-        self.networks[0].ipv6
+    /// [`Machine::name`] cut to [`MAX_NAME_CHARS`] for tables and messages.
+    pub fn display_name(&self) -> String {
+        clean_name(self.name())
+    }
+
+    /// Mesh address for SSH/sockets: the one on the first network. `None`
+    /// only for a `Machine` built by hand or deserialized without networks
+    /// (never from [`Overview::from_status`]).
+    pub fn ipv6(&self) -> Option<Ipv6Addr> {
+        self.networks.first().map(|n| n.ipv6)
     }
 
     pub fn network_names(&self) -> Vec<&str> {
@@ -137,9 +151,13 @@ impl Machine {
     pub fn label(&self) -> String {
         format!(
             "{} ({}, on {})",
-            self.name(),
+            self.display_name(),
             self.short_id,
-            self.network_names().join(", ")
+            self.networks
+                .iter()
+                .map(|n| clean_name(&n.name))
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     }
 }
@@ -191,13 +209,13 @@ impl Overview {
             endpoint_id: s.endpoint_id.to_string(),
             short_id: s.endpoint_id.fmt_short().to_string(),
             active: s.active,
-            daemon_version: clean_text(&s.daemon_version),
+            daemon_version: clean_name(&s.daemon_version),
             networks: s.networks.iter().map(network_info).collect(),
             pending_networks: s.pending_networks.iter().map(|n| clean_text(n)).collect(),
             inactive_networks: s
                 .inactive_networks
                 .iter()
-                .map(|n| (clean_text(&n.name), n.reason.as_deref().map(clean_text)))
+                .map(|n| (clean_text(&n.name), n.reason.as_deref().map(clean_message)))
                 .collect(),
             machines: machines(&s.networks),
         }
@@ -223,7 +241,7 @@ impl Overview {
 pub fn find_machine<'a>(machines: &'a [Machine], name: &str) -> Result<&'a Machine> {
     let wanted = name.trim();
     let unknown = || NestError::UnknownPeer {
-        name: clean_text(wanted),
+        name: clean_name(wanted),
     };
     if wanted.is_empty() {
         return Err(unknown());
@@ -255,7 +273,7 @@ pub fn find_machine<'a>(machines: &'a [Machine], name: &str) -> Result<&'a Machi
         [] => Err(unknown()),
         [one] => Ok(one),
         many => Err(NestError::AmbiguousPeer {
-            name: clean_text(wanted),
+            name: clean_name(wanted),
             matches: many.iter().map(|m| m.label()).collect(),
         }),
     }
@@ -415,10 +433,20 @@ impl PingReport {
 }
 
 /// Make daemon- or peer-supplied text safe to print: control and other
-/// invisible format characters become `?`, and the text is cut to
-/// [`MAX_NAME_CHARS`] characters (`…` marks the cut).
+/// invisible format characters become `?`. Bounded at [`MAX_TEXT_CHARS`]
+/// only; use [`clean_name`] / [`clean_message`] to cut for display.
 pub fn clean_text(s: &str) -> String {
+    clean_text_max(s, MAX_TEXT_CHARS)
+}
+
+/// [`clean_text`] cut to [`MAX_NAME_CHARS`]: for names in tables and messages.
+pub fn clean_name(s: &str) -> String {
     clean_text_max(s, MAX_NAME_CHARS)
+}
+
+/// [`clean_text`] cut to [`MAX_MESSAGE_CHARS`]: for daemon errors and reasons.
+pub fn clean_message(s: &str) -> String {
+    clean_text_max(s, MAX_MESSAGE_CHARS)
 }
 
 /// [`clean_text`] with an explicit length cap.
@@ -458,10 +486,74 @@ mod tests {
         assert_eq!(clean_text("desk\x1b[2Jtop"), "desk?[2Jtop");
         assert_eq!(clean_text("a\u{202E}b\nc"), "a?b?c");
         let long = "x".repeat(100);
-        let cut = clean_text(&long);
+        let cut = clean_name(&long);
         assert_eq!(cut.chars().count(), MAX_NAME_CHARS + 1);
         assert!(cut.ends_with('…'));
+        // Stored text is cleaned, not cut to the name cap.
+        assert_eq!(clean_text(&long), long);
+        let reason = "r".repeat(1000);
+        assert_eq!(
+            clean_message(&reason).chars().count(),
+            MAX_MESSAGE_CHARS + 1
+        );
+        assert_eq!(
+            clean_text(&"y".repeat(10_000)).chars().count(),
+            MAX_TEXT_CHARS + 1
+        );
         assert_eq!(clean_text("café-ü"), "café-ü");
+    }
+
+    /// A `Machine` from an untrusted source (control socket, deserialized)
+    /// may have no networks; nothing on it may panic.
+    #[test]
+    fn machine_without_networks_does_not_panic() {
+        let m = Machine {
+            endpoint_id: "ab".repeat(32),
+            short_id: "abababab".into(),
+            hostname: None,
+            networks: Vec::new(),
+            state: Online::Unknown,
+            conn: None,
+            rtt_ms: None,
+            is_coordinator: false,
+            own_device: false,
+            incompatible: false,
+        };
+        assert_eq!(m.ipv6(), None);
+        assert_eq!(m.label(), "abababab (abababab, on )");
+        assert_eq!(m.display_name(), "abababab");
+        assert!(m.network_names().is_empty());
+        let found = find_machine(std::slice::from_ref(&m), "fd00::1").unwrap_err();
+        assert!(matches!(found, NestError::UnknownPeer { .. }));
+    }
+
+    #[test]
+    fn long_hostname_kept_whole_in_model_cut_for_display() {
+        let m = Machine {
+            hostname: Some("h".repeat(80)),
+            ..sample()
+        };
+        assert_eq!(m.name().len(), 80);
+        assert_eq!(m.display_name().chars().count(), MAX_NAME_CHARS + 1);
+    }
+
+    fn sample() -> Machine {
+        Machine {
+            endpoint_id: "cd".repeat(32),
+            short_id: "cdcdcdcdcd".into(),
+            hostname: None,
+            networks: vec![MachineNetwork {
+                name: "home".into(),
+                ipv6: "fd00::1".parse().unwrap(),
+                is_coordinator: false,
+            }],
+            state: Online::Online,
+            conn: None,
+            rtt_ms: None,
+            is_coordinator: false,
+            own_device: false,
+            incompatible: false,
+        }
     }
 
     #[test]

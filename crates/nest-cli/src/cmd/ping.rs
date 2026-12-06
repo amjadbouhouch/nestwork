@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use nest_core::NestError;
+use nest_core::ray::model::clean_name;
 use nest_core::ray::{Machine, PingReport, RayClient, client::MAX_PING_COUNT};
 
 /// Check whether a peer answers right now
@@ -13,7 +14,8 @@ use nest_core::ray::{Machine, PingReport, RayClient, client::MAX_PING_COUNT};
 /// 1 if none did.
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// Hostname, short id, full endpoint id or mesh IPv6 (see `nestwork peers`)
+    /// Machine to probe: hostname, short id, full endpoint id or mesh IPv6.
+    /// Looked up in `nestwork peers` first; Rayfish then gets the full endpoint id
     pub peer: String,
     /// Number of probes
     #[arg(short, long, default_value_t = 3,
@@ -29,18 +31,15 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let client = RayClient::from_env();
     let overview = client.overview().await?;
     let machine = overview.find(&args.peer)?;
-    // Dial by mesh IPv6: exact, no DNS, no name resolution on the daemon side.
+    // Sends the full endpoint id: Rayfish's Ping takes a `.ray` name or an id
+    // prefix, never a mesh IPv6 (see `RayClient::ping`).
     let report = client
-        .ping(
-            &machine.ipv6().to_string(),
-            args.count,
-            Duration::from_millis(args.interval),
-        )
+        .ping_machine(machine, args.count, Duration::from_millis(args.interval))
         .await?;
     print!("{}", render_text(machine, &report));
     if report.received() == 0 {
         return Err(NestError::PeerOffline {
-            peer: machine.name().to_owned(),
+            peer: machine.display_name(),
         }
         .into());
     }
@@ -53,9 +52,9 @@ pub fn render_text(m: &Machine, r: &PingReport) -> String {
     let _ = writeln!(
         out,
         "PING {} ({}) on {}, {}",
-        m.name(),
-        m.ipv6(),
-        r.network,
+        m.display_name(),
+        m.short_id,
+        clean_name(&r.network),
         r.conn
     );
     for (i, p) in r.probes.iter().enumerate() {

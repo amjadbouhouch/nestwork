@@ -1,4 +1,4 @@
-PING desktop (fd00::1:2) on home, direct
+PING desktop (8139770ea8) on home, direct
 probe 1: 10.0 ms
 probe 2: no reply
 probe 3: 20.0 ms

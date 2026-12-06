@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
+use nest_core::ray::model::clean_name;
 use nest_core::ray::{Overview, RayClient};
 
 use super::peers::{NO_NETWORKS, table};
@@ -21,7 +22,7 @@ pub async fn run(_args: Args) -> anyhow::Result<ExitCode> {
 pub fn render_text(o: &Overview) -> String {
     let mut out = String::new();
     let me = match o.my_hostname() {
-        Some(h) => format!("{h} ({})", o.short_id),
+        Some(h) => format!("{} ({})", clean_name(h), o.short_id),
         None => o.short_id.clone(),
     };
     let version = if o.daemon_version.is_empty() {
@@ -58,7 +59,7 @@ pub fn render_text(o: &Overview) -> String {
                 notes.push(format!("{} join request(s) waiting", n.pending_requests));
             }
             rows.push(vec![
-                n.name.clone(),
+                clean_name(&n.name),
                 n.role.clone(),
                 n.my_ipv6.to_string(),
                 n.peers.to_string(),
@@ -78,12 +79,17 @@ pub fn render_text(o: &Overview) -> String {
         let _ = writeln!(
             out,
             "\nWaiting for approval to join: {}",
-            o.pending_networks.join(", ")
+            o.pending_networks
+                .iter()
+                .map(|n| clean_name(n))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     if !o.inactive_networks.is_empty() {
         out.push_str("\nNot restored yet:\n");
         for (name, reason) in &o.inactive_networks {
+            let name = clean_name(name);
             match reason {
                 Some(r) => {
                     let _ = writeln!(out, "  {name}: {r}");

@@ -10,7 +10,8 @@ use std::process::{Command, Output, Stdio};
 
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
 use nest_testkit::fake_ray::{
-    FakeRay, FakeStatus, Kind, Reply, incompatible, ipv6, network, peer, short_hex, stale_socket,
+    FakeRay, FakeStatus, Kind, Reply, endpoint_hex, incompatible, ipv6, network, peer, short_hex,
+    stale_socket,
 };
 use nest_testkit::fake_ray::{
     RayMessage as IpcMessage, RayPeerState as PeerState, RayRole as NetworkRole,
@@ -100,7 +101,7 @@ fn full_status() -> FakeStatus {
 
 fn daemon(status: FakeStatus) -> FakeRay {
     let ray = FakeRay::start();
-    ray.on(Kind::Status, Reply::status(status));
+    ray.on(Kind::status(), Reply::status(status));
     ray
 }
 
@@ -196,7 +197,7 @@ fn broken_daemon_replies_exit_1_without_panic() {
         Reply::ok("wrong variant"),
     ] {
         let ray = FakeRay::start();
-        ray.on(Kind::Status, reply);
+        ray.on(Kind::status(), reply);
         let out = nestwork(ray.socket(), &["peers"]);
         let err = stderr(&out);
         assert_eq!(out.status.code(), Some(1), "{err}");
@@ -219,10 +220,10 @@ fn hostile_hostname_is_cleaned_in_output() {
 }
 
 #[test]
-fn ping_shows_loss_and_dials_mesh_ipv6() {
+fn ping_shows_loss_and_sends_endpoint_id() {
     let ray = daemon(full_status());
     ray.on(
-        Kind::Ping,
+        Kind::ping(),
         Reply::ping("desktop", "home", vec![Some(10.0), None, Some(20.0)]),
     );
     let out = nestwork(ray.socket(), &["ping", "desktop", "-c", "3", "-i", "0"]);
@@ -240,13 +241,14 @@ fn ping_shows_loss_and_dials_mesh_ipv6() {
             _ => None,
         })
         .collect();
-    assert_eq!(pings, [(ipv6(1, 2).to_string(), 3, 0)]);
+    // The full endpoint id, never the mesh IPv6 (Rayfish rejects that).
+    assert_eq!(pings, [(endpoint_hex(2), 3, 0)]);
 }
 
 #[test]
 fn ping_with_no_replies_exits_1() {
     let ray = daemon(full_status());
-    ray.on(Kind::Ping, Reply::ping("nas", "home", vec![None, None]));
+    ray.on(Kind::ping(), Reply::ping("nas", "home", vec![None, None]));
     let out = nestwork(ray.socket(), &["ping", "nas", "-c", "2", "-i", "0"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stdout(&out).contains("2 sent, 0 received, 100% loss"));
@@ -302,4 +304,30 @@ fn ping_count_out_of_range_is_usage_error() {
     let out = nestwork(ray.socket(), &["ping", "desktop", "-c", "0"]);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(ray.connections(), 0);
+}
+
+#[test]
+fn long_names_cut_in_table_kept_in_json_reasons_capped() {
+    let long = "h".repeat(80);
+    let mut s = FakeStatus::new(1).network(network(
+        "home",
+        NetworkRole::Member,
+        vec![peer(2, Some(&long), PeerState::Active)],
+    ));
+    s.inactive_networks = vec![("old".into(), Some("r".repeat(1000)))];
+    let ray = daemon(s);
+
+    let table = stdout(&nestwork(ray.socket(), &["peers"]));
+    assert!(!table.contains(&long), "{table}");
+    assert!(table.contains(&format!("{}…", "h".repeat(63))), "{table}");
+
+    let json = stdout(&nestwork(ray.socket(), &["peers", "--json"]));
+    assert!(
+        json.contains(&format!("\"hostname\": \"{long}\"")),
+        "{json}"
+    );
+
+    let status = stdout(&nestwork(ray.socket(), &["status"]));
+    let reason = status.lines().find(|l| l.starts_with("  old: ")).unwrap();
+    assert_eq!(reason.trim_start_matches("  old: ").chars().count(), 301);
 }

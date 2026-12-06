@@ -13,9 +13,9 @@
 //!     NetworkRole::Member,
 //!     vec![peer(2, Some("desktop"), PeerState::Active)],
 //! ));
-//! ray.on(Kind::Status, Reply::status(status));            // every Status
-//! ray.once(Kind::Ping, Reply::error("unknown peer 'x'")); // next Ping only
-//! ray.on(Kind::Other("Netcheck"), Reply::hang().delay(Duration::from_secs(1)));
+//! ray.on(Kind::status(), Reply::status(status));        // every Status; also the roster
+//! ray.once(Kind::ping(), Reply::ping("desktop", "home", vec![Some(9.0)])); // next Ping only
+//! ray.on(Kind::of(&ray_proto::ipc::IpcMessage::Netcheck), Reply::hang().delay(Duration::from_secs(1)));
 //! // ... point the code under test at ray.socket() ...
 //! let sent = ray.take_requests(); // every decoded request, in arrival order
 //! ```
@@ -23,8 +23,17 @@
 //! The daemon runs on its own thread and runtime, so it works from sync and
 //! async tests alike. Dropping it stops the thread and deletes the socket.
 //! Requests with no script get `Error{"fake ray: no reply scripted for X"}`.
+//!
+//! **Peer names are checked like Rayfish checks them.** For a request that
+//! names a peer (by default `Ping`; add more with [`FakeRay::check_peer`]),
+//! the fake resolves the name against the roster of the last scripted
+//! [`Reply::status`] (or [`FakeRay::set_roster`]) using the same rule as the
+//! daemon ([`Resolver`]). A name Rayfish could not resolve gets
+//! `Error{"unknown peer '<x>'"}` before any scripted reply, so a client that
+//! sends e.g. a mesh IPv6 in `Ping.peer` fails here as it would for real.
 
 use std::collections::{HashMap, VecDeque};
+use std::mem::Discriminant;
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -48,22 +57,71 @@ pub use ray_proto::ipc::{
 };
 use tokio::sync::oneshot;
 
-/// Which request a script entry answers. `Other` takes the `IpcMessage`
-/// variant name (e.g. `"InviteCreate"`), so S2+ can script any request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Kind {
-    Status,
-    Ping,
-    Other(&'static str),
+/// Which request a script entry answers: an `IpcMessage` variant, matched by
+/// `std::mem::discriminant`, so a typo cannot compile.
+///
+/// `Kind::of(&IpcMessage::Netcheck)` for any variant; field values of the
+/// sample do not matter.
+#[derive(Debug, Clone)]
+pub struct Kind {
+    disc: Discriminant<IpcMessage>,
+    name: String,
 }
 
 impl Kind {
-    fn name(&self) -> &'static str {
-        match self {
-            Kind::Status => "Status",
-            Kind::Ping => "Ping",
-            Kind::Other(n) => n,
+    /// The kind of `sample`'s variant.
+    pub fn of(sample: &IpcMessage) -> Self {
+        Self {
+            disc: std::mem::discriminant(sample),
+            name: kind_name(sample),
         }
+    }
+
+    pub fn status() -> Self {
+        Self::of(&IpcMessage::Status)
+    }
+
+    pub fn ping() -> Self {
+        Self::of(&IpcMessage::Ping {
+            peer: String::new(),
+            count: 0,
+            interval_ms: 0,
+        })
+    }
+
+    /// Variant name, e.g. `"Ping"`.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl PartialEq for Kind {
+    fn eq(&self, other: &Self) -> bool {
+        self.disc == other.disc
+    }
+}
+
+impl Eq for Kind {}
+
+/// How Rayfish v0.5.21 resolves the `peer` field of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolver {
+    /// `resolve_peer_name` (used by `Ping`): `<hostname>` or `<hostname>.ray`
+    /// via Magic DNS (first network that has it), `self`, or an endpoint-id
+    /// prefix that names exactly one peer. **No IPv6 addresses.**
+    Name,
+    /// `resolve_peer_flexible` (firewall `--peer`): everything `Name` takes,
+    /// plus a mesh IPv6 of a roster peer.
+    Flexible,
+}
+
+/// Pulls the peer name out of a request, if the request carries one.
+pub type PeerField = fn(&IpcMessage) -> Option<&str>;
+
+fn ping_peer(msg: &IpcMessage) -> Option<&str> {
+    match msg {
+        IpcMessage::Ping { peer, .. } => Some(peer),
+        _ => None,
     }
 }
 
@@ -97,6 +155,8 @@ enum Action {
 pub struct Reply {
     action: Action,
     delay: Duration,
+    /// Set by [`Reply::status`]: becomes the roster peer names resolve against.
+    roster: Option<FakeStatus>,
 }
 
 impl Reply {
@@ -107,8 +167,12 @@ impl Reply {
     }
 
     /// `StatusResponse` built from `status` on every request.
+    /// Registering it with `on`/`once` also sets the fake's roster.
     pub fn status(status: FakeStatus) -> Self {
-        Self::with(move || IpcMessage::StatusResponse(status.build()))
+        let roster = status.clone();
+        let mut reply = Self::with(move || IpcMessage::StatusResponse(status.build()));
+        reply.roster = Some(roster);
+        reply
     }
 
     /// `Error { message }`, e.g. `"permission denied: …"`.
@@ -170,22 +234,59 @@ impl Reply {
         Self {
             action,
             delay: Duration::ZERO,
+            roster: None,
         }
     }
 }
 
-#[derive(Default)]
+type Disc = Discriminant<IpcMessage>;
+
 struct Script {
-    sticky: HashMap<&'static str, Reply>,
-    queued: HashMap<&'static str, VecDeque<Reply>>,
+    sticky: HashMap<Disc, Reply>,
+    queued: HashMap<Disc, VecDeque<Reply>>,
+    roster: Option<FakeStatus>,
+    peer_checks: HashMap<Disc, (Resolver, PeerField)>,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        let mut peer_checks = HashMap::new();
+        peer_checks.insert(Kind::ping().disc, (Resolver::Name, ping_peer as PeerField));
+        Self {
+            sticky: HashMap::new(),
+            queued: HashMap::new(),
+            roster: None,
+            peer_checks,
+        }
+    }
 }
 
 impl Script {
-    fn next(&mut self, kind: &str) -> Option<Reply> {
+    fn next(&mut self, kind: &Disc) -> Option<Reply> {
         if let Some(r) = self.queued.get_mut(kind).and_then(VecDeque::pop_front) {
             return Some(r);
         }
         self.sticky.get(kind).cloned()
+    }
+
+    /// `Some(error reply)` when the request names a peer Rayfish would not find.
+    fn reject_peer(&self, request: &IpcMessage) -> Option<Reply> {
+        let (resolver, field) = self.peer_checks.get(&std::mem::discriminant(request))?;
+        let name = field(request)?;
+        let found = self
+            .roster
+            .as_ref()
+            .and_then(|r| r.resolve_peer(*resolver, name));
+        match found {
+            Some(_) => None,
+            None => Some(Reply::error(format!("unknown peer '{name}'"))),
+        }
+    }
+
+    fn remember_roster(&mut self, reply: &Reply) {
+        if let Some(r) = &reply.roster {
+            self.roster = Some(r.clone());
+        }
     }
 }
 
@@ -246,26 +347,42 @@ impl FakeRay {
 
     /// Answer every request of `kind` with `reply` (replaces an earlier `on`).
     pub fn on(&self, kind: Kind, reply: Reply) -> &Self {
-        self.shared
-            .script
-            .lock()
-            .unwrap()
-            .sticky
-            .insert(kind.name(), reply);
+        let mut script = self.shared.script.lock().unwrap();
+        script.remember_roster(&reply);
+        script.sticky.insert(kind.disc, reply);
+        drop(script);
         self
     }
 
     /// Answer the next request of `kind` with `reply`, once. Queued replies
     /// are used in order before falling back to `on`.
     pub fn once(&self, kind: Kind, reply: Reply) -> &Self {
+        let mut script = self.shared.script.lock().unwrap();
+        script.remember_roster(&reply);
+        script.queued.entry(kind.disc).or_default().push_back(reply);
+        drop(script);
+        self
+    }
+
+    /// Roster that peer names resolve against (set implicitly by
+    /// [`Reply::status`]).
+    pub fn set_roster(&self, roster: FakeStatus) -> &Self {
+        self.shared.script.lock().unwrap().roster = Some(roster);
+        self
+    }
+
+    /// Check the peer named by requests of `kind` the way Rayfish does
+    /// (`resolver`) and reply `Error{"unknown peer '<x>'"}` if it would not
+    /// resolve. `field` extracts the name, e.g.
+    /// `|m| match m { IpcMessage::Kick { peer, .. } => Some(peer), _ => None }`.
+    /// `Ping` is checked by default.
+    pub fn check_peer(&self, kind: Kind, resolver: Resolver, field: PeerField) -> &Self {
         self.shared
             .script
             .lock()
             .unwrap()
-            .queued
-            .entry(kind.name())
-            .or_default()
-            .push_back(reply);
+            .peer_checks
+            .insert(kind.disc, (resolver, field));
         self
     }
 
@@ -346,9 +463,15 @@ async fn handle(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
         }
         Err(_) => return,
     };
+    let reply = {
+        let mut script = shared.script.lock().unwrap();
+        match script.reject_peer(&request) {
+            Some(rejected) => Some(rejected),
+            None => script.next(&std::mem::discriminant(&request)),
+        }
+    };
     let kind = kind_name(&request);
     shared.requests.lock().unwrap().push(request);
-    let reply = shared.script.lock().unwrap().next(&kind);
     let reply =
         reply.unwrap_or_else(|| Reply::error(format!("fake ray: no reply scripted for {kind}")));
 
@@ -506,6 +629,46 @@ impl FakeStatus {
         self
     }
 
+    /// The endpoint id (hex) Rayfish would resolve `name` to, or `None`.
+    /// See [`Resolver`] for the rules.
+    pub fn resolve_peer(&self, resolver: Resolver, name: &str) -> Option<String> {
+        if name == "self" {
+            return Some(endpoint_hex(self.seed));
+        }
+        let peers = || self.networks.iter().flat_map(|n| n.peers.iter());
+        // Magic DNS: `<host>.ray` (suffix optional); the first match wins.
+        let host = name.strip_suffix(".ray").unwrap_or(name);
+        if !host.is_empty()
+            && let Some(p) = peers().find(|p| {
+                p.hostname
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(host))
+            })
+        {
+            return Some(p.endpoint_id.to_string());
+        }
+        // Endpoint-id prefix naming exactly one peer (same peer on two
+        // networks counts once).
+        if !name.is_empty() {
+            let mut ids: Vec<String> = peers()
+                .map(|p| p.endpoint_id.to_string())
+                .filter(|id| id.starts_with(name))
+                .collect();
+            ids.sort();
+            ids.dedup();
+            if let [one] = ids.as_slice() {
+                return Some(one.clone());
+            }
+        }
+        if resolver == Resolver::Flexible
+            && let Ok(ip) = name.parse::<Ipv6Addr>()
+            && let Some(p) = peers().find(|p| p.ipv6 == ip)
+        {
+            return Some(p.endpoint_id.to_string());
+        }
+        None
+    }
+
     pub fn build(&self) -> NodeStatus {
         NodeStatus {
             endpoint_id: endpoint_id(self.seed),
@@ -576,8 +739,8 @@ mod tests {
     #[tokio::test]
     async fn scripted_replies_queue_then_sticky_and_requests_recorded() {
         let ray = FakeRay::start();
-        ray.on(Kind::Status, Reply::status(FakeStatus::new(1)));
-        ray.once(Kind::Status, Reply::ok("first"));
+        ray.on(Kind::status(), Reply::status(FakeStatus::new(1)));
+        ray.once(Kind::status(), Reply::ok("first"));
 
         assert!(matches!(
             ask(&ray, IpcMessage::Status).await.unwrap(),
@@ -601,8 +764,130 @@ mod tests {
     #[tokio::test]
     async fn close_knob_closes_without_reply() {
         let ray = FakeRay::start();
-        ray.on(Kind::Status, Reply::close());
+        ray.on(Kind::status(), Reply::close());
         assert!(ask(&ray, IpcMessage::Status).await.is_err());
+    }
+
+    fn roster() -> FakeStatus {
+        FakeStatus::new(1)
+            .network(network(
+                "home",
+                NetworkRole::Member,
+                vec![peer(2, Some("desktop"), PeerState::Active)],
+            ))
+            .network(network(
+                "work",
+                NetworkRole::Member,
+                vec![
+                    peer(2, Some("desktop"), PeerState::Idle),
+                    peer(3, None, PeerState::Idle),
+                ],
+            ))
+    }
+
+    #[test]
+    fn resolve_peer_follows_rayfish_rules() {
+        let r = roster();
+        let name = |n: &str| r.resolve_peer(Resolver::Name, n);
+        assert_eq!(name("desktop"), Some(endpoint_hex(2)));
+        assert_eq!(name("DESKTOP.ray"), Some(endpoint_hex(2)));
+        assert_eq!(name("self"), Some(endpoint_hex(1)));
+        assert_eq!(name(&endpoint_hex(3)), Some(endpoint_hex(3)));
+        assert_eq!(
+            name(&short_hex(2)),
+            Some(endpoint_hex(2)),
+            "same peer on 2 networks"
+        );
+        assert_eq!(name(""), None);
+        assert_eq!(name("nas"), None);
+        // Rayfish's resolve_peer_name never parses an IPv6 address.
+        assert_eq!(name(&ipv6(1, 2).to_string()), None);
+        assert_eq!(
+            r.resolve_peer(Resolver::Flexible, &ipv6(1, 2).to_string()),
+            Some(endpoint_hex(2))
+        );
+    }
+
+    #[test]
+    fn ambiguous_id_prefix_resolves_to_nothing() {
+        // Find two seeds whose ids share the first hex char.
+        let first = endpoint_hex(2).chars().next().unwrap();
+        let other = (3..=255u8)
+            .find(|s| endpoint_hex(*s).starts_with(first))
+            .unwrap();
+        let r = FakeStatus::new(1).network(network(
+            "home",
+            NetworkRole::Member,
+            vec![
+                peer(2, None, PeerState::Idle),
+                peer(other, None, PeerState::Idle),
+            ],
+        ));
+        assert_eq!(r.resolve_peer(Resolver::Name, &first.to_string()), None);
+    }
+
+    #[tokio::test]
+    async fn fake_rejects_ping_by_ipv6_like_rayfish() {
+        let ray = FakeRay::start();
+        ray.on(Kind::status(), Reply::status(roster()));
+        ray.on(
+            Kind::ping(),
+            Reply::ping("desktop", "home", vec![Some(1.0)]),
+        );
+        let ping = |peer: String| IpcMessage::Ping {
+            peer,
+            count: 1,
+            interval_ms: 0,
+        };
+        let ip = ipv6(1, 2).to_string();
+        match ask(&ray, ping(ip.clone())).await.unwrap() {
+            IpcMessage::Error { message } => assert_eq!(message, format!("unknown peer '{ip}'")),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            ask(&ray, ping(endpoint_hex(2))).await.unwrap(),
+            IpcMessage::PingResponse { .. }
+        ));
+        // The rejected request is still recorded.
+        assert_eq!(ray.request_kinds(), ["Ping", "Ping"]);
+    }
+
+    #[tokio::test]
+    async fn check_peer_extends_to_other_requests() {
+        let ray = FakeRay::start();
+        ray.set_roster(roster());
+        let kick = |peer: &str| IpcMessage::Kick {
+            network: "home".into(),
+            peer: peer.into(),
+            confirm: false,
+        };
+        let k = Kind::of(&kick(""));
+        assert_eq!(k.name(), "Kick");
+        ray.on(k.clone(), Reply::ok("kicked"));
+        ray.check_peer(k, Resolver::Flexible, |m| match m {
+            IpcMessage::Kick { peer, .. } => Some(peer),
+            _ => None,
+        });
+        assert!(matches!(
+            ask(&ray, kick("nas")).await.unwrap(),
+            IpcMessage::Error { .. }
+        ));
+        assert!(matches!(
+            ask(&ray, kick(&ipv6(1, 3).to_string())).await.unwrap(),
+            IpcMessage::Ok { .. }
+        ));
+    }
+
+    #[test]
+    fn kinds_compare_by_variant_not_fields() {
+        let a = Kind::of(&IpcMessage::Ping {
+            peer: "x".into(),
+            count: 9,
+            interval_ms: 9,
+        });
+        assert_eq!(a, Kind::ping());
+        assert_ne!(a, Kind::status());
+        assert_eq!(Kind::status().name(), "Status");
     }
 
     #[test]

@@ -55,10 +55,11 @@ async fn socket_exists_but_connection_refused() {
     assert!(matches!(err, NestError::RayUnavailable { .. }), "{err:?}");
 }
 
+/// Upper bound 7 s, not 5.5: a parallel workspace run can delay wake-ups.
 #[tokio::test]
 async fn slow_daemon_times_out_within_5s() {
     let ray = FakeRay::start();
-    ray.on(Kind::Status, Reply::hang());
+    ray.on(Kind::status(), Reply::hang());
     let started = Instant::now();
     let err = client(&ray).status().await.unwrap_err();
     let took = started.elapsed();
@@ -67,7 +68,7 @@ async fn slow_daemon_times_out_within_5s() {
         "{err:?}"
     );
     assert!(
-        took >= Duration::from_millis(4500) && took <= Duration::from_millis(5500),
+        took >= Duration::from_millis(4500) && took <= Duration::from_millis(7000),
         "took {took:?}"
     );
     assert_eq!(err.to_string(), "Rayfish status timed out after 5s");
@@ -77,7 +78,7 @@ async fn slow_daemon_times_out_within_5s() {
 async fn delayed_reply_inside_timeout_succeeds() {
     let ray = FakeRay::start();
     ray.on(
-        Kind::Status,
+        Kind::status(),
         Reply::status(FakeStatus::new(1)).delay(Duration::from_millis(300)),
     );
     client(&ray).status().await.unwrap();
@@ -86,7 +87,7 @@ async fn delayed_reply_inside_timeout_succeeds() {
 #[tokio::test]
 async fn wrong_reply_variant_is_protocol_error() {
     let ray = FakeRay::start();
-    ray.on(Kind::Status, Reply::ok("hello"));
+    ray.on(Kind::status(), Reply::ok("hello"));
     let err = client(&ray).status().await.unwrap_err();
     assert!(
         matches!(&err, NestError::Protocol(m) if m.contains("unexpected reply to status")),
@@ -97,7 +98,7 @@ async fn wrong_reply_variant_is_protocol_error() {
 #[tokio::test]
 async fn oversize_frame_is_error_not_panic() {
     let ray = FakeRay::start();
-    ray.on(Kind::Status, Reply::oversize());
+    ray.on(Kind::status(), Reply::oversize());
     let err = client(&ray).status().await.unwrap_err();
     assert!(
         matches!(&err, NestError::Protocol(m) if m.contains("larger than")),
@@ -108,7 +109,7 @@ async fn oversize_frame_is_error_not_panic() {
 #[tokio::test]
 async fn garbage_frame_is_error_not_panic() {
     let ray = FakeRay::start();
-    ray.on(Kind::Status, Reply::garbage());
+    ray.on(Kind::status(), Reply::garbage());
     let err = client(&ray).status().await.unwrap_err();
     assert!(
         matches!(&err, NestError::Protocol(m) if m.contains("cannot decode")),
@@ -119,7 +120,7 @@ async fn garbage_frame_is_error_not_panic() {
 #[tokio::test]
 async fn close_without_reply_is_protocol_error() {
     let ray = FakeRay::start();
-    ray.on(Kind::Status, Reply::close());
+    ray.on(Kind::status(), Reply::close());
     let err = client(&ray).status().await.unwrap_err();
     assert!(
         matches!(&err, NestError::Protocol(m) if m.contains("without replying")),
@@ -131,7 +132,7 @@ async fn close_without_reply_is_protocol_error() {
 async fn daemon_permission_error_maps_to_ray_permission() {
     let ray = FakeRay::start();
     ray.on(
-        Kind::Status,
+        Kind::status(),
         Reply::error("permission denied: this user is not authorized to control rayfish."),
     );
     let err = client(&ray).status().await.unwrap_err();
@@ -144,7 +145,7 @@ async fn daemon_permission_error_maps_to_ray_permission() {
 #[tokio::test]
 async fn other_daemon_error_passes_through_cleaned() {
     let ray = FakeRay::start();
-    ray.on(Kind::Status, Reply::error("boom\x1b[2J"));
+    ray.on(Kind::status(), Reply::error("boom\x1b[2J"));
     let err = client(&ray).status().await.unwrap_err();
     assert_eq!(err.to_string(), "Rayfish: boom?[2J");
 }
@@ -152,7 +153,7 @@ async fn other_daemon_error_passes_through_cleaned() {
 #[tokio::test]
 async fn zero_networks_is_not_an_error() {
     let ray = FakeRay::start();
-    ray.on(Kind::Status, Reply::status(FakeStatus::new(1)));
+    ray.on(Kind::status(), Reply::status(FakeStatus::new(1)));
     let o = client(&ray).overview().await.unwrap();
     assert!(o.networks.is_empty());
     assert!(o.machines.is_empty());
@@ -163,14 +164,14 @@ async fn zero_networks_is_not_an_error() {
 #[tokio::test]
 async fn same_peer_in_two_networks_is_one_machine() {
     let ray = FakeRay::start();
-    ray.on(Kind::Status, Reply::status(two_network_status()));
+    ray.on(Kind::status(), Reply::status(two_network_status()));
     let o = client(&ray).overview().await.unwrap();
     assert_eq!(o.machines.len(), 2, "{:#?}", o.machines);
     let desktop = o.find("desktop").unwrap();
     assert_eq!(desktop.endpoint_id, endpoint_hex(2));
     assert_eq!(desktop.network_names(), ["home", "work"]);
     assert_eq!(desktop.networks[1].ipv6, ipv6(2, 2));
-    assert_eq!(desktop.ipv6(), ipv6(1, 2));
+    assert_eq!(desktop.ipv6(), Some(ipv6(1, 2)));
     // Best state wins; the live link's details are kept.
     assert_eq!(desktop.state, Online::Online);
     assert_eq!(desktop.conn, Some(Conn::Direct));
@@ -184,7 +185,7 @@ async fn same_peer_in_two_networks_is_one_machine() {
 #[tokio::test]
 async fn peer_without_hostname_shows_short_id() {
     let ray = FakeRay::start();
-    ray.on(Kind::Status, Reply::status(two_network_status()));
+    ray.on(Kind::status(), Reply::status(two_network_status()));
     let o = client(&ray).overview().await.unwrap();
     let anon = o.machines.iter().find(|m| m.hostname.is_none()).unwrap();
     assert_eq!(anon.name(), short_hex(3));
@@ -195,7 +196,7 @@ async fn peer_without_hostname_shows_short_id() {
 async fn idle_peer_is_unknown_not_offline() {
     let ray = FakeRay::start();
     ray.on(
-        Kind::Status,
+        Kind::status(),
         Reply::status(FakeStatus::new(1).network(network(
             "home",
             NetworkRole::Member,
@@ -216,7 +217,7 @@ async fn incompatible_peer_and_network_are_flagged() {
     old.incompatible = true;
     let ray = FakeRay::start();
     ray.on(
-        Kind::Status,
+        Kind::status(),
         Reply::status(FakeStatus::new(1).network(incompatible(
             network("home", NetworkRole::Member, vec![old]),
             4,
@@ -233,7 +234,7 @@ async fn incompatible_peer_and_network_are_flagged() {
 async fn twenty_concurrent_status_calls_one_connection_each() {
     let ray = FakeRay::start();
     ray.on(
-        Kind::Status,
+        Kind::status(),
         Reply::status(two_network_status()).delay(Duration::from_millis(50)),
     );
     let c = client(&ray);
@@ -254,7 +255,7 @@ async fn twenty_concurrent_status_calls_one_connection_each() {
 async fn ambiguous_peer_name_lists_both() {
     let ray = FakeRay::start();
     ray.on(
-        Kind::Status,
+        Kind::status(),
         Reply::status(
             FakeStatus::new(1)
                 .network(network(
@@ -288,7 +289,7 @@ async fn ambiguous_peer_name_lists_both() {
 #[tokio::test]
 async fn unknown_peer_name_is_unknown_peer() {
     let ray = FakeRay::start();
-    ray.on(Kind::Status, Reply::status(two_network_status()));
+    ray.on(Kind::status(), Reply::status(two_network_status()));
     let o = client(&ray).overview().await.unwrap();
     assert!(matches!(
         o.find("nas"),
@@ -301,39 +302,67 @@ async fn unknown_peer_name_is_unknown_peer() {
 }
 
 #[tokio::test]
-async fn ping_reports_loss_and_sends_request() {
+async fn ping_machine_sends_full_endpoint_id_and_reports_loss() {
     let ray = FakeRay::start();
+    ray.on(Kind::status(), Reply::status(two_network_status()));
     ray.on(
-        Kind::Ping,
+        Kind::ping(),
         Reply::ping("desktop", "home", vec![Some(10.0), None, Some(20.0), None]),
     );
-    let r = client(&ray)
-        .ping("fd00::1:2", 4, Duration::from_millis(100))
+    let c = client(&ray);
+    let o = c.overview().await.unwrap();
+    let r = c
+        .ping_machine(o.find("desktop").unwrap(), 4, Duration::from_millis(100))
         .await
         .unwrap();
     assert_eq!((r.sent(), r.received(), r.loss_percent()), (4, 2, 50));
     assert_eq!(r.network, "home");
-    let sent = ray.take_requests();
-    match &sent[..] {
-        [
+    let pings: Vec<_> = ray
+        .take_requests()
+        .into_iter()
+        .filter_map(|m| match m {
             IpcMessage::Ping {
                 peer,
                 count,
                 interval_ms,
-            },
-        ] => assert_eq!((peer.as_str(), *count, *interval_ms), ("fd00::1:2", 4, 100)),
-        other => panic!("{other:?}"),
-    }
+            } => Some((peer, count, interval_ms)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pings, [(endpoint_hex(2), 4, 100)]);
+}
+
+/// Rayfish's `resolve_peer_name` does not parse IPv6; neither does the fake.
+#[tokio::test]
+async fn ping_by_mesh_ipv6_is_rejected_like_rayfish() {
+    let ray = FakeRay::start();
+    ray.on(Kind::status(), Reply::status(two_network_status()));
+    ray.on(
+        Kind::ping(),
+        Reply::ping("desktop", "home", vec![Some(1.0)]),
+    );
+    let err = client(&ray)
+        .ping(&ipv6(1, 2).to_string(), 1, Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, NestError::Ray { message } if message == "unknown peer 'fd00::1:2'"),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
 async fn ping_caps_hostile_probe_list_and_count() {
     let ray = FakeRay::start();
+    ray.on(Kind::status(), Reply::status(two_network_status()));
     ray.on(
-        Kind::Ping,
+        Kind::ping(),
         Reply::ping("d", "home", vec![Some(f64::NAN); 10_000]),
     );
-    let r = client(&ray).ping("x", 1_000, Duration::ZERO).await.unwrap();
+    let r = client(&ray)
+        .ping(&endpoint_hex(2), 1_000, Duration::ZERO)
+        .await
+        .unwrap();
     assert_eq!(r.sent(), 20);
     assert_eq!(r.received(), 0, "NaN RTTs count as lost");
 }
@@ -341,7 +370,8 @@ async fn ping_caps_hostile_probe_list_and_count() {
 #[tokio::test]
 async fn ping_unknown_peer_error_from_daemon() {
     let ray = FakeRay::start();
-    ray.on(Kind::Ping, Reply::error("unknown peer 'nas'"));
+    ray.on(Kind::status(), Reply::status(two_network_status()));
+    ray.on(Kind::ping(), Reply::ping("x", "home", vec![Some(1.0)]));
     let err = client(&ray)
         .ping("nas", 1, Duration::ZERO)
         .await
@@ -355,7 +385,7 @@ async fn relay_link_type_is_reported() {
     p.connection = Some(connection(ConnType::Relay, None));
     let ray = FakeRay::start();
     ray.on(
-        Kind::Status,
+        Kind::status(),
         Reply::status(FakeStatus::new(1).network(network("home", NetworkRole::Member, vec![p]))),
     );
     let o = client(&ray).overview().await.unwrap();

@@ -15,8 +15,9 @@ use std::time::Duration;
 
 use ray_proto::ipc::{self, IpcMessage, NodeStatus};
 use tokio::net::UnixStream;
+use tokio_util::codec::LengthDelimitedCodecError;
 
-use super::model::{Conn, Overview, PingReport, clean_text, clean_text_max};
+use super::model::{Conn, Machine, Overview, PingReport, clean_message, clean_text};
 use crate::config::NEST_RAY_SOCKET_ENV;
 use crate::error::{NestError, Result};
 
@@ -34,8 +35,21 @@ pub const MAX_PING_COUNT: u32 = 20;
 const PING_DIAL_ALLOWANCE: Duration = Duration::from_secs(15);
 const PING_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Longest daemon error text we pass on.
-const MAX_DAEMON_MESSAGE_CHARS: usize = 300;
+/// Longest gap between probes a `ping` may ask for.
+pub const MAX_PING_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Timeout for a whole `Ping` exchange: `base` + dial allowance (15 s) +
+/// `count` × (`interval` + 1 s probe timeout). `count` and `interval` are
+/// clamped like [`RayClient::ping`] does; the sum saturates instead of
+/// overflowing (e.g. `base = Duration::MAX`).
+pub fn ping_timeout(base: Duration, count: u32, interval: Duration) -> Duration {
+    let count = count.clamp(1, MAX_PING_COUNT);
+    let per_probe = interval
+        .min(MAX_PING_INTERVAL)
+        .saturating_add(PING_PROBE_TIMEOUT);
+    base.saturating_add(PING_DIAL_ALLOWANCE)
+        .saturating_add(per_probe.saturating_mul(count))
+}
 
 /// Where the Rayfish daemon listens on this OS.
 pub fn default_socket_path() -> PathBuf {
@@ -167,13 +181,30 @@ impl RayClient {
         Ok(Overview::from_status(&self.status().await?))
     }
 
-    /// Live probe. `peer` is what Rayfish resolves (Nestwork passes the mesh
-    /// IPv6 of a machine found with [`Overview::find`]). `count` is clamped to
-    /// `1..=MAX_PING_COUNT`. The timeout grows with `count` and `interval`.
+    /// Live probe of a machine found with [`Overview::find`]: sends its full
+    /// endpoint id (see [`RayClient::ping`]).
+    pub async fn ping_machine(
+        &self,
+        machine: &Machine,
+        count: u32,
+        interval: Duration,
+    ) -> Result<PingReport> {
+        self.ping(&machine.endpoint_id, count, interval).await
+    }
+
+    /// Live probe. `peer` goes to Rayfish's `resolve_peer_name`, which takes
+    /// only a `.ray` name (via Magic DNS), `self`, or an endpoint-id prefix
+    /// naming one peer; it does **not** take a mesh IPv6. Nestwork sends the
+    /// full endpoint id: exact, and immune to the same hostname on two
+    /// networks. (AGENTS.md "dial by ipv6" is about SSH/socket connections,
+    /// not this IPC field.)
+    ///
+    /// `count` is clamped to `1..=MAX_PING_COUNT`; the timeout is
+    /// [`ping_timeout`].
     pub async fn ping(&self, peer: &str, count: u32, interval: Duration) -> Result<PingReport> {
         let count = count.clamp(1, MAX_PING_COUNT);
-        let interval = interval.min(Duration::from_secs(10));
-        let timeout = self.timeout + PING_DIAL_ALLOWANCE + (interval + PING_PROBE_TIMEOUT) * count;
+        let interval = interval.min(MAX_PING_INTERVAL);
+        let timeout = ping_timeout(self.timeout, count, interval);
         let msg = IpcMessage::Ping {
             peer: peer.to_owned(),
             count,
@@ -223,21 +254,27 @@ fn transport_error<'a>(
     };
     let mut top = None;
     let mut io_kind = None;
+    let mut oversize = false;
     let mut decode = false;
     for err in chain.by_ref() {
         top.get_or_insert_with(|| err.to_string());
         if let Some(io) = err.downcast_ref::<std::io::Error>() {
             io_kind.get_or_insert(io.kind());
+            // The codec wraps this exact type in an InvalidData io::Error
+            // when a length prefix exceeds the cap.
+            oversize |= io
+                .get_ref()
+                .is_some_and(|inner| inner.is::<LengthDelimitedCodecError>());
         }
         if err.downcast_ref::<rmp_serde::decode::Error>().is_some() {
             decode = true;
         }
     }
     let msg = match (io_kind, decode) {
-        // LengthDelimitedCodec reports an oversize length prefix as InvalidData.
-        (Some(ErrorKind::InvalidData), _) => {
+        _ if oversize => {
             format!("Rayfish sent a frame larger than the {MAX_FRAME_LEN}-byte limit")
         }
+        (Some(ErrorKind::InvalidData), false) => format!("invalid data from Rayfish while {what}"),
         (_, true) => "Rayfish sent a reply this Nestwork cannot decode \
                       (garbage, or a Rayfish version Nestwork does not support)"
             .to_owned(),
@@ -257,7 +294,7 @@ fn unexpected(op: &str) -> NestError {
 
 /// Map a daemon `Error{message}`: permission problems get their own kind.
 fn daemon_error(message: &str) -> NestError {
-    let message = clean_text_max(message, MAX_DAEMON_MESSAGE_CHARS);
+    let message = clean_message(message);
     if message.to_ascii_lowercase().contains("permission denied") {
         let rest = message
             .split_once(':')
@@ -297,6 +334,53 @@ mod tests {
     }
 
     #[test]
+    fn ping_timeout_typical_min_and_caps() {
+        let s = Duration::from_secs;
+        // 5 + 15 + 3 × (1 + 1)
+        assert_eq!(ping_timeout(s(5), 3, s(1)), s(26));
+        // count 0 counts as 1, zero interval still waits for the probe.
+        assert_eq!(ping_timeout(s(5), 0, Duration::ZERO), s(21));
+        // count and interval are capped: 5 + 15 + 20 × (10 + 1)
+        assert_eq!(ping_timeout(s(5), u32::MAX, s(3600)), s(240));
+        assert_eq!(ping_timeout(Duration::MAX, 3, s(1)), Duration::MAX);
+        assert_eq!(ping_timeout(s(5), 20, Duration::MAX), s(240));
+    }
+
+    fn io_chain(err: &std::io::Error) -> NestError {
+        transport_error(
+            Stage::Reply,
+            std::iter::once(err as &(dyn StdError + 'static)),
+        )
+    }
+
+    #[test]
+    fn only_codec_oversize_is_reported_as_oversize() {
+        use tokio_util::codec::{Decoder, LengthDelimitedCodec};
+        let mut codec = LengthDelimitedCodec::builder()
+            .max_frame_length(8)
+            .new_codec();
+        let mut buf = bytes_with_len(1000);
+        let err = codec.decode(&mut buf).unwrap_err();
+        assert!(matches!(io_chain(&err), NestError::Protocol(m) if m.contains("larger than")));
+
+        let other =
+            std::io::Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8");
+        match io_chain(&other) {
+            NestError::Protocol(m) => {
+                assert!(m.starts_with("invalid data from Rayfish"), "{m}");
+                assert!(!m.contains("larger"));
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    fn bytes_with_len(len: u32) -> tokio_util::bytes::BytesMut {
+        let mut b = tokio_util::bytes::BytesMut::new();
+        b.extend_from_slice(&len.to_be_bytes());
+        b
+    }
+
+    #[test]
     fn daemon_errors_map_by_kind() {
         let e = daemon_error(
             "permission denied: this user is not authorized to control rayfish.\nrun sudo ray set-operator",
@@ -315,7 +399,7 @@ mod tests {
         let long = "e".repeat(10_000);
         match daemon_error(&long) {
             NestError::Ray { message } => {
-                assert!(message.chars().count() <= MAX_DAEMON_MESSAGE_CHARS + 1)
+                assert!(message.chars().count() <= super::super::model::MAX_MESSAGE_CHARS + 1)
             }
             other => panic!("{other:?}"),
         }
