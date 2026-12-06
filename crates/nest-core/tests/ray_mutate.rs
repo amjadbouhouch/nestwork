@@ -162,10 +162,16 @@ async fn invalid_truncated_or_too_long_invite_is_local_error_nothing_sent() {
 #[tokio::test]
 async fn invite_code_never_in_logs_or_errors() {
     let capture = Capture::default();
+    // tracing-core caches each callsite's interest process-wide. With exactly
+    // one registered dispatcher it computes that interest from the default
+    // dispatcher of whichever thread hits the callsite first
+    // (tracing-core 0.1.36 callsite.rs `Rebuilder::JustOne`), so a callsite
+    // first hit by another test thread (no subscriber) was cached "never".
+    // A second live dispatcher switches tracing to asking every registered
+    // dispatcher; Capture answers `sometimes`, so each event then asks this
+    // thread's dispatcher, whatever the test order.
+    let _second = tracing::Dispatch::new(Capture::default());
     let _guard = tracing::subscriber::set_default(capture.clone());
-    // A callsite another test thread hit first (with no subscriber) has its
-    // interest cached as "never"; recompute it now that Capture exists.
-    tracing::callsite::rebuild_interest_cache();
     let ray = fake();
     let admin = admin(&ray);
 
