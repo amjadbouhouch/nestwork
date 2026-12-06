@@ -57,7 +57,7 @@ Also write down each machine's **login user name**; you need it in Step 6:
    ```
    ray --version
    ```
-✅ It prints `0.5.21 (…)`.
+✅ It prints `ray 0.5.21 (…)`.
 
 *Note:* the Mac app and Rayfish's command-line install must not run at the same time. Use only the app on the Mac.
 
@@ -70,7 +70,7 @@ Also write down each machine's **login user name**; you need it in Step 6:
    ray up
    ray --version
    ```
-✅ The last line prints `0.5.21 (…)`.
+✅ The last line prints `ray 0.5.21 (…)`.
 *Windows on an ARM processor (e.g. Snapdragon)?* There is no MSI for ARM. Stop here on that machine and tell me. Rayfish has a script install for ARM, but this guide doesn't cover it.
 
 ### Linux — the install script
@@ -79,8 +79,8 @@ curl -fsSL https://rayfish.xyz/install.sh | RAY_VERSION=v0.5.21 sh
 sudo ray up
 ray --version
 ```
-✅ The last line prints `0.5.21 (…)`. `sudo ray up` also says `granted operator access to '<you>'`, which means the next commands work without `sudo`.
-If you see `required command not found: curl`: run `sudo apt install curl` (Ubuntu/Debian) or `sudo dnf install curl` (Fedora), then try again.
+✅ The last line prints `ray 0.5.21 (…)`. `sudo ray up` also says `granted operator access to '<you>'`, which means the next commands work without `sudo`.
+If you see `curl: command not found` (or `curl: not found`): run `sudo apt install curl` (Ubuntu/Debian) or `sudo dnf install curl` (Fedora), then try again.
 
 ---
 
@@ -89,7 +89,7 @@ If you see `required command not found: curl`: run `sudo apt install curl` (Ubun
 ```
 ray create --name home --hostname mac
 ```
-✅ It prints `✓ network created  home`, an `IP` starting with `200:` and a `room id`.
+✅ It prints `✓ created home`, then a line `address <long address> · <short id>`. The address starts with `2` and has colons, e.g. `2c0:fecd:…` (each machine's is different). Below that it suggests a `ray join …` line; ignore it, Step 3 uses one-time codes instead.
 
 (No Mac? Do this on Linux with `--hostname linux` instead, and in the later steps run the "Mac" commands on Linux.)
 
@@ -154,7 +154,7 @@ ray ping linux
   ```
   ping mac.home.ray
   ```
-✅ Replies with an address starting `200:`. On Windows, Rayfish adds its own firewall rule so ping works. No manual rule is needed.
+✅ Replies from a long address that starts with `2` and has colons (e.g. `2c0:fecd:…`). On Windows, Rayfish adds its own firewall rule so ping works. No manual rule is needed.
 
 Try every pair, both directions. Note each result in the table.
 
@@ -266,10 +266,10 @@ python3 -m http.server 8000 --bind 0.0.0.0
 Repeat the `curl` from the Mac and Windows.
 ✅ It still works: that is the IPv4 bridge (on by default on Mac and Linux). Ctrl+C to stop.
 
-**Windows** (no bridge on Windows). First open port 8000 in Rayfish's firewall and in Windows' firewall, only for Rayfish addresses (`200::/7` is Rayfish's range):
+**Windows** (no bridge on Windows). First open port 8000 in Rayfish's firewall and in Windows' firewall, only on Rayfish's network card (on Windows it is called `rayfish`; check with `Get-NetAdapter`):
 ```
 ray firewall add in allow -p tcp -P 8000 --network home
-New-NetFirewallRule -DisplayName "Rayfish test - web 8000" -Direction Inbound -Protocol TCP -LocalPort 8000 -RemoteAddress 200::/7 -Action Allow
+New-NetFirewallRule -DisplayName "Rayfish test - web 8000" -Direction Inbound -Protocol TCP -LocalPort 8000 -InterfaceAlias rayfish -Action Allow
 ```
 Then start a tiny IPv4-only web page (Windows has no Python by default, so this uses PowerShell):
 ```
@@ -439,7 +439,7 @@ ray config set relay rayfish --replace
 Restart Rayfish so the change applies:
 - Linux: `sudo ray restart`
 - Windows (administrator): `ray restart`
-- Mac app: in the menu bar choose **Disconnect**, then **Connect**. Whether a reconnect is enough for the app to pick up the change is **(not verified)**; if `ray netcheck` still shows an n0 relay, quit and reopen Rayfish.
+- Mac app: in the Rayfish window click **Disconnect**, then **Connect** (or turn the **VPN connection** switch in the menu bar off and on). Whether a reconnect is enough for the app to pick up the change is **(not verified)**; if `ray netcheck` still shows an n0 relay, quit and reopen Rayfish.
 
 Then `ray netcheck` should show `relay.iroh.rayfish.xyz` as home relay. Repeat the hotspot test (Step 11) if you want to see relayed traffic avoid n0. **Undo it afterwards** on every machine:
 ```
@@ -489,7 +489,10 @@ On each machine, one after the other:
 ```
 ray nuke home --force
 ```
-While another coordinator remains, this just leaves. The last machine destroys the network.
+While another coordinator remains, this just leaves. The last machine destroys the network. If a machine refuses with `only the coordinator can nuke a network` (it isn't a co-coordinator, e.g. you skipped Step 9), run this there instead:
+```
+ray leave home
+```
 
 ### 15c. Uninstall
 
