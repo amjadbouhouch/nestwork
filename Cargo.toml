@@ -39,8 +39,8 @@ nest-testkit = { path = "crates/nest-testkit" }
 
 [workspace.lints.rust]
 # `deny`, not `forbid`: `forbid` cannot be lifted by `#[allow]`, and the plan needs one
-# exception (crates/nest-core/src/clip/concealed.rs). scripts/check.sh fails if
-# `allow(unsafe_code)` appears in any other file.
+# exception (crates/nest-core/src/clip/concealed.rs). scripts/unsafe-guard.sh (run by
+# scripts/check.sh) fails if the lint is mentioned anywhere else or relaxed here.
 unsafe_code = "deny"
 
 [workspace.lints.clippy]

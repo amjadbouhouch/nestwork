@@ -14,10 +14,15 @@ use crate::error::{NestError, Result};
 /// Env var that overrides the Nestwork home directory.
 pub const NEST_HOME_ENV: &str = "NEST_HOME";
 
+/// Env var that overrides the Rayfish daemon socket path (tests, unusual installs).
+/// Read by the Rayfish client (slice S1), never at startup.
+pub const NEST_RAY_SOCKET_ENV: &str = "NEST_RAY_SOCKET";
+
 /// Name of the home directory under the user's home when `NEST_HOME` is unset.
 pub const DEFAULT_DIR_NAME: &str = ".nestwork";
 
-/// All on-disk locations of one engine, derived from one home directory.
+/// All on-disk locations of one engine, derived from one absolute home directory.
+/// Every constructor checks that the home is absolute, so every path is too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     home: PathBuf,
@@ -42,19 +47,26 @@ impl Paths {
                     dir.display()
                 )));
             }
-            return Ok(Self::at(dir));
+            return Self::at(dir);
         }
         match user_home {
-            Some(home) if home.is_absolute() => Ok(Self::at(home.join(DEFAULT_DIR_NAME))),
+            Some(home) if home.is_absolute() => Self::at(home.join(DEFAULT_DIR_NAME)),
             _ => Err(NestError::Config(format!(
                 "cannot find your home directory; set HOME or {NEST_HOME_ENV}"
             ))),
         }
     }
 
-    /// Paths rooted at an explicit home directory.
-    pub fn at(home: impl Into<PathBuf>) -> Self {
-        Self { home: home.into() }
+    /// Paths rooted at an explicit home directory, which must be absolute.
+    pub fn at(home: impl Into<PathBuf>) -> Result<Self> {
+        let home = home.into();
+        if !home.is_absolute() {
+            return Err(NestError::Config(format!(
+                "Nestwork home must be an absolute path, got {}",
+                home.display()
+            )));
+        }
+        Ok(Self { home })
     }
 
     pub fn home(&self) -> &Path {
@@ -169,6 +181,15 @@ mod tests {
     fn relative_nest_home_is_rejected() {
         let err = Paths::resolve(Some("rel/dir".into()), Some("/h".into())).unwrap_err();
         assert!(matches!(err, NestError::Config(m) if m.contains("absolute")));
+    }
+
+    #[test]
+    fn at_rejects_relative_home() {
+        assert!(matches!(
+            Paths::at("relative/home"),
+            Err(NestError::Config(m)) if m.contains("absolute")
+        ));
+        assert!(Paths::at("/abs/home").is_ok());
     }
 
     #[test]

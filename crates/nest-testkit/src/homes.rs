@@ -16,7 +16,7 @@ pub struct TempHome {
 impl TempHome {
     pub fn new() -> std::io::Result<Self> {
         let tmp = tempfile::Builder::new().prefix("nestwork-test").tempdir()?;
-        let paths = Paths::at(tmp.path().join("nest home"));
+        let paths = Paths::at(tmp.path().join("nest home")).map_err(std::io::Error::other)?;
         Ok(Self { tmp, paths })
     }
 

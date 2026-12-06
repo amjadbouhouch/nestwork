@@ -111,15 +111,4 @@ mod tests {
     fn clap_definition_is_valid() {
         Cli::command().debug_assert();
     }
-
-    #[test]
-    fn not_implemented_maps_to_exit_2_and_ray_down_to_3() {
-        let e: anyhow::Error = cmd::NotImplemented("status").into();
-        assert_eq!(cmd::exit_code(&e), ExitCode::from(2));
-        let e: anyhow::Error = nest_core::NestError::RayUnavailable {
-            socket: "/nope".into(),
-        }
-        .into();
-        assert_eq!(cmd::exit_code(&e), ExitCode::from(3));
-    }
 }

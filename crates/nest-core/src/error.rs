@@ -20,6 +20,13 @@ pub enum NestError {
     #[error("Rayfish refused the request: permission denied. {hint}")]
     RayPermission { hint: String },
 
+    /// No Nestwork engine (`nestwork daemon`) answers on the control socket.
+    #[error(
+        "the Nestwork engine is not running (no engine at {}); start it with `nestwork daemon`",
+        socket.display()
+    )]
+    EngineUnavailable { socket: PathBuf },
+
     #[error("peer {peer} is offline or unreachable")]
     PeerOffline { peer: String },
 
@@ -79,6 +86,11 @@ mod tests {
             e.to_string(),
             "Rayfish is not running (no daemon at /var/run/rayfish.sock)"
         );
+
+        let e = NestError::EngineUnavailable {
+            socket: PathBuf::from("/h/.nestwork/run/control.sock"),
+        };
+        assert!(e.to_string().contains("nestwork daemon"));
 
         let e = NestError::Timeout {
             op: "status".into(),

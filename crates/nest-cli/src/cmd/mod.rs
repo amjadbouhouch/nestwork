@@ -65,11 +65,50 @@ pub fn exit_code(err: &anyhow::Error) -> ExitCode {
         exit::USAGE
     } else if let Some(e) = err.downcast_ref::<NestError>() {
         match e {
-            NestError::RayUnavailable { .. } => exit::UNAVAILABLE,
+            NestError::RayUnavailable { .. } | NestError::EngineUnavailable { .. } => {
+                exit::UNAVAILABLE
+            }
             _ => exit::FAILURE,
         }
     } else {
         exit::FAILURE
     };
     ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_implemented_helper_errors_with_message_and_exit_2() {
+        let err = not_implemented("status").unwrap_err();
+        assert_eq!(err.to_string(), "`nestwork status` is not yet implemented");
+        assert_eq!(exit_code(&err), ExitCode::from(exit::USAGE));
+        assert_eq!(exit::USAGE, 2);
+    }
+
+    #[test]
+    fn ray_or_engine_unavailable_exit_3() {
+        for e in [
+            NestError::RayUnavailable {
+                socket: "/var/run/rayfish.sock".into(),
+            },
+            NestError::EngineUnavailable {
+                socket: "/h/.nestwork/run/control.sock".into(),
+            },
+        ] {
+            assert_eq!(exit_code(&e.into()), ExitCode::from(3));
+        }
+    }
+
+    #[test]
+    fn other_errors_exit_1() {
+        let e: anyhow::Error = NestError::PeerOffline {
+            peer: "desktop".into(),
+        }
+        .into();
+        assert_eq!(exit_code(&e), ExitCode::from(1));
+        assert_eq!(exit_code(&anyhow::anyhow!("plain")), ExitCode::from(1));
+    }
 }
