@@ -61,6 +61,32 @@ pub enum NestError {
         found: String,
     },
 
+    /// The nest-link key of a peer engine differs from the one pinned for it
+    /// (S5). Distinct from `HostKeyMismatch`, which is about SSH host keys.
+    #[error(
+        "engine key for {peer:?} changed: pinned {expected}, offered {found}. \
+         If Nestwork was reinstalled there, run `nestwork trust-reset {endpoint_id}`"
+    )]
+    EngineKeyMismatch {
+        /// Display label only (may be peer-supplied); never inside the hint.
+        peer: String,
+        /// Command-safe endpoint id (ASCII alphanumerics only) used in the hint.
+        endpoint_id: String,
+        expected: String,
+        found: String,
+    },
+
+    /// No pending, approved or denied engine has this fingerprint (S5).
+    #[error(
+        "no pending, approved or denied engine has fingerprint {fingerprint}; \
+         run `nestwork pending` to list requests"
+    )]
+    UnknownEngine { fingerprint: String },
+
+    /// A fingerprint prefix matches more than one engine (S5).
+    #[error("fingerprint {prefix} matches {count} engines; give more characters")]
+    AmbiguousEngine { prefix: String, count: usize },
+
     /// The other engine does not have this machine on its approved list.
     #[error("not approved by {peer}; run `nestwork approve` on {peer}")]
     NotApproved { peer: String },
