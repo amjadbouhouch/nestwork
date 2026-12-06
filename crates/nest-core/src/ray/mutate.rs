@@ -966,10 +966,24 @@ impl RayAdmin {
 
     /// Remove a member from a closed network (`Kick`). A coordinator cannot
     /// be kicked (decision A): [`NestError::CoordinatorKick`] without sending.
+    /// On an open network Rayfish refuses (a kicked peer re-joins at once):
+    /// [`NestError::OpenNetworkKick`], from `Status` or the daemon's reply.
     /// When the machine's user holds several devices on the network, Rayfish
     /// answers `KickConfirm` and nothing is removed until `confirm` is true.
     pub async fn kick(&self, network: &str, peer: &str, confirm: bool) -> Result<KickOutcome> {
         let status = self.status_with(network).await?;
+        let open_error = || NestError::OpenNetworkKick {
+            network: clean_name(network),
+        };
+        // Status carries the mode for key holders, the only ones who may kick
+        // (rf:src/daemon/mesh/diagnostics.rs:573-575).
+        if status
+            .networks
+            .iter()
+            .any(|n| n.name == network && n.mode == Some(ray_proto::GroupMode::Open))
+        {
+            return Err(open_error());
+        }
         let overview = Overview::from_status(&status);
         let machine = machine_on(&overview, network, peer)?;
         let coordinator_here = machine
@@ -994,6 +1008,10 @@ impl RayAdmin {
             // (rf:src/daemon/mesh/runtime.rs:563-568).
             Err(NestError::Ray { message }) if message.contains("is a coordinator") => {
                 return Err(coordinator_error());
+            }
+            // rf:src/daemon/mesh/runtime.rs:535-540
+            Err(NestError::Ray { message }) if message.contains("is an open network") => {
+                return Err(open_error());
             }
             other => other?,
         };

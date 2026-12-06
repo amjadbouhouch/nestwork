@@ -1045,3 +1045,37 @@ async fn created_code_is_returned_trimmed() {
         assert_eq!(created.code, code);
     }
 }
+
+#[tokio::test]
+async fn kick_on_open_network_is_refused() {
+    use nest_testkit::fake_ray::open;
+    let ray = FakeRay::start();
+    let mut st = roster();
+    st.networks[0] = open(st.networks[0].clone());
+    ray.on(Kind::status(), Reply::status(st));
+    let err = admin(&ray)
+        .kick("home", "desktop", false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, NestError::OpenNetworkKick { .. }), "{err:?}");
+    assert!(err.to_string().contains("open network"), "{err}");
+    assert!(
+        changes(&ray).is_empty(),
+        "refused from Status, nothing sent"
+    );
+
+    // Status without the mode (stale), daemon knows it is open: same error,
+    // from Rayfish's text.
+    let mut stale = roster();
+    stale.networks[0].mode = None;
+    ray.on(Kind::status(), Reply::status(stale));
+    let mut real = roster();
+    real.networks[0] = open(real.networks[0].clone());
+    ray.set_roster(real);
+    let err = admin(&ray)
+        .kick("home", "desktop", false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, NestError::OpenNetworkKick { .. }), "{err:?}");
+    assert_eq!(ray.request_kinds().last().map(String::as_str), Some("Kick"));
+}

@@ -54,6 +54,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use ray_proto::GroupMode;
 use ray_proto::ipc::{
     self, ConnType, ConnectionInfo, ConnectionQuality, InactiveNetwork, InviteInfo, IpcMessage,
     KickTarget, MeshVersionMismatch, NetworkRole, NetworkStatus, NodeStatus, PeerState, PeerStatus,
@@ -888,6 +889,13 @@ impl FakeState {
                 if !coord(n) {
                     return err("only a coordinator (network key holder) can kick a member");
                 }
+                // rf:src/daemon/mesh/runtime.rs:535-540
+                if n.mode == Some(GroupMode::Open) {
+                    return err(format!(
+                        "'{network}' is an open network — a kicked peer can re-join immediately. \
+                         Kicking only takes effect on a closed network."
+                    ));
+                }
                 let roster = roster?;
                 let Some(id) = roster.resolve_in_network(network, peer) else {
                     return err(format!("could not resolve peer '{peer}'"));
@@ -1295,10 +1303,14 @@ pub fn connection(conn_type: ConnType, rtt_ms: Option<f64>) -> ConnectionInfo {
 
 /// A network with these peers; our address is `fd00::<n>:1`.
 pub fn network(name: &str, role: NetworkRole, peers: Vec<PeerStatus>) -> NetworkStatus {
+    let key_holder = role == NetworkRole::Coordinator;
     NetworkStatus {
         name: name.to_owned(),
         role,
-        mode: None,
+        // Rayfish reports the admission mode only to a key holder
+        // (rf:src/daemon/mesh/diagnostics.rs:573-575, 600); GroupMode's
+        // default is Restricted (rf:ray-proto/src/types.rs:28-32).
+        mode: key_holder.then_some(GroupMode::Restricted),
         my_ipv6: ipv6(1, 1),
         my_hostname: Some("laptop".into()),
         network_key: None,
@@ -1314,6 +1326,13 @@ pub fn network(name: &str, role: NetworkRole, peers: Vec<PeerStatus>) -> Network
         group: None,
         created_at: None,
     }
+}
+
+/// Mark a (coordinated) network as open: anyone with the key joins without
+/// approval, and Rayfish refuses to kick on it.
+pub fn open(mut net: NetworkStatus) -> NetworkStatus {
+    net.mode = Some(GroupMode::Open);
+    net
 }
 
 /// Mark a network as speaking another mesh protocol version.
@@ -1711,6 +1730,29 @@ mod tests {
             ask(&ray, kick("home", "desktop.home.ray")).await.unwrap(),
             IpcMessage::Ok { message } if message == "kicked 'desktop' from 'home'"
         ));
+    }
+
+    #[tokio::test]
+    async fn kick_on_open_network_is_refused_like_rayfish() {
+        let ray = FakeRay::start();
+        let mut r = roster();
+        r.networks[0] = open(network(
+            "home",
+            NetworkRole::Coordinator,
+            r.networks[0].peers.clone(),
+        ));
+        ray.set_roster(r);
+        assert_eq!(
+            error_of(&ray, kick("home", "desktop")).await,
+            "'home' is an open network — a kicked peer can re-join immediately. \
+             Kicking only takes effect on a closed network."
+        );
+        // Builders: key holders see the mode (Restricted by default), members not.
+        assert_eq!(
+            network("x", NetworkRole::Coordinator, vec![]).mode,
+            Some(GroupMode::Restricted)
+        );
+        assert_eq!(network("x", NetworkRole::Member, vec![]).mode, None);
     }
 
     #[tokio::test]
