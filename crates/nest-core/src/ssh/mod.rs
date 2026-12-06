@@ -19,6 +19,7 @@ use serde::Deserialize;
 
 use crate::config::Paths;
 use crate::error::{NestError, Result};
+use crate::ray::{Machine, RayClient};
 
 pub use connect::{
     ConnectOptions, DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_OP_TIMEOUT,
@@ -62,6 +63,18 @@ impl SshPeer {
         self
     }
 
+    /// The SSH target for a machine found with `Overview::find` (S1): its
+    /// endpoint id, mesh IPv6 (`Machine::ipv6`, `None` if Rayfish reported
+    /// none) and name, on `ssh_port` (see [`mesh_ssh_port`]).
+    pub fn from_machine(machine: &Machine, ssh_port: u16) -> Self {
+        Self {
+            endpoint_id: machine.endpoint_id.clone(),
+            ipv6: machine.ipv6(),
+            ssh_port,
+            name: machine.name().to_owned(),
+        }
+    }
+
     /// Name for messages: the display name, else the endpoint id, with
     /// control and bidi-override characters removed and the length capped.
     /// The name is chosen by the peer: show it as a quoted label only, never
@@ -73,6 +86,30 @@ impl SshPeer {
         } else {
             name
         }
+    }
+}
+
+/// The mesh SSH port from Rayfish (`FirewallSshShow`, an open read:
+/// rf:src/daemon/ipc_dispatch.rs:25; reply built in
+/// rf:src/daemon/mesh/firewall.rs:849-889). Port 0 → [`DEFAULT_SSH_PORT`].
+///
+/// Rayfish reports only this node's configured port (`ssh_port` in its
+/// config, default 22); it does not publish peers' ports. Nestwork uses it
+/// for peers too: machines of one user normally share the setting.
+pub async fn mesh_ssh_port(client: &RayClient) -> Result<u16> {
+    match client
+        .request(
+            "firewall ssh show",
+            ray_proto::ipc::IpcMessage::FirewallSshShow,
+        )
+        .await?
+    {
+        ray_proto::ipc::IpcMessage::FirewallSshState { port, .. } => {
+            Ok(if port == 0 { DEFAULT_SSH_PORT } else { port })
+        }
+        _ => Err(NestError::Protocol(
+            "Rayfish answered `firewall ssh show` with an unexpected message".into(),
+        )),
     }
 }
 
@@ -309,6 +346,38 @@ mod tests {
         std::fs::write(paths.config_file(), "[ssh.users]\nx = \n").unwrap();
         let msg = SshConfig::load(&paths).unwrap_err().to_string();
         assert!(msg.contains("config.toml"), "{msg}");
+    }
+
+    #[test]
+    fn from_machine_takes_id_ipv6_name_and_port() {
+        use crate::ray::{MachineNetwork, Online};
+        let ip: Ipv6Addr = "fd00::7".parse().unwrap();
+        let mut m = Machine {
+            endpoint_id: "ab".repeat(32),
+            short_id: "ababababab".into(),
+            hostname: Some("desk".into()),
+            networks: vec![MachineNetwork {
+                name: "home".into(),
+                ipv6: ip,
+                is_coordinator: false,
+            }],
+            state: Online::Online,
+            conn: None,
+            rtt_ms: None,
+            is_coordinator: false,
+            own_device: false,
+            incompatible: false,
+        };
+        let p = SshPeer::from_machine(&m, 2222);
+        assert_eq!(p.endpoint_id, "ab".repeat(32));
+        assert_eq!(p.ipv6, Some(ip));
+        assert_eq!(p.ssh_port, 2222);
+        assert_eq!(p.name, "desk");
+        m.hostname = None;
+        m.networks.clear();
+        let p = SshPeer::from_machine(&m, 22);
+        assert_eq!(p.name, "ababababab");
+        assert_eq!(p.ipv6, None);
     }
 
     #[test]
