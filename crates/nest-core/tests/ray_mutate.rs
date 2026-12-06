@@ -79,6 +79,18 @@ impl tracing::field::Visit for Visit<'_> {
 }
 
 impl tracing::Subscriber for Capture {
+    /// `sometimes`, not `always`: tracing caches a callsite's interest
+    /// process-wide, and other test threads run with no subscriber. With
+    /// `sometimes`, every event asks the current (thread-local) dispatcher.
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
         true
     }
@@ -151,6 +163,9 @@ async fn invalid_truncated_or_too_long_invite_is_local_error_nothing_sent() {
 async fn invite_code_never_in_logs_or_errors() {
     let capture = Capture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
+    // A callsite another test thread hit first (with no subscriber) has its
+    // interest cached as "never"; recompute it now that Capture exists.
+    tracing::callsite::rebuild_interest_cache();
     let ray = fake();
     let admin = admin(&ray);
 
