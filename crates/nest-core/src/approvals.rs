@@ -21,8 +21,10 @@
 //!   as long as they use clones of one store per file (the engine owns one).
 //!   Each write goes to a 0600 temp file and is renamed over the old file, so
 //!   a reader (or a crash) sees the old or the new file, never half of one.
-//!   Cross-process locking (CLI `approve` while the engine runs) is slice S6:
-//!   it adds a file lock inside the same critical section ([`ApprovalStore::update`]).
+//!   Across processes (CLI `approve` while the engine is down, next to a live
+//!   handshake in a running engine), [`ApprovalStore::update`] also holds an
+//!   exclusive lock on [`Paths::approvals_lock`] (0600, `O_NOFOLLOW`) for the
+//!   whole read → modify → write, waiting at most [`LOCK_TIMEOUT`].
 //! - Reads: an in-memory snapshot, re-parsed only when the file's
 //!   (dev, inode, size, mtime, mode) changes, and replaced directly when this
 //!   process writes. Checking it costs one `lstat` and takes no write lock, so
@@ -54,6 +56,8 @@ pub const DENIED_CAP: usize = 256;
 pub const PENDING_REFRESH_SECS: u64 = 60;
 /// Largest approvals file we read (hostile or broken files must not eat memory).
 pub const MAX_FILE_LEN: u64 = 1024 * 1024;
+/// Longest wait for the cross-process approvals lock.
+pub const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Longest claimed machine name, in bytes.
 pub const MAX_NAME_LEN: usize = 64;
 /// Longest claimed Rayfish endpoint id, in bytes.
@@ -221,7 +225,7 @@ impl Approvals {
             }),
             many => Err(NestError::AmbiguousEngine {
                 prefix: shown.to_owned(),
-                count: many.len(),
+                candidates: many.iter().map(PublicKey::fingerprint).collect(),
             }),
         }
     }
@@ -527,7 +531,8 @@ impl ApprovalStore {
     }
 
     /// Read → `f` → write, atomically with respect to other users of this
-    /// store. The file is written only if `f` returns `Ok((_, true))`.
+    /// store (shared mutex) and to other processes and stores on the same
+    /// file (file lock). The file is written only if `f` returns `Ok((_, true))`.
     pub async fn update<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
@@ -536,6 +541,11 @@ impl ApprovalStore {
         let inner = self.inner.clone();
         run_blocking(move || {
             let _g = inner.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Cross-process: held until this closure returns (after the write).
+            private_fs::ensure_private_dir(inner.paths.home())?;
+            let lock = private_fs::open_lock_file(&inner.paths.approvals_lock())?;
+            private_fs::lock_exclusive(&lock, "the approvals file lock", LOCK_TIMEOUT)?;
+            // Under the lock the stamp check sees any write another process made.
             let mut data = (*inner.snapshot()?).clone();
             let (out, changed) = f(&mut data, (inner.clock)())?;
             if changed {
@@ -802,10 +812,17 @@ mod tests {
             denied_at: 1,
         });
         let err = d.resolve_prefix(c, c).unwrap_err();
-        assert!(
-            matches!(err, NestError::AmbiguousEngine { count: 2, .. }),
-            "{err}"
-        );
+        match &err {
+            NestError::AmbiguousEngine { candidates, .. } => {
+                assert_eq!(candidates.len(), 2, "{err}");
+                assert!(candidates.contains(&first.fingerprint()));
+                assert!(candidates.contains(&second.fingerprint()));
+            }
+            other => panic!("{other:?}"),
+        }
+        let msg = err.to_string();
+        assert!(msg.contains(&first.fingerprint()), "{msg}");
+        assert!(msg.contains(&second.fingerprint()), "{msg}");
         assert_eq!(d.resolve(&first.fingerprint()).unwrap(), first);
         assert_eq!(d.resolve(&second.fingerprint()).unwrap(), second);
     }
@@ -1009,6 +1026,72 @@ mod tests {
             assert_eq!(t.await.unwrap().unwrap(), Admission::Pending);
         }
         assert_eq!(s.load().await.unwrap().pending.len(), 40);
+    }
+
+    /// Two stores on one file stand in for two processes (engine and CLI):
+    /// they share no mutex, only the file lock. Store A admits new keys (as
+    /// incoming handshakes do) while store B approves keys A listed earlier
+    /// (as `nestwork approve` does). Without the file lock some of these
+    /// read-modify-writes overwrite each other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_approve_and_handshake_on_two_stores_lose_no_update() {
+        let (_t, engine, _) = store();
+        let cli = ApprovalStore::new(&engine.inner.paths);
+        let early: Vec<PublicKey> = (0..20).map(|_| key()).collect();
+        for (i, k) in early.iter().enumerate() {
+            engine.admit(claim(*k, &format!("e{i}"))).await.unwrap();
+        }
+        let late: Vec<PublicKey> = (0..20).map(|_| key()).collect();
+        let mut tasks = Vec::new();
+        for (i, k) in late.iter().enumerate() {
+            let s = engine.clone();
+            let k = *k;
+            tasks.push(tokio::spawn(async move {
+                s.admit(claim(k, &format!("l{i}"))).await.map(|_| ())
+            }));
+        }
+        for k in &early {
+            let s = cli.clone();
+            let fp = k.fingerprint();
+            tasks.push(tokio::spawn(async move {
+                s.approve(fp, None).await.map(|_| ())
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        let d = cli.load().await.unwrap();
+        assert_eq!(d.approved.len(), early.len(), "an approve was lost");
+        assert_eq!(d.pending.len(), late.len(), "a pending entry was lost");
+        for k in &early {
+            assert!(d.approved_entry(k).is_some());
+        }
+        for k in &late {
+            assert!(d.pending.iter().any(|p| &p.key == k));
+        }
+        // The engine's snapshot sees the CLI's approvals.
+        for k in &early {
+            assert!(engine.approved(k).await.unwrap().is_some());
+        }
+        let mode = std::fs::metadata(engine.inner.paths.approvals_lock())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[tokio::test]
+    async fn symlinked_lock_file_is_refused() {
+        let (t, s, _) = store();
+        s.admit(claim(key(), "a")).await.unwrap();
+        let lock = s.inner.paths.approvals_lock();
+        std::fs::remove_file(&lock).unwrap();
+        let elsewhere = t.path().join("elsewhere.lock");
+        std::fs::write(&elsewhere, "").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &lock).unwrap();
+        let msg = s.admit(claim(key(), "b")).await.unwrap_err().to_string();
+        assert!(msg.contains("symlink"), "{msg}");
     }
 
     #[test]
