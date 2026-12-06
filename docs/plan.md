@@ -3,7 +3,8 @@
 > **Goal:** connect my own machines (macOS / Linux / Windows) into a private network **without third-party services and without depending on any one server** — no cloud VPS, no mini PC, no Raspberry Pi, no router acting as hub, no single machine that must stay on. If one or two machines are shut down, the remaining ones must still reach each other.
 > On top of that network: **one minimal desktop app** to copy/paste between machines, browse and open files, and open a terminal on another machine.
 >
-> **Status:** brainstorming — nothing built or tested.
+> **Status:** brainstorming — nothing tested yet. The Rayfish test guide is written but not yet run; the first version (headless: engine + command line, no window) is planned (§9).
+> **Revised 2026-12-07:** corrected against Rayfish v0.5.21's source and the test guide — port sharing (`--expose` is Linux-only; firewall rule or SSH tunnel instead), firewall closed by default, `ray-proto` has no events (the app polls), the extra "operator" admin step, mesh SSH off by default, SFTP needs the system's `sftp-server` (Windows: optional feature), SSH host keys still checked, Windows admin logins, russh's new home. Recorded my **coordinator decision (option A)**: two trusted coordinators, everyone else a removable member. Marked answered questions in §10.
 > Revised 2026-12-06 (several times that day): added the desktop app; decided on "one bundled app"; added the app design (what I do vs what the app does, two-part app, modules and languages); wrote a step-by-step EdgeVPN test ([`edgevpn-test-guide.md`](edgevpn-test-guide.md)); **then made Rayfish the leading candidate for the network part** (checked in its source code, v0.5.21) with EdgeVPN as backup. Previous revision 2026-12-05 (two research-council rounds: Claude Fable 5.2 + GPT-6.2 Astra). Earlier versions: `private-mesh-network-brainstorm.backup-*.md`.
 
 ---
@@ -12,7 +13,7 @@
 
 - I install **one app** on every machine.
 - Inside it, a **private network** links my machines directly to each other. No machine must stay on.
-- Every machine gets a **private address and a name** (e.g. `desktop.home.ray`), so any program can reach things running on another machine — a web app, a database, SSH.
+- Every machine gets a **private address and a name** (e.g. `desktop.home.ray`), so any program can reach things running on another machine — a web app, a database, SSH — once I share that port (every port starts closed, §3.4).
 - The app's **window** lets me:
   - copy on one machine and paste on another,
   - browse another machine's folders in a sidebar,
@@ -20,7 +21,8 @@
   - open a terminal on another machine,
   - press ⌘K to search everything.
 - **The app does the complex parts.** One installer per system (Windows, Mac, Linux), same app. I double-click, type my admin password once, and paste an invite code. Everything else is automatic (§2.1).
-- **Leading candidate for the network part: Rayfish** — free, exists today, with single-use invites, removal of one machine, a built-in terminal over the network, a signed Mac app and a Windows installer. **Backup: EdgeVPN.** Both must be tested first (§9).
+- **Leading candidate for the network part: Rayfish** — free, exists today, with single-use invites, removal of one machine (plain members only — §4.1), a built-in terminal over the network, a signed Mac app and a Windows installer. **Backup: EdgeVPN.** Both must be tested first (§9).
+- **Coordinators (decided 2026-12-07, option A):** two machines I fully trust are "coordinators" — they hold the network's key and let new machines in. All other machines are plain members and can be removed. A coordinator can never be removed: if one is lost or stolen, I reset and create a fresh network (§4.1).
 - **Languages follow the network part:** with Rayfish → **Rust** (app engine) + **TypeScript** (screens), using Tauri. With EdgeVPN → **Go** + **TypeScript**, using Wails (§2.3–2.4).
 - **The big decision:** when two machines can't connect directly (phone hotspots, strict Wi-Fi), Rayfish passes the traffic — still encrypted — through **relay servers run by a company (n0)**. That makes hotspots work, but it's a third party. EdgeVPN has no relays, so those networks simply fail. (§4.1, §10)
 
@@ -40,7 +42,7 @@
 |---|---|
 | Runs on | Windows, macOS, Linux |
 | Packaging | **One single app** with the network built in — no separate VPN to install |
-| Copy/paste between machines | Yes. Automatic vs on demand still open (§3.3) |
+| Copy/paste between machines | Yes. On demand first; automatic as an option (§3.3) |
 | Browse files | Sidebar file tree for each machine |
 | Open files | Markdown shown formatted; code shown with syntax colors. View first |
 | Edit files | **Nice to have → version 2** |
@@ -73,8 +75,8 @@
 | I do | The app does by itself |
 |---|---|
 | Download the installer for that machine's system and double-click it | Installs every part, starts automatically, updates itself later |
-| Type my admin password **once** per machine | Sets up the private network card and firewall settings |
-| First machine: click **"Create my network"**. Each new machine: paste a short **invite code** shown on any machine already in | Creates the keys, gives each machine a private address and a name, finds the other machines, reconnects after sleep or Wi-Fi changes |
+| Type my admin password **once** per machine | Sets up the private network card and firewall settings. Also makes my user Rayfish's **"operator"** (`sudo ray set-operator <me>`; on Linux `sudo ray up` does it by itself; the Mac app instead trusts the user who connected it) — without this the app can't make invites, allow the terminal or open ports. Turns on Rayfish's terminal (off by default: `ray ssh on`) and allows my machines in, network by network |
+| First machine: click **"Create my network"**. Each new machine: paste a short **invite code** shown on one of my two coordinator machines (§4.1) | Creates the keys, gives each machine a private address and a name, finds the other machines, reconnects after sleep or Wi-Fi changes |
 
 **One installer per system:** one file for Windows, one for Mac, one for Linux — all built from the same code. (One single file for all three is impossible: each system has its own install format.) Each is a single double-click that installs everything.
 
@@ -105,10 +107,10 @@ One installer puts this on each machine:
 - **Network service:** the only part with admin rights. Starts at boot, like Dropbox or antivirus.
 - **App:** runs as me, starts at login, lives as an icon in the menu bar (Mac) / tray (Windows, Linux). Closing the window doesn't stop it.
 - **With Rayfish, much less to build:**
-  - **Terminal** = Rayfish's built-in SSH (the standard way to open a terminal on another machine). No passwords or keys to set up; it opens as a normal user account, not admin.
-  - **File tree** = SFTP, SSH's file-browsing twin, also built in.
-  - **Ports** = Rayfish's built-in port sharing + firewall.
-  - My app is then mostly **the window + a small clipboard helper**, talking to Rayfish through Rayfish's own "remote control" protocol (`ray-proto`, made for frontends like this).
+  - **Terminal** = Rayfish's built-in SSH (the standard way to open a terminal on another machine). No passwords or keys to set up for logging in; it opens as a normal user account, not admin — unless the access rule names an admin account (§6). The app still remembers each machine's SSH "fingerprint" (host key) and refuses to connect if it changes.
+  - **File tree** = SFTP, SSH's file-browsing twin. Rayfish runs the system's own `sftp-server` program: Mac and Linux have it; **Windows only if the optional "OpenSSH Server" feature is installed**.
+  - **Ports** = Rayfish's firewall (every incoming port is closed until opened) + the IPv4 bridge on Mac/Linux, or an SSH tunnel for "this machine only" services (§3.4).
+  - My app is then mostly **the window + a small clipboard helper**, talking to Rayfish through Rayfish's own "remote control" protocol (`ray-proto`, made for frontends like this). It sends no live updates (no events), so the app asks Rayfish again every few seconds ("polling") for the machines list and who is online. We take `ray-proto` straight from Rayfish's code at a fixed release tag; the copy on crates.io is months old.
 - **What that means in practice:**
   - Screen locked → everything works.
   - Machine just restarted, nobody logged in → the network is up, but clipboard (and anything my app does itself) waits until I log in once.
@@ -118,12 +120,14 @@ One installer puts this on each machine:
 
 Every module has ready-made, maintained building blocks (checked 2026-12-06). Nothing needs inventing.
 
+**First version is headless:** the Rust app engine plus a `nestwork` command-line tool, no window yet. The window and app shell come after it ([`headless-core-plan.md`](headless-core-plan.md), §9).
+
 **With Rayfish (leading) — Rust + TypeScript:**
 
 | Module | What it does | Language | Ready-made pieces |
 |---|---|---|---|
 | Network service | Private network, names, firewall, built-in SSH/SFTP | Rust — **used as-is, not modified** | Rayfish (bundled) |
-| Talking to Rayfish | Status, machines list, invites, port sharing | **Rust** | `ray-proto` (Rayfish's own protocol for frontends) |
+| Talking to Rayfish | Status, machines list (asked again every few seconds — no events), invites, firewall rules for port sharing | **Rust** | `ray-proto` (Rayfish's own protocol for frontends; taken from Rayfish's code at a fixed tag, not the old crates.io copy) |
 | App engine | Terminal + file tree over SSH/SFTP, clipboard, list of running services | **Rust** | russh (SSH — the same library Rayfish uses) · russh-sftp (files) · arboard (clipboard, by 1Password) · listeners (finds services on ports) |
 | Window | Sidebar, file tree, viewer, terminal screen, ⌘K | **TypeScript + React** | xterm.js (terminal screen) · Shiki (code colors) · react-markdown (Markdown) · cmdk (⌘K box) |
 | App shell | One desktop app: tray icon, auto-update, single instance | **Rust** | Tauri v2 (mature; tray, updater and single-instance plugins) |
@@ -144,6 +148,7 @@ Every module has ready-made, maintained building blocks (checked 2026-12-06). No
 - **Only two languages either way** → simpler for AI coding tools and for any developer hired later.
 - **With Rayfish:** we don't change Rayfish itself, so our Rust is only the app engine — a small part. Rust is harder for people than Go, but AI coding tools handle it well, and its strict checks catch many mistakes before the app runs. Tauri is more mature than Wails v3, and Rayfish's own protocol was made with a Tauri frontend in mind.
 - **TypeScript + React for the screens** → the most common way to build screens; every piece needed exists.
+- **First version = Rust only:** the headless engine and the `nestwork` command line. TypeScript arrives with the window.
 
 | Alternative | Why not (for now) |
 |---|---|
@@ -152,8 +157,8 @@ Every module has ready-made, maintained building blocks (checked 2026-12-06). No
 | **Separate native app per system** (Swift, C#…) | Three apps to build and maintain. No. |
 
 ### 2.5 One installer with Rayfish inside — to check
-- **Windows:** our installer runs Rayfish's installer inside it. Check: install only Rayfish's service, so there aren't two tray icons.
-- **Mac:** Rayfish's polished Mac app is tied to its developer's Apple account (Apple's special network permission). Options: bundle Rayfish's background version (a standard admin service), or pay Apple $99/year and build the network part into our own signed app.
+- **Windows (later — Mac and Linux first):** our installer runs Rayfish's installer inside it. Check: install only Rayfish's service, so there aren't two tray icons.
+- **Mac:** Rayfish's polished Mac app is tied to its developer's Apple account (Apple's special network permission). Options: bundle Rayfish's background version (a standard admin service), or pay Apple $99/year and build the network part into our own signed app. (With the background version, the "operator" step of §2.1 is needed; Rayfish's Mac app skips it and trusts the user who connected it.)
 - **Linux:** straightforward — install Rayfish's service + our app.
 - **License:** Rayfish is MPL-2.0 → we may bundle it; changes to Rayfish's own files must stay open source; our app's code can be anything.
 
@@ -184,25 +189,28 @@ Every module has ready-made, maintained building blocks (checked 2026-12-06). No
 ### 3.2 Features
 | Feature | Difficulty | Notes |
 |---|---|---|
-| Clipboard (text) | Easy | Mode open — §3.3 |
+| Clipboard (text) | Easy | On demand first, automatic optional — §3.3 |
 | Clipboard (images, files) | Medium | v2 |
-| File tree | Medium (easier with Rayfish's SFTP) | Whole disk or chosen folders? (open question) |
+| File tree | Medium (easier with Rayfish's SFTP) | Whole account (decided 2026-12-07) — the SSH account's rights are the real limit |
 | Viewer (Markdown + code colors) | Easy if view-only | Solved problem; free, well-known components exist |
 | Editor | Bigger job | v2 |
 | Terminal on another machine | Medium (easier with Rayfish's SSH) | Windows opens PowerShell, Mac/Linux their own shell — commands differ, which is normal |
 | Services list | Medium | Detect which ports are in use on each machine; click → open |
 | Copy files between machines (drag & drop) | Medium | v2. Rayfish also has built-in file sending |
 
-### 3.3 Clipboard: automatic or on demand (open question)
+### 3.3 Clipboard: automatic or on demand (decided 2026-12-07: on demand first, automatic as an opt-in switch)
 - **Automatic:** copy on the laptop → it is on the desktop instantly; just press paste there (like iPhone ↔ Mac copy-paste).
 - **On demand:** copy on the laptop → nothing moves until I ask. On the desktop: ⌘K → "paste from laptop".
 - **Risk of automatic:** everything I copy travels, including passwords.
 - **Suggestion:** automatic, but skip copies from password managers (most label their copies as private — needs testing), plus an on/off switch.
+- **Decision:** on demand by default; automatic only when I switch it on. The clipboard library (arboard) can't see the "private" label by itself, so the app needs a small extra check per system (Mac first).
 
 ### 3.4 Reaching services by port
-- With the private network, any program works: browser → `http://desktop.home.ray:3000`, database tool → `desktop.home.ray:5432`.
-- **Gotcha 1 — "this machine only":** many web apps and databases accept connections **only from their own machine** by default (they listen on "localhost"). Over the network they look switched off. **Fix:** a "share this port" button in the app. Rayfish has this built in (`--expose`, with its firewall); EdgeVPN has "tunnel TCP services".
-- **Gotcha 2 — Rayfish uses the newer address type (IPv6):** a service that only listens on the older type (IPv4) isn't reached directly. Rayfish's **IPv4 bridge** handles this automatically on **Mac and Linux** (TCP ports below 32768). On **Windows**, the service must also listen on IPv6 (`::`) — or the app shares the port (Gotcha 1 fix). To test.
+- With the private network, any program works: browser → `http://desktop.home.ray:3000`, database tool → `desktop.home.ray:5432` — once the port is shared (Gotcha 0).
+- **Gotcha 0 — every port starts closed:** Rayfish's firewall blocks all incoming TCP and UDP by default and lets only ping through. Each port must be opened first (`ray firewall add in allow -p tcp -P 3000 …`). The app's "share this port" button does this.
+- **Gotcha 1 — "this machine only":** many web apps and databases accept connections **only from their own machine** by default (they listen on "localhost", `127.0.0.1`). Over the network they look switched off, and Rayfish never bridges them on purpose. **Fix:** the app's "share this port" button opens an **SSH tunnel** over Rayfish's terminal connection: the port then appears on my own machine (e.g. `127.0.0.1:13000`). This works through the app (or `ssh -L`), not for any program by the other machine's address. Rayfish's `--expose` / `--forward` would do it, but they exist only in `ray rootless`, a special Linux-only mode, not in the normal install. EdgeVPN has "tunnel TCP services".
+- **So "share this port" does one of two things:** service listens on every address (`0.0.0.0` or `::`) → open the port in Rayfish's firewall; service listens on `127.0.0.1` only → SSH tunnel.
+- **Gotcha 2 — Rayfish uses the newer address type (IPv6):** a service that only listens on the older type (IPv4) isn't reached directly. Rayfish's **IPv4 bridge** handles this automatically on **Mac and Linux** (TCP ports below 32768, only for services on `0.0.0.0`, and the port must still be opened in the firewall). On **Windows**, the service must also listen on IPv6 (`::`) — or the app shares the port through an SSH tunnel (Gotcha 1 fix). To test.
 
 ### 3.5 Versions
 - **v1:** machines join with an invite; sidebar + file tree; view Markdown/code; terminal; text clipboard; services list + share port; ⌘K.
@@ -219,14 +227,14 @@ Every module has ready-made, maintained building blocks (checked 2026-12-06). No
 | ✅ Good | Detail |
 |---|---|
 | Each machine has its own key | Networks are **closed by default**: *"one-time invitations, live approval, reusable fleet keys, and member removal."* |
-| Remove one machine | Yes — no re-keying of the others (fixes EdgeVPN's biggest weakness) |
-| No single machine must stay on | Joining/removing needs a "coordinator" machine online — **every machine can be made a co-coordinator** |
+| Remove one machine | Yes for **plain members** — no re-keying of the others (fixes EdgeVPN's biggest weakness). Not for coordinators (see catch below) |
+| No single machine must stay on | Joining/removing needs a "coordinator" machine online. **My choice (option A, 2026-12-07): two trusted machines are coordinators**, so either one can let machines in; all others are plain members |
 | Real installers | Signed and notarized **Mac app** (DMG); **Windows installer** (MSI) with a background service and tray icon, no WebView2 needed; Linux install script; Android app; iOS code exists |
-| Built-in terminal and files | **Mesh SSH** with no keys to manage (*"keyless mesh SSH without replacing the host SSH server"*); SFTP; on Windows it runs PowerShell as a chosen local user |
-| More built in | File sending, port sharing (`--expose` / `--forward`), firewall per machine, names via **Magic DNS** (`desktop.home.ray`), exit nodes |
+| Built-in terminal and files | **Mesh SSH** with no keys to manage (*"keyless mesh SSH without replacing the host SSH server"*); off until turned on (`ray ssh on`), and each machine must be allowed per network; SFTP through the system's own `sftp-server` (Windows: only with the optional "OpenSSH Server" feature); on Windows it runs PowerShell as a chosen local user |
+| More built in | File sending, firewall per machine (closed by default; opening a port is how a port is shared), names via **Magic DNS** (`desktop.home.ray`), exit nodes. (`--expose` / `--forward` exist only in `ray rootless`, a Linux-only mode — §3.4) |
 | Works on hard networks | *"Peers connect directly when possible and use encrypted relays when they cannot"* → phone hotspots should work (see catch below) |
 | Very active | Releases every few days (v0.5.21 on 2026-12-06); ~830 GitHub stars |
-| Ready for a frontend | `ray-proto`: Rayfish's own protocol *"for the rayfish daemon/CLI and frontends (e.g. the Tauri UI)"* |
+| Ready for a frontend | `ray-proto`: Rayfish's own protocol *"for the rayfish daemon/CLI and frontends (e.g. the Tauri UI)"*. One question, one answer — no live events, so the app polls. Use it from Rayfish's code at a fixed tag (the crates.io copy is old) |
 
 | ⚠️ Catch | Detail |
 |---|---|
@@ -235,6 +243,7 @@ Every module has ready-made, maintained building blocks (checked 2026-12-06). No
 | **Relays run by a company, by default** | When a direct link fails, encrypted traffic goes through iroh's default relays, run by **n0**. They can't read content, but see which machines talk and when. Can be replaced by my own relay (= a server) or the Rayfish author's relay. **No simple "off" switch found in the code** — turning relays off would need our own build. |
 | **Lookup uses outside servers too** | Machines find each other via **BitTorrent's public DHT** (no company) **plus n0's lookup server** (replaceable) **plus same-Wi-Fi discovery** (mDNS). |
 | IPv6 addresses | Long addresses → use names. IPv4-only services need the bridge (Mac/Linux) or extra setup on Windows (§3.4). |
+| **Coordinators can't be removed** | A coordinator holds the network key. Rayfish can't take it back: `ray kick` refuses coordinators and `ray admin` has no "revoke". A lost or stolen coordinator → reset and create a fresh network. I accept this (option A: only two trusted coordinators). |
 | Phones send crash reports | Android sends crash reports unless switched off. No telemetry found on desktop (auto-update is opt-in, from GitHub). |
 
 ### 4.2 Option B — EdgeVPN (backup, test guide ready)
@@ -298,10 +307,10 @@ Inspiration: **[nospoon](https://github.com/jjacke13/nospoon)** proves that "TUN
 |---|---|---|---|
 | Exists today | ✅ | ✅ | ❌ Must be built |
 | Joining | ✅ Single-use invites, approval | One shared password | My code |
-| Remove one machine | ✅ Just that one | Re-key every machine | My code |
+| Remove one machine | ✅ Just that one (plain members; a coordinator only by re-creating the network) | Re-key every machine | My code |
 | Mac | ✅ Signed app | ⚠️ Command line + trick | Must be built |
 | Windows | ✅ Installer + service + tray | ⚠️ Open bug #973 | Must be built |
-| Terminal + files built in | ✅ SSH + SFTP | ❌ | ❌ |
+| Terminal + files built in | ✅ SSH + SFTP (Windows SFTP needs the optional OpenSSH Server) | ❌ | ❌ |
 | Phone hotspots / strict Wi-Fi | ✅ Via relays (company-run by default) | ❌ Can fail | ❌ Can fail (relay only via a third member) |
 | Same Wi-Fi, no internet | ✅ mDNS | ✅ mDNS | Extra work |
 | Outside services used | BitTorrent DHT + **n0 lookup + n0 relays** (replaceable) | Public IPFS DHT | HyperDHT (bootstrap run by Holepunch) |
@@ -327,7 +336,7 @@ In plain words: without any server, a few network combinations will never connec
 | B2 | **A member on a network that blocks UDP** | HyperDHT and its relays are UDP-only (confirmed in code). A TCP path needs a reachable TCP endpoint = a server or a third party. | **A:** iroh relays run over ordinary web connections → likely works via relays (to test). **B:** libp2p also supports TCP — untested. **C:** isolated. |
 | B3 | **Zero dependence on outside infrastructure** | **A:** BitTorrent DHT + n0's lookup server + n0's relays by default (replaceable with my own = servers). **B:** public IPFS DHT + bootstrap peers. **C:** HyperDHT bootstrap nodes (`node1–3.hyperdht.org`) run by **Holepunch**. Running my own = an always-on server. | If the public lookup is unreachable, *new* connections can't start; existing links keep working. No SLA. |
 | B4 | **Guaranteed connectivity everywhere** | Follows from B1 + B2: without an always-present relay, some network combinations will always fail. | **A** gets close **if** relays are accepted. Otherwise coverage is "most networks", measured by testing. |
-| B5 | **Joining with every other member offline** | A new machine needs someone to admit it. | **A:** a coordinator must be online → make every machine a co-coordinator. **B:** the token can be copied over by hand. **C:** one member must be on. |
+| B5 | **Joining with every other member offline** | A new machine needs someone to admit it. | **A:** one of my two coordinators must be online (option A, §4.1). Making every machine a coordinator would avoid this, but then no machine could ever be removed. **B:** the token can be copied over by hand. **C:** one member must be on. |
 | B6 | **Work device without IT approval** | Policy, not technology: policy follows the device on any network; endpoint security sees tunnel adapters, daemons and DHT traffic. Workarounds for a work block = circumventing employer controls. | Out of scope. Work device stays out unless IT approves (template in §8). |
 
 ### 5.2 ⚠️ Feasible but limited — accepted trade-offs
@@ -336,7 +345,7 @@ In plain words: without any server, a few network combinations will never connec
 | L1 | **Internet needed even on the same LAN** | A and B have same-Wi-Fi discovery (mDNS) — likely solved, to test. C: needs extra work. |
 | L2 | **Relay availability** | A: relays always there (company-run by default). B: none. C: only if a third member is online. |
 | L3 | **Full mesh grows N²** | N machines → N·(N−1)/2 links. Fine for ~10 personal machines. EdgeVPN is also "chatty". |
-| L4 | **Removing a machine** | A: remove one machine; others update from the network's signed record. B: new token on every machine. C: gossip delay. App-level keys (§6) add a second lock either way. |
+| L4 | **Removing a machine** | A: remove one plain member; others update from the network's signed record. A coordinator can't be removed: losing one means resetting and creating a fresh network. B: new token on every machine. C: gossip delay. App-level keys (§6) add a second lock either way. |
 | L5 | **Speed** | Direct link ≈ sender's upload. Relayed traffic (A) is slower. A (Rust) and B (Go) are likely faster than a JS agent (C); not measured. |
 | L6 | **MTU** | Encryption overhead → packet size must fit or large transfers stall. A/B handle it; C must measure. |
 | L7 | **Admin rights / service install** | The network card needs admin/root on every OS → the network service installs once with admin rights (§2.2). |
@@ -346,7 +355,7 @@ In plain words: without any server, a few network combinations will never connec
 | L11 | **Build effort** | Network: A and B exist; C ≈ weeks. **The desktop app is the bigger project:** first working version ≈ weeks, polished on three systems ≈ months (rough guess) — less with A, since terminal and files are built in. |
 | L12 | **Terminal = full control** | Opening a terminal on a machine = full control of it. See §6. |
 | L13 | **Unsigned-app warnings** | macOS and Windows warn about apps without a paid developer signature. For my own machines I can allow it manually. |
-| L14 | **Services that only listen on localhost / IPv4** | Invisible over the network until shared through the app (§3.4). |
+| L14 | **Services that only listen on localhost / IPv4** | Invisible over the network until shared through the app (§3.4). Localhost-only services are reachable only through the app's SSH tunnel, not by any program at the machine's address. |
 | L15 | **Clipboard needs a logged-in user** | It runs as me (§2.2). Locked screen is fine; right after a restart, I must log in once. |
 | L16 | **Young building blocks** | Rayfish (6 months, one main developer), Wails v3 (stable since October 2026) → pin exact versions; keep backups (EdgeVPN, Tauri/Wails). |
 | L17 | **Building as a non-developer** | AI coding agents write the code; I test on my machines. A developer should review the security-critical parts (terminal access, app-level keys) once before I trust it on important machines. |
@@ -357,22 +366,23 @@ In plain words: without any server, a few network combinations will never connec
 
 ## 6. Security checklist
 - **Terminal = house keys.** Every machine allows the terminal, so who can reach it matters most.
-- **Terminal runs as a normal user, never as admin** (Rayfish's mesh SSH maps to a chosen local user).
+- **Terminal runs as a normal user, not as admin** (Rayfish's mesh SSH maps to a chosen local user). Careful: by default Rayfish lets in any account except `root` (Mac/Linux) or administrators (Windows), but **an access rule that names an account (`-u <user>`) or uses `*` can log in as that administrator**. On Windows most home accounts are administrators, so naming my usual account gives the terminal admin power. To avoid it: on Windows, create a standard (non-admin) local account and name only that one; never use `*`; on Mac/Linux, never name `root`.
 - **Only the network service has admin rights.**
-- **Rayfish SSH access:** grant only my own machines; review with `ray ssh` settings.
-- **Coordinator machines hold the network's key** (Rayfish) → only my own trusted machines are coordinators.
+- **Rayfish SSH access:** off by default (`ray ssh on`); grant only my own machines, per network; review with `ray ssh` settings.
+- **SSH host keys:** the app remembers each machine's SSH fingerprint the first time and refuses to connect if it changes.
+- **Coordinator machines hold the network's key** (Rayfish) → only two of my own trusted machines are coordinators (option A). They can't be removed; a lost or stolen one means resetting and creating a fresh network.
 - **Relays (Rayfish):** decide whether n0's relays are acceptable (§10). They see metadata, not content.
 - **App-level per-machine keys:** clipboard and anything my app adds only answer machines I approved — a second lock on top of the network.
 - Optional: the first time a new machine opens a terminal, show an "Allow?" prompt on screen.
-- Clipboard: skip password-manager copies; on/off switch.
-- File tree: consider limiting to chosen folders.
+- Clipboard: on demand by default; skip password-manager copies; on/off switch for automatic.
+- File tree: whole account (decided 2026-12-07) — the SSH account's own rights are the real limit, and the terminal gives full access anyway.
 - **Markdown viewer must strip embedded web content** (HTML, iframes, scripts) from files it opens — a malicious file must not be able to run code in the app.
-- **The app's parts must not accept commands from other programs** on the same machine (Rayfish checks which user is asking; my app must do the same).
+- **The app's parts must not accept commands from other programs** on the same machine (Rayfish checks which user is asking before any change — though any local user can read its status; my app must do the same).
 - Turn off Android crash reports in Rayfish if phones are added later.
 - **EdgeVPN (backup):** the token is a master password; its dashboard/API has no password — keep it on `127.0.0.1` only, never `0.0.0.0`; don't run it at all inside the app.
 - Private keys stay on-device; never in a repo or chat.
 - Invite codes: one-time, short-lived.
-- Default-deny firewall on the private network; open only needed ports (Rayfish has a per-machine firewall).
+- Default-deny firewall on the private network; open only needed ports. Rayfish's per-machine firewall already starts this way: only ping comes in until a port is opened.
 - Pin exact versions of every building block (Rayfish, Tauri/Wails, libraries) and review updates.
 - Holesail connection strings = passwords.
 
@@ -417,6 +427,8 @@ Reference — why Tailscale "just works": WireGuard + always-on coordination ser
 
 Test the network part first — especially Windows and the phone hotspot — before building any app.
 
+**Status 2026-12-07:** step 0's guide is written but I haven't run it yet. The steps after it are planned in detail in [`headless-core-plan.md`](headless-core-plan.md): first a **headless** version (Rust engine + `nestwork` command line, no window) on Mac and Linux; Windows and the window come later.
+
 | Step | Build / test | Pass = |
 |---|---|---|
 | 0 | **Rayfish** on Mac (signed app) + Windows (installer) + Linux (install script): create a network, invite the others, ping by name, open a terminal over mesh SSH, open a web page by port, turn one machine off, put one laptop on a phone hotspot, try same Wi-Fi without internet. Note whether a connection is direct or relayed. Step by step: [`rayfish-test-guide.md`](rayfish-test-guide.md) | All three systems connect; I know which networks need relays |
@@ -427,9 +439,9 @@ Test the network part first — especially Windows and the phone hotspot — bef
 | 3 | File tree + viewer (over SFTP with Rayfish) | Browse and open Markdown/code on another machine |
 | 4 | Terminal (over mesh SSH with Rayfish) | Run commands on another machine |
 | 5 | Clipboard (text) | Copy on one, paste on another |
-| 6 | Services list + "share this port" | Open `desktop.home.ray:3000` from the laptop, incl. a localhost-only app and a Windows service |
+| 6 | Services list + "share this port" | Open `desktop.home.ray:3000` from the laptop (port opened in Rayfish's firewall); a localhost-only app through the app's SSH tunnel; a Windows service (later) |
 | 7 | ⌘K palette | Jump to files, machines, actions |
-| 8 | Remove a machine + app-level approval | A removed machine can no longer open a terminal |
+| 8 | Remove a machine (a plain member, not a coordinator) + app-level approval | A removed machine can no longer open a terminal |
 | 9 | All three systems as installers; sleep/wake; Wi-Fi → hotspot | Reconnects without manual steps |
 | 10 | v2: editing, drag & drop, images in clipboard | — |
 
@@ -440,8 +452,10 @@ If Option C is chosen, steps 2+ sit on top of the original agent plan: agent v0 
 ## 10. Open questions
 - **Relays (the big one):** do I accept n0's relays as an **encrypted fallback** when a direct link is impossible (makes hotspots work; n0 sees who talks to whom, not content)? Or no relays at all (some networks fail)? Or my own relay later (= a server)?
 - **Rayfish's maturity:** OK to build on a 6-month-old project, mostly by one developer? (We can take over its code if needed — MPL-2.0.)
-- **Clipboard:** automatic (skip passwords + on/off switch) or on demand? (§3.3)
-- **File tree:** whole disk or chosen folders?
+- ✅ *Answered 2026-12-07:* **Coordinators** → option A: two trusted coordinators, all other machines plain members; a lost coordinator means re-creating the network (§4.1).
+- ✅ *Answered 2026-12-07:* **Clipboard:** automatic (skip passwords + on/off switch) or on demand? → on demand first, automatic optional (§3.3)
+- ✅ *Answered 2026-12-07:* **File tree:** whole disk or chosen folders? → whole account
+- ✅ *Answered 2026-12-07:* **Windows:** later; Mac and Linux first.
 - How many machines?
 - Which of my networks connect directly, and which need relays? (§9 step 0)
 - Phones ever? (Rayfish has Android; iOS code exists.)
@@ -454,7 +468,7 @@ If Option C is chosen, steps 2+ sit on top of the original agent plan: agent v0 
 ## Sources (checked 2026-12-05 / 2026-12-06)
 - **Rayfish** (checked 2026-12-06, source v0.5.21): https://github.com/rayfish/rayfish — README, [SECURITY.md](https://github.com/rayfish/rayfish/blob/master/SECURITY.md), [CHANGELOG](https://github.com/rayfish/rayfish/blob/master/CHANGELOG.md) (IPv4 bridge), source: `src/transport.rs` (n0 relay defaults, BitTorrent Mainline lookup, n0 pkarr/DNS lookup), `src/config/schema.rs` (relay/discovery overrides), `ray-proto/Cargo.toml` (frontend protocol) · docs: https://rayfish.xyz/docs · iroh: https://iroh.computer
 - **EdgeVPN** (checked 2026-12-06): https://github.com/mudler/edgevpn — releases (v0.37.4, 2026-12-04), docs: [security model](https://github.com/mudler/edgevpn/blob/HEAD/docs/content/en/docs/explanation/security-model.md), [relays and hop nodes](https://github.com/mudler/edgevpn/blob/HEAD/docs/content/en/docs/how-to/relays-and-hop-nodes.md), [discovery and NAT](https://github.com/mudler/edgevpn/blob/HEAD/docs/content/en/docs/explanation/discovery-and-nat.md), [when not to use it](https://github.com/mudler/edgevpn/blob/HEAD/docs/content/en/docs/explanation/when-not-to-use-edgevpn.md), [use as a library](https://github.com/mudler/edgevpn/blob/HEAD/docs/content/en/docs/how-to/use-as-a-library.md), [tunnel TCP services](https://github.com/mudler/edgevpn/blob/HEAD/docs/content/en/docs/how-to/tunnel-tcp-services.md) · Windows issue: https://github.com/mudler/edgevpn/issues/973 · macOS `utun` rule: `syscalls_darwin.go` in https://github.com/mudler/water
-- **App building blocks — Rayfish path** (checked 2026-12-06): Tauri https://github.com/tauri-apps/tauri (v2.13.0) · Tauri plugins https://github.com/tauri-apps/plugins-workspace · russh https://github.com/Eugeny/russh · russh-sftp https://github.com/AspectUnk/russh-sftp · arboard https://github.com/1Password/arboard · listeners https://github.com/GyulyVGC/listeners
+- **App building blocks — Rayfish path** (checked 2026-12-06): Tauri https://github.com/tauri-apps/tauri (v2.13.0) · Tauri plugins https://github.com/tauri-apps/plugins-workspace · russh https://github.com/warp-tech/russh (moved from Eugeny/russh) · russh-sftp https://github.com/AspectUnk/russh-sftp · arboard https://github.com/1Password/arboard · listeners https://github.com/GyulyVGC/listeners
 - **App building blocks — EdgeVPN path** (checked 2026-12-06): Wails v3.0.0 https://github.com/wailsapp/wails/releases/tag/v3.0.0 · kardianos/service https://github.com/kardianos/service · go-pty https://github.com/aymanbagabas/go-pty · golang-design/clipboard https://github.com/golang-design/clipboard · gopsutil https://github.com/shirou/gopsutil
 - **Screens (both paths):** xterm.js https://github.com/xtermjs/xterm.js · Shiki https://github.com/shikijs/shiki · react-markdown https://github.com/remarkjs/react-markdown · cmdk https://github.com/dip/cmdk
 - Wave Terminal (checked 2026-12-06): https://www.waveterm.dev · https://github.com/wavetermdev/waveterm
