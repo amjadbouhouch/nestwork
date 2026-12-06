@@ -575,7 +575,7 @@ The decision rule in plan §4.4 says: **A (Rayfish)** if Rayfish passes on all t
 | Hotspot fails even with relays | Rayfish doesn't cover B1 on this network | Compare with EdgeVPN's hotspot result; may still be **A** if home networks are what matters |
 | Windows fails install, join or SSH | Fails "all three systems" | Rule 2 → **B** if EdgeVPN passes on Windows; bring me the error text |
 | 7c Windows IPv4 ❌ | Expected (no bridge on Windows), **not** a fail | Nestwork must make Windows services listen on IPv6 or tunnel them (§3.4) |
-| 7d localhost ❌ directly | Expected in the normal install, **not** a fail | Nestwork shares localhost ports through SSH tunnels, not `--expose` (fix plan §3.4) |
+| 7d localhost ❌ directly | Expected in the normal install, **not** a fail | Nestwork shares localhost ports through SSH tunnels, not `--expose` (plan §3.4) |
 | 9: coordinator can't be kicked | Real design limit, expected | Already decided (option A): two trusted coordinators, all others removable members. A lost coordinator → make a new network |
 | 12 ✅ | L1 solved | — |
 | Nothing connects | Setup problem | Troubleshooting below |
