@@ -1,0 +1,4 @@
+This machine: 8a88e3dd74
+Rayfish:      active, daemon 0.5.21
+
+No networks yet. Create one with `ray create` or join one with an invite code.

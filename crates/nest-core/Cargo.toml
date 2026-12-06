@@ -31,4 +31,4 @@ tracing.workspace = true       # S1+: logging (never secrets; see AGENTS.md)
 
 [dev-dependencies]
 tempfile.workspace = true
-nest-testkit.workspace = true  # S3+: integration tests in tests/ (test SSH server, temp homes)
+nest-testkit.workspace = true  # S1/S3+: fake Rayfish daemon and test SSH server in tests/

@@ -1,0 +1,7 @@
+NAME        STATE    LINK    RTT     NETWORKS    ID          NOTES
+desktop     online   direct  12.5ms  home, work  8139770ea8  coordinator
+ed4928c628  unknown  -       -       home        ed4928c628
+nas         offline  -       -       home        ca93ac1705  your device
+oldbox      offline  -       -       work        6e7a1cdd29  INCOMPATIBLE: run `ray update` on it
+
+unknown = no live link right now, presumed reachable; `nestwork ping <name>` checks.

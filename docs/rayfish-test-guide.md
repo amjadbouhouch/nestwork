@@ -93,7 +93,7 @@ ray create --name home --hostname mac
 
 (No Mac? Do this on Linux with `--hostname linux` instead, and in the later steps run the "Mac" commands on Linux.)
 
-The machine that creates the network is its **coordinator**: the one that lets new machines in. Step 9 gives that role to every machine.
+The machine that creates the network is its **coordinator**: the one that lets new machines in. Step 9 gives that role to one more machine (Linux), so there are two.
 
 ---
 
@@ -337,23 +337,22 @@ Write the result in the table.
 
 ---
 
-## Step 9 — Make every machine a co-coordinator
+## Step 9 — Make Linux the second coordinator
 
-A **co-coordinator** holds the network's key: it can let new machines in, so the network doesn't depend on the Mac staying on (plan §4.1, B5).
+A **co-coordinator** holds the network's key: it can let new machines in, so the network doesn't depend on the Mac staying on (plan §4.1, B5). The plan's choice (option A) is **exactly two coordinators: the Mac and Linux**. Windows stays a plain member, so it can still be removed.
 
 **On the Mac**:
 ```
 ray admin home add linux
-ray admin home add win
 ray admin home list
 ```
-✅ The list shows `mac`, `linux` and `win`. A machine that is offline shows as `pending` until it connects.
+✅ The list shows `mac` and `linux`, and not `win`. If Linux is offline it shows as `pending` until it connects.
 
 **Check the price of this step**, on the Mac:
 ```
-ray kick home win
+ray kick home linux
 ```
-✅ Expected: **refused** ("… is a coordinator …"). Rayfish v0.5.21 has no command to take the key back (`ray admin` only has `add`, `cancel` and `list`). **Once every machine is a co-coordinator, no machine can be removed** without destroying the network and making a new one. This conflicts with the plan's "remove one machine" (§4.1, step 8 of §9). Note it in the results.
+✅ Expected: **refused** ("… is a coordinator …"). Rayfish v0.5.21 has no command to take the key back (`ray admin` only has `add`, `cancel` and `list`). **A coordinator can never be removed**: if one is lost or stolen, the only fix is to destroy the network and make a new one. That's why the plan keeps it to two trusted machines. Windows, a plain member, could still be kicked as in Step 8 (don't do it again now). Note it in the results.
 
 ---
 
@@ -454,7 +453,7 @@ and restart again.
 - **Who has SSH access:** run `ray ssh show` on every machine. Only your own test machines should be listed, each with a named user.
 - **Turn mesh SSH off** when not testing: `ray ssh off` (Mac app: Settings → Mesh SSH).
 - **Invite codes are passwords.** Revoke unused ones: `ray invite home list`, then `ray invite home revoke <id>`.
-- **Co-coordinators hold the network key** and can't be removed (Step 9). Only give that role to machines you fully trust.
+- **Coordinators (Mac and Linux) hold the network key** and can't be removed (Step 9). Only give that role to machines you fully trust; keep it to two.
 - **Open ports:** `ray firewall show` on each machine. Remove test rules when done (Step 15).
 - **No work computers** (plan §8).
 - **Relays:** while relayed, n0 sees which machines talk and when, not what they say.
@@ -485,14 +484,23 @@ Remove-NetFirewallRule -DisplayName "Rayfish test - web 8000"
 **Every machine where you used `ssh`:** forget the test host keys, e.g. `ssh-keygen -R win.home.ray`, `ssh-keygen -R linux.home.ray`, `ssh-keygen -R mac.home.ray`.
 
 ### 15b. Leave and destroy the test network
-On each machine, one after the other:
-```
-ray nuke home --force
-```
-While another coordinator remains, this just leaves. The last machine destroys the network. If a machine refuses with `only the coordinator can nuke a network` (it isn't a co-coordinator, e.g. you skipped Step 9), run this there instead:
-```
-ray leave home
-```
+Do it in this order: the plain member first, then the coordinators.
+
+1. **Windows** (plain member, administrator PowerShell):
+   ```
+   ray leave home
+   ```
+   (`ray nuke` refuses here with `only the coordinator can nuke a network`.)
+2. **Linux** (coordinator):
+   ```
+   ray nuke home --force
+   ```
+   ✅ It says `left network 'home'; other coordinators keep it running`: the Mac still holds the network.
+3. **Mac** (the last coordinator):
+   ```
+   ray nuke home --force
+   ```
+   This destroys the network.
 
 ### 15c. Uninstall
 
@@ -544,7 +552,7 @@ Mark ✅ / ❌, and for connection tests `D` (direct) or `R` (relay).
 | 7c. IPv4-only page: Linux ✅ via bridge, Windows ❌ then ✅ on IPv6 | | | |
 | 7d. Localhost page: ❌ direct, ✅ via SSH tunnel | | | |
 | 8. Removed machine can't connect | | | |
-| 9. Every machine co-coordinator; kick refused | | | |
+| 9. Mac + Linux coordinators; kicking Linux refused | | | |
 | 10. Mac off → others still connected; Linux can invite | | | |
 | 11. Laptop on phone hotspot (D/R) | | | |
 | 11b. Back to home Wi-Fi, recovers by itself | | | |
@@ -567,8 +575,8 @@ The decision rule in plan §4.4 says: **A (Rayfish)** if Rayfish passes on all t
 | Hotspot fails even with relays | Rayfish doesn't cover B1 on this network | Compare with EdgeVPN's hotspot result; may still be **A** if home networks are what matters |
 | Windows fails install, join or SSH | Fails "all three systems" | Rule 2 → **B** if EdgeVPN passes on Windows; bring me the error text |
 | 7c Windows IPv4 ❌ | Expected (no bridge on Windows), **not** a fail | Nestwork must make Windows services listen on IPv6 or tunnel them (§3.4) |
-| 7d localhost ❌ directly | Expected in the normal install, **not** a fail | Nestwork shares localhost ports through SSH tunnels, not `--expose` (fix plan §3.4) |
-| 9: co-coordinators can't be kicked | Real design limit | Decide: everyone co-coordinator (no removal) **or** 1–2 coordinators + removable members |
+| 7d localhost ❌ directly | Expected in the normal install, **not** a fail | Nestwork shares localhost ports through SSH tunnels, not `--expose` (plan §3.4) |
+| 9: coordinator can't be kicked | Real design limit, expected | Already decided (option A): two trusted coordinators, all others removable members. A lost coordinator → make a new network |
 | 12 ✅ | L1 solved | — |
 | Nothing connects | Setup problem | Troubleshooting below |
 
