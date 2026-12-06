@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
-use nest_core::ray::mutate::TRUST_USER_SOCKET_ENV;
+use nest_core::ray::mutate::{TRUST_USER_SOCKET_ENV, TRUST_USER_SOCKET_WARNING};
 use nest_testkit::fake_ray::{
     Auth, FakeInvite, FakeRay, FakeStatus, Kind, Reply, endpoint_hex, invite_code, ipv6, network,
     peer, short_hex,
@@ -75,8 +75,14 @@ fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
+/// stderr without the test-override warning line (asserted on its own in
+/// `trust_override_warns_on_stderr`).
 fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
+    String::from_utf8_lossy(&o.stderr)
+        .lines()
+        .filter(|l| *l != TRUST_USER_SOCKET_WARNING)
+        .map(|l| format!("{l}\n"))
+        .collect()
 }
 
 fn golden_path(name: &str) -> PathBuf {
@@ -210,7 +216,7 @@ fn invite_create_options_reach_rayfish() {
     );
     // Bad expiry: local error, nothing sent.
     let out = Run::new(&ray).args(&["invite", "create", "home", "--expires", "1w"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(2), "usage error");
     assert!(stderr(&out).contains("invalid expiry"), "{}", stderr(&out));
     assert!(changes(&ray).is_empty());
 }
@@ -284,19 +290,19 @@ fn invalid_truncated_or_too_long_invite_is_local_error_nothing_sent() {
     let too_long = format!("{good}{}", "2".repeat(121 - good.len()));
     let junk = format!("{}0OIl", &good[..30]);
     for code in [&truncated, &too_long, &junk] {
-        let out = Run::new(&ray).args(&["join", code]);
-        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        let out = Run::new(&ray).stdin(&format!("{code}\n")).args(&["join"]);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
         let (o, e) = (stdout(&out), stderr(&out));
         assert!(e.contains("invalid invite code"), "{e}");
         assert!(
             !e.contains(&code[..12]) && !o.contains(&code[..12]),
             "code echoed: {e}"
         );
-        // Same through stdin.
-        let out = Run::new(&ray).stdin(&format!("{code}\n")).args(&["join"]);
-        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-        assert!(!stderr(&out).contains(&code[..12]));
     }
+    // Empty stdin.
+    let out = Run::new(&ray).args(&["join"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("invalid invite code: empty"));
     assert_eq!(ray.connections(), 0, "nothing may reach the daemon");
 }
 
@@ -342,7 +348,7 @@ fn expired_or_used_invite_passes_daemon_error_through() {
         Reply::error("join denied: invite rejected: invite expired"),
     );
     let code = invite_code(200, 7, 9);
-    let out = Run::new(&ray).args(&["join", &code]);
+    let out = Run::new(&ray).stdin(&code).args(&["join"]);
     assert_eq!(out.status.code(), Some(1));
     let e = stderr(&out);
     assert_eq!(
@@ -470,7 +476,11 @@ fn requests_list_golden_and_accept_deny() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        format!("accepted {} — they'll join shortly\n", short_hex(5))
+        format!(
+            "Accepted request {0} (claimed name \"newbox\") on \"home\".\n\
+             Rayfish: accepted {0} — they'll join shortly\n",
+            short_hex(5)
+        )
     );
     let out = Run::new(&ray).args(&["requests", "deny", "home", &short_hex(6)]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -604,4 +614,48 @@ fn no_peer_name_in_pasteable_hint() {
             );
         }
     }
+}
+
+#[test]
+fn join_takes_no_code_on_the_command_line() {
+    let ray = fake();
+    let code = invite_code(200, 7, 9);
+    let out = Run::new(&ray).args(&["join", &code]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert_eq!(ray.connections(), 0);
+    let help = Run::new(&ray).args(&["join", "--help"]);
+    assert!(
+        stdout(&help).contains("read from standard input"),
+        "{}",
+        stdout(&help)
+    );
+}
+
+#[test]
+fn trust_override_warns_on_stderr() {
+    let ray = fake();
+    let out = Run::new(&ray).args(&["ssh-access", "status"]);
+    assert_eq!(out.status.code(), Some(0));
+    let raw = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(raw, format!("{TRUST_USER_SOCKET_WARNING}\n"));
+    let out = Run::new(&ray).strict().args(&["ssh-access", "status"]);
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn lookup_misses_exit_1_usage_errors_exit_2() {
+    let ray = fake();
+    ray.add_invite("home", FakeInvite::pending("a1b2c3d4"));
+    let miss = Run::new(&ray).args(&["invite", "revoke", "home", "deadbeef"]);
+    assert_eq!(miss.status.code(), Some(1), "{}", stderr(&miss));
+    let off_net = Run::new(&ray).args(&["ssh-access", "grant", "work", &short_hex(3)]);
+    assert_eq!(off_net.status.code(), Some(1), "{}", stderr(&off_net));
+    let bad_id = Run::new(&ray).args(&["invite", "revoke", "home", "not-hex"]);
+    assert_eq!(bad_id.status.code(), Some(2), "{}", stderr(&bad_id));
+    let bad_user = Run::new(&ray).args(&["ssh-access", "grant", "home", "desktop", "-u", "a b"]);
+    assert_eq!(bad_user.status.code(), Some(2), "{}", stderr(&bad_user));
 }

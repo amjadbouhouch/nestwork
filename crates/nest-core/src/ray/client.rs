@@ -306,7 +306,7 @@ fn transport_error<'a>(
     NestError::Protocol(msg)
 }
 
-fn unexpected(op: &str) -> NestError {
+pub(crate) fn unexpected(op: &str) -> NestError {
     NestError::Protocol(format!("Rayfish sent an unexpected reply to {op}"))
 }
 

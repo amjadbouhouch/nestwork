@@ -131,54 +131,22 @@ pub fn render_created(network: &str, c: &CreatedInvite) -> String {
 }
 
 pub fn render_list(network: &str, invites: &[InviteEntry]) -> String {
-    let mut out = String::new();
     if invites.is_empty() {
-        let _ = writeln!(out, "No invites on {:?}.", clean_name(network));
-        return out;
+        return format!("No invites on {:?}.\n", clean_name(network));
     }
-    let rows: Vec<[String; 5]> = invites
+    let rows: Vec<Vec<String>> = invites
         .iter()
         .map(|i| {
-            [
+            vec![
                 i.id.clone(),
                 i.status.clone(),
-                if i.reusable {
-                    "reusable".into()
-                } else {
-                    "single-use".into()
-                },
+                if i.reusable { "reusable" } else { "single-use" }.into(),
                 i.hostname.clone().unwrap_or_else(|| "-".into()),
                 i.redeemer.clone().unwrap_or_else(|| "-".into()),
             ]
         })
         .collect();
-    let header = ["ID", "STATUS", "KIND", "HOSTNAME", "USED BY"];
-    let mut widths = header.map(str::len);
-    for r in &rows {
-        for (w, c) in widths.iter_mut().zip(r) {
-            *w = (*w).max(c.chars().count());
-        }
-    }
-    let line = |cells: [&str; 5]| {
-        let mut l = String::new();
-        for (i, (c, w)) in cells.iter().zip(widths).enumerate() {
-            if i == 4 {
-                l.push_str(c);
-            } else {
-                let _ = write!(l, "{c:<w$}  ");
-            }
-        }
-        l.trim_end().to_owned()
-    };
-    let _ = writeln!(out, "{}", line(header));
-    for r in &rows {
-        let _ = writeln!(
-            out,
-            "{}",
-            line([&r[0], &r[1], &r[2], &r[3], &r[4]].map(String::as_str))
-        );
-    }
-    out
+    super::table(&["ID", "STATUS", "KIND", "HOSTNAME", "USED BY"], &rows)
 }
 
 #[cfg(test)]

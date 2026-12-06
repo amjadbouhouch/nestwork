@@ -12,7 +12,7 @@
 use std::fmt;
 use std::net::Ipv6Addr;
 
-use ray_proto::ipc::{ConnType, NetworkStatus, NodeStatus, PeerState, PeerStatus};
+use ray_proto::ipc::{ConnType, NetworkRole, NetworkStatus, NodeStatus, PeerState, PeerStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{NestError, Result};
@@ -184,6 +184,13 @@ pub struct NetworkInfo {
     pub incompatible: Option<VersionMismatch>,
     /// Join requests waiting for this node (coordinator only).
     pub pending_requests: usize,
+}
+
+impl NetworkInfo {
+    /// This node coordinates the network (holds its key).
+    pub fn is_coordinator(&self) -> bool {
+        self.role == NetworkRole::Coordinator.to_string()
+    }
 }
 
 /// Everything `nestwork status` / `peers` show, built from one `Status` reply.

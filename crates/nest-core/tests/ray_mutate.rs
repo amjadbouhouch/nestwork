@@ -676,6 +676,7 @@ async fn repeated_invite_revoke_reports_already_revoked() {
     );
 
     let unknown = a.invite_revoke("home", "deadbeef").await.unwrap_err();
+    assert!(matches!(unknown, NestError::NoMatch(_)), "{unknown:?}");
     assert!(
         unknown
             .to_string()
@@ -707,14 +708,17 @@ async fn requests_list_accept_deny() {
     assert_eq!(list[0].hostname.as_deref(), Some("newbox"));
 
     // By claimed hostname: Rayfish still gets the short id.
-    let msg = a.accept_request("home", "newbox").await.unwrap();
+    let d = a.accept_request("home", "newbox").await.unwrap();
+    assert_eq!(d.request.short_id, short_hex(5));
+    assert_eq!(d.request.hostname.as_deref(), Some("newbox"));
     assert_eq!(
-        msg,
+        d.message,
         format!("accepted {} — they'll join shortly", short_hex(5))
     );
     // By id prefix.
-    let msg = a.deny_request("home", &short_hex(6)[..6]).await.unwrap();
-    assert_eq!(msg, format!("denied {}", short_hex(6)));
+    let d = a.deny_request("home", &short_hex(6)[..6]).await.unwrap();
+    assert_eq!(d.message, format!("denied {}", short_hex(6)));
+    assert_eq!(d.request.short_id, short_hex(6));
     let sent: Vec<IpcMessage> = changes(&ray)
         .into_iter()
         .filter(|m| !matches!(m, IpcMessage::Requests { .. }))
@@ -740,7 +744,10 @@ async fn requests_list_accept_deny() {
     assert!(a.requests("home").await.unwrap().is_empty());
 
     let err = a.accept_request("home", "ghost").await.unwrap_err();
-    assert!(err.to_string().contains("no pending join request"), "{err}");
+    assert!(
+        matches!(&err, NestError::NoMatch(m) if m.contains("no pending join request")),
+        "{err:?}"
+    );
     // Member network: Rayfish's refusal.
     let err = a.requests("work").await.unwrap_err();
     assert!(
@@ -1005,5 +1012,36 @@ async fn no_peer_name_in_pasteable_hint() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn created_code_is_returned_trimmed() {
+    let ray = fake();
+    let sample = IpcMessage::InviteCreate {
+        network: String::new(),
+        expires_secs: 0,
+        hostname: None,
+        reusable: false,
+    };
+    let code = invite_code(200, 1, 3);
+    for wrapped in [
+        format!("\r{code}\r\n"),
+        format!("\u{2028}{code}\x0b"),
+        format!("  {code}\u{85}"),
+    ] {
+        ray.once(
+            Kind::of(&sample),
+            Reply::with(move || IpcMessage::InviteCreated {
+                code: wrapped.clone(),
+                id: "a0".into(),
+                expires_secs: 60,
+            }),
+        );
+        let created = admin(&ray)
+            .invite_create("home", InviteOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(created.code, code);
     }
 }

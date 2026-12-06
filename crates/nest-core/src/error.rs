@@ -82,9 +82,27 @@ pub enum NestError {
     CoordinatorKick { machine: String, network: String },
 
     /// A bad argument caught before anything was sent (e.g. `reusable` with
-    /// `hostname`, an unknown request id).
+    /// `hostname`, a malformed id). The CLI exits 2.
     #[error("{0}")]
     Usage(String),
+
+    /// A well-formed name or id matched nothing, or more than one thing
+    /// (an invite id, a pending request, a machine not on that network).
+    #[error("{0}")]
+    NoMatch(String),
+
+    /// Kick on an open network: Rayfish refuses it, because a kicked machine
+    /// could join again at once (rf:src/daemon/mesh/runtime.rs:535-540).
+    #[error(
+        "{network:?} is an open network: a kicked machine could join again at once, so \
+         Rayfish only kicks members of closed networks"
+    )]
+    OpenNetworkKick { network: String },
+
+    /// State read before a change no longer matches (e.g. the firewall rule
+    /// at an index changed); nothing was sent.
+    #[error("{0}; nothing was changed. Read it again and retry")]
+    Changed(String),
 
     #[error("peer {peer} is offline or unreachable")]
     PeerOffline { peer: String },

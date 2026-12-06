@@ -1,4 +1,4 @@
-//! `nestwork join [CODE]`. Slice S2.
+//! `nestwork join`: the invite code comes from standard input only. Slice S2.
 //!
 //! The code is checked locally before anything is sent; it never appears in
 //! output, errors or logs.
@@ -12,13 +12,12 @@ use nest_core::ray::mutate::{InviteCode, JoinOptions, JoinOutcome, RayAdmin};
 
 /// Join a network with an invite code
 ///
-/// Leave out CODE to paste it on standard input instead: that keeps it out of
-/// your shell history and out of `ps`. Needs operator rights on the Rayfish
-/// daemon (`sudo ray set-operator $USER` once per machine).
+/// The code is read from standard input (paste it when asked, or pipe it in),
+/// never from the command line: there every local user could see it in `ps`,
+/// and it would stay in your shell history. Needs operator rights on the
+/// Rayfish daemon (`sudo ray set-operator $USER` once per machine).
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// Invite code from `nestwork invite create` (or `ray invite`)
-    pub code: Option<String>,
     /// Local name for the network on this machine
     #[arg(long)]
     pub name: Option<String>,
@@ -31,12 +30,9 @@ pub struct Args {
 const MAX_STDIN_BYTES: u64 = 1024;
 
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
-    let raw = match args.code {
-        Some(code) => code,
-        None => tokio::task::spawn_blocking(read_code)
-            .await
-            .context("reading the invite code")??,
-    };
+    let raw = tokio::task::spawn_blocking(read_code)
+        .await
+        .context("reading the invite code")??;
     let code = InviteCode::parse(&raw)?;
     drop(raw);
     let admin = RayAdmin::from_env();

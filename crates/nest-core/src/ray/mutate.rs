@@ -28,7 +28,7 @@ use ray_proto::ipc::{IpcMessage, NodeStatus};
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
 
-use super::client::RayClient;
+use super::client::{RayClient, unexpected};
 use super::model::{Machine, Overview, clean_message, clean_name, clean_text};
 use crate::error::{NestError, Result};
 
@@ -48,6 +48,10 @@ pub const MAX_INVITE_EXPIRY: Duration = Duration::from_secs(365 * 86_400);
 /// accepts a daemon socket owned by the current user instead of root (the
 /// fake daemon in tests). Release builds ignore it.
 pub const TRUST_USER_SOCKET_ENV: &str = "NEST_TEST_TRUST_USER_RAY_SOCKET";
+
+/// Printed to stderr whenever [`TRUST_USER_SOCKET_ENV`] takes effect.
+pub const TRUST_USER_SOCKET_WARNING: &str = "nestwork: warning: NEST_TEST_TRUST_USER_RAY_SOCKET=1 \
+     (debug build): trusting a Rayfish socket owned by this user instead of root";
 
 /// Longest login user name accepted for an SSH grant.
 const MAX_USER_CHARS: usize = 32;
@@ -216,6 +220,14 @@ pub struct JoinRequest {
     pub waiting_secs: u64,
 }
 
+/// The pending request [`RayAdmin::accept_request`] / `deny_request` acted
+/// on, and the daemon's message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RequestDecision {
+    pub request: JoinRequest,
+    pub message: String,
+}
+
 /// Mesh SSH state from `FirewallSshShow` (open read).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshAccess {
@@ -374,12 +386,19 @@ pub fn parse_expiry(s: &str) -> Result<Duration> {
         .and_then(|n| n.checked_mul(mult))
         .ok_or_else(bad)?;
     let d = Duration::from_secs(secs);
+    check_expiry(d)?;
+    Ok(d)
+}
+
+/// An invite lifetime must be at least one minute and at most
+/// [`MAX_INVITE_EXPIRY`].
+fn check_expiry(d: Duration) -> Result<()> {
     if d < Duration::from_secs(60) || d > MAX_INVITE_EXPIRY {
         return Err(NestError::Usage(
             "invite expiry must be between 1 minute and 365 days".into(),
         ));
     }
-    Ok(d)
+    Ok(())
 }
 
 /// A hostname we pass to Rayfish: one DNS label.
@@ -434,16 +453,12 @@ fn is_hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn unexpected(op: &str) -> NestError {
-    NestError::Protocol(format!("Rayfish sent an unexpected reply to {op}"))
-}
-
 /// Resolve `name` to a machine on `network`. The roster entry (its id) is
 /// what goes to Rayfish.
 fn machine_on<'a>(overview: &'a Overview, network: &str, name: &str) -> Result<&'a Machine> {
     let m = overview.find(name)?;
     if !m.networks.iter().any(|n| n.name == network) {
-        return Err(NestError::Usage(format!(
+        return Err(NestError::NoMatch(format!(
             "{} is not on network {:?}",
             m.label(),
             clean_name(network)
@@ -499,6 +514,9 @@ impl RayAdmin {
         if cfg!(debug_assertions)
             && std::env::var_os(TRUST_USER_SOCKET_ENV).is_some_and(|v| v == "1")
         {
+            // Loud on purpose: a leftover export must not silently turn the
+            // root check off.
+            eprintln!("{TRUST_USER_SOCKET_WARNING}");
             return admin.with_socket_owner(SocketOwner::CurrentUser);
         }
         admin
@@ -580,11 +598,7 @@ impl RayAdmin {
         } else {
             DEFAULT_INVITE_EXPIRY
         });
-        if expires < Duration::from_secs(60) || expires > MAX_INVITE_EXPIRY {
-            return Err(NestError::Usage(
-                "invite expiry must be between 1 minute and 365 days".into(),
-            ));
-        }
+        check_expiry(expires)?;
         self.status_with(network).await?;
         let msg = IpcMessage::InviteCreate {
             network: network.to_owned(),
@@ -601,8 +615,11 @@ impl RayAdmin {
                 id,
                 expires_secs,
             } => {
-                // Only hand back what decodes as an invite: no escape codes or
-                // junk reach the terminal. The code itself is never in an error.
+                // Only hand back what decodes as an invite, trimmed: what is
+                // printed is exactly what was checked, so no `\r`, escape code
+                // or line separator reaches the terminal. The code itself is
+                // never in an error.
+                let code = code.trim().to_owned();
                 if InviteCode::parse(&code).is_err() {
                     return Err(NestError::Protocol(
                         "Rayfish returned an invite code that does not decode".into(),
@@ -679,7 +696,7 @@ impl RayAdmin {
         };
         let invite = match hits.as_slice() {
             [] => {
-                return Err(NestError::Usage(format!(
+                return Err(NestError::NoMatch(format!(
                     "no invite {:?} on {:?} (already removed, or never existed)",
                     clean_name(&wanted),
                     clean_name(network)
@@ -687,7 +704,7 @@ impl RayAdmin {
             }
             [one] => *one,
             _ => {
-                return Err(NestError::Usage(format!(
+                return Err(NestError::NoMatch(format!(
                     "invite id {:?} matches {} invites; give more characters",
                     clean_name(&wanted),
                     hits.len()
@@ -788,31 +805,34 @@ impl RayAdmin {
     }
 
     /// Admit a pending joiner. `selector` is its short id (or a prefix) or
-    /// its claimed hostname; Rayfish always gets the short id.
-    pub async fn accept_request(&self, network: &str, selector: &str) -> Result<String> {
-        let id = self.pending_id(network, selector).await?;
+    /// the hostname it **claims** (anyone can claim any name); Rayfish always
+    /// gets the short id. The result names the request that was admitted.
+    pub async fn accept_request(&self, network: &str, selector: &str) -> Result<RequestDecision> {
+        let request = self.pending_request(network, selector).await?;
         let msg = IpcMessage::AcceptRequest {
             network: network.to_owned(),
-            id,
+            id: request.short_id.clone(),
         };
-        self.ok_message("accept request", msg).await
+        let message = self.ok_message("accept request", msg).await?;
+        Ok(RequestDecision { request, message })
     }
 
     /// Drop a pending join request (see [`RayAdmin::accept_request`]).
-    pub async fn deny_request(&self, network: &str, selector: &str) -> Result<String> {
-        let id = self.pending_id(network, selector).await?;
+    pub async fn deny_request(&self, network: &str, selector: &str) -> Result<RequestDecision> {
+        let request = self.pending_request(network, selector).await?;
         let msg = IpcMessage::DenyRequest {
             network: network.to_owned(),
-            id,
+            id: request.short_id.clone(),
         };
-        self.ok_message("deny request", msg).await
+        let message = self.ok_message("deny request", msg).await?;
+        Ok(RequestDecision { request, message })
     }
 
     /// Find one pending request and return the short id to send. Rayfish's
     /// selector matches an exact hostname **before** an id prefix
     /// (rf:src/daemon/mod.rs:522-551), so a joiner could claim another
     /// joiner's short id as its hostname; that case is refused.
-    async fn pending_id(&self, network: &str, selector: &str) -> Result<String> {
+    async fn pending_request(&self, network: &str, selector: &str) -> Result<JoinRequest> {
         let wanted = selector.trim();
         if wanted.is_empty() {
             return Err(NestError::Usage("give a request id".into()));
@@ -837,7 +857,7 @@ impl RayAdmin {
         };
         let found = match hits.as_slice() {
             [] => {
-                return Err(NestError::Usage(format!(
+                return Err(NestError::NoMatch(format!(
                     "no pending join request {:?} on {:?}",
                     clean_name(wanted),
                     clean_name(network)
@@ -845,7 +865,7 @@ impl RayAdmin {
             }
             [one] => *one,
             _ => {
-                return Err(NestError::Usage(format!(
+                return Err(NestError::NoMatch(format!(
                     "{:?} matches {} pending requests; use the full short id",
                     clean_name(wanted),
                     hits.len()
@@ -862,7 +882,7 @@ impl RayAdmin {
                     .into(),
             ));
         }
-        Ok(found.short_id.clone())
+        Ok(found.clone())
     }
 
     async fn ok_message(&self, op: &str, msg: IpcMessage) -> Result<String> {

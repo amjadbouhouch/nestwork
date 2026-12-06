@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use nest_core::ray::model::clean_name;
-use nest_core::ray::mutate::{JoinRequest, RayAdmin};
+use nest_core::ray::mutate::{JoinRequest, RayAdmin, RequestDecision};
 
 /// See and accept or deny join requests
 ///
@@ -30,14 +30,17 @@ pub enum Action {
     Accept {
         /// Network (as `nestwork status` names it)
         network: String,
-        /// Request id from `nestwork requests list` (or a unique prefix)
+        /// Request id from `nestwork requests list` (or a unique prefix). A
+        /// name works too, but it is only what the requester claims: anyone
+        /// can claim any name, so prefer the id
         id: String,
     },
     /// Refuse a pending machine
     Deny {
         /// Network (as `nestwork status` names it)
         network: String,
-        /// Request id from `nestwork requests list` (or a unique prefix)
+        /// Request id from `nestwork requests list` (or a unique prefix), or
+        /// the name the requester claims
         id: String,
     },
 }
@@ -54,7 +57,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
                     .await?
                     .networks
                     .into_iter()
-                    .filter(|n| n.role == "coordinator")
+                    .filter(|n| n.is_coordinator())
                     .map(|n| n.name)
                     .collect(),
             };
@@ -67,15 +70,33 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             print!("{}", render_list(&rows, networks.is_empty()));
         }
         Action::Accept { network, id } => {
-            let msg = admin.accept_request(&network, &id).await?;
-            println!("{msg}");
+            let d = admin.accept_request(&network, &id).await?;
+            print!("{}", render_decision("Accepted", &network, &d));
         }
         Action::Deny { network, id } => {
-            let msg = admin.deny_request(&network, &id).await?;
-            println!("{msg}");
+            let d = admin.deny_request(&network, &id).await?;
+            print!("{}", render_decision("Denied", &network, &d));
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// "Accepted request 6e7a1cdd29 (claimed name "newbox") on "home"." plus the
+/// daemon's message. The id comes first: the claimed name proves nothing.
+pub fn render_decision(verb: &str, network: &str, d: &RequestDecision) -> String {
+    let mut out = String::new();
+    let claimed = match &d.request.hostname {
+        Some(h) => format!(" (claimed name {:?})", clean_name(h)),
+        None => " (no claimed name)".into(),
+    };
+    let _ = writeln!(
+        out,
+        "{verb} request {}{claimed} on {:?}.",
+        d.request.short_id,
+        clean_name(network)
+    );
+    let _ = writeln!(out, "Rayfish: {}", d.message);
+    out
 }
 
 /// "42s", "5m", "3h", "2d".
@@ -89,22 +110,16 @@ pub fn waited(secs: u64) -> String {
 }
 
 pub fn render_list(rows: &[(String, JoinRequest)], no_coordinated: bool) -> String {
-    let mut out = String::new();
     if no_coordinated {
-        let _ = writeln!(
-            out,
-            "This machine coordinates no network, so it has no join requests."
-        );
-        return out;
+        return "This machine coordinates no network, so it has no join requests.\n".into();
     }
     if rows.is_empty() {
-        let _ = writeln!(out, "No pending join requests.");
-        return out;
+        return "No pending join requests.\n".into();
     }
-    let cells: Vec<[String; 4]> = rows
+    let cells: Vec<Vec<String>> = rows
         .iter()
         .map(|(n, r)| {
-            [
+            vec![
                 clean_name(n),
                 r.short_id.clone(),
                 r.hostname
@@ -115,34 +130,11 @@ pub fn render_list(rows: &[(String, JoinRequest)], no_coordinated: bool) -> Stri
             ]
         })
         .collect();
-    let header = ["NETWORK", "ID", "CLAIMED NAME", "WAITING"];
-    let mut widths = header.map(str::len);
-    for r in &cells {
-        for (w, c) in widths.iter_mut().zip(r) {
-            *w = (*w).max(c.chars().count());
-        }
-    }
-    let mut line = |c: [&str; 4]| {
-        let _ = writeln!(
-            out,
-            "{:<w0$}  {:<w1$}  {:<w2$}  {}",
-            c[0],
-            c[1],
-            c[2],
-            c[3],
-            w0 = widths[0],
-            w1 = widths[1],
-            w2 = widths[2]
-        );
-    };
-    line(header);
-    for r in &cells {
-        line([&r[0], &r[1], &r[2], &r[3]].map(String::as_str));
-    }
-    let _ = writeln!(
-        out,
-        "\nAccept with `nestwork requests accept <network> <id>` \
-         or deny with `nestwork requests deny <network> <id>`."
+    let mut out = super::table(&["NETWORK", "ID", "CLAIMED NAME", "WAITING"], &cells);
+    out.push_str(
+        "\nNames are claimed by the requesters themselves. Accept with \
+         `nestwork requests accept <network> <id>` or deny with \
+         `nestwork requests deny <network> <id>`.\n",
     );
     out
 }
