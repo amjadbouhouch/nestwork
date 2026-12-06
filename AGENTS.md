@@ -1,0 +1,36 @@
+# Nestwork
+Private mesh network app. This repo: headless engine (Rust) + `nestwork` CLI. No UI yet.
+Network base: Rayfish (pinned git tag in Cargo.toml). Never modify Rayfish; talk to it via ray-proto only.
+Plan: docs/headless-core-plan.md (§11 decisions are binding). Targets: macOS and Linux; Windows is out of scope, but code must compile on Linux (cfg-gate macOS-only parts).
+
+## Build & test
+scripts/check.sh   # unsafe guard; cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace
+Aliases: `cargo t` (test --workspace), `cargo lint` (clippy -D warnings). Cold build ~1-3 min (iroh via ray-proto).
+Tests must not need: a Rayfish daemon, a second machine, sudo, network, or the real clipboard. Use nest-testkit.
+Tests needing a real clipboard/terminal are #[ignore] with a reason string.
+Never change env vars in-process (`set_var` is unsafe in edition 2024): set them on a child process.
+
+## Layout
+- crates/nest-core: the engine. One module per area; `lib.rs` declares them all.
+- crates/nest-cli: binary `nestwork`. `main.rs` holds the subcommand enum; each subcommand lives in `src/cmd/<name>.rs` with its own `Args` (clap) and `async fn run(args) -> anyhow::Result<ExitCode>`.
+- crates/nest-testkit: test-only helpers: fake_ray.rs, ssh_server.rs, homes.rs (TempHome), two_engines.rs.
+- Home dir: `~/.nestwork`, or `$NEST_HOME` (absolute). All paths come from `nest_core::Paths`; never build them by hand.
+- Exit codes: 0 ok, 1 error, 2 usage or not yet implemented, 3 Rayfish daemon or engine not running. Mapping in `cmd/mod.rs`.
+
+## Rules
+- Async = tokio. No blocking calls on runtime threads (use spawn_blocking for arboard/listeners).
+- unsafe_code is denied everywhere; only crates/nest-core/src/clip/concealed.rs may `#![allow(unsafe_code)]` (check.sh enforces).
+- One ray-proto connection per request; always with a timeout. Never call ray_proto::ipc::connect/set_socket_path.
+- Dial peers by PeerStatus.ipv6, never DNS names.
+- Never log invite codes, keys, clipboard text, or file contents. Log sizes and ids only.
+- Files with secrets (identity.key, approvals.toml, known_peers.toml) are created 0600 in a 0700 dir; refuse symlinks.
+- Every socket/frame reader has a max frame size and a read timeout.
+- New wire structs: msgpack named maps (rmp_serde::to_vec_named); add fields with #[serde(default)].
+- lib.rs module list and main.rs subcommand list are fixed by S0; add files inside your module or cmd file only.
+- Errors: `nest_core::NestError` (thiserror) in the engine; `anyhow` only in nest-cli.
+- Dependencies: versions are pinned once in root `[workspace.dependencies]`; members use `x.workspace = true`. Ask before adding a crate not in the plan.
+- No startup work: no file writes or network calls before a command actually needs them (`--help` touches nothing).
+- Conventional commits. No pushing; no remote exists.
+
+## Security-critical paths (High review)
+ray/mutate.rs, ssh/, term.rs, forward.rs, identity.rs, approvals.rs, link/, control/, clip/concealed.rs, clip/sync.rs, nest-cli cmd/shell.rs, Cargo.toml pins. See REVIEW.md.

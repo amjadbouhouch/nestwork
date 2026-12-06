@@ -1,0 +1,33 @@
+[package]
+name = "nest-core"
+description = "Nestwork headless engine: Rayfish client, mesh SSH, files, terminal, clipboard, services."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+# Declared by S0 so the pinned set builds now; the slice named on each line starts using it.
+# Keep ray-proto in this crate only (iroh compile cost; docs/headless-core-plan.md §8).
+ray-proto.workspace = true     # S1/S2: ray/
+russh.workspace = true         # S3: ssh/, term.rs, forward.rs
+russh-sftp.workspace = true    # S4: files.rs
+arboard.workspace = true       # S8: clip/arboard_backend.rs
+listeners.workspace = true     # S9: services.rs
+tokio.workspace = true         # S1+: async runtime everywhere
+tokio-util.workspace = true    # S5: link/codec.rs
+rmp-serde.workspace = true     # S5: link/ wire format
+serde.workspace = true         # S1+: models, config, wire structs
+ed25519-dalek.workspace = true # S5: identity.rs, link/handshake.rs
+rand.workspace = true          # S5: handshake nonces, key generation
+toml.workspace = true          # S3/S5/S6: config.toml, known_peers.toml, approvals.toml
+tracing.workspace = true       # S1+: logging (never secrets; see AGENTS.md)
+
+[dev-dependencies]
+tempfile.workspace = true

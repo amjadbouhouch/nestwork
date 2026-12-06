@@ -1,0 +1,25 @@
+[package]
+name = "nest-cli"
+description = "The `nestwork` command-line front-end over nest-core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nestwork"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+nest-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+crossterm.workspace = true     # S7: raw terminal mode in cmd/shell.rs
+
+[dev-dependencies]
+nest-testkit.workspace = true
