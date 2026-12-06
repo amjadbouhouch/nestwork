@@ -97,7 +97,8 @@ One installer puts this on each machine:
 └────────────────────────────────────────────────────────────────┘
 ┌─ NETWORK SERVICE — runs as admin, starts when the machine boots ┐
 │  Rayfish*  ...... private network, names, firewall,             │
-│                   built-in SSH (terminal) + SFTP (files)        │
+│                   built-in SSH (terminal); files (SFTP)         │
+│                   run by the system's own sftp-server           │
 └─────────────────────────────────────────────────────────────────┘
   * With the backup (EdgeVPN): network service = EdgeVPN (Go),
     app engine = Go, and the app does terminal + files itself.
@@ -381,7 +382,7 @@ In plain words: without any server, a few network combinations will never connec
 - Turn off Android crash reports in Rayfish if phones are added later.
 - **EdgeVPN (backup):** the token is a master password; its dashboard/API has no password — keep it on `127.0.0.1` only, never `0.0.0.0`; don't run it at all inside the app.
 - Private keys stay on-device; never in a repo or chat.
-- Invite codes: one-time, short-lived.
+- Invite codes: Nestwork makes only one-time, short-lived ones. Rayfish also supports reusable invites (`InviteCreate{reusable}`); Nestwork does not use them.
 - Default-deny firewall on the private network; open only needed ports. Rayfish's per-machine firewall already starts this way: only ping comes in until a port is opened.
 - Pin exact versions of every building block (Rayfish, Tauri/Wails, libraries) and review updates.
 - Holesail connection strings = passwords.
