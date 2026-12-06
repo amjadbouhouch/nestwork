@@ -29,3 +29,11 @@ A change to any of these is reviewed as High, whatever the slice tier.
 - Trust is skipped: a changed host key or unknown engine key is accepted, or a symlinked path is followed into a secret file.
 - Hostile input (daemon reply, link frame, SFTP name) causes a panic, a hang without timeout, or unbounded memory.
 - The terminal is left in raw mode, or a command reports success when it failed.
+
+## Checked every time
+Each line is a finding that repeated across tasks; reviewers check it on every diff.
+- **Test doubles are as strict as the real system.** `fake_ray` and the test SSH server must reject and behave like Rayfish v0.5.21 for every field and message the change uses (cite the Rayfish source line). A test that passes only because the fake is lenient is a missing test. (NW-4 ping peer field, NW-6 exit-signal)
+- **Every network wait has a deadline**, after connect too: channel opens, requests, reads, exec. (NW-6)
+- **No peer-supplied text inside a command the user may paste.** Hostnames, network names and claimed ids go in quoted labels; command hints use validated endpoint ids or fingerprints. (NW-6)
+- **Secret files are opened, not just checked:** `O_NOFOLLOW` plus a (dev, ino) re-check after open; never check-then-open by path. (NW-8)
+- **Timing and concurrency tests assert something that can fail**, with margin for a loaded machine. (NW-3, NW-8)

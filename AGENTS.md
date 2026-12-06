@@ -30,6 +30,9 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 - Errors: `nest_core::NestError` (thiserror) in the engine; `anyhow` only in nest-cli.
 - Dependencies: versions are pinned once in root `[workspace.dependencies]`; members use `x.workspace = true`. Ask before adding a crate not in the plan.
 - No startup work: no file writes or network calls before a command actually needs them (`--help` touches nothing).
+- Test doubles (fake_ray, test SSH server) must be as strict as Rayfish for every field you use; cite the Rayfish source line.
+- Never put peer-supplied text (hostnames, network names, claimed ids) inside a command hint the user may paste; use endpoint ids or fingerprints.
+- See REVIEW.md "Checked every time" before you commit.
 - Conventional commits. No pushing; no remote exists.
 
 ## Security-critical paths (High review)
