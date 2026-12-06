@@ -1,0 +1,5 @@
+PING desktop (fd00::1:2) on home, direct
+probe 1: 10.0 ms
+probe 2: no reply
+probe 3: 20.0 ms
+3 sent, 2 received, 33% loss; rtt min/avg/max 10.0/15.0/20.0 ms
