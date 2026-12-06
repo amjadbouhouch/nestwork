@@ -1,0 +1,5 @@
+[alias]
+# `cargo t` — run every test in the workspace.
+t = "test --workspace"
+# `cargo lint` — clippy as scripts/check.sh runs it.
+lint = "clippy --workspace --all-targets -- -D warnings"

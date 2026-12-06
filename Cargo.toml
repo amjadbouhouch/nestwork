@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Pinned versions for every crate the plan uses (docs/headless-core-plan.md §4).
+# Member crates take them with `<name>.workspace = true`; never pin a version in a member.
+[workspace.dependencies]
+# Rayfish frontend protocol. crates.io is stale (0.1.6); pin the git tag the daemon runs.
+ray-proto = { git = "https://github.com/rayfish/rayfish", tag = "v0.5.21" }
+# `ring` crypto, same as Rayfish; no aws-lc C build. Keep compression off at runtime.
+russh = { version = "0.66.1", default-features = false, features = ["ring"] }
+russh-sftp = "4.0.0"
+arboard = { version = "3.7.0", default-features = false }
+listeners = "0.6.1"
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+rmp-serde = "1"
+serde = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+# 3.x is the line russh/iroh already pull in; one copy in the tree.
+ed25519-dalek = "3"
+rand = "0.10"
+toml = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tempfile = "3"
+
+nest-core = { path = "crates/nest-core" }
+nest-testkit = { path = "crates/nest-testkit" }
+
+[workspace.lints.rust]
+# `deny`, not `forbid`: `forbid` cannot be lifted by `#[allow]`, and the plan needs one
+# exception (crates/nest-core/src/clip/concealed.rs). scripts/unsafe-guard.sh (run by
+# scripts/check.sh) fails if the lint is mentioned anywhere else or relaxed here.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
