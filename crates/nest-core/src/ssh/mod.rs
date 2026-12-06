@@ -21,8 +21,8 @@ use crate::config::Paths;
 use crate::error::{NestError, Result};
 
 pub use connect::{
-    ConnectOptions, DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEPALIVE_INTERVAL, ExecOutput, SshSession,
-    connect, connect_with,
+    ConnectOptions, DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_OP_TIMEOUT,
+    ExecOutput, PtySpec, SshSession, connect, connect_with,
 };
 pub use hostkeys::{KnownPeers, Trust};
 
@@ -62,14 +62,34 @@ impl SshPeer {
         self
     }
 
-    /// Name for messages: the display name, else the endpoint id.
-    pub fn label(&self) -> &str {
-        if self.name.is_empty() {
-            &self.endpoint_id
+    /// Name for messages: the display name, else the endpoint id, with
+    /// control and bidi-override characters removed and the length capped.
+    /// The name is chosen by the peer: show it as a quoted label only, never
+    /// inside a command the user is told to run.
+    pub fn label(&self) -> String {
+        let name = sanitize_label(&self.name);
+        if name.is_empty() {
+            sanitize_label(&self.endpoint_id)
         } else {
-            &self.name
+            name
         }
     }
+}
+
+/// Longest label shown in messages.
+const MAX_LABEL_CHARS: usize = 64;
+
+/// Drop control characters (incl. ESC), Unicode bidi controls and backticks
+/// (they delimit commands in our hints); cap length.
+pub(crate) fn sanitize_label(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && *c != '`'
+                && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(MAX_LABEL_CHARS)
+        .collect()
 }
 
 /// The `[ssh]` section of `config.toml`.
@@ -129,20 +149,15 @@ impl SshConfig {
         Ok(cfg)
     }
 
-    /// Configured login user for `peer`: by endpoint id first, then by name
-    /// (exact, then case-insensitive).
+    /// Configured login user for `peer`: by endpoint id first, then by the
+    /// exact name. No case folding: a peer that renames itself must not pick
+    /// up another machine's login user by a case trick.
     pub fn user_for(&self, peer: &SshPeer) -> Option<&str> {
         self.users
             .get(&peer.endpoint_id)
-            .or_else(|| self.users.get(&peer.name))
             .or_else(|| {
                 (!peer.name.is_empty())
-                    .then(|| {
-                        self.users
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(&peer.name))
-                            .map(|(_, v)| v)
-                    })
+                    .then(|| self.users.get(&peer.name))
                     .flatten()
             })
             .map(String::as_str)
@@ -187,8 +202,16 @@ fn validate_user(user: &str) -> std::result::Result<(), &'static str> {
     if user.len() > 64 {
         return Err("longer than 64 characters");
     }
-    if user.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("contains spaces or control characters");
+    // The user lands inside the `ray ssh allow … --user <user>` hint: keep it
+    // to characters that are inert in a shell.
+    if user.starts_with('-')
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
+    {
+        return Err(
+            "may contain only letters, digits, '.', '_', '-' and '@', and must not start with '-'",
+        );
     }
     Ok(())
 }
@@ -224,7 +247,7 @@ mod tests {
             login_user(None, &cfg, &peer(), Some("me".into())).unwrap(),
             "root"
         );
-        let by_name = SshConfig::parse("[ssh.users]\ndesktop = \"alice\"\n").unwrap();
+        let by_name = SshConfig::parse("[ssh.users]\nDesktop = \"alice\"\n").unwrap();
         assert_eq!(
             login_user(None, &by_name, &peer(), Some("me".into())).unwrap(),
             "alice"
@@ -234,6 +257,38 @@ mod tests {
             login_user(Some("bob"), &by_name, &peer(), None).unwrap(),
             "bob"
         );
+    }
+
+    #[test]
+    fn name_match_is_exact_no_case_folding() {
+        // Config pins "desktop"; a peer that calls itself "Desktop" gets no override.
+        let cfg = SshConfig::parse("[ssh.users]\ndesktop = \"admin\"\n").unwrap();
+        assert_eq!(cfg.user_for(&peer()), None);
+        assert_eq!(
+            login_user(None, &cfg, &peer(), Some("me".into())).unwrap(),
+            "me"
+        );
+    }
+
+    #[test]
+    fn user_names_are_shell_inert() {
+        for ok in ["alice", "a.b_c-d", "me@corp"] {
+            assert!(validate_user(ok).is_ok(), "{ok}");
+        }
+        for bad in ["a;b", "$(id)", "`id`", "-oProxy", "a|b", "a'b", "é"] {
+            assert!(validate_user(bad).is_err(), "{bad}");
+            assert!(login_user(Some(bad), &SshConfig::default(), &peer(), None).is_err());
+        }
+    }
+
+    #[test]
+    fn label_drops_escapes_and_bidi_and_is_capped() {
+        let p = SshPeer::new("id", None, "evil\x1b]0;pwn\x07\u{202E}name");
+        assert_eq!(p.label(), "evil]0;pwnname");
+        let long = SshPeer::new("id", None, "x".repeat(500));
+        assert_eq!(long.label().chars().count(), 64);
+        assert_eq!(SshPeer::new("id\n", None, "\x1b").label(), "id");
+        assert_eq!(SshPeer::new("id", None, "a`id`b").label(), "aidb");
     }
 
     #[test]

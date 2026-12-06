@@ -62,7 +62,7 @@ async fn trust_reset_then_next_connect_repins() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let stdout = text(&out.stdout);
     assert!(stdout.contains(&old.host_key_fingerprint()), "{stdout}");
-    assert!(stdout.contains("desk (ep-desk)"), "{stdout}");
+    assert!(stdout.contains("\"desk\" (ep-desk)"), "{stdout}");
 
     let s = connect(&home, &new).await.unwrap();
     assert_eq!(
@@ -126,4 +126,42 @@ fn missing_peer_argument_is_usage_error() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[tokio::test]
+async fn prints_fingerprint_recomputed_from_key_and_a_clean_name() {
+    let home = TempHome::new().unwrap();
+    let srv = server(3).await;
+    let peer = SshPeer::new("ep-x", Some(srv.ipv6()), "bad\x1b[2Jname").with_port(srv.port());
+    ssh::connect_with(
+        home.paths(),
+        &peer,
+        ConnectOptions {
+            user: Some("u".into()),
+            ..ConnectOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    // A hand-edited (forged) fingerprint field must not be what we print.
+    let real = srv.host_key_fingerprint();
+    let text = fs::read_to_string(home.paths().known_peers()).unwrap();
+    fs::write(
+        home.paths().known_peers(),
+        text.replace(&real, "SHA256:forged"),
+    )
+    .unwrap();
+
+    let out = trust_reset(&home, "ep-x");
+    assert_eq!(out.status.code(), Some(0), "{}", text_of(&out.stderr));
+    let stdout = text_of(&out.stdout);
+    assert!(
+        stdout.contains(&real) && !stdout.contains("forged"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains('\x1b'), "{stdout:?}");
+}
+
+fn text_of(b: &[u8]) -> String {
+    text(b)
 }

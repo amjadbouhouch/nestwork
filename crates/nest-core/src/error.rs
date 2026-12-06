@@ -51,12 +51,16 @@ pub enum NestError {
     #[error("{op} timed out after {}s", after.as_secs_f32())]
     Timeout { op: String, after: Duration },
 
+    /// `peer` is the peer's self-chosen name: a quoted label only. The command
+    /// hint uses `endpoint_id`, whose characters are validated, so a hostile
+    /// hostname can never end up inside a command the user pastes.
     #[error(
-        "host key for {peer} changed: pinned {expected}, offered {found}. \
-         If this is expected, run `nestwork trust-reset {peer}`"
+        "host key for {peer:?} ({endpoint_id}) changed: pinned {expected}, offered {found}. \
+         If this is expected, run `nestwork trust-reset {endpoint_id}`"
     )]
     HostKeyMismatch {
         peer: String,
+        endpoint_id: String,
         expected: String,
         found: String,
     },

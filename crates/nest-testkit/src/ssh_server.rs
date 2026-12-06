@@ -11,6 +11,7 @@
 //!     .allow_user("alice")          // or .allow_any_user()
 //!     .host_key_seed([7; 32])       // fixed key; default is random
 //!     .home_dir("/tmp/some/dir")    // cwd + HOME of exec/shell/sftp children
+//!     // fault knobs: .never_confirm_channel_opens() .never_answer_requests() .never_finish_exec()
 //!     .start()
 //!     .await?;
 //! let _addr = server.addr();        // [::1]:<port>
@@ -21,7 +22,8 @@
 //! ```
 //!
 //! Handlers:
-//! - `exec`: `/bin/sh -c <command>`; stdin/stdout/stderr piped; exit status sent.
+//! - `exec`: `/bin/sh -c <command>`; stdin/stdout/stderr piped; `exit-status`,
+//!   or `exit-signal` when the child is killed by a signal (as Rayfish does).
 //! - `shell` without PTY: `/bin/sh` with pipes.
 //! - `shell` with PTY: an echo-PTY stub (no real pty): echoes typed bytes,
 //!   runs each line with `/bin/sh -c` and prints its output with CRLF,
@@ -41,7 +43,7 @@ use std::time::Duration;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{HashAlg, PrivateKey, PublicKey};
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
-use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure, MethodKind, MethodSet};
+use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure, MethodKind, MethodSet, Sig};
 use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::process::Command;
@@ -130,9 +132,37 @@ pub struct TestSshServerBuilder {
     host_key: Option<PrivateKey>,
     home_dir: Option<PathBuf>,
     sftp_server: Option<PathBuf>,
+    stalls: Stalls,
+}
+
+/// Fault knobs: a hostile but live peer that answers keepalives and nothing else.
+#[derive(Debug, Default, Clone, Copy)]
+struct Stalls {
+    channel_opens: bool,
+    requests: bool,
+    exec_output: bool,
 }
 
 impl TestSshServerBuilder {
+    /// Never confirm or refuse any channel open (session, direct-tcpip,
+    /// direct-streamlocal). The client must time out.
+    pub fn never_confirm_channel_opens(mut self) -> Self {
+        self.stalls.channel_opens = true;
+        self
+    }
+
+    /// Never answer pty/exec/shell/subsystem requests (no success, no failure).
+    pub fn never_answer_requests(mut self) -> Self {
+        self.stalls.requests = true;
+        self
+    }
+
+    /// Accept exec requests but run nothing: no output, no exit status, no close.
+    pub fn never_finish_exec(mut self) -> Self {
+        self.stalls.exec_output = true;
+        self
+    }
+
     /// Accept `none` auth for this user (repeatable). No user is allowed by default.
     pub fn allow_user(mut self, user: impl Into<String>) -> Self {
         self.users.push(user.into());
@@ -195,6 +225,7 @@ impl TestSshServerBuilder {
             },
             home_dir: self.home_dir,
             sftp_server: self.sftp_server.or_else(sftp_server_path),
+            stalls: self.stalls,
             recorded: tx,
             tasks: Mutex::new(Vec::new()),
         });
@@ -292,6 +323,7 @@ struct Shared {
     users: Option<Vec<String>>,
     home_dir: Option<PathBuf>,
     sftp_server: Option<PathBuf>,
+    stalls: Stalls,
     recorded: watch::Sender<Recorded>,
     /// Connection and channel tasks, aborted by `drop_connections`.
     tasks: Mutex<Vec<AbortHandle>>,
@@ -333,6 +365,8 @@ async fn accept_loop(listener: TcpListener, config: Arc<server::Config>, shared:
             shared: shared.clone(),
             channels: HashMap::new(),
             ptys: HashMap::new(),
+            held_opens: Vec::new(),
+            held_channels: Vec::new(),
         };
         let config = config.clone();
         shared.spawn(async move {
@@ -349,6 +383,28 @@ struct ConnHandler {
     /// Session channels not yet given to a task (until exec/shell/subsystem).
     channels: HashMap<ChannelId, Channel<Msg>>,
     ptys: HashMap<ChannelId, PtyRequest>,
+    /// Stall knobs: opens never answered and channels never served, kept alive
+    /// (dropping an open handle would refuse it).
+    held_opens: Vec<ChannelOpenHandle>,
+    held_channels: Vec<Channel<Msg>>,
+}
+
+impl ConnHandler {
+    /// With `never_confirm_channel_opens`, park the open (returns `None`);
+    /// otherwise hand it back.
+    fn stall_open(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+    ) -> Option<(Channel<Msg>, ChannelOpenHandle)> {
+        if self.shared.stalls.channel_opens {
+            self.held_channels.push(channel);
+            self.held_opens.push(reply);
+            None
+        } else {
+            Some((channel, reply))
+        }
+    }
 }
 
 impl server::Handler for ConnHandler {
@@ -382,6 +438,9 @@ impl server::Handler for ConnHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.shared.record(|r| r.channel_opens += 1);
+        let Some((channel, reply)) = self.stall_open(channel, reply) else {
+            return Ok(());
+        };
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
@@ -415,6 +474,9 @@ impl server::Handler for ConnHandler {
         };
         self.shared.record(|r| r.pty_requests.push(req.clone()));
         self.ptys.insert(channel, req);
+        if self.shared.stalls.requests {
+            return Ok(());
+        }
         session.channel_success(channel)?;
         Ok(())
     }
@@ -460,14 +522,22 @@ impl server::Handler for ConnHandler {
         let command = String::from_utf8_lossy(data).into_owned();
         self.shared
             .record(|r| r.exec_commands.push(command.clone()));
+        if self.shared.stalls.requests {
+            return Ok(());
+        }
         let Some(ch) = self.channels.remove(&channel) else {
             session.channel_failure(channel)?;
             return Ok(());
         };
         session.channel_success(channel)?;
+        if self.shared.stalls.exec_output {
+            self.held_channels.push(ch);
+            return Ok(());
+        }
         let mut cmd = self.shared.command("/bin/sh");
         cmd.arg("-c").arg(&command);
-        self.shared.spawn(run_piped(ch, cmd, true));
+        self.shared
+            .spawn(run_piped(ch, cmd, true, session.handle()));
         Ok(())
     }
 
@@ -477,6 +547,9 @@ impl server::Handler for ConnHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.shared.record(|r| r.shells += 1);
+        if self.shared.stalls.requests {
+            return Ok(());
+        }
         let Some(ch) = self.channels.remove(&channel) else {
             session.channel_failure(channel)?;
             return Ok(());
@@ -486,7 +559,8 @@ impl server::Handler for ConnHandler {
             self.shared.spawn(run_pty_stub(ch, self.shared.clone()));
         } else {
             let cmd = self.shared.command("/bin/sh");
-            self.shared.spawn(run_piped(ch, cmd, true));
+            self.shared
+                .spawn(run_piped(ch, cmd, true, session.handle()));
         }
         Ok(())
     }
@@ -498,12 +572,16 @@ impl server::Handler for ConnHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.shared.record(|r| r.subsystems.push(name.to_owned()));
+        if self.shared.stalls.requests {
+            return Ok(());
+        }
         let sftp = self.shared.sftp_server.clone();
         match (name, sftp, self.channels.remove(&channel)) {
             ("sftp", Some(path), Some(ch)) => {
                 session.channel_success(channel)?;
                 let cmd = self.shared.command(path);
-                self.shared.spawn(run_piped(ch, cmd, false));
+                self.shared
+                    .spawn(run_piped(ch, cmd, false, session.handle()));
             }
             (_, _, ch) => {
                 if let Some(ch) = ch {
@@ -530,6 +608,9 @@ impl server::Handler for ConnHandler {
             r.channel_opens += 1;
             r.direct_tcpip.push((host.clone(), port_to_connect));
         });
+        let Some((channel, reply)) = self.stall_open(channel, reply) else {
+            return Ok(());
+        };
         self.shared.spawn(async move {
             let Ok(port) = u16::try_from(port_to_connect) else {
                 reply.reject(ChannelOpenFailure::ConnectFailed).await;
@@ -559,6 +640,9 @@ impl server::Handler for ConnHandler {
             r.channel_opens += 1;
             r.direct_streamlocal.push(path.clone());
         });
+        let Some((channel, reply)) = self.stall_open(channel, reply) else {
+            return Ok(());
+        };
         self.shared.spawn(async move {
             match UnixStream::connect(Path::new(&path)).await {
                 Ok(mut sock) => {
@@ -573,8 +657,16 @@ impl server::Handler for ConnHandler {
     }
 }
 
-/// Run `cmd` with stdin/stdout(/stderr) wired to the channel, then send the exit status.
-async fn run_piped(channel: Channel<Msg>, mut cmd: Command, with_stderr: bool) {
+/// Run `cmd` with stdin/stdout(/stderr) wired to the channel, then end the
+/// channel like Rayfish does (`rf:src/ssh.rs:695-710`): `exit-status` for a
+/// normal exit, `exit-signal` (no status) for a child killed by a signal.
+async fn run_piped(
+    channel: Channel<Msg>,
+    mut cmd: Command,
+    with_stderr: bool,
+    handle: server::Handle,
+) {
+    let id = channel.id();
     let (mut rx, tx) = channel.split();
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     cmd.stderr(if with_stderr {
@@ -617,19 +709,58 @@ async fn run_piped(channel: Channel<Msg>, mut cmd: Command, with_stderr: bool) {
     let _ = tokio::join!(out, err);
     let status = child.wait().await;
     input.abort();
-    let code = match status {
-        Ok(s) => s.code().map_or_else(
-            || {
-                use std::os::unix::process::ExitStatusExt;
-                128 + s.signal().unwrap_or(0) as u32
-            },
-            |c| c as u32,
-        ),
-        Err(_) => 255,
-    };
-    let _ = tx.exit_status(code).await;
+    match status {
+        Ok(s) => match (s.code(), {
+            use std::os::unix::process::ExitStatusExt;
+            s.signal()
+        }) {
+            (Some(code), _) => {
+                let _ = tx.exit_status(code as u32).await;
+            }
+            (None, Some(sig)) => {
+                let _ = handle
+                    .exit_signal_request(
+                        id,
+                        sig_from_number(sig),
+                        false,
+                        String::new(),
+                        String::new(),
+                    )
+                    .await;
+            }
+            (None, None) => {
+                let _ = tx.exit_status(255).await;
+            }
+        },
+        Err(_) => {
+            let _ = tx.exit_status(255).await;
+        }
+    }
     let _ = tx.eof().await;
     let _ = tx.close().await;
+}
+
+/// Unix signal number → SSH signal name (numbers shared by macOS and Linux,
+/// plus USR1 which differs).
+fn sig_from_number(n: i32) -> Sig {
+    match n {
+        1 => Sig::HUP,
+        2 => Sig::INT,
+        3 => Sig::QUIT,
+        4 => Sig::ILL,
+        6 => Sig::ABRT,
+        8 => Sig::FPE,
+        9 => Sig::KILL,
+        11 => Sig::SEGV,
+        13 => Sig::PIPE,
+        14 => Sig::ALRM,
+        15 => Sig::TERM,
+        #[cfg(target_os = "linux")]
+        10 => Sig::USR1,
+        #[cfg(target_os = "macos")]
+        30 => Sig::USR1,
+        other => Sig::Custom(format!("SIG{other}")),
+    }
 }
 
 async fn pump<R, W>(from: Option<R>, mut to: W)

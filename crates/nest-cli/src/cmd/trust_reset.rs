@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 use nest_core::Paths;
-use nest_core::ssh::KnownPeers;
+use nest_core::ssh::{KnownPeers, SshPeer};
 
 /// Forget the pinned SSH host key of a peer
 ///
@@ -26,14 +26,12 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         .context("trust-reset task failed")??;
     match forgotten {
         Some(f) => {
-            let name = if f.pinned.name.is_empty() {
-                f.endpoint_id.clone()
-            } else {
-                format!("{} ({})", f.pinned.name, f.endpoint_id)
-            };
+            // The stored name came from the peer: show it sanitized and quoted.
+            let label = SshPeer::new(f.endpoint_id.clone(), None, f.pinned.name.clone()).label();
             println!(
-                "forgot host key {} of {name}; the next connection pins the key it offers",
-                f.pinned.fingerprint
+                "forgot host key {} of {label:?} ({}); the next connection pins the key it offers",
+                f.fingerprint(),
+                f.endpoint_id
             );
             Ok(ExitCode::SUCCESS)
         }

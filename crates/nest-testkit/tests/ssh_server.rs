@@ -81,7 +81,7 @@ async fn exec_pipes_stdin_and_runs_in_home_dir() {
         .unwrap();
     let s = session(&srv, &home).await;
 
-    let out = s.exec("pwd -P; echo \"$HOME\"", 4096).await.unwrap();
+    let out = s.exec("pwd -P; echo \"$HOME\"", 4096, WAIT).await.unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     let real = dir.path().canonicalize().unwrap();
     assert_eq!(
