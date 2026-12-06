@@ -1,4 +1,321 @@
 //! Mesh SSH client (russh, `none` auth, compression off). Slice S3. High review.
+//!
+//! Rayfish runs a plain SSH server on each node's mesh IPv6 (port 22 by
+//! default). It authenticates the *peer* by its mesh source address and a
+//! per-network allow list, so the client uses auth method `none` with the
+//! wanted login user. Our side still verifies the host key: keys are pinned
+//! per Rayfish endpoint id (trust on first use, [`hostkeys`]).
+//!
+//! Entry point: [`connect`] → [`SshSession`]. Files (S4), terminal (S7),
+//! the engine link (S8) and port forwards (S9) open channels on that session.
 
 pub mod connect;
 pub mod hostkeys;
+
+use std::collections::BTreeMap;
+use std::net::Ipv6Addr;
+
+use serde::Deserialize;
+
+use crate::config::Paths;
+use crate::error::{NestError, Result};
+
+pub use connect::{
+    ConnectOptions, DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_OP_TIMEOUT,
+    ExecOutput, PtySpec, SshSession, connect, connect_with,
+};
+pub use hostkeys::{KnownPeers, Trust};
+
+/// Mesh SSH port when Rayfish does not report another one.
+pub const DEFAULT_SSH_PORT: u16 = 22;
+
+/// The machine to reach. Filled from Rayfish status by the caller (S1's
+/// `Machine` maps onto this later).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshPeer {
+    /// Rayfish endpoint id: the identity host keys are pinned to.
+    pub endpoint_id: String,
+    /// Mesh IPv6 address (`PeerStatus.ipv6`). `None` → cannot connect.
+    pub ipv6: Option<Ipv6Addr>,
+    /// Mesh SSH port (`FirewallSshState.port`, default 22).
+    pub ssh_port: u16,
+    /// Display name (hostname or short id). Used in messages only.
+    pub name: String,
+}
+
+impl SshPeer {
+    pub fn new(
+        endpoint_id: impl Into<String>,
+        ipv6: Option<Ipv6Addr>,
+        name: impl Into<String>,
+    ) -> Self {
+        Self {
+            endpoint_id: endpoint_id.into(),
+            ipv6,
+            ssh_port: DEFAULT_SSH_PORT,
+            name: name.into(),
+        }
+    }
+
+    pub fn with_port(mut self, port: u16) -> Self {
+        self.ssh_port = port;
+        self
+    }
+
+    /// Name for messages: the display name, else the endpoint id, with
+    /// control and bidi-override characters removed and the length capped.
+    /// The name is chosen by the peer: show it as a quoted label only, never
+    /// inside a command the user is told to run.
+    pub fn label(&self) -> String {
+        let name = sanitize_label(&self.name);
+        if name.is_empty() {
+            sanitize_label(&self.endpoint_id)
+        } else {
+            name
+        }
+    }
+}
+
+/// Longest label shown in messages.
+const MAX_LABEL_CHARS: usize = 64;
+
+/// Drop control characters (incl. ESC), Unicode bidi controls and backticks
+/// (they delimit commands in our hints); cap length.
+pub(crate) fn sanitize_label(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && *c != '`'
+                && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(MAX_LABEL_CHARS)
+        .collect()
+}
+
+/// The `[ssh]` section of `config.toml`.
+///
+/// ```toml
+/// [ssh.users]
+/// # login user per peer; key = peer name or Rayfish endpoint id
+/// desktop = "alice"
+/// "3f2a…full-endpoint-id" = "admin"
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshConfig {
+    /// Login user per peer (name or endpoint id). Default: the local user name.
+    #[serde(default)]
+    pub users: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ConfigFile {
+    #[serde(default)]
+    ssh: Option<toml::Value>,
+}
+
+impl SshConfig {
+    /// Read the `[ssh]` section of `config.toml`. A missing file or section is
+    /// the default. A file that does not parse is an error naming the file.
+    /// Other sections are ignored (other slices own them).
+    pub fn load(paths: &Paths) -> Result<Self> {
+        let path = paths.config_file();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(NestError::Config(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        Self::parse(&text)
+            .map_err(|why| NestError::Config(format!("{} is not valid: {why}", path.display())))
+    }
+
+    /// Parse the `[ssh]` section out of a whole `config.toml` text.
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        let file: ConfigFile = toml::from_str(text).map_err(|e| e.to_string())?;
+        let Some(section) = file.ssh else {
+            return Ok(Self::default());
+        };
+        let cfg: SshConfig = section
+            .try_into()
+            .map_err(|e: toml::de::Error| format!("[ssh]: {e}"))?;
+        for (peer, user) in &cfg.users {
+            validate_user(user).map_err(|why| format!("[ssh.users] {peer:?}: {why}"))?;
+        }
+        Ok(cfg)
+    }
+
+    /// Configured login user for `peer`: by endpoint id first, then by the
+    /// exact name. No case folding: a peer that renames itself must not pick
+    /// up another machine's login user by a case trick.
+    pub fn user_for(&self, peer: &SshPeer) -> Option<&str> {
+        self.users
+            .get(&peer.endpoint_id)
+            .or_else(|| {
+                (!peer.name.is_empty())
+                    .then(|| self.users.get(&peer.name))
+                    .flatten()
+            })
+            .map(String::as_str)
+    }
+}
+
+/// Login user rule (plan §11.4): explicit `user`, else the per-peer config
+/// override, else the local user name.
+pub fn login_user(
+    explicit: Option<&str>,
+    config: &SshConfig,
+    peer: &SshPeer,
+    local: Option<String>,
+) -> Result<String> {
+    let user = match explicit.or_else(|| config.user_for(peer)) {
+        Some(u) => u.to_owned(),
+        None => local.ok_or_else(|| {
+            NestError::Config(format!(
+                "cannot tell the local user name (USER and LOGNAME are unset); \
+                 set it for {} in config.toml under [ssh.users]",
+                peer.label()
+            ))
+        })?,
+    };
+    validate_user(&user).map_err(|why| NestError::Config(format!("login user {user:?}: {why}")))?;
+    Ok(user)
+}
+
+/// The local user name from `USER`, else `LOGNAME`.
+pub fn local_username() -> Option<String> {
+    ["USER", "LOGNAME"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter_map(|v| v.into_string().ok())
+        .find(|v| !v.is_empty())
+}
+
+fn validate_user(user: &str) -> std::result::Result<(), &'static str> {
+    if user.is_empty() {
+        return Err("must not be empty");
+    }
+    if user.len() > 64 {
+        return Err("longer than 64 characters");
+    }
+    // The user lands inside the `ray ssh allow … --user <user>` hint: keep it
+    // to characters that are inert in a shell.
+    if user.starts_with('-')
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
+    {
+        return Err(
+            "may contain only letters, digits, '.', '_', '-' and '@', and must not start with '-'",
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer() -> SshPeer {
+        SshPeer::new("abc123", Some(Ipv6Addr::LOCALHOST), "Desktop")
+    }
+
+    #[test]
+    fn default_user_is_local_name() {
+        let cfg = SshConfig::default();
+        assert_eq!(
+            login_user(None, &cfg, &peer(), Some("me".into())).unwrap(),
+            "me"
+        );
+        assert!(matches!(
+            login_user(None, &cfg, &peer(), None),
+            Err(NestError::Config(m)) if m.contains("[ssh.users]")
+        ));
+    }
+
+    #[test]
+    fn per_peer_override_by_id_then_name() {
+        let cfg = SshConfig::parse(
+            "[other]\nx = 1\n[ssh.users]\ndesktop = \"alice\"\nabc123 = \"root\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            login_user(None, &cfg, &peer(), Some("me".into())).unwrap(),
+            "root"
+        );
+        let by_name = SshConfig::parse("[ssh.users]\nDesktop = \"alice\"\n").unwrap();
+        assert_eq!(
+            login_user(None, &by_name, &peer(), Some("me".into())).unwrap(),
+            "alice"
+        );
+        // Explicit wins.
+        assert_eq!(
+            login_user(Some("bob"), &by_name, &peer(), None).unwrap(),
+            "bob"
+        );
+    }
+
+    #[test]
+    fn name_match_is_exact_no_case_folding() {
+        // Config pins "desktop"; a peer that calls itself "Desktop" gets no override.
+        let cfg = SshConfig::parse("[ssh.users]\ndesktop = \"admin\"\n").unwrap();
+        assert_eq!(cfg.user_for(&peer()), None);
+        assert_eq!(
+            login_user(None, &cfg, &peer(), Some("me".into())).unwrap(),
+            "me"
+        );
+    }
+
+    #[test]
+    fn user_names_are_shell_inert() {
+        for ok in ["alice", "a.b_c-d", "me@corp"] {
+            assert!(validate_user(ok).is_ok(), "{ok}");
+        }
+        for bad in ["a;b", "$(id)", "`id`", "-oProxy", "a|b", "a'b", "é"] {
+            assert!(validate_user(bad).is_err(), "{bad}");
+            assert!(login_user(Some(bad), &SshConfig::default(), &peer(), None).is_err());
+        }
+    }
+
+    #[test]
+    fn label_drops_escapes_and_bidi_and_is_capped() {
+        let p = SshPeer::new("id", None, "evil\x1b]0;pwn\x07\u{202E}name");
+        assert_eq!(p.label(), "evil]0;pwnname");
+        let long = SshPeer::new("id", None, "x".repeat(500));
+        assert_eq!(long.label().chars().count(), 64);
+        assert_eq!(SshPeer::new("id\n", None, "\x1b").label(), "id");
+        assert_eq!(SshPeer::new("id", None, "a`id`b").label(), "aidb");
+    }
+
+    #[test]
+    fn bad_config_is_an_error() {
+        assert!(SshConfig::parse("[ssh]\nusers = 3\n").is_err());
+        assert!(SshConfig::parse("[ssh]\ntypo = 1\n").is_err());
+        assert!(SshConfig::parse("[ssh.users]\nd = \"two words\"\n").is_err());
+        assert!(SshConfig::parse("not toml [").is_err());
+        assert_eq!(SshConfig::parse("").unwrap(), SshConfig::default());
+    }
+
+    #[test]
+    fn load_names_the_file_on_error_and_defaults_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(tmp.path().join("h")).unwrap();
+        assert_eq!(SshConfig::load(&paths).unwrap(), SshConfig::default());
+        std::fs::create_dir(paths.home()).unwrap();
+        std::fs::write(paths.config_file(), "[ssh.users]\nx = \n").unwrap();
+        let msg = SshConfig::load(&paths).unwrap_err().to_string();
+        assert!(msg.contains("config.toml"), "{msg}");
+    }
+
+    #[test]
+    fn label_falls_back_to_endpoint_id() {
+        let p = SshPeer::new("abc", None, "");
+        assert_eq!(p.label(), "abc");
+        assert_eq!(p.ssh_port, 22);
+        assert_eq!(p.with_port(2222).ssh_port, 2222);
+    }
+}
