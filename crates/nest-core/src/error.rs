@@ -27,6 +27,24 @@ pub enum NestError {
     )]
     EngineUnavailable { socket: PathBuf },
 
+    /// The daemon answered with an error that is not a permission problem
+    /// (e.g. "unknown peer", "network not found"). `message` is the daemon's
+    /// text with control characters removed.
+    #[error("Rayfish: {message}")]
+    Ray { message: String },
+
+    /// No machine on any network matches the name the user gave.
+    #[error("no machine named {name:?} on your networks; run `nestwork peers` to list them")]
+    UnknownPeer { name: String },
+
+    /// The name matches more than one machine (same hostname on two networks).
+    /// `matches` names each candidate with its short id and networks.
+    #[error(
+        "{name:?} matches several machines: {}; use the short id instead",
+        matches.join("; ")
+    )]
+    AmbiguousPeer { name: String, matches: Vec<String> },
+
     #[error("peer {peer} is offline or unreachable")]
     PeerOffline { peer: String },
 

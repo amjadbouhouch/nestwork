@@ -1,1 +1,489 @@
-//! `Machine` view of `NodeStatus`: dedupe by endpoint id, online/unknown/offline state. Slice S1.
+//! Nestwork's view of Rayfish `Status`: one [`Machine`] per peer endpoint
+//! (deduped across networks), online/unknown/offline state, and name lookup.
+//!
+//! Everything here is pure: it takes `ray_proto` structs and returns owned
+//! values, so a UI or the engine cache can use it without a socket.
+//!
+//! Hostnames and other strings come from peers and the daemon, so they are
+//! hostile input: [`clean_text`] strips control characters before anything is
+//! shown in a terminal.
+
+use std::fmt;
+use std::net::Ipv6Addr;
+
+use ray_proto::ipc::{ConnType, NetworkStatus, NodeStatus, PeerState, PeerStatus};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{NestError, Result};
+
+/// Longest hostname we display; longer names are cut with `…`.
+pub const MAX_NAME_CHARS: usize = 63;
+
+/// Coarse liveness as Nestwork shows it.
+///
+/// Rayfish's `Idle` means "no live link, presumed reachable": it is shown as
+/// `Unknown`, never as `Offline`. Only `nestwork ping` gives the truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Online {
+    // Order matters: `max()` picks the best state across networks.
+    Offline,
+    Unknown,
+    Online,
+}
+
+impl From<PeerState> for Online {
+    fn from(s: PeerState) -> Self {
+        match s {
+            PeerState::Active => Online::Online,
+            PeerState::Idle => Online::Unknown,
+            PeerState::Offline => Online::Offline,
+        }
+    }
+}
+
+impl fmt::Display for Online {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Online::Online => "online",
+            Online::Unknown => "unknown",
+            Online::Offline => "offline",
+        })
+    }
+}
+
+/// How a live link to a peer is carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Conn {
+    Direct,
+    Relay,
+    Tor,
+    Unknown,
+}
+
+impl From<&ConnType> for Conn {
+    fn from(c: &ConnType) -> Self {
+        match c {
+            ConnType::Direct => Conn::Direct,
+            ConnType::Relay => Conn::Relay,
+            ConnType::Tor => Conn::Tor,
+            ConnType::Unknown => Conn::Unknown,
+        }
+    }
+}
+
+impl fmt::Display for Conn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Conn::Direct => "direct",
+            Conn::Relay => "relay",
+            Conn::Tor => "tor",
+            Conn::Unknown => "unknown",
+        })
+    }
+}
+
+/// One network a machine is on, with its mesh address there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineNetwork {
+    pub name: String,
+    pub ipv6: Ipv6Addr,
+    /// The machine holds this network's key.
+    pub is_coordinator: bool,
+}
+
+/// One peer machine, merged across every network it shares with us.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Machine {
+    /// Full Rayfish endpoint id (64 hex chars). The dedupe key.
+    pub endpoint_id: String,
+    /// First 10 hex chars, as Rayfish prints it.
+    pub short_id: String,
+    /// Cleaned hostname, if the peer has one.
+    pub hostname: Option<String>,
+    /// In the order the daemon lists networks. Never empty.
+    pub networks: Vec<MachineNetwork>,
+    /// Best state seen on any network.
+    pub state: Online,
+    /// Link type of the live connection, if any.
+    pub conn: Option<Conn>,
+    pub rtt_ms: Option<f64>,
+    /// Coordinator on at least one network.
+    pub is_coordinator: bool,
+    /// Another device of the same Rayfish user.
+    pub own_device: bool,
+    /// The last dial failed on a mesh protocol mismatch (`ray update` needed).
+    pub incompatible: bool,
+}
+
+impl Machine {
+    /// Hostname, or the short id when the peer has none.
+    pub fn name(&self) -> &str {
+        self.hostname.as_deref().unwrap_or(&self.short_id)
+    }
+
+    /// Mesh address to dial: the one on the first network.
+    pub fn ipv6(&self) -> Ipv6Addr {
+        self.networks[0].ipv6
+    }
+
+    pub fn network_names(&self) -> Vec<&str> {
+        self.networks.iter().map(|n| n.name.as_str()).collect()
+    }
+
+    /// "desktop (a1b2c3d4e5, on home, work)": a label that tells two
+    /// same-named machines apart.
+    pub fn label(&self) -> String {
+        format!(
+            "{} ({}, on {})",
+            self.name(),
+            self.short_id,
+            self.network_names().join(", ")
+        )
+    }
+}
+
+/// The mesh protocol versions of an incompatible network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionMismatch {
+    pub network: u32,
+    pub ours: u32,
+}
+
+/// One network this node is on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkInfo {
+    pub name: String,
+    /// `coordinator`, `member` or `direct`.
+    pub role: String,
+    pub my_ipv6: Ipv6Addr,
+    pub my_hostname: Option<String>,
+    /// Peers listed on this network (not counting us).
+    pub peers: usize,
+    /// Of those, how many have a live link.
+    pub online: usize,
+    pub incompatible: Option<VersionMismatch>,
+    /// Join requests waiting for this node (coordinator only).
+    pub pending_requests: usize,
+}
+
+/// Everything `nestwork status` / `peers` show, built from one `Status` reply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Overview {
+    pub endpoint_id: String,
+    pub short_id: String,
+    /// The VPN is up (false = standby, `ray up` needed).
+    pub active: bool,
+    pub daemon_version: String,
+    pub networks: Vec<NetworkInfo>,
+    /// Asked to join, not admitted yet.
+    pub pending_networks: Vec<String>,
+    /// Saved but not restored yet, with the last failure if any.
+    pub inactive_networks: Vec<(String, Option<String>)>,
+    /// Peers, deduped by endpoint id, sorted by name then id.
+    pub machines: Vec<Machine>,
+}
+
+impl Overview {
+    pub fn from_status(s: &NodeStatus) -> Self {
+        Overview {
+            endpoint_id: s.endpoint_id.to_string(),
+            short_id: s.endpoint_id.fmt_short().to_string(),
+            active: s.active,
+            daemon_version: clean_text(&s.daemon_version),
+            networks: s.networks.iter().map(network_info).collect(),
+            pending_networks: s.pending_networks.iter().map(|n| clean_text(n)).collect(),
+            inactive_networks: s
+                .inactive_networks
+                .iter()
+                .map(|n| (clean_text(&n.name), n.reason.as_deref().map(clean_text)))
+                .collect(),
+            machines: machines(&s.networks),
+        }
+    }
+
+    /// This node's hostname: the first one any network reports.
+    pub fn my_hostname(&self) -> Option<&str> {
+        self.networks.iter().find_map(|n| n.my_hostname.as_deref())
+    }
+
+    /// Find one machine by full endpoint id, mesh IPv6, hostname
+    /// (case-insensitive) or short id.
+    ///
+    /// Errors: [`NestError::UnknownPeer`] when nothing matches,
+    /// [`NestError::AmbiguousPeer`] listing every candidate when the name fits
+    /// more than one machine.
+    pub fn find(&self, name: &str) -> Result<&Machine> {
+        find_machine(&self.machines, name)
+    }
+}
+
+/// See [`Overview::find`].
+pub fn find_machine<'a>(machines: &'a [Machine], name: &str) -> Result<&'a Machine> {
+    let wanted = name.trim();
+    let unknown = || NestError::UnknownPeer {
+        name: clean_text(wanted),
+    };
+    if wanted.is_empty() {
+        return Err(unknown());
+    }
+    let lower = wanted.to_ascii_lowercase();
+
+    // Exact, unambiguous keys first.
+    if let Some(m) = machines.iter().find(|m| m.endpoint_id == lower) {
+        return Ok(m);
+    }
+    if let Ok(ip) = wanted.parse::<Ipv6Addr>()
+        && let Some(m) = machines
+            .iter()
+            .find(|m| m.networks.iter().any(|n| n.ipv6 == ip))
+    {
+        return Ok(m);
+    }
+
+    let hits: Vec<&Machine> = machines
+        .iter()
+        .filter(|m| {
+            m.short_id == lower
+                || m.hostname
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(wanted))
+        })
+        .collect();
+    match hits.as_slice() {
+        [] => Err(unknown()),
+        [one] => Ok(one),
+        many => Err(NestError::AmbiguousPeer {
+            name: clean_text(wanted),
+            matches: many.iter().map(|m| m.label()).collect(),
+        }),
+    }
+}
+
+/// Merge the peers of every network into one machine per endpoint id.
+///
+/// Merge rules: networks keep daemon order; state is the best seen; link type
+/// and RTT come from the entry with the best state that has a connection;
+/// the first non-empty hostname wins; flags are OR-ed.
+pub fn machines(networks: &[NetworkStatus]) -> Vec<Machine> {
+    let mut out: Vec<Machine> = Vec::new();
+    for net in networks {
+        let net_name = clean_text(&net.name);
+        for p in &net.peers {
+            let id = p.endpoint_id.to_string();
+            let entry = MachineNetwork {
+                name: net_name.clone(),
+                ipv6: p.ipv6,
+                is_coordinator: p.is_coordinator,
+            };
+            match out.iter_mut().find(|m| m.endpoint_id == id) {
+                Some(m) => merge(m, p, entry),
+                None => out.push(new_machine(id, p, entry)),
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a.name()
+            .to_lowercase()
+            .cmp(&b.name().to_lowercase())
+            .then_with(|| a.endpoint_id.cmp(&b.endpoint_id))
+    });
+    out
+}
+
+fn new_machine(endpoint_id: String, p: &PeerStatus, net: MachineNetwork) -> Machine {
+    let (conn, rtt_ms) = link(p);
+    Machine {
+        short_id: p.endpoint_id.fmt_short().to_string(),
+        endpoint_id,
+        hostname: hostname(p),
+        networks: vec![net],
+        state: p.state.into(),
+        conn,
+        rtt_ms,
+        is_coordinator: p.is_coordinator,
+        own_device: p.is_own_device,
+        incompatible: p.incompatible,
+    }
+}
+
+fn merge(m: &mut Machine, p: &PeerStatus, net: MachineNetwork) {
+    if !m.networks.iter().any(|n| n.name == net.name) {
+        m.networks.push(net);
+    }
+    let state: Online = p.state.into();
+    let (conn, rtt) = link(p);
+    if conn.is_some() && (m.conn.is_none() || state > m.state) {
+        m.conn = conn;
+        m.rtt_ms = rtt;
+    }
+    m.state = m.state.max(state);
+    if m.hostname.is_none() {
+        m.hostname = hostname(p);
+    }
+    m.is_coordinator |= p.is_coordinator;
+    m.own_device |= p.is_own_device;
+    m.incompatible |= p.incompatible;
+}
+
+fn hostname(p: &PeerStatus) -> Option<String> {
+    p.hostname
+        .as_deref()
+        .map(clean_text)
+        .filter(|h| !h.trim().is_empty())
+}
+
+fn link(p: &PeerStatus) -> (Option<Conn>, Option<f64>) {
+    match &p.connection {
+        Some(c) => (
+            Some(Conn::from(&c.conn_type)),
+            c.rtt_ms.filter(|r| r.is_finite() && *r >= 0.0),
+        ),
+        None => (None, None),
+    }
+}
+
+fn network_info(n: &NetworkStatus) -> NetworkInfo {
+    NetworkInfo {
+        name: clean_text(&n.name),
+        role: n.role.to_string(),
+        my_ipv6: n.my_ipv6,
+        my_hostname: n
+            .my_hostname
+            .as_deref()
+            .map(clean_text)
+            .filter(|h| !h.trim().is_empty()),
+        peers: n.peers.len(),
+        online: n
+            .peers
+            .iter()
+            .filter(|p| p.state == PeerState::Active)
+            .count(),
+        incompatible: n.incompatible.as_ref().map(|v| VersionMismatch {
+            network: v.network,
+            ours: v.ours,
+        }),
+        pending_requests: n.pending_requests,
+    }
+}
+
+/// Result of one `Ping` request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PingReport {
+    /// Name the daemon resolved (cleaned).
+    pub peer_name: String,
+    /// Network whose link carried the probes.
+    pub network: String,
+    pub conn: Conn,
+    /// One entry per probe: RTT in ms, or `None` when no reply came.
+    pub probes: Vec<Option<f64>>,
+}
+
+impl PingReport {
+    pub fn sent(&self) -> usize {
+        self.probes.len()
+    }
+
+    pub fn received(&self) -> usize {
+        self.replies().count()
+    }
+
+    /// Lost probes in percent, rounded down. 0 when nothing was sent.
+    pub fn loss_percent(&self) -> usize {
+        match self.sent() {
+            0 => 0,
+            sent => (sent - self.received()) * 100 / sent,
+        }
+    }
+
+    /// (min, avg, max) RTT over the replies, if any.
+    pub fn rtt_stats(&self) -> Option<(f64, f64, f64)> {
+        let n = self.received();
+        if n == 0 {
+            return None;
+        }
+        let min = self.replies().fold(f64::INFINITY, f64::min);
+        let max = self.replies().fold(f64::NEG_INFINITY, f64::max);
+        let avg = self.replies().sum::<f64>() / n as f64;
+        Some((min, avg, max))
+    }
+
+    fn replies(&self) -> impl Iterator<Item = f64> + '_ {
+        self.probes.iter().flatten().copied()
+    }
+}
+
+/// Make daemon- or peer-supplied text safe to print: control and other
+/// invisible format characters become `?`, and the text is cut to
+/// [`MAX_NAME_CHARS`] characters (`…` marks the cut).
+pub fn clean_text(s: &str) -> String {
+    clean_text_max(s, MAX_NAME_CHARS)
+}
+
+/// [`clean_text`] with an explicit length cap.
+pub fn clean_text_max(s: &str, max_chars: usize) -> String {
+    let mut out: String = s
+        .chars()
+        .take(max_chars)
+        .map(|c| if is_unsafe_char(c) { '?' } else { c })
+        .collect();
+    if s.chars().nth(max_chars).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn is_unsafe_char(c: char) -> bool {
+    c.is_control()
+        // Bidi overrides/isolates and zero-width chars can disguise a name.
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_is_unknown_not_offline() {
+        assert_eq!(Online::from(PeerState::Idle), Online::Unknown);
+        assert_eq!(Online::from(PeerState::Active), Online::Online);
+        assert_eq!(Online::from(PeerState::Offline), Online::Offline);
+        assert_eq!(Online::Unknown.to_string(), "unknown");
+        assert!(Online::Online > Online::Unknown && Online::Unknown > Online::Offline);
+    }
+
+    #[test]
+    fn clean_text_strips_escapes_and_caps_length() {
+        assert_eq!(clean_text("desk\x1b[2Jtop"), "desk?[2Jtop");
+        assert_eq!(clean_text("a\u{202E}b\nc"), "a?b?c");
+        let long = "x".repeat(100);
+        let cut = clean_text(&long);
+        assert_eq!(cut.chars().count(), MAX_NAME_CHARS + 1);
+        assert!(cut.ends_with('…'));
+        assert_eq!(clean_text("café-ü"), "café-ü");
+    }
+
+    #[test]
+    fn ping_report_stats() {
+        let r = PingReport {
+            peer_name: "d".into(),
+            network: "home".into(),
+            conn: Conn::Direct,
+            probes: vec![Some(10.0), None, Some(20.0)],
+        };
+        assert_eq!((r.sent(), r.received(), r.loss_percent()), (3, 2, 33));
+        assert_eq!(r.rtt_stats(), Some((10.0, 15.0, 20.0)));
+        let none = PingReport {
+            probes: vec![None, None],
+            ..r.clone()
+        };
+        assert_eq!(none.loss_percent(), 100);
+        assert_eq!(none.rtt_stats(), None);
+        let empty = PingReport {
+            probes: vec![],
+            ..r
+        };
+        assert_eq!(empty.loss_percent(), 0);
+    }
+}
