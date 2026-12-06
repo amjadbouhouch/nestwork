@@ -666,6 +666,7 @@ mod tests {
                 peer,
                 expected,
                 found,
+                ..
             }) => {
                 assert_eq!(peer, "bob");
                 assert_eq!(expected, b.id.fingerprint());

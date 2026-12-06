@@ -46,11 +46,14 @@ pub enum NestError {
     /// The nest-link key of a peer engine differs from the one pinned for it
     /// (S5). Distinct from `HostKeyMismatch`, which is about SSH host keys.
     #[error(
-        "engine key for {peer} changed: pinned {expected}, offered {found}. \
-         If Nestwork was reinstalled there, run `nestwork trust-reset {peer}`"
+        "engine key for {peer:?} changed: pinned {expected}, offered {found}. \
+         If Nestwork was reinstalled there, run `nestwork trust-reset {endpoint_id}`"
     )]
     EngineKeyMismatch {
+        /// Display label only (may be peer-supplied); never inside the hint.
         peer: String,
+        /// Command-safe endpoint id (ASCII alphanumerics only) used in the hint.
+        endpoint_id: String,
         expected: String,
         found: String,
     },

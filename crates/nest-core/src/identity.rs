@@ -465,6 +465,13 @@ pub(crate) mod private_fs {
             }
             Err(e) => return Err(e.into()),
         };
+        // Refuse non-regular files before opening: opening a FIFO would block.
+        if !pre.is_file() {
+            return Err(NestError::Config(format!(
+                "{} is not a regular file; remove it",
+                path.display()
+            )));
+        }
         let file = open_checked(path, &pre)?;
         // Checks on the open handle, so they cover the file we actually read.
         let meta = file.metadata()?;
