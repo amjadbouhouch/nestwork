@@ -27,6 +27,8 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 # 3.x is the line russh/iroh already pull in; one copy in the tree.
 ed25519-dalek = "3"
+# Engine key fingerprints (S5): base32(SHA-256(public key)). Already in the tree via iroh/russh.
+sha2 = "0.11"
 rand = "0.10"
 toml = "1"
 thiserror = "2"

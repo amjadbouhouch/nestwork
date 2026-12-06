@@ -4,8 +4,8 @@
 //! 0600 inside a 0700 home and written to a temp file first, then hard-linked into
 //! place, so a reader never sees a half-written key and two creators cannot both win.
 //!
-//! The helpers in [`private_fs`] (private dir, private file read, atomic write) are
-//! shared by `approvals` and free for other secret files (`known_peers.toml`).
+//! The helpers in `private_fs` (private dir, private file read, atomic write) are
+//! shared with `approvals` (crate-private; merged with S3's helpers later).
 //!
 //! Known limit: file and dir owners are not compared to our uid (std has no
 //! `getuid` without `unsafe`/`libc`). Mode bits and symlink checks still apply,
@@ -18,6 +18,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::TryRng;
 use rand::rngs::SysRng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 
 use crate::config::Paths;
 use crate::error::{NestError, Result};
@@ -122,9 +123,18 @@ impl fmt::Debug for Identity {
 
 /// A validated Ed25519 public key (an engine's identity).
 ///
-/// In TOML files it is stored as its fingerprint string; on the wire as 32 bytes.
+/// On the wire it is 32 bytes. In TOML files it is the full key as
+/// `ed25519:` + base32 (see [`PublicKey::to_key_string`]); the short
+/// fingerprint is for people and cannot be turned back into a key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PublicKey(VerifyingKey);
+
+/// Prefix of the full-key form stored in files.
+const KEY_STRING_PREFIX: &str = "ed25519:";
+/// Base32 characters of the fingerprint after `nest:` (100 bits of SHA-256).
+pub const FINGERPRINT_CHARS: usize = 20;
+/// Shortest fingerprint prefix accepted for lookups (after `nest:`).
+pub const MIN_FINGERPRINT_PREFIX: usize = 8;
 
 impl PublicKey {
     /// Parse 32 bytes; rejects encodings that are not a curve point.
@@ -141,30 +151,38 @@ impl PublicKey {
         self.0.to_bytes()
     }
 
-    /// `nest:` + the whole key in RFC 4648 base32 (no padding), groups of 4
-    /// split by `-`: 13 groups. The full key is encoded (no hash, no
-    /// truncation), so a fingerprint is the key itself and parses back.
+    /// `nest:` + the first 20 characters of RFC 4648 base32(SHA-256(key bytes)),
+    /// in 5 groups of 4: `nest:XXXX-XXXX-XXXX-XXXX-XXXX` (100 bits).
     pub fn fingerprint(&self) -> String {
-        let b32 = base32_encode(&self.to_bytes());
-        let groups: Vec<&str> = b32
-            .as_bytes()
+        let digest = Sha256::digest(self.to_bytes());
+        let b32 = base32_encode(digest.as_slice());
+        let groups: Vec<&str> = b32.as_bytes()[..FINGERPRINT_CHARS]
             .chunks(4)
             .map(|c| std::str::from_utf8(c).unwrap_or_default())
             .collect();
         format!("{FINGERPRINT_PREFIX}{}", groups.join("-"))
     }
 
-    /// Parse a fingerprint (case-insensitive, `-` optional) back into the key.
-    pub fn from_fingerprint(s: &str) -> Result<Self> {
-        let bad = || NestError::Config("not a Nestwork fingerprint (expected nest:XXXX-…)".into());
-        let t = s.trim();
-        let rest = t
-            .get(..FINGERPRINT_PREFIX.len())
-            .filter(|p| p.eq_ignore_ascii_case(FINGERPRINT_PREFIX))
-            .and_then(|_| t.get(FINGERPRINT_PREFIX.len()..))
-            .ok_or_else(bad)?;
-        let compact: String = rest.chars().filter(|c| *c != '-').collect();
-        let bytes = base32_decode(&compact, PUBLIC_KEY_LEN).ok_or_else(bad)?;
+    /// The 20 fingerprint characters without `nest:` and dashes.
+    fn fingerprint_compact(&self) -> String {
+        self.fingerprint()[FINGERPRINT_PREFIX.len()..].replace('-', "")
+    }
+
+    /// Does this key's fingerprint start with `prefix` (as normalized by
+    /// [`normalize_fingerprint_prefix`])?
+    pub fn matches_fingerprint_prefix(&self, normalized: &str) -> bool {
+        self.fingerprint_compact().starts_with(normalized)
+    }
+
+    /// Full key for files: `ed25519:` + base32 of the 32 bytes (52 chars).
+    pub(crate) fn to_key_string(self) -> String {
+        format!("{KEY_STRING_PREFIX}{}", base32_encode(&self.to_bytes()))
+    }
+
+    pub(crate) fn from_key_string(s: &str) -> Result<Self> {
+        let bad = || NestError::Config("bad engine key in file (expected ed25519:…)".into());
+        let rest = s.strip_prefix(KEY_STRING_PREFIX).ok_or_else(bad)?;
+        let bytes = base32_decode(rest, PUBLIC_KEY_LEN).ok_or_else(bad)?;
         Self::from_bytes(&bytes).map_err(|_| bad())
     }
 
@@ -177,6 +195,31 @@ impl PublicKey {
             .verify_strict(msg, &Signature::from_bytes(arr))
             .is_ok()
     }
+}
+
+/// Normalize user input naming a fingerprint: optional `nest:` (any case),
+/// dashes and spaces dropped, upper-cased. Must be 8–20 base32 characters.
+pub fn normalize_fingerprint_prefix(input: &str) -> Result<String> {
+    let t = input.trim();
+    let rest = match t.get(..FINGERPRINT_PREFIX.len()) {
+        Some(p) if p.eq_ignore_ascii_case(FINGERPRINT_PREFIX) => &t[FINGERPRINT_PREFIX.len()..],
+        _ => t,
+    };
+    let compact: String = rest
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if compact.len() < MIN_FINGERPRINT_PREFIX
+        || compact.len() > FINGERPRINT_CHARS
+        || !compact.bytes().all(|b| B32.contains(&b))
+    {
+        return Err(NestError::Config(format!(
+            "not a Nestwork fingerprint: give nest:XXXX-XXXX-… with at least \
+             {MIN_FINGERPRINT_PREFIX} characters after nest:"
+        )));
+    }
+    Ok(compact)
 }
 
 impl fmt::Debug for PublicKey {
@@ -193,14 +236,14 @@ impl fmt::Display for PublicKey {
 
 impl Serialize for PublicKey {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(&self.fingerprint())
+        s.serialize_str(&self.to_key_string())
     }
 }
 
 impl<'de> Deserialize<'de> for PublicKey {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        Self::from_fingerprint(&s).map_err(serde::de::Error::custom)
+        Self::from_key_string(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -225,7 +268,7 @@ fn base32_encode(data: &[u8]) -> String {
 }
 
 /// Decode exactly `len` bytes; rejects wrong length, bad chars and non-zero
-/// trailing bits, so every key has exactly one fingerprint.
+/// trailing bits, so every key has exactly one string form.
 fn base32_decode(s: &str, len: usize) -> Option<Vec<u8>> {
     if s.len() != (len * 8).div_ceil(5) {
         return None;
@@ -247,8 +290,15 @@ fn base32_decode(s: &str, len: usize) -> Option<Vec<u8>> {
 
 /// Private-file helpers: 0700 dirs, 0600 files, no symlinks, atomic writes.
 /// All blocking; call from `spawn_blocking` when on a runtime.
-pub mod private_fs {
-    use std::fs::{self, File, OpenOptions};
+///
+/// Symlinks: every open uses `O_NOFOLLOW`, and the (dev, ino) of what was
+/// opened must equal what `symlink_metadata` saw just before, so swapping a
+/// link in between is refused. The parent dir is checked before and after a
+/// read. Without `openat` (no libc) a dir swapped and swapped back between
+/// those checks is not detected; that needs write access to the dir above
+/// the 0700 home, i.e. the same user.
+pub(crate) mod private_fs {
+    use std::fs::{self, File, Metadata, OpenOptions};
     use std::io::{Read, Write};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
@@ -256,23 +306,112 @@ pub mod private_fs {
     use super::os_random;
     use crate::error::{NestError, Result};
 
+    /// `O_NOFOLLOW` (std has no constant without libc): the open fails on a symlink.
+    pub(crate) fn o_nofollow() -> i32 {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            0x0100
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if cfg!(any(
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )) {
+                0o100000
+            } else if cfg!(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )) {
+                0x20000
+            } else {
+                // x86, x86_64, riscv, loongarch, s390x (asm-generic).
+                0o400000
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+        {
+            // Unknown OS: no flag; the (dev, ino) comparison still applies.
+            0
+        }
+    }
+
+    /// Identity of a file system object.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct FileId {
+        dev: u64,
+        ino: u64,
+    }
+
+    impl FileId {
+        pub(crate) fn of(m: &Metadata) -> Self {
+            Self {
+                dev: m.dev(),
+                ino: m.ino(),
+            }
+        }
+    }
+
+    fn symlink_refused(path: &Path) -> NestError {
+        NestError::Config(format!(
+            "{} is a symlink; Nestwork refuses to follow one to a secret. \
+             Replace it with the real file or directory",
+            path.display()
+        ))
+    }
+
+    fn changed(path: &Path) -> NestError {
+        NestError::Config(format!(
+            "{} changed while it was being opened; try again",
+            path.display()
+        ))
+    }
+
+    /// Open `path` read-only without following a symlink, and make sure it is
+    /// the object `pre` (from `symlink_metadata`) described.
+    pub(crate) fn open_checked(path: &Path, pre: &Metadata) -> Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(o_nofollow())
+            .open(path)
+            .map_err(|e| match fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_symlink() => symlink_refused(path),
+                Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => changed(path),
+                _ => NestError::Io(e),
+            })?;
+        if FileId::of(&file.metadata()?) != FileId::of(pre) {
+            return Err(changed(path));
+        }
+        Ok(file)
+    }
+
     /// Create `dir` 0700 if missing (missing parents too, also 0700), then check it.
-    pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
         match fs::symlink_metadata(dir) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::DirBuilder::new()
+                match fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)
-                    .create(dir)?;
+                    .create(dir)
+                {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
             Err(e) => return Err(e.into()),
         }
-        check_private_dir(dir)
+        check_private_dir(dir).map(|_| ())
     }
 
     /// `dir` must be a real directory (not a symlink) with no group/other bits.
-    pub fn check_private_dir(dir: &Path) -> Result<()> {
+    /// Returns its identity for a later "still the same dir" check.
+    pub(crate) fn check_private_dir(dir: &Path) -> Result<FileId> {
         let meta = match fs::symlink_metadata(dir) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -283,11 +422,7 @@ pub mod private_fs {
             Err(e) => return Err(e.into()),
         };
         if meta.file_type().is_symlink() {
-            return Err(NestError::Config(format!(
-                "{} is a symlink; Nestwork refuses to keep secrets behind one. \
-                 Replace it with a real directory (mode 700)",
-                dir.display()
-            )));
+            return Err(symlink_refused(dir));
         }
         if !meta.is_dir() {
             return Err(NestError::Config(format!(
@@ -303,32 +438,34 @@ pub mod private_fs {
                 dir.display()
             )));
         }
-        Ok(())
+        // The dir itself, opened without following links, must be the one checked.
+        open_checked(dir, &meta)?;
+        Ok(FileId::of(&meta))
     }
 
-    /// Read a private file of at most `max_len` bytes. Refuses symlinks,
-    /// non-regular files and any group/other mode bit (with a `chmod` hint).
-    /// Missing file → `NestError::NotFound`.
-    pub fn read_private_file(path: &Path, max_len: u64) -> Result<Vec<u8>> {
-        let not_found = || NestError::NotFound {
-            path: path.display().to_string(),
-        };
-        match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(NestError::Config(format!(
-                    "{} is a symlink; Nestwork refuses to follow it for a secret file. \
-                     Replace it with a regular file",
-                    path.display()
-                )));
+    fn parent_of(path: &Path) -> Result<&Path> {
+        path.parent()
+            .ok_or_else(|| NestError::Config(format!("{} has no parent", path.display())))
+    }
+
+    /// Read a private file of at most `max_len` bytes. Its dir must pass
+    /// [`check_private_dir`]; the file must not be a symlink (checked before
+    /// and at open), must be regular, and must have no group/other mode bit
+    /// (error has a `chmod` hint). Missing file or dir → `NestError::NotFound`.
+    pub(crate) fn read_private_file(path: &Path, max_len: u64) -> Result<Vec<u8>> {
+        let dir = parent_of(path)?;
+        let dir_id = check_private_dir(dir)?;
+        let pre = match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() => return Err(symlink_refused(path)),
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(NestError::NotFound {
+                    path: path.display().to_string(),
+                });
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_found()),
             Err(e) => return Err(e.into()),
-        }
-        let file = File::open(path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => not_found(),
-            _ => e.into(),
-        })?;
+        };
+        let file = open_checked(path, &pre)?;
         // Checks on the open handle, so they cover the file we actually read.
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -361,14 +498,20 @@ pub mod private_fs {
                 path.display()
             )));
         }
-        Ok(buf)
+        // The dir we read through must still be the one we checked.
+        match fs::symlink_metadata(dir) {
+            Ok(m) if !m.file_type().is_symlink() && FileId::of(&m) == dir_id => Ok(buf),
+            _ => {
+                buf.fill(0);
+                Err(changed(dir))
+            }
+        }
     }
 
     /// Write a new 0600 temp file next to `path` with `bytes`, fsynced.
-    fn write_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
-        let dir = path
-            .parent()
-            .ok_or_else(|| NestError::Config(format!("{} has no parent", path.display())))?;
+    /// Returns its path and metadata (rename keeps dev, ino, len and mtime).
+    fn write_temp(path: &Path, bytes: &[u8]) -> Result<(PathBuf, Metadata)> {
+        let dir = parent_of(path)?;
         let name = path
             .file_name()
             .ok_or_else(|| NestError::Config(format!("{} has no file name", path.display())))?;
@@ -385,18 +528,22 @@ pub mod private_fs {
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(o_nofollow())
             .open(&tmp)?;
-        let res = (|| -> std::io::Result<()> {
+        let res = (|| -> std::io::Result<Metadata> {
             // The umask can only remove bits, but make 0600 explicit anyway.
             f.set_permissions(fs::Permissions::from_mode(0o600))?;
             f.write_all(bytes)?;
-            f.sync_all()
+            f.sync_all()?;
+            f.metadata()
         })();
-        if let Err(e) = res {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
+        match res {
+            Ok(meta) => Ok((tmp, meta)),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e.into())
+            }
         }
-        Ok(tmp)
     }
 
     fn sync_dir(dir: &Path) {
@@ -409,42 +556,37 @@ pub mod private_fs {
     /// Atomically replace `path` with `bytes` (temp file + rename). The parent
     /// must already be a private dir. An existing symlink at `path` is refused
     /// (rename would replace the link, but its presence means tampering).
-    pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    /// Returns the metadata of the file now at `path`.
+    pub(crate) fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<Metadata> {
         if let Ok(m) = fs::symlink_metadata(path)
             && m.file_type().is_symlink()
         {
-            return Err(NestError::Config(format!(
-                "{} is a symlink; refusing to write a secret file through it",
-                path.display()
-            )));
+            return Err(symlink_refused(path));
         }
-        let tmp = write_temp(path, bytes)?;
+        let (tmp, meta) = write_temp(path, bytes)?;
         if let Err(e) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
-        if let Some(dir) = path.parent() {
-            sync_dir(dir);
-        }
-        Ok(())
+        sync_dir(parent_of(path)?);
+        Ok(meta)
     }
 
     /// Create `path` with `bytes` only if nothing exists there. The content
     /// appears all at once (temp file + hard link). `AlreadyExists` → Io error.
-    pub fn create_private_file_once(path: &Path, bytes: &[u8]) -> Result<()> {
-        let tmp = write_temp(path, bytes)?;
+    pub(crate) fn create_private_file_once(path: &Path, bytes: &[u8]) -> Result<()> {
+        let (tmp, _) = write_temp(path, bytes)?;
         let res = fs::hard_link(&tmp, path);
         let _ = fs::remove_file(&tmp);
         res?;
-        if let Some(dir) = path.parent() {
-            sync_dir(dir);
-        }
+        sync_dir(parent_of(path)?);
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -555,27 +697,125 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_format_and_round_trip() {
+    fn fingerprint_is_short_sha256_base32() {
         let id = Identity::generate().unwrap();
         let fp = id.fingerprint();
-        assert!(fp.starts_with("nest:"));
-        let groups: Vec<&str> = fp["nest:".len()..].split('-').collect();
-        assert_eq!(groups.len(), 13);
+        let body = fp.strip_prefix("nest:").unwrap();
+        let groups: Vec<&str> = body.split('-').collect();
+        assert_eq!(groups.len(), 5);
         assert!(groups.iter().all(|g| g.len() == 4));
-        assert_eq!(PublicKey::from_fingerprint(&fp).unwrap(), id.public_key());
+        // Matches an independent computation: base32(SHA-256(key))[..20].
+        let digest = Sha256::digest(id.public_key().to_bytes());
         assert_eq!(
-            PublicKey::from_fingerprint(&fp.to_lowercase().replace('-', "")).unwrap(),
-            id.public_key()
+            body.replace('-', ""),
+            &base32_encode(digest.as_slice())[..20]
         );
-        assert!(PublicKey::from_fingerprint("nest:ABCD").is_err());
-        assert!(PublicKey::from_fingerprint(&fp.replace("nest:", "ssh:")).is_err());
-        // Non-canonical trailing bits are refused.
-        // The last char holds 1 key bit + 4 zero bits; set a zero bit.
-        let mut alt = fp.clone();
+        // Known vector (python: base32(sha256(bytes(32)))[:20]).
+        assert_eq!(
+            &base32_encode(Sha256::digest([0u8; 32]).as_slice())[..20],
+            "MZUHVLPYMK6XO3EPYGFY"
+        );
+    }
+
+    #[test]
+    fn fingerprint_prefix_normalization() {
+        let id = Identity::generate().unwrap();
+        let fp = id.fingerprint();
+        let full = normalize_fingerprint_prefix(&fp).unwrap();
+        assert_eq!(full.len(), 20);
+        assert!(id.public_key().matches_fingerprint_prefix(&full));
+        let short = normalize_fingerprint_prefix(&fp.to_lowercase()[..14]).unwrap();
+        assert_eq!(short.len(), 8);
+        assert!(id.public_key().matches_fingerprint_prefix(&short));
+        // Without `nest:` is fine too.
+        assert_eq!(normalize_fingerprint_prefix(&fp[5..]).unwrap(), full);
+        assert!(
+            normalize_fingerprint_prefix("nest:ABCD-EFG").is_err(),
+            "too short"
+        );
+        assert!(
+            normalize_fingerprint_prefix("nest:ABCD-EFG1").is_err(),
+            "not base32"
+        );
+        assert!(
+            normalize_fingerprint_prefix(&format!("{fp}A")).is_err(),
+            "too long"
+        );
+    }
+
+    #[test]
+    fn key_string_round_trips_and_rejects_garbage() {
+        let k = Identity::generate().unwrap().public_key();
+        let s = k.to_key_string();
+        assert!(s.starts_with("ed25519:"));
+        assert_eq!(PublicKey::from_key_string(&s).unwrap(), k);
+        assert!(PublicKey::from_key_string(&k.fingerprint()).is_err());
+        assert!(PublicKey::from_key_string("ed25519:AAAA").is_err());
+        // Non-canonical trailing bits are refused: one string per key.
+        let mut alt = s.clone();
         let last = alt.pop().unwrap() as u8;
         let v = B32.iter().position(|&a| a == last).unwrap();
         alt.push(char::from(B32[v | 1]));
-        assert!(PublicKey::from_fingerprint(&alt).is_err());
+        assert!(PublicKey::from_key_string(&alt).is_err());
+    }
+
+    #[test]
+    fn symlink_swapped_in_before_open_is_refused() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let (t, paths) = home();
+        Identity::load_or_create(&paths).unwrap();
+        let path = paths.identity_key();
+        // The reader's lstat saw the real key file …
+        let pre = std::fs::symlink_metadata(&path).unwrap();
+        // … then the path is swapped for a link to another 0600 file.
+        let other = t.path().join("other.key");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&other)
+            .unwrap()
+            .write_all(&[7u8; 32])
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        let msg = private_fs::open_checked(&path, &pre)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("symlink"), "{msg}");
+    }
+
+    #[test]
+    fn file_replaced_before_open_is_refused() {
+        let (t, paths) = home();
+        Identity::load_or_create(&paths).unwrap();
+        let path = paths.identity_key();
+        let pre = std::fs::symlink_metadata(&path).unwrap();
+        let other = t.path().join("other.key");
+        std::fs::write(&other, [7u8; 32]).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let msg = private_fs::open_checked(&path, &pre)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("changed"), "{msg}");
+    }
+
+    #[test]
+    fn o_nofollow_refuses_a_symlink_on_open() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("t");
+        std::fs::write(&target, "x").unwrap();
+        let link = tmp.path().join("l");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(private_fs::o_nofollow())
+                .open(&link)
+                .is_err()
+        );
     }
 
     #[test]

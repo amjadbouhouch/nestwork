@@ -124,6 +124,7 @@ mod tests {
             read_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_secs(5),
             max_connections: 32,
+            max_handshakes: 8,
         }
     }
 
@@ -156,6 +157,18 @@ mod tests {
         crate::Result<LinkClient<DuplexStream>>,
         tokio::task::JoinHandle<crate::Result<()>>,
     ) {
+        connect_with(client, server, srv, &fast()).await
+    }
+
+    async fn connect_with(
+        client: &Side,
+        server: &Side,
+        srv: &LinkServer<TestHandler>,
+        cfg: &LinkConfig,
+    ) -> (
+        crate::Result<LinkClient<DuplexStream>>,
+        tokio::task::JoinHandle<crate::Result<()>>,
+    ) {
         let (c, task) = spawn_serve(srv);
         let res = LinkClient::connect(
             c,
@@ -163,10 +176,28 @@ mod tests {
             &client.info,
             &server.target(),
             &client.store,
-            &fast(),
+            cfg,
         )
         .await;
         (res, task)
+    }
+
+    /// Open `n` connections that never send a byte; wait until all hold a
+    /// handshake slot.
+    async fn stall_handshakes(
+        srv: &LinkServer<TestHandler>,
+        n: usize,
+    ) -> Vec<(DuplexStream, tokio::task::JoinHandle<crate::Result<()>>)> {
+        let before = srv.free_handshake_slots();
+        let conns: Vec<_> = (0..n).map(|_| spawn_serve(srv)).collect();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while srv.free_handshake_slots() + n > before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stalled connections never took their slots");
+        conns
     }
 
     /// Wait for the server task, with a bound so a hang fails the test.
@@ -259,7 +290,7 @@ mod tests {
             (p.name.as_str(), p.endpoint_id.as_str()),
             ("alice", "ep-alice")
         );
-        assert_eq!((p.first_seen, p.last_seen, p.attempts), (1_000, 1_000, 1));
+        assert_eq!((p.first_seen, p.last_seen), (1_000, 1_000));
         assert!(h.pushes.lock().unwrap().is_empty());
     }
 
@@ -276,7 +307,7 @@ mod tests {
         let d = b.store.load().await.unwrap();
         assert_eq!(d.pending.len(), 1);
         let p = &d.pending[0];
-        assert_eq!((p.first_seen, p.last_seen, p.attempts), (1_000, 3_000, 3));
+        assert_eq!((p.first_seen, p.last_seen), (1_000, 3_000));
     }
 
     #[tokio::test]
@@ -301,7 +332,7 @@ mod tests {
         client.unwrap().close().await;
         server_result(task).await.unwrap();
 
-        b.store.revoke(a.id.public_key()).await.unwrap();
+        b.store.revoke(a.id.fingerprint()).await.unwrap();
         let (client, task) = connect(&a, &b, &srv).await;
         assert!(matches!(client, Err(NestError::NotApproved { .. })));
         assert!(server_result(task).await.is_err());
@@ -317,7 +348,7 @@ mod tests {
         let (client, task) = connect(&a, &b, &srv).await;
         let mut client = client.unwrap();
         client.ping().await.unwrap();
-        b.store.revoke(a.id.public_key()).await.unwrap();
+        b.store.revoke(a.id.fingerprint()).await.unwrap();
         let err = client.ping().await.unwrap_err();
         assert!(err.to_string().contains("no longer approved"), "{err}");
         assert!(matches!(
@@ -631,7 +662,7 @@ mod tests {
         let (srv2, _) = server_of(&impostor, fast());
         let (client, task) = connect(&a, &impostor, &srv2).await;
         match client {
-            Err(NestError::HostKeyMismatch {
+            Err(NestError::EngineKeyMismatch {
                 peer,
                 expected,
                 found,
@@ -744,27 +775,127 @@ mod tests {
         server_result(task).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn clipboard_push_over_256k_is_refused_and_connection_stays_usable() {
+        let (a, b) = (side("alice"), side("bob"));
+        b.approve(a.id.public_key(), "alice").await;
+        let (srv, h) = server_of(&b, fast());
+        let (client, task) = connect(&a, &b, &srv).await;
+        let mut client = client.unwrap();
+        let push = |n: usize| ClipboardPush {
+            text: "x".repeat(n),
+            origin: String::new(),
+            seq: n as u64,
+        };
+        client
+            .clipboard_push(push(MAX_CLIPBOARD_TEXT))
+            .await
+            .unwrap();
+        let err = client
+            .clipboard_push(push(MAX_CLIPBOARD_TEXT + 1))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Refused"), "{err}");
+        client.ping().await.unwrap();
+        client.close().await;
+        server_result(task).await.unwrap();
+        let pushes = h.pushes.lock().unwrap();
+        assert_eq!(pushes.len(), 1, "the handler never saw the oversize push");
+        assert_eq!(pushes[0].1.text.len(), MAX_CLIPBOARD_TEXT);
+    }
+
     // ---------- load ----------
 
-    async fn hundred_handshakes(max_connections: usize) -> (usize, usize, usize) {
-        let b = side("bob");
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pending_reconnect_loop_does_not_churn_disk_or_slow_approved_peers() {
+        let (a, b, u) = (side("alice"), side("bob"), side("intruder"));
+        b.approve(a.id.public_key(), "alice").await;
+        let (srv, _) = server_of(&b, fast());
+        let (client, task) = connect(&a, &b, &srv).await;
+        let mut client = client.unwrap();
+        let writes_before = b.store.write_count();
+
+        // An unapproved key reconnects 50 times while the approved peer works.
+        let (u, b) = (Arc::new(u), Arc::new(b));
+        let hammer = {
+            let (u, b, srv) = (u.clone(), b.clone(), srv.clone());
+            tokio::spawn(async move {
+                for _ in 0..50 {
+                    let (res, t) = connect(&u, &b, &srv).await;
+                    assert!(matches!(res, Err(NestError::NotApproved { .. })));
+                    let _ = server_result(t).await;
+                }
+            })
+        };
+        let mut slowest = Duration::ZERO;
+        for _ in 0..50 {
+            let started = tokio::time::Instant::now();
+            client.ping().await.unwrap();
+            slowest = slowest.max(started.elapsed());
+        }
+        hammer.await.unwrap();
+
+        let writes = b.store.write_count() - writes_before;
+        assert!(writes <= 2, "50 reconnects caused {writes} writes");
+        assert_eq!(b.store.load().await.unwrap().pending.len(), 1);
+        assert!(slowest < Duration::from_secs(1), "slowest ping {slowest:?}");
+        client.close().await;
+        server_result(task).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_handshakes_do_not_lock_out_connected_peers() {
+        let (a, b, c) = (side("alice"), side("bob"), side("carol"));
+        b.approve(a.id.public_key(), "alice").await;
+        b.approve(c.id.public_key(), "carol").await;
         let cfg = LinkConfig {
-            max_connections,
+            handshake_timeout: Duration::from_millis(500),
+            max_connections: 32,
+            max_handshakes: 8,
             ..fast()
         };
         let (srv, _) = server_of(&b, cfg);
-        let clients: Vec<Side> = (0..100).map(|i| side(&format!("m{i}"))).collect();
-        for c in &clients[..40] {
-            b.approve(c.id.public_key(), &c.info.name).await;
+        let (client, task) = connect(&a, &b, &srv).await;
+        let mut alice = client.unwrap();
+
+        // 8 connections that never speak fill the handshake slots …
+        let stalled = stall_handshakes(&srv, 8).await;
+        assert_eq!(srv.free_handshake_slots(), 0);
+        // … the connected peer keeps working …
+        alice.ping().await.unwrap();
+        // … a new handshake is refused at once (not 24 free connection slots) …
+        let (res, t) = connect(&c, &b, &srv).await;
+        assert!(res.is_err());
+        let err = server_result(t).await.unwrap_err();
+        assert!(err.to_string().contains("handshakes"), "{err}");
+        // … and once the stalled ones time out, new peers get in again.
+        for (_conn, t) in stalled {
+            assert!(matches!(
+                server_result(t).await,
+                Err(NestError::Timeout { .. })
+            ));
         }
-        let clients: Vec<Arc<Side>> = clients.into_iter().map(Arc::new).collect();
-        let b = Arc::new(b);
+        let (res, t) = connect(&c, &b, &srv).await;
+        res.unwrap().close().await;
+        server_result(t).await.unwrap();
+        alice.ping().await.unwrap();
+        alice.close().await;
+        server_result(task).await.unwrap();
+    }
+
+    /// Outcome counts: [accepted, not approved, refused for capacity, timed out].
+    async fn run_clients(
+        b: &Arc<Side>,
+        srv: &LinkServer<TestHandler>,
+        clients: &[Arc<Side>],
+        cfg: &LinkConfig,
+    ) -> [usize; 4] {
         let tasks: Vec<_> = clients
             .iter()
             .map(|c| {
-                let (c, b, srv) = (c.clone(), b.clone(), srv.clone());
+                let (c, b, srv, cfg) = (c.clone(), b.clone(), srv.clone(), cfg.clone());
                 tokio::spawn(async move {
-                    let (res, task) = connect(&c, &b, &srv).await;
+                    let (res, task) = connect_with(&c, &b, &srv, &cfg).await;
                     let out = match res {
                         Ok(mut cl) => {
                             cl.ping().await.unwrap();
@@ -772,37 +903,81 @@ mod tests {
                             0
                         }
                         Err(NestError::NotApproved { .. }) => 1,
-                        Err(_) => 2, // refused: too many connections
+                        Err(NestError::Timeout { .. }) => 3,
+                        // Capacity refusal: the server closed before its hello.
+                        Err(NestError::Protocol(_) | NestError::Io(_)) => 2,
+                        Err(e) => panic!("unexpected client error: {e}"),
                     };
-                    let _ = server_result(task).await;
+                    let srv_res = server_result(task).await;
+                    if out == 2 {
+                        let msg = srv_res.unwrap_err().to_string();
+                        assert!(msg.contains("too many"), "{msg}");
+                    }
                     out
                 })
             })
             .collect();
         let all = async {
-            let mut n = [0usize; 3];
+            let mut n = [0usize; 4];
             for t in tasks {
                 n[t.await.unwrap()] += 1;
             }
             n
         };
-        let n = tokio::time::timeout(Duration::from_secs(60), all)
+        tokio::time::timeout(Duration::from_secs(120), all)
             .await
-            .expect("deadlock: 100 handshakes did not finish");
-        let pending = b.store.load().await.unwrap().pending.len();
-        assert!(pending <= PENDING_CAP);
-        (n[0], n[1], n[2])
+            .expect("deadlock: handshakes did not finish")
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn hundred_concurrent_handshakes_complete_or_are_refused() {
-        // Room for all: 40 approved get in, 60 unknown are refused.
-        let (ok, not_approved, refused) = hundred_handshakes(100).await;
-        assert_eq!((ok, not_approved, refused), (40, 60, 0));
+        // Generous budget: this proves "no deadlock", not speed, on a loaded machine.
+        let roomy = LinkConfig {
+            handshake_timeout: Duration::from_secs(60),
+            read_timeout: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(60),
+            max_connections: 100,
+            max_handshakes: 100,
+        };
+        let b = side("bob");
+        let clients: Vec<Arc<Side>> = (0..100).map(|i| Arc::new(side(&format!("m{i}")))).collect();
+        for c in &clients[..40] {
+            b.approve(c.id.public_key(), &c.info.name).await;
+        }
+        let b = Arc::new(b);
 
-        // Tight limit: every attempt still ends, some as "too many connections".
-        let (ok, not_approved, refused) = hundred_handshakes(4).await;
-        assert_eq!(ok + not_approved + refused, 100);
+        // Room for all: 40 approved get in, 60 unknown are refused, 50 of them
+        // listed as pending (the cap), none time out.
+        let (srv, _) = server_of(&b, roomy.clone());
+        assert_eq!(
+            run_clients(&b, &srv, &clients, &roomy).await,
+            [40, 60, 0, 0]
+        );
+        assert_eq!(b.store.load().await.unwrap().pending.len(), PENDING_CAP);
+
+        // Tight limit, all slots held by stalled connections: the other 96 are
+        // refused at once, none time out or hang.
+        let tight = LinkConfig {
+            max_connections: 4,
+            max_handshakes: 4,
+            ..roomy.clone()
+        };
+        let (srv, _) = server_of(&b, tight.clone());
+        let stalled = stall_handshakes(&srv, 4).await;
+        assert_eq!(
+            run_clients(&b, &srv, &clients[4..], &tight).await,
+            [0, 0, 96, 0]
+        );
+        // Hanging up the stalled ones frees the slots; then a peer gets in.
+        for (conn, t) in stalled {
+            drop(conn);
+            assert!(server_result(t).await.is_err());
+        }
+        assert_eq!(srv.free_handshake_slots(), 4);
+        assert_eq!(
+            run_clients(&b, &srv, &clients[..1], &tight).await,
+            [1, 0, 0, 0]
+        );
     }
 
     #[tokio::test]

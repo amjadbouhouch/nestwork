@@ -26,6 +26,7 @@ rmp-serde.workspace = true     # S5: link/ wire format
 serde.workspace = true         # S1+: models, config, wire structs
 ed25519-dalek.workspace = true # S5: identity.rs, link/handshake.rs
 rand.workspace = true          # S5: handshake nonces, key generation
+sha2.workspace = true          # S5: identity fingerprints
 toml.workspace = true          # S3/S5/S6: config.toml, known_peers.toml, approvals.toml
 tracing.workspace = true       # S1+: logging (never secrets; see AGENTS.md)
 

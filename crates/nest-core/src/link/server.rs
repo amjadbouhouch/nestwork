@@ -5,7 +5,9 @@
 //! peer closes, a read times out, or the peer sends something we cannot parse.
 //! The accept loop (Unix socket `run/link.sock`) belongs to the engine (S6),
 //! which spawns `serve` per connection; at most `max_connections` run at once,
-//! extra connections are closed right away. Approval is checked at the
+//! and at most `max_handshakes` of those may still be in the handshake, so
+//! stalled unauthenticated connections cannot take every slot. Extra
+//! connections are closed right away. Approval is checked at the
 //! handshake and again before every request, so a revoke also cuts off
 //! connections that are already open.
 
@@ -23,8 +25,8 @@ use crate::identity::{Identity, PublicKey};
 use crate::link::codec::{FrameIo, decode, encode};
 use crate::link::handshake::{self, LocalInfo};
 use crate::link::rpc::{
-    AuthResult, ClipboardContent, ClipboardPush, ErrorCode, Request, RequestFrame, Response,
-    ResponseFrame, RpcError, ServiceList,
+    AuthResult, ClipboardContent, ClipboardPush, ErrorCode, MAX_CLIPBOARD_TEXT, Request,
+    RequestFrame, Response, ResponseFrame, RpcError, ServiceList,
 };
 
 /// Timeouts and limits of one link endpoint (server or client).
@@ -37,8 +39,10 @@ pub struct LinkConfig {
     pub read_timeout: Duration,
     /// One frame write.
     pub write_timeout: Duration,
-    /// Server: most connections served at once.
+    /// Server: most connections served at once (handshaking or authenticated).
     pub max_connections: usize,
+    /// Server: most connections still in the handshake (part of `max_connections`).
+    pub max_handshakes: usize,
 }
 
 impl Default for LinkConfig {
@@ -48,6 +52,7 @@ impl Default for LinkConfig {
             read_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(10),
             max_connections: 32,
+            max_handshakes: 8,
         }
     }
 }
@@ -107,6 +112,7 @@ pub struct LinkServer<H> {
     handler: Arc<H>,
     config: LinkConfig,
     slots: Arc<Semaphore>,
+    handshake_slots: Arc<Semaphore>,
 }
 
 impl<H> Clone for LinkServer<H> {
@@ -118,6 +124,7 @@ impl<H> Clone for LinkServer<H> {
             handler: self.handler.clone(),
             config: self.config.clone(),
             slots: self.slots.clone(),
+            handshake_slots: self.handshake_slots.clone(),
         }
     }
 }
@@ -137,6 +144,9 @@ impl<H: LinkHandler> LinkServer<H> {
         config: LinkConfig,
     ) -> Self {
         let slots = Arc::new(Semaphore::new(config.max_connections));
+        let handshake_slots = Arc::new(Semaphore::new(
+            config.max_handshakes.min(config.max_connections),
+        ));
         Self {
             identity,
             local,
@@ -144,6 +154,7 @@ impl<H: LinkHandler> LinkServer<H> {
             handler,
             config,
             slots,
+            handshake_slots,
         }
     }
 
@@ -162,6 +173,13 @@ impl<H: LinkHandler> LinkServer<H> {
             );
             return Err(NestError::Protocol("too many link connections".into()));
         };
+        let Ok(handshake_permit) = self.handshake_slots.clone().try_acquire_owned() else {
+            tracing::warn!(
+                max = self.config.max_handshakes,
+                "link: too many handshakes in progress, closing a new connection"
+            );
+            return Err(NestError::Protocol("too many link handshakes".into()));
+        };
         let cfg = &self.config;
         let mut io = FrameIo::new(stream, cfg.handshake_timeout, cfg.write_timeout);
         let peer = tokio::time::timeout(cfg.handshake_timeout, self.authenticate(&mut io))
@@ -170,20 +188,16 @@ impl<H: LinkHandler> LinkServer<H> {
                 op: "link handshake".into(),
                 after: cfg.handshake_timeout,
             })??;
+        drop(handshake_permit);
         io.set_read_timeout(cfg.read_timeout);
 
         while let Some(body) = io.recv_frame().await? {
             let (id, result) = match decode::<RequestFrame>(&body) {
                 Ok(f) => {
                     // Re-check per request: a revoke takes effect on open
-                    // connections too, not only at the next handshake.
-                    if self
-                        .approvals
-                        .load()
-                        .await?
-                        .approved_entry(&peer.key)
-                        .is_none()
-                    {
+                    // connections too. Cheap (snapshot + lstat, no write lock);
+                    // an unreadable file ends the connection (fail closed).
+                    if self.approvals.approved(&peer.key).await?.is_none() {
                         let _ = io
                             .send(&ResponseFrame {
                                 id: f.id,
@@ -224,6 +238,12 @@ impl<H: LinkHandler> LinkServer<H> {
         Ok(())
     }
 
+    /// Test hook: handshake slots not in use.
+    #[cfg(test)]
+    pub(crate) fn free_handshake_slots(&self) -> usize {
+        self.handshake_slots.available_permits()
+    }
+
     async fn authenticate<S>(&self, io: &mut FrameIo<S>) -> Result<LinkPeer>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -243,8 +263,9 @@ impl<H: LinkHandler> LinkServer<H> {
                 })
             }
             other => {
+                // Debug, not info: a key reconnecting in a loop must not fill logs.
                 match other {
-                    Admission::Pending => tracing::info!(
+                    Admission::Pending => tracing::debug!(
                         %fingerprint, name = %claimed_name,
                         "link: unknown engine asked to connect; listed as pending"
                     ),
@@ -271,6 +292,10 @@ impl<H: LinkHandler> LinkServer<H> {
         let kind = call.kind();
         let res = match call {
             Request::Ping => Ok(Response::Pong),
+            Request::ClipboardPush(p) if p.text.len() > MAX_CLIPBOARD_TEXT => Err(RpcError::new(
+                ErrorCode::Refused,
+                format!("clipboard text over {MAX_CLIPBOARD_TEXT} bytes"),
+            )),
             Request::ClipboardPush(p) => self
                 .handler
                 .clipboard_push(peer, p)

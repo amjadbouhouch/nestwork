@@ -20,6 +20,11 @@ use serde::{Deserialize, Serialize};
 /// Protocol string sent in both hellos and first in the signed transcript.
 pub const PROTOCOL: &str = "nestwork-link/1";
 
+/// Largest clipboard text (UTF-8 bytes) a `ClipboardPush` may carry. The link
+/// server refuses bigger pushes before the handler runs; S8 uses the same cap
+/// on the sending side.
+pub const MAX_CLIPBOARD_TEXT: usize = 256 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
     pub protocol: String,
