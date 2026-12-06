@@ -22,6 +22,8 @@ pub mod machines;
 pub mod peers;
 pub mod pending;
 pub mod ping;
+/// Shared `<peer>:<path>` resolver (S4; reused by S7/S9). Not a subcommand.
+pub mod remote;
 pub mod requests;
 pub mod revoke;
 pub mod services;
