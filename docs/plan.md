@@ -214,7 +214,7 @@ Every module has ready-made, maintained building blocks (checked 2026-12-06). No
 ## 4. Network layer: three options
 
 ### 4.1 Option A — Rayfish (leading candidate, test first)
-[Rayfish](https://github.com/rayfish/rayfish): free, open source (MPL-2.0), written in Rust, built on **iroh** (a networking library by the company n0). *"Your machines, on one private network, anywhere."* Checked 2026-12-06 in its README, security policy and source code (v0.5.21).
+[Rayfish](https://github.com/rayfish/rayfish): free, open source (MPL-2.0), written in Rust, built on **iroh** (a networking library by the company n0). *"Your machines, on one private network, anywhere."* Checked 2026-12-06 in its README, security policy and source code (v0.5.21). Step-by-step test: [`rayfish-test-guide.md`](rayfish-test-guide.md).
 
 | ✅ Good | Detail |
 |---|---|
@@ -419,7 +419,7 @@ Test the network part first — especially Windows and the phone hotspot — bef
 
 | Step | Build / test | Pass = |
 |---|---|---|
-| 0 | **Rayfish** on Mac (signed app) + Windows (installer) + Linux (install script): create a network, invite the others, ping by name, open a terminal over mesh SSH, open a web page by port, turn one machine off, put one laptop on a phone hotspot, try same Wi-Fi without internet. Note whether a connection is direct or relayed. *(Step-by-step guide: to write.)* | All three systems connect; I know which networks need relays |
+| 0 | **Rayfish** on Mac (signed app) + Windows (installer) + Linux (install script): create a network, invite the others, ping by name, open a terminal over mesh SSH, open a web page by port, turn one machine off, put one laptop on a phone hotspot, try same Wi-Fi without internet. Note whether a connection is direct or relayed. Step by step: [`rayfish-test-guide.md`](rayfish-test-guide.md) | All three systems connect; I know which networks need relays |
 | 0b | **EdgeVPN** — step by step: [`edgevpn-test-guide.md`](edgevpn-test-guide.md) | Backup works on all three systems; I know which networks fail |
 | 0c | *(optional)* **Holesail** SSH on the same networks | Compares Option C's coverage |
 | 1 | **Decide the network base** with the rule in §4.4 — including the relay decision | A, B or C chosen |
