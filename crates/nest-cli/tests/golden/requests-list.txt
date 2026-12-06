@@ -1,0 +1,5 @@
+NETWORK  ID          CLAIMED NAME  WAITING
+home     6e7a1cdd29  newbox        42s
+home     8a875fff1e  -             42s
+
+Accept with `nestwork requests accept <network> <id>` or deny with `nestwork requests deny <network> <id>`.

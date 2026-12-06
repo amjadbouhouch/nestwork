@@ -1,0 +1,4 @@
+ID        STATUS    KIND        HOSTNAME  USED BY
+a1b2c3d4  pending   single-use  -         -
+b0b0b0b0  redeemed  single-use  printer   ed4928c628
+ffee0011  active    reusable    -         -
