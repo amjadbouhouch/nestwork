@@ -12,10 +12,10 @@ use nest_core::approvals::ApprovalStore;
 use nest_core::clip::MemoryClipboard;
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
 use nest_core::identity::Identity;
-use nest_core::ssh::{self, ConnectOptions, SshPeer, Trust};
+use nest_core::ssh::{self, ConnectOptions, KnownPeers, SshPeer, Trust};
 use nest_testkit::fake_ray::endpoint_hex;
 use nest_testkit::homes::TempHome;
-use nest_testkit::ssh_server::{TestSshServer, sftp_server_path};
+use nest_testkit::ssh_server::{TestSshServer, host_key_from_seed, sftp_server_path};
 use nest_testkit::two_engines::{MeshNode, MeshSpec, mesh_pair};
 
 fn trust_reset(home: &TempHome, peer: &str) -> Output {
@@ -198,8 +198,8 @@ async fn engine_key_only_is_forgotten_and_nothing_approved() {
     assert_eq!(
         stdout,
         format!(
-            "forgot engine key {} of \"desk\" (ep-desk); the next link pins the key it offers, \
-             which is not approved until you run `nestwork approve` for it\n",
+            "forgot engine key {} of \"desk\" (ep-desk); the next link pins the key it offers; \
+             a key that is not on your approved list stays pending until `nestwork approve`\n",
             k.fingerprint()
         )
     );
@@ -212,6 +212,99 @@ async fn engine_key_only_is_forgotten_and_nothing_approved() {
     // Again: nothing left.
     let out = trust_reset(&home, "desk");
     assert_eq!(out.status.code(), Some(1));
+}
+
+#[tokio::test]
+async fn a_name_that_is_another_peers_id_prefix_resets_nothing() {
+    let home = TempHome::new().unwrap();
+    // Host keys: the victim, and a peer that named itself like the victim's id.
+    let hosts = KnownPeers::new(home.paths());
+    hosts
+        .check_or_pin(
+            "1a2b3c4d5e6f",
+            "victim",
+            host_key_from_seed([1; 32]).public_key(),
+        )
+        .unwrap();
+    hosts
+        .check_or_pin(
+            "ffff0000aaaa",
+            "1a2b3c4d",
+            host_key_from_seed([2; 32]).public_key(),
+        )
+        .unwrap();
+    // Engine keys, the same two.
+    let store = ApprovalStore::new(home.paths());
+    let (kv, ke) = (
+        Identity::generate().unwrap().public_key(),
+        Identity::generate().unwrap().public_key(),
+    );
+    store
+        .pin_server("1a2b3c4d5e6f".into(), kv, "victim".into())
+        .await
+        .unwrap();
+    store
+        .pin_server("ffff0000aaaa".into(), ke, "1a2b3c4d".into())
+        .await
+        .unwrap();
+
+    let out = trust_reset(&home, "1a2b3c4d");
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("1a2b3c4d5e6f") && err.contains("ffff0000aaaa"),
+        "{err}"
+    );
+    assert!(text(&out.stdout).is_empty(), "{}", text(&out.stdout));
+    assert_eq!(hosts.list().unwrap().len(), 2);
+    assert_eq!(store.load().await.unwrap().pinned.len(), 2);
+
+    // Only engine pins: the same refusal.
+    std::fs::remove_file(home.paths().known_peers()).unwrap();
+    let out = trust_reset(&home, "1a2b3c4d");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(store.load().await.unwrap().pinned.len(), 2);
+}
+
+#[tokio::test]
+async fn host_key_match_picks_the_engine_pin_by_exact_endpoint_id() {
+    let home = TempHome::new().unwrap();
+    KnownPeers::new(home.paths())
+        .check_or_pin("abcdef01", "desk", host_key_from_seed([1; 32]).public_key())
+        .unwrap();
+    // Another machine's engine pin, whose id starts with desk's id.
+    let store = ApprovalStore::new(home.paths());
+    store
+        .pin_server(
+            "abcdef01ffff".into(),
+            Identity::generate().unwrap().public_key(),
+            "other".into(),
+        )
+        .await
+        .unwrap();
+    let out = trust_reset(&home, "desk");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let so = text(&out.stdout);
+    assert!(so.contains("forgot host key"), "{so}");
+    assert!(!so.contains("engine key"), "{so}");
+    assert_eq!(store.load().await.unwrap().pinned.len(), 1);
+}
+
+#[test]
+fn host_key_line_is_shown_even_when_the_engine_step_fails() {
+    let home = TempHome::new().unwrap();
+    KnownPeers::new(home.paths())
+        .check_or_pin("abcdef01", "desk", host_key_from_seed([1; 32]).public_key())
+        .unwrap();
+    fs::write(home.paths().approvals(), "approved = 7").unwrap();
+    fs::set_permissions(home.paths().approvals(), fs::Permissions::from_mode(0o600)).unwrap();
+    let out = trust_reset(&home, "desk");
+    assert_eq!(out.status.code(), Some(1));
+    let so = text(&out.stdout);
+    assert!(so.starts_with("forgot host key"), "{so}");
+    let err = text(&out.stderr);
+    assert!(err.contains("approvals.toml"), "{err}");
+    assert!(KnownPeers::new(home.paths()).list().unwrap().is_empty());
 }
 
 /// `nestwork <args>` as machine `node`'s user, async: engines on this
@@ -308,6 +401,26 @@ async fn after_reset_works_once_approved(a: &MeshNode, b: &MeshNode, clip: &Memo
         "{}",
         text(&out.stdout)
     );
+}
+
+#[tokio::test]
+async fn same_engine_key_after_trust_reset_is_trusted_at_once() {
+    assert!(
+        sftp_server_path().is_some(),
+        "OpenSSH sftp-server not found"
+    );
+    let (a, b) = mesh_pair(A, |_| {}, B, |_| {}).await;
+    a.approve(b.key(), B).await;
+    b.approve(a.key(), A).await;
+    let out = nestwork(&a, &["services", "b"]).await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let out = nestwork(&a, &["trust-reset", &endpoint_hex(B.seed)]).await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("forgot engine key"));
+    // Approvals are keyed by engine key: b's unchanged key is still approved.
+    let out = nestwork(&a, &["services", "b"]).await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(a.engine().pending().await.unwrap().is_empty());
 }
 
 #[tokio::test]

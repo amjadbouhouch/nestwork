@@ -348,26 +348,24 @@ impl Approvals {
     }
 
     /// The pinned link key `peer` names, matched like SSH host keys in
-    /// `trust-reset`: exact endpoint id; else the name it was pinned under
-    /// (ASCII case-insensitive); else a unique endpoint-id prefix of at least
-    /// 8 characters. Several matches are an error listing their endpoint ids.
+    /// `trust-reset`: exact endpoint id; else every pin whose name (ASCII
+    /// case-insensitive) or endpoint id prefix (8+ characters) matches. More
+    /// than one is an error listing their endpoint ids, so a peer named like
+    /// the start of another's id never wins silently.
     pub fn find_pinned(&self, peer: &str) -> Result<Option<&PinnedServer>> {
         if let Some(p) = self.pinned.iter().find(|p| p.endpoint_id == peer) {
             return Ok(Some(p));
         }
-        let by_name: Vec<&PinnedServer> = self
+        // A name and an endpoint-id prefix count alike: a peer that names
+        // itself like the start of another peer's id must not win silently.
+        let candidates: Vec<&PinnedServer> = self
             .pinned
             .iter()
-            .filter(|p| !p.name.is_empty() && p.name.eq_ignore_ascii_case(peer))
+            .filter(|p| {
+                (!p.name.is_empty() && p.name.eq_ignore_ascii_case(peer))
+                    || (peer.len() >= 8 && p.endpoint_id.starts_with(peer))
+            })
             .collect();
-        let candidates = if by_name.is_empty() && peer.len() >= 8 {
-            self.pinned
-                .iter()
-                .filter(|p| p.endpoint_id.starts_with(peer))
-                .collect()
-        } else {
-            by_name
-        };
         match candidates.as_slice() {
             [] => Ok(None),
             [one] => Ok(Some(*one)),
@@ -659,19 +657,42 @@ impl ApprovalStore {
     }
 
     /// Forget the pinned link key `peer` names ([`Approvals::find_pinned`]);
-    /// `trust-reset` calls this. Returns the removed pin. Approves nothing:
-    /// the next link to that peer pins the key it offers, and that key is
-    /// still unknown to our approved list (pending, as for any new engine).
+    /// `trust-reset` calls this. Returns the removed pin. Changes only the
+    /// pin, never the approved list (keyed by engine key): the next link to
+    /// that peer pins the key it offers; if that key is already approved it
+    /// is trusted at once, otherwise it stays pending until `nestwork approve`.
     ///
     /// Safe while an engine runs on this home: the write holds the file lock,
     /// and the engine re-reads the file when its stamp changes (module docs).
     /// Writes nothing (and creates no home) when nothing matches.
     pub async fn unpin_peer(&self, peer: String) -> Result<Option<PinnedServer>> {
-        if self.snapshot().await?.find_pinned(&peer)?.is_none() {
+        self.unpin_where(move |d| d.find_pinned(&peer).map(|p| p.cloned()))
+            .await
+    }
+
+    /// Like [`ApprovalStore::unpin_peer`], for exactly this endpoint id (no
+    /// name or prefix matching).
+    pub async fn unpin_endpoint(&self, endpoint_id: String) -> Result<Option<PinnedServer>> {
+        self.unpin_where(move |d| {
+            Ok(d.pinned
+                .iter()
+                .find(|p| p.endpoint_id == endpoint_id)
+                .cloned())
+        })
+        .await
+    }
+
+    /// Remove the pin `find` picks: checked on the snapshot first (no write,
+    /// no home when nothing matches), then again under the file lock.
+    async fn unpin_where<F>(&self, find: F) -> Result<Option<PinnedServer>>
+    where
+        F: Fn(&Approvals) -> Result<Option<PinnedServer>> + Send + 'static,
+    {
+        if find(&*self.snapshot().await?)?.is_none() {
             return Ok(None);
         }
         self.update(move |d, _| {
-            let Some(p) = d.find_pinned(&peer)?.cloned() else {
+            let Some(p) = find(d)? else {
                 return Ok((None, false));
             };
             d.unpin(&p.endpoint_id);
@@ -1114,6 +1135,40 @@ mod tests {
         s.pin_server("aaaa1111bbbb".into(), key(), "desk".into())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unpin_peer_refuses_a_name_that_is_another_pins_id_prefix() {
+        let (_t, s, _) = store();
+        let (kv, ke) = (key(), key());
+        s.pin_server("1a2b3c4d5e6f".into(), kv, "victim".into())
+            .await
+            .unwrap();
+        s.pin_server("ffff0000aaaa".into(), ke, "1A2B3C4D".into())
+            .await
+            .unwrap();
+        let err = s.unpin_peer("1a2b3c4d".into()).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, NestError::NoMatch(_)), "{msg}");
+        assert!(
+            msg.contains("1a2b3c4d5e6f") && msg.contains("ffff0000aaaa"),
+            "{msg}"
+        );
+        assert!(!msg.contains("victim"), "ids only: {msg}");
+        assert_eq!(s.load().await.unwrap().pinned.len(), 2);
+
+        // Exact endpoint id only: no name, no prefix.
+        assert_eq!(s.unpin_endpoint("1a2b3c4d".into()).await.unwrap(), None);
+        assert_eq!(s.unpin_endpoint("victim".into()).await.unwrap(), None);
+        let p = s
+            .unpin_endpoint("ffff0000aaaa".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.key, ke);
+        // Now the name matches nothing and the prefix only the victim.
+        let p = s.unpin_peer("1a2b3c4d".into()).await.unwrap().unwrap();
+        assert_eq!(p.key, kv);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

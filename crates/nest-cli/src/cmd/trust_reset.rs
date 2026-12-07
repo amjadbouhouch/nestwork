@@ -5,8 +5,9 @@
 //! `approvals.toml`). The engine-key part goes to the file directly, whether
 //! or not `nestwork daemon` runs: the write holds the approvals file lock and
 //! a running engine re-reads the file when it changes, so no control request
-//! is needed. Nothing is approved here: the engine answering there next is
-//! pinned as new and is not on the approved list until `nestwork approve`.
+//! is needed. Only pins change; the approved list (keyed by engine key) does
+//! not: a key already approved is trusted again at once, any other key stays
+//! pending until `nestwork approve`.
 
 use std::process::ExitCode;
 
@@ -20,8 +21,10 @@ use nest_core::ssh::{KnownPeers, SshPeer};
 ///
 /// Use it after a peer was reinstalled or got a new host key or engine key
 /// on purpose. The next connection to that peer pins the keys it offers and
-/// reports a new host key; a new engine key is not approved until you run
-/// `nestwork approve` for it.
+/// reports a new host key. An engine key that is not on your approved list
+/// stays pending until `nestwork approve`; until then the peer's answers are
+/// not used (`clip pull`, `services <peer>`), but a manual `clip push` is
+/// sent to the newly pinned engine.
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Peer name, Rayfish endpoint id, or an endpoint id prefix (8+ chars)
@@ -35,13 +38,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let host = tokio::task::spawn_blocking(move || store.forget(&query))
         .await
         .context("trust-reset task failed")??;
-    // The machine the host key belonged to names the engine pin exactly;
-    // otherwise match the engine pins the same way.
-    let engine_query = host
-        .as_ref()
-        .map_or_else(|| args.peer.clone(), |f| f.endpoint_id.clone());
-    let engine = ApprovalStore::new(&paths).unpin_peer(engine_query).await?;
-
+    // Shown before the engine step: if that fails, the host key is gone anyway.
     if let Some(f) = &host {
         // The stored name came from the peer: show it sanitized and quoted.
         let label = SshPeer::new(f.endpoint_id.clone(), None, f.pinned.name.clone()).label();
@@ -51,11 +48,19 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             f.endpoint_id
         );
     }
+
+    // The machine the host key belonged to names the engine pin exactly;
+    // otherwise match the engine pins like host keys.
+    let approvals = ApprovalStore::new(&paths);
+    let engine = match &host {
+        Some(f) => approvals.unpin_endpoint(f.endpoint_id.clone()).await?,
+        None => approvals.unpin_peer(args.peer.clone()).await?,
+    };
     if let Some(p) = &engine {
         let label = SshPeer::new(p.endpoint_id.clone(), None, p.name.clone()).label();
         println!(
-            "forgot engine key {} of {label:?} ({}); the next link pins the key it offers, \
-             which is not approved until you run `nestwork approve` for it",
+            "forgot engine key {} of {label:?} ({}); the next link pins the key it offers; \
+             a key that is not on your approved list stays pending until `nestwork approve`",
             p.key.fingerprint(),
             clean_text(&p.endpoint_id)
         );
