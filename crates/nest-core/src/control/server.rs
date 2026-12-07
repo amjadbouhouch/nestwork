@@ -16,7 +16,10 @@
 //! - at most [`Limits::max_connections`] connections per socket; one more is
 //!   told "busy" (control) or just closed (link) without being read;
 //! - every request frame has a size cap and a read timeout; garbage or an
-//!   oversize frame closes that connection only.
+//!   oversize frame closes that connection only. The read timeout covers the
+//!   wait for a request, not the engine's work on it: a `Watch` long-poll
+//!   (≤ [`WATCH_MAX_WAIT`](crate::engine::WATCH_MAX_WAIT)) runs between two
+//!   reads and is ended early if the client goes away meanwhile.
 
 use std::fs::File;
 use std::future::Future;
@@ -403,7 +406,19 @@ pub(crate) async fn serve_control(
             return;
         };
         tracing::debug!(request = req.kind(), "control: request");
-        let resp = engine.handle(req).await;
+        let resp = if matches!(req, ControlRequest::Watch { .. }) {
+            // A long-poll must not hold a connection slot for a client that
+            // left: stop waiting when it closes (or sends before the reply).
+            tokio::select! {
+                resp = engine.handle(req) => resp,
+                () = client_gone(&stream) => {
+                    tracing::debug!("control: client left during a watch; closing");
+                    return;
+                }
+            }
+        } else {
+            engine.handle(req).await
+        };
         match tokio::time::timeout(
             limits.write_timeout,
             write_frame(&mut stream, &resp, MAX_RESPONSE),
@@ -424,6 +439,22 @@ pub(crate) async fn serve_control(
                 .await;
                 return;
             }
+            _ => return,
+        }
+    }
+}
+
+/// Resolves when the client closes its end or sends anything (one request
+/// at a time: a byte before our reply is a protocol error, and the
+/// connection is closed). Reads at most one byte.
+async fn client_gone(stream: &UnixStream) {
+    loop {
+        if stream.readable().await.is_err() {
+            return;
+        }
+        let mut b = [0u8; 1];
+        match stream.try_read(&mut b) {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             _ => return,
         }
     }
