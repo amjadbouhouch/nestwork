@@ -29,6 +29,8 @@ use nest_core::ray::model::clean_text_max;
 
 use crate::install::{self, RAYFISH_VERSION};
 
+pub mod flow;
+
 // ---------------------------------------------------------------------------
 // Facts
 

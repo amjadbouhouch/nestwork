@@ -1,0 +1,690 @@
+//! The Setup and Join windows' flow (S-M6): one step machine, decided here
+//! and table-tested; `nest-app` only runs the steps it asks for and shows
+//! the [`View`] it returns.
+//!
+//! ```text
+//! detect ─┬─ Install / Update / Start / Grant (admin prompt, on a click only)
+//!         ├─ Rayfish.app manages it ("Open Rayfish" only)
+//!         ├─ blocked (too new, untrusted socket, …: "Check again" only)
+//!         └─ ready ─ network (Create "home" | Join with a code)
+//!                       └─ engine agent installed ─ done
+//! ```
+//!
+//! - Each step's input is the last [`SetupState`] (S-M3's one detection) and
+//!   what the user did; [`Flow::view`] is the next screen.
+//! - The admin prompt never runs by itself: [`Flow::privileged_mode`] says
+//!   which mode a click on the screen's button may run, and nothing while a
+//!   step runs or after a timeout ("Check again" re-detects; it never
+//!   prompts).
+//! - Invite codes are hostile input: [`code_from_input`] caps the length,
+//!   removes whitespace and decodes locally ([`InviteCode::parse`]) before
+//!   anything is sent; its errors are fixed texts that never quote the code.
+//!   [`join`] logs and returns nothing that holds the code.
+
+use nest_core::NestError;
+use nest_core::ray::RayClient;
+use nest_core::ray::model::{clean_message, clean_name, is_unsafe_char};
+use nest_core::ray::mutate::{InviteCode, JoinOptions, JoinOutcome, RayAdmin, SocketOwner};
+use serde::Serialize;
+
+use crate::install::{InstallError, Mode, RAYFISH_VERSION};
+use crate::setup::{ProbePaths, RayProbe, Refusal, SetupState, probe_error};
+use crate::view::OpenKind;
+
+/// The network name the Create step suggests.
+pub const DEFAULT_NETWORK_NAME: &str = "home";
+
+/// Longest invite code input the window may send, in bytes, before
+/// whitespace is removed. A code is at most 120 characters
+/// (`ray_proto::invite::MAX_CODE_LEN`); this leaves room for a code pasted
+/// with spaces or line breaks, and stops anything larger before it is
+/// looked at.
+pub const MAX_CODE_INPUT: usize = 1024;
+
+/// Longest network name input the window may send, in bytes. Rayfish takes
+/// at most 63 (`check_ray_label` says so in a clear message); anything past
+/// this cap is refused before any check.
+pub const MAX_NAME_INPUT: usize = 256;
+
+// ---------------------------------------------------------------------------
+// Windows
+
+/// Which window a flow belongs to. Each has a fixed label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Entry {
+    /// First run and the menu's "Set up / Start / Update Rayfish…" rows: the
+    /// network step is skipped when this Mac is on a network already.
+    Setup,
+    /// "Join a network…": the network step opens on Join.
+    Join,
+}
+
+impl Entry {
+    pub const ALL: [Entry; 2] = [Entry::Setup, Entry::Join];
+
+    /// The window label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Entry::Setup => "setup",
+            Entry::Join => "join",
+        }
+    }
+
+    /// The flow a window label may use; `None` for every other window.
+    pub fn of_label(label: &str) -> Option<Entry> {
+        Entry::ALL.into_iter().find(|e| e.label() == label)
+    }
+
+    /// The window title (fixed text: never anything the user typed).
+    pub fn title(self) -> &'static str {
+        match self {
+            Entry::Setup => "Set up Nestwork",
+            Entry::Join => "Join a network",
+        }
+    }
+}
+
+/// What a menu row of the setup family does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuTarget {
+    /// Open (or focus) this window; it detects and shows the right step.
+    Window(Entry),
+    /// Open Rayfish.app; no window.
+    OpenRayfishApp,
+    /// Restart the engine LaunchAgent; no window, the menu shows the result.
+    RestartEngine,
+    /// Not a setup row (Invite, Approvals: other windows).
+    Other,
+}
+
+/// The target of a menu row.
+pub fn menu_target(kind: OpenKind) -> MenuTarget {
+    match kind {
+        OpenKind::SetupRayfish | OpenKind::StartRayfish | OpenKind::UpdateRayfish => {
+            MenuTarget::Window(Entry::Setup)
+        }
+        OpenKind::JoinNetwork => MenuTarget::Window(Entry::Join),
+        OpenKind::OpenRayfishApp => MenuTarget::OpenRayfishApp,
+        OpenKind::RestartEngine => MenuTarget::RestartEngine,
+        OpenKind::Approvals | OpenKind::AddDevice => MenuTarget::Other,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inputs from the page
+
+/// A string argument from the webview: at most `max` bytes and no control or
+/// invisible format characters. The message names the field, never the value.
+pub fn check_text_arg(what: &str, value: &str, max: usize) -> Result<(), String> {
+    if value.len() > max {
+        return Err(format!("The {what} is too long."));
+    }
+    if value.chars().any(|c| c.is_control() || is_unsafe_char(c)) {
+        return Err(format!("The {what} contains control characters."));
+    }
+    Ok(())
+}
+
+/// The invite code the user pasted: length cap on the raw input, then every
+/// whitespace character (spaces, line breaks; a base58 code has none) is
+/// removed, then the code is decoded locally. Errors are fixed texts
+/// ([`NestError::InvalidInvite`]) that never contain any part of `raw`.
+pub fn code_from_input(raw: &str) -> Result<InviteCode, NestError> {
+    if raw.len() > MAX_CODE_INPUT {
+        return Err(NestError::InvalidInvite {
+            reason: "too long (an invite code has at most 120 characters)",
+        });
+    }
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    InviteCode::parse(&compact)
+}
+
+/// Where the probes look for the app: the system paths, with the socket the
+/// app's `RayAdmin` uses, and the socket owners its own check accepts (root;
+/// also `own_uid` under the debug-build test hook,
+/// `SocketOwner::CurrentUser`). Menu and windows use the same, so they never
+/// disagree about a socket.
+pub fn probe_paths(socket: &std::path::Path, owner: SocketOwner, own_uid: u32) -> ProbePaths {
+    let mut paths = ProbePaths::system();
+    paths.socket = socket.to_owned();
+    if owner == SocketOwner::CurrentUser {
+        paths.trusted_uids.push(own_uid);
+    }
+    paths
+}
+
+// ---------------------------------------------------------------------------
+// Rayfish calls
+
+/// What one `Status` read says, for the flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    pub probe: RayProbe,
+    /// This Mac is on a network, or has asked to join one.
+    pub on_network: bool,
+}
+
+/// Read Rayfish once (`Status`, an open read; the client's timeout).
+pub async fn read(client: &RayClient) -> Reading {
+    match client.status().await {
+        Ok(s) => Reading {
+            probe: RayProbe::Running {
+                version: nest_core::ray::model::clean_text_max(&s.daemon_version, 64),
+                active: s.active,
+                auto_update: s.auto_update,
+            },
+            on_network: !s.networks.is_empty() || !s.pending_networks.is_empty(),
+        },
+        Err(e) => Reading {
+            probe: probe_error(&e),
+            on_network: false,
+        },
+    }
+}
+
+/// A network step that worked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkDone {
+    Created { name: String, my_ipv6: String },
+    Joined { network: String, my_ipv6: String },
+    /// Queued for a coordinator's approval.
+    Queued,
+}
+
+/// A network step that did not work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepError {
+    /// Rayfish refused for a reason setup can fix (not operator, app mode).
+    Refused(Refusal),
+    /// One clean line for the window.
+    Failed(String),
+}
+
+impl StepError {
+    fn of(err: &NestError) -> Self {
+        match Refusal::of(err) {
+            Some(r) => StepError::Refused(r),
+            None => StepError::Failed(clean_message(&err.to_string())),
+        }
+    }
+}
+
+/// Create the network `name` (closed, this Mac coordinates it). The name is
+/// checked by `create_network` (Rayfish's label rule, `any` reserved)
+/// before anything is sent.
+pub async fn create(admin: &RayAdmin, name: &str) -> Result<NetworkDone, StepError> {
+    match admin.create_network(name, None).await {
+        Ok(c) => Ok(NetworkDone::Created {
+            name: c.name,
+            my_ipv6: c.my_ipv6,
+        }),
+        Err(e) => Err(StepError::of(&e)),
+    }
+}
+
+/// Join with the code the user pasted. Decoded locally first
+/// ([`code_from_input`]): a bad code sends nothing. The raw text is not kept
+/// past the decode; only the code's length is logged (by `RayAdmin::join`).
+pub async fn join(admin: &RayAdmin, raw: &str) -> Result<NetworkDone, StepError> {
+    let code = code_from_input(raw).map_err(|e| StepError::of(&e))?;
+    match admin.join(&code, JoinOptions::default()).await {
+        Ok(JoinOutcome::Joined { network, my_ipv6 }) => Ok(NetworkDone::Joined { network, my_ipv6 }),
+        Ok(JoinOutcome::Queued { .. }) => Ok(NetworkDone::Queued),
+        Err(e) => Err(StepError::of(&e)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flow
+
+/// What runs right now (one step at a time per window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    Checking,
+    Rayfish(Mode),
+    Creating,
+    Joining,
+    Engine,
+    OpeningApp,
+}
+
+impl Busy {
+    fn text(self) -> &'static str {
+        match self {
+            Busy::Checking => "Checking Rayfish…",
+            Busy::Rayfish(_) => "Waiting for the administrator password…",
+            Busy::Creating => "Creating the network…",
+            Busy::Joining => "Joining… (this can take up to 30 seconds)",
+            Busy::Engine => "Starting the Nestwork engine…",
+            Busy::OpeningApp => "Opening Rayfish…",
+        }
+    }
+}
+
+/// The engine LaunchAgent step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineStep {
+    NotTried,
+    Failed,
+    Done,
+}
+
+/// Something the app must run next without a click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Task {
+    /// Install (or repair) the engine LaunchAgent (S-M4 `install_engine`).
+    InstallEngine,
+}
+
+/// Which tab the network step opens on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pick {
+    Create,
+    Join,
+}
+
+/// One window's flow state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flow {
+    entry: Entry,
+    setup: Option<SetupState>,
+    on_network: bool,
+    refusal: Option<Refusal>,
+    network: Option<NetworkDone>,
+    engine: EngineStep,
+    /// The last admin prompt timed out: only "Check again" until a new
+    /// detection.
+    timed_out: bool,
+    busy: Option<Busy>,
+    message: Option<Line>,
+}
+
+/// One line under the screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Line {
+    pub error: bool,
+    pub text: String,
+}
+
+impl Line {
+    fn info(text: impl Into<String>) -> Self {
+        Line {
+            error: false,
+            text: text.into(),
+        }
+    }
+
+    fn error(text: impl AsRef<str>) -> Self {
+        Line {
+            error: true,
+            text: clean_message(text.as_ref()),
+        }
+    }
+}
+
+/// What the window shows. Serialized for the page (`step` names the screen).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum Screen {
+    /// No detection yet.
+    Checking,
+    /// Rayfish needs an admin step. `button` is `None` after a timeout:
+    /// only "Check again".
+    Rayfish {
+        mode: &'static str,
+        title: &'static str,
+        text: String,
+        button: Option<&'static str>,
+    },
+    /// Rayfish.app runs the network: "Open Rayfish" only.
+    RayfishApp { running: bool, text: &'static str },
+    /// Nothing setup can do; "Check again".
+    Blocked { text: String },
+    /// Create a network or join one.
+    Network {
+        pick: Pick,
+        default_name: &'static str,
+    },
+    /// The engine LaunchAgent is being installed, or failed ("Try again").
+    Engine { failed: bool },
+    Done { text: String },
+}
+
+/// The whole window state for the page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct View {
+    pub title: &'static str,
+    pub screen: Screen,
+    /// A step runs: buttons off, spinner with this text.
+    pub busy: Option<&'static str>,
+    pub message: Option<Line>,
+    pub warning: Option<String>,
+}
+
+impl Flow {
+    pub fn new(entry: Entry) -> Self {
+        Flow {
+            entry,
+            setup: None,
+            on_network: false,
+            refusal: None,
+            network: None,
+            engine: EngineStep::NotTried,
+            timed_out: false,
+            busy: None,
+            message: None,
+        }
+    }
+
+    pub fn entry(&self) -> Entry {
+        self.entry
+    }
+
+    /// The refusal to feed into the next detection (`setup::gather`).
+    pub fn refusal(&self) -> Option<Refusal> {
+        self.refusal
+    }
+
+    pub fn busy(&self) -> Option<Busy> {
+        self.busy
+    }
+
+    /// Start a step; `false` (nothing changes) when one already runs.
+    /// A step the user started clears the last message.
+    pub fn begin(&mut self, busy: Busy) -> bool {
+        if self.busy.is_some() {
+            return false;
+        }
+        if busy != Busy::Engine {
+            self.message = None;
+        }
+        self.busy = Some(busy);
+        true
+    }
+
+    /// The running step ended.
+    pub fn end(&mut self) {
+        self.busy = None;
+    }
+
+    /// Show `text` as an error line (bad input caught before any call).
+    pub fn fail(&mut self, text: &str) {
+        self.message = Some(Line::error(text));
+    }
+
+    /// A detection result. Clears the timeout state: the screen offers the
+    /// step's button again if one is still needed.
+    pub fn detected(&mut self, state: SetupState, on_network: bool) {
+        self.setup = Some(state);
+        self.on_network = on_network;
+        self.timed_out = false;
+    }
+
+    /// The admin mode a click on this screen's button may run: only on a
+    /// Rayfish step, with no step running and no timeout pending.
+    pub fn privileged_mode(&self) -> Option<Mode> {
+        if self.busy.is_some() || self.timed_out {
+            return None;
+        }
+        match self.screen() {
+            Screen::Rayfish { .. } => self.setup.as_ref()?.action().mode(),
+            _ => None,
+        }
+    }
+
+    /// How an admin prompt ended. The caller detects again afterwards, except
+    /// after a timeout (the script may still run; the user clicks "Check
+    /// again").
+    pub fn privileged_done(&mut self, mode: Mode, result: &Result<String, InstallError>) {
+        match result {
+            Ok(_) => {
+                if mode == Mode::Grant {
+                    self.refusal = None;
+                }
+                self.message = Some(Line::info(match mode {
+                    Mode::Install => "Rayfish is installed.",
+                    Mode::Update => "Rayfish is updated.",
+                    Mode::Start => "Rayfish is started.",
+                    Mode::Grant => "Your account may now change Rayfish settings.",
+                }));
+            }
+            Err(e) => {
+                if matches!(e, InstallError::Timeout { .. }) {
+                    self.timed_out = true;
+                }
+                self.message = Some(Line::error(e.to_string()));
+            }
+        }
+    }
+
+    /// How Create or Join ended.
+    pub fn network_done(&mut self, result: Result<NetworkDone, StepError>) {
+        match result {
+            Ok(done) => {
+                self.network = Some(done);
+                self.engine = EngineStep::NotTried;
+            }
+            Err(StepError::Refused(Refusal::NotOperator)) => {
+                self.refusal = Some(Refusal::NotOperator);
+                if let Some(SetupState::Ready { needs_operator, .. }) = &mut self.setup {
+                    *needs_operator = true;
+                }
+                self.message = Some(Line::info(
+                    "Rayfish did not let your account make this change. Grant access, then try again.",
+                ));
+            }
+            Err(StepError::Refused(Refusal::ManagedByApp)) => {
+                self.refusal = Some(Refusal::ManagedByApp);
+                self.setup = Some(SetupState::AppMode { running: true });
+            }
+            Err(StepError::Failed(msg)) => self.message = Some(Line::error(msg)),
+        }
+    }
+
+    /// How the engine LaunchAgent step ended (`Err`: one clean line).
+    pub fn engine_done(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.engine = EngineStep::Done,
+            Err(e) => {
+                self.engine = EngineStep::Failed;
+                self.message = Some(Line::error(format!(
+                    "The Nestwork engine could not be started: {e}"
+                )));
+            }
+        }
+    }
+
+    /// "Try again" on a failed engine step.
+    pub fn retry_engine(&mut self) -> bool {
+        if self.busy.is_some() || self.engine != EngineStep::Failed {
+            return false;
+        }
+        self.engine = EngineStep::NotTried;
+        true
+    }
+
+    /// The step to run now without a click, if any.
+    pub fn next_task(&self) -> Option<Task> {
+        let ready = self.busy.is_none() && self.engine == EngineStep::NotTried;
+        (ready && matches!(self.screen(), Screen::Engine { .. })).then_some(Task::InstallEngine)
+    }
+
+    /// The window as the page shows it.
+    pub fn view(&self) -> View {
+        let warning = self
+            .setup
+            .as_ref()
+            .filter(|s| s.auto_update() && !matches!(s, SetupState::AppMode { .. }))
+            .map(|_| {
+                format!(
+                    "Rayfish updates itself automatically and may move past {RAYFISH_VERSION}, \
+                     the version this Nestwork supports."
+                )
+            });
+        View {
+            title: self.entry.title(),
+            screen: self.screen(),
+            busy: self.busy.map(Busy::text),
+            message: self.message.clone(),
+            warning,
+        }
+    }
+
+    /// The screen for the current state. Pure.
+    pub fn screen(&self) -> Screen {
+        let Some(state) = &self.setup else {
+            return Screen::Checking;
+        };
+        if let SetupState::AppMode { running } = state {
+            return Screen::RayfishApp {
+                running: *running,
+                text: if *running {
+                    "The Rayfish app runs the network on this Mac. Use it to connect, create or \
+                     join networks; Nestwork works with it."
+                } else {
+                    "The Rayfish app is installed but not connected. Open it and connect; \
+                     Nestwork works with it."
+                },
+            };
+        }
+        if let Some(mode) = state.action().mode() {
+            let (title, text, button) = rayfish_step(state, mode);
+            return Screen::Rayfish {
+                mode: mode.word(),
+                title,
+                text,
+                button: (!self.timed_out).then_some(button),
+            };
+        }
+        let SetupState::Ready { active, .. } = state else {
+            return Screen::Blocked {
+                text: blocked_text(state),
+            };
+        };
+        let need_network =
+            self.network.is_none() && (self.entry == Entry::Join || !self.on_network);
+        if need_network {
+            return Screen::Network {
+                pick: match self.entry {
+                    Entry::Setup => Pick::Create,
+                    Entry::Join => Pick::Join,
+                },
+                default_name: DEFAULT_NETWORK_NAME,
+            };
+        }
+        match self.engine {
+            EngineStep::NotTried => Screen::Engine { failed: false },
+            EngineStep::Failed => Screen::Engine { failed: true },
+            EngineStep::Done => Screen::Done {
+                text: done_text(self.network.as_ref(), *active),
+            },
+        }
+    }
+}
+
+/// Title, text and button of a Rayfish admin step.
+fn rayfish_step(state: &SetupState, mode: Mode) -> (&'static str, String, &'static str) {
+    let password = "macOS asks for an administrator password.";
+    match (state, mode) {
+        (SetupState::Stopped { safe: false }, _) => (
+            "Reinstall Rayfish",
+            format!(
+                "The installed Rayfish service is not owned by root or can be changed by other \
+                 users, so Nestwork will not start it. Reinstalling puts Rayfish \
+                 {RAYFISH_VERSION} in a safe place; {password}"
+            ),
+            "Reinstall Rayfish…",
+        ),
+        (_, Mode::Install) => (
+            "Install Rayfish",
+            format!(
+                "Nestwork runs on Rayfish {RAYFISH_VERSION}, a private network service. \
+                 Nestwork downloads it, checks it against a fixed fingerprint and installs it; \
+                 {password}"
+            ),
+            "Install Rayfish…",
+        ),
+        (_, Mode::Update) => {
+            let found = match state {
+                SetupState::Outdated { version, .. } if !version.is_empty() => {
+                    format!("Rayfish {} is installed", clean_name(version))
+                }
+                _ => "An older Rayfish is installed".to_owned(),
+            };
+            (
+                "Update Rayfish",
+                format!("{found}; this Nestwork needs {RAYFISH_VERSION}. {password}"),
+                "Update Rayfish…",
+            )
+        }
+        (_, Mode::Start) => (
+            "Start Rayfish",
+            format!("Rayfish is installed but not running. {password}"),
+            "Start Rayfish…",
+        ),
+        (_, Mode::Grant) => (
+            "Allow access",
+            format!(
+                "Rayfish must let your account make changes, such as creating or joining a \
+                 network. {password}"
+            ),
+            "Grant access…",
+        ),
+    }
+}
+
+fn blocked_text(state: &SetupState) -> String {
+    match state {
+        SetupState::TooNew { version, .. } => format!(
+            "Rayfish {} is newer than this Nestwork supports ({RAYFISH_VERSION}). Update \
+             Nestwork; Rayfish is never downgraded.",
+            clean_name(version)
+        ),
+        SetupState::UnknownVersion { version, .. } => format!(
+            "Rayfish reports the version \u{201C}{}\u{201D}, which Nestwork cannot read. Nothing \
+             was changed.",
+            clean_name(version)
+        ),
+        SetupState::UntrustedSocket => "The Rayfish socket is not owned by root, so Nestwork \
+             sends it nothing. Check your Rayfish install."
+            .to_owned(),
+        SetupState::Unreachable(why) => {
+            format!("Rayfish does not answer: {}", clean_message(why))
+        }
+        SetupState::Unsupported => "This Mac's processor is not supported by Rayfish.".to_owned(),
+        // Not blocked states; listed for completeness.
+        SetupState::NotInstalled
+        | SetupState::Ready { .. }
+        | SetupState::Outdated { .. }
+        | SetupState::Stopped { .. }
+        | SetupState::AppMode { .. } => "Check Rayfish again.".to_owned(),
+    }
+}
+
+fn done_text(network: Option<&NetworkDone>, active: bool) -> String {
+    let mut text = match network {
+        Some(NetworkDone::Created { name, my_ipv6 }) => format!(
+            "Created the network \u{201C}{}\u{201D}; this Mac ({}) coordinates it. Add devices \
+             with \u{201C}Add a device…\u{201D} in the menu.",
+            clean_name(name),
+            clean_name(my_ipv6)
+        ),
+        Some(NetworkDone::Joined { network, my_ipv6 }) => format!(
+            "Joined \u{201C}{}\u{201D}. This Mac's address there is {}.",
+            clean_name(network),
+            clean_name(my_ipv6)
+        ),
+        Some(NetworkDone::Queued) => "Waiting for a coordinator to admit this Mac. The menu \
+             shows the network once it does."
+            .to_owned(),
+        None => "Nestwork is set up and running.".to_owned(),
+    };
+    if !active {
+        text.push_str(" Rayfish is on standby: turn on \u{201C}Connected\u{201D} in the menu.");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests;

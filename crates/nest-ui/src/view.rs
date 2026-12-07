@@ -11,11 +11,11 @@
 //! ([`Action::Copy`]) is exactly a mesh name that passed Rayfish's own label
 //! rule, or an IPv6 address: never a label.
 //!
-//! `Setup` is this module's own summary of the Rayfish install state.
-//! [`Setup::detect`] is the interim detection S-M5 uses (local file checks +
-//! what `Status` said); S-M6 maps S-M3's `setup::SetupState` onto `Setup`.
+//! `Setup` is the menu's summary of the Rayfish install state. There is one
+//! detection, S-M3's [`crate::setup::detect`]: [`Setup::detect`] feeds it the
+//! local facts and what the engine's (or the app's own) `Status` read said,
+//! and maps the [`SetupState`] onto `Setup` ([`Setup::of`]).
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 use nest_core::engine::EngineView;
 use nest_core::ray::model::{Conn, Machine, Online, Overview, clean_message, clean_name};
 use nest_core::ray::mutate::check_ray_label;
+
+use crate::setup::{Arch, RayProbe, Refusal, ServiceFacts, SetupFacts, SetupState, SocketFact};
 
 /// The Rayfish version this Nestwork is built against: one pin, in
 /// [`crate::install::RAYFISH_VERSION`] (next to the binary hashes).
@@ -64,6 +66,9 @@ pub enum Setup {
     NotInstalled,
     /// Installed, but its socket does not answer.
     NotRunning,
+    /// Installed and not running, and its program is not root-owned or can be
+    /// changed by others: never started, reinstall offered.
+    UnsafeService,
     /// The daemon answers but runs another version (cleaned text).
     OtherVersion { side: VersionSide, version: String },
     /// Rayfish.app runs the network; only it may connect or disconnect
@@ -73,64 +78,99 @@ pub enum Setup {
     /// plane still up, so peers still see this Mac
     /// (rf:src/daemon/mesh/runtime.rs:2162-2172).
     Standby,
+    /// Something setup cannot fix (untrusted socket, unsupported processor):
+    /// one line, no action.
+    Problem(String),
 }
 
-/// Facts the app reads from the file system (cheap `stat`s, no daemon).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Facts the app reads from the file system (no daemon): S-M3's probes
+/// without the `Status` part.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalFacts {
     /// `/Applications/Rayfish.app` exists.
-    pub rayfish_app: bool,
-    /// The standalone service's LaunchDaemon plist exists
-    /// (`/Library/LaunchDaemons/com.rayfish.vpn.plist`,
-    /// rf:src/cli/service.rs:78-106).
-    pub service_installed: bool,
+    pub app_installed: bool,
+    /// The standalone service's LaunchDaemon and its program
+    /// (`setup::service_facts`).
+    pub service: Option<ServiceFacts>,
+    /// The daemon socket (`setup::socket_fact`).
+    pub socket: SocketFact,
+}
+
+impl Default for LocalFacts {
+    fn default() -> Self {
+        LocalFacts {
+            app_installed: false,
+            service: None,
+            socket: SocketFact::Missing,
+        }
+    }
 }
 
 impl Setup {
-    /// Interim detection (S-M5): Rayfish.app (present, or the daemon refused
-    /// `Up`/`Down` as app-managed) wins, since it disables the standalone
-    /// service (rf:macos/Shared/LegacyDaemon.swift:41-76). Otherwise a daemon
-    /// that answered decides (version, then standby), and without one the
-    /// service plist tells "not running" from "not installed".
-    pub fn detect(overview: Option<&Overview>, local: LocalFacts, app_refused: bool) -> Setup {
-        if local.rayfish_app || app_refused {
-            return Setup::AppMode;
-        }
-        match overview {
-            Some(o) => match compare_versions(&o.daemon_version, SUPPORTED_RAYFISH) {
-                Some(Ordering::Equal) if o.active => Setup::Ready,
-                Some(Ordering::Equal) => Setup::Standby,
-                Some(Ordering::Less) => Setup::OtherVersion {
-                    side: VersionSide::Older,
-                    version: clean_name(&o.daemon_version),
-                },
-                // Newer, or a version we cannot read: never offer a downgrade.
-                Some(Ordering::Greater) | None => Setup::OtherVersion {
-                    side: VersionSide::Newer,
-                    version: clean_name(&o.daemon_version),
-                },
+    /// The menu's detection: S-M3's [`crate::setup::detect`] over `local`
+    /// and a probe made from `overview` (the engine's or the app's own
+    /// `Status` read; none = not running). `app_refused`: Rayfish refused
+    /// `Up`/`Down` as managed by Rayfish.app.
+    pub fn detect(overview: Option<&Overview>, local: &LocalFacts, app_refused: bool) -> Setup {
+        let probe = match overview {
+            Some(o) => RayProbe::Running {
+                version: o.daemon_version.clone(),
+                active: o.active,
+                // Not in the overview; the Setup window warns about it.
+                auto_update: false,
             },
-            None if local.service_installed => Setup::NotRunning,
-            None => Setup::NotInstalled,
-        }
+            None => RayProbe::NotRunning,
+        };
+        let facts = SetupFacts {
+            app_installed: local.app_installed,
+            service: local.service.clone(),
+            socket: local.socket.clone(),
+            probe,
+            refusal: app_refused.then_some(Refusal::ManagedByApp),
+            arch: Arch::current(),
+        };
+        Setup::of(&crate::setup::detect(&facts))
     }
-}
 
-/// Compare two `major.minor.patch` versions (an optional leading `v`, any
-/// `-suffix` / `+suffix` ignored). `None` when either does not parse.
-pub fn compare_versions(found: &str, wanted: &str) -> Option<Ordering> {
-    fn parse(s: &str) -> Option<[u64; 3]> {
-        let s = s.trim();
-        let s = s.strip_prefix('v').unwrap_or(s);
-        let core = s.split(['-', '+']).next()?;
-        let mut parts = core.split('.');
-        let mut out = [0u64; 3];
-        for slot in &mut out {
-            *slot = parts.next()?.parse().ok()?;
+    /// The menu's view of a [`SetupState`].
+    pub fn of(state: &SetupState) -> Setup {
+        let version = |v: &str| {
+            if v.is_empty() {
+                "(no version)".to_owned()
+            } else {
+                clean_name(v)
+            }
+        };
+        match state {
+            SetupState::NotInstalled => Setup::NotInstalled,
+            SetupState::Ready { active: true, .. } => Setup::Ready,
+            SetupState::Ready { active: false, .. } => Setup::Standby,
+            SetupState::Outdated { version: v, .. } => Setup::OtherVersion {
+                side: VersionSide::Older,
+                version: version(v),
+            },
+            // A version we cannot read is treated as newer: never offer a
+            // downgrade.
+            SetupState::TooNew { version: v, .. } | SetupState::UnknownVersion { version: v, .. } => {
+                Setup::OtherVersion {
+                    side: VersionSide::Newer,
+                    version: version(v),
+                }
+            }
+            SetupState::Stopped { safe: true } => Setup::NotRunning,
+            SetupState::Stopped { safe: false } => Setup::UnsafeService,
+            SetupState::AppMode { .. } => Setup::AppMode,
+            SetupState::UntrustedSocket => Setup::Problem(
+                "The Rayfish socket is not owned by root; Nestwork sends it no changes".into(),
+            ),
+            SetupState::Unreachable(why) => {
+                Setup::Problem(format!("Rayfish does not answer: {}", clean_message(why)))
+            }
+            SetupState::Unsupported => {
+                Setup::Problem("This Mac's processor is not supported by Rayfish".into())
+            }
         }
-        parts.next().is_none().then_some(out)
     }
-    Some(parse(found)?.cmp(&parse(wanted)?))
 }
 
 /// What the app knows about the engine.
@@ -175,6 +215,10 @@ pub struct MenuInput {
     pub login_busy: bool,
     /// The last "Open at login" change failed with this (cleaned) message.
     pub login_error: Option<String>,
+    /// "Restart engine" is in flight (row disabled meanwhile).
+    pub engine_busy: bool,
+    /// The last "Restart engine" failed with this (cleaned) message.
+    pub engine_error: Option<String>,
     /// This app's version (`CARGO_PKG_VERSION`).
     pub app_version: String,
 }
@@ -418,7 +462,7 @@ fn toggle_allowed(input: &MenuInput, overview: Option<&Overview>) -> bool {
     overview.is_some()
         && !matches!(
             input.setup,
-            Setup::AppMode | Setup::NotInstalled | Setup::NotRunning
+            Setup::AppMode | Setup::NotInstalled | Setup::NotRunning | Setup::UnsafeService
         )
 }
 
@@ -491,10 +535,15 @@ fn status_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
             ),
             None,
         ),
+        Setup::UnsafeService => (
+            "Rayfish's service is not owned by root; Nestwork will not start it".into(),
+            Some(("Update Rayfish…", OpenKind::UpdateRayfish)),
+        ),
         Setup::AppMode => (
             "The Rayfish app manages this connection".into(),
             Some(("Open Rayfish", OpenKind::OpenRayfishApp)),
         ),
+        Setup::Problem(why) => (clean_capped(why, MAX_ERROR_CHARS), None),
         Setup::Standby => (
             "Standby: mesh traffic off; peers still see this Mac".into(),
             None,
@@ -509,10 +558,25 @@ fn status_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
 
     if let EngineState::Unreachable { .. } = input.engine {
         rows.push(Row::info("engine", "Nestwork engine is not running"));
-        rows.push(Row::item(
+        let mut restart = Row::item(
             "engine-action",
-            "Restart engine",
+            if input.engine_busy {
+                "Restarting engine…"
+            } else {
+                "Restart engine"
+            },
             Some(Action::Open(OpenKind::RestartEngine)),
+        );
+        restart.enabled = !input.engine_busy;
+        rows.push(restart);
+    }
+    if let Some(e) = &input.engine_error {
+        rows.push(Row::info(
+            "engine-error",
+            format!(
+                "Could not restart the engine: {}",
+                clean_capped(e, MAX_ERROR_CHARS)
+            ),
         ));
     }
 
@@ -776,7 +840,9 @@ fn tooltip(input: &MenuInput) -> String {
         (_, Setup::OtherVersion { version, .. }) => {
             format!("Rayfish {} not supported", clean_name(version))
         }
+        (_, Setup::UnsafeService) => "Rayfish service not safe to start".into(),
         (_, Setup::AppMode) => "managed by the Rayfish app".into(),
+        (_, Setup::Problem(_)) => "Rayfish needs attention".into(),
         (_, Setup::Standby) => "standby (mesh traffic off; peers still see this Mac)".into(),
     };
     match input.engine {

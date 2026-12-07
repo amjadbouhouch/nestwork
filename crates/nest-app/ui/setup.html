@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nestwork</title>
+  <link rel="stylesheet" href="setup.css">
+  <script src="setup.js" defer></script>
+</head>
+<!-- Setup and Join windows (S-M6). Text from Rust goes in with textContent only;
+     no inline script or style (CSP default-src 'self'). ui-dev/setup.html is a
+     copy of this markup for browser previews with a mock; keep them in step. -->
+<body>
+  <main>
+    <h1 id="title">Nestwork</h1>
+    <p id="warning" class="note warning" hidden></p>
+
+    <section id="checking">
+      <p>Checking Rayfish on this Mac…</p>
+    </section>
+
+    <section id="rayfish" hidden>
+      <h2 id="rayfish-title"></h2>
+      <p id="rayfish-text"></p>
+      <div class="actions">
+        <button id="rayfish-go" class="primary" type="button"></button>
+        <button class="check" type="button">Check again</button>
+      </div>
+    </section>
+
+    <section id="app" hidden>
+      <h2>Rayfish app</h2>
+      <p id="app-text"></p>
+      <div class="actions">
+        <button id="open-app" class="primary" type="button">Open Rayfish</button>
+        <button class="check" type="button">Check again</button>
+      </div>
+    </section>
+
+    <section id="blocked" hidden>
+      <h2>Rayfish needs attention</h2>
+      <p id="blocked-text"></p>
+      <div class="actions">
+        <button class="check primary" type="button">Check again</button>
+      </div>
+    </section>
+
+    <section id="network" hidden>
+      <div class="tabs" role="tablist">
+        <button id="tab-create" role="tab" type="button">Create a network</button>
+        <button id="tab-join" role="tab" type="button">Join with a code</button>
+      </div>
+      <form id="create-form" autocomplete="off">
+        <p>Start a new private network. This Mac coordinates it and invites the others.</p>
+        <label for="name">Network name</label>
+        <input id="name" name="name" maxlength="63" spellcheck="false" autocapitalize="off">
+        <p class="hint">Lowercase letters, digits and “-”.</p>
+        <div class="actions">
+          <button class="primary" type="submit">Create network</button>
+        </div>
+      </form>
+      <form id="join-form" autocomplete="off" hidden>
+        <p>Paste the invite code from a device that coordinates the network.</p>
+        <label for="code">Invite code</label>
+        <textarea id="code" name="code" rows="3" maxlength="1024" spellcheck="false" autocapitalize="off"></textarea>
+        <div class="actions">
+          <button class="primary" type="submit">Join</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="engine" hidden>
+      <h2>Nestwork engine</h2>
+      <p id="engine-text"></p>
+      <div class="actions">
+        <button id="engine-retry" class="primary" type="button" hidden>Try again</button>
+      </div>
+    </section>
+
+    <section id="done" hidden>
+      <h2>All set</h2>
+      <p id="done-text"></p>
+      <div class="actions">
+        <button id="close" class="primary" type="button">Close</button>
+      </div>
+    </section>
+
+    <p id="busy" class="busy" hidden><span class="spinner" aria-hidden="true"></span><span id="busy-text"></span></p>
+    <p id="message" class="note" role="status" hidden></p>
+  </main>
+</body>
+</html>

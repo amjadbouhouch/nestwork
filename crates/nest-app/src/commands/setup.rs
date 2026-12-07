@@ -1,1 +1,548 @@
-//! Setup, Join and Create window commands (S-M6). Nothing here yet (S-M0).
+//! Setup and Join window commands (S-M6, High review: invite code input,
+//! the admin prompt, webview → Rust boundary).
+//!
+//! - The flow is `nest_ui::setup::flow` (pure, tested there); this file runs
+//!   the steps it asks for: detection (S-M3), the admin prompt
+//!   (`privileged::run`), `create_network` / `join` (`RayAdmin`), and the
+//!   engine LaunchAgent (S-M4 `install_engine`).
+//! - Every command checks the calling window's label (`setup` or `join`) on
+//!   top of the capability, and refuses any other window. String arguments
+//!   are capped before use; the invite code is decoded in Rust, never
+//!   echoed, never logged (`flow::join`). Replies are a [`View`] whose texts
+//!   are cleaned lines.
+//! - The admin prompt runs only from `setup_rayfish`, which the page calls on
+//!   a button click; the mode comes from the flow, never from the page.
+//! - Create and Join run in their own task: closing the window does not stop
+//!   them. A result for a window that was closed (or closed and opened
+//!   again) is dropped; the menu shows the new network from the engine's
+//!   Watch.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nest_core::ray::model::clean_message;
+use nest_core::ray::mutate::RayAdmin;
+use nest_ui::install::{InstallError, Mode};
+use nest_ui::setup::flow::{
+    self, Busy, Entry, Flow, MAX_CODE_INPUT, MAX_NAME_INPUT, MenuTarget, Task, View,
+};
+use nest_ui::setup::{self, ProbePaths, RayProbe, Refusal, SetupFacts};
+use nest_ui::view::OpenKind;
+use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+use crate::agents::{Agents, current_exe};
+
+/// The page both windows load.
+const PAGE: &str = "setup.html";
+
+/// Reply to a call from any other window.
+const REFUSED: &str = "This window may not use the setup commands.";
+
+/// Rayfish.app (plan §1.1); opened with `/usr/bin/open`, no other input.
+const RAYFISH_APP: &str = "/Applications/Rayfish.app";
+const OPEN: &str = "/usr/bin/open";
+/// `open` returns once Launch Services took the request.
+const OPEN_DEADLINE: Duration = Duration::from_secs(10);
+
+// ---------------------------------------------------------------------------
+// Commands (the webview boundary)
+
+type Reply = Result<View, String>;
+
+/// The core for a calling window, or [`REFUSED`].
+fn core_for<R: Runtime>(window: &WebviewWindow<R>) -> Result<Core<SystemHost>, String> {
+    Entry::of_label(window.label()).ok_or_else(|| REFUSED.to_owned())?;
+    Ok(core(window.app_handle()))
+}
+
+/// The window as it is now (no detection).
+#[tauri::command]
+pub async fn setup_view<R: Runtime>(window: WebviewWindow<R>) -> Reply {
+    core_for(&window)?.view(window.label())
+}
+
+/// Detect Rayfish again ("Check again"; also the first call of the page).
+#[tauri::command]
+pub async fn setup_check<R: Runtime>(window: WebviewWindow<R>) -> Reply {
+    core_for(&window)?.check(window.label()).await
+}
+
+/// Run the admin step the screen shows (a button click).
+#[tauri::command]
+pub async fn setup_rayfish<R: Runtime>(window: WebviewWindow<R>) -> Reply {
+    core_for(&window)?.rayfish(window.label()).await
+}
+
+/// Create a network named `name`.
+#[tauri::command]
+pub async fn setup_create<R: Runtime>(window: WebviewWindow<R>, name: String) -> Reply {
+    core_for(&window)?.create(window.label(), name).await
+}
+
+/// Join with the invite `code` the user pasted.
+#[tauri::command]
+pub async fn setup_join<R: Runtime>(window: WebviewWindow<R>, code: String) -> Reply {
+    core_for(&window)?.join(window.label(), code).await
+}
+
+/// "Try again" on a failed engine step.
+#[tauri::command]
+pub async fn setup_engine<R: Runtime>(window: WebviewWindow<R>) -> Reply {
+    core_for(&window)?.engine(window.label()).await
+}
+
+/// "Open Rayfish" (Rayfish.app mode).
+#[tauri::command]
+pub async fn setup_open_rayfish<R: Runtime>(window: WebviewWindow<R>) -> Reply {
+    core_for(&window)?.open_rayfish(window.label()).await
+}
+
+/// "Close" on the last screen.
+#[tauri::command]
+pub async fn setup_close<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
+    core_for(&window)?;
+    window
+        .close()
+        .map_err(|_| "The window could not be closed.".to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Menu rows and windows
+
+/// A setup-family menu row (`windows::open`).
+pub fn open<R: Runtime>(app: &AppHandle<R>, kind: OpenKind) {
+    match flow::menu_target(kind) {
+        MenuTarget::Window(entry) => show_window(app, entry),
+        MenuTarget::OpenRayfishApp => {
+            std::thread::spawn(|| {
+                if let Err(e) = open_rayfish_app() {
+                    eprintln!("Nestwork: {e}");
+                }
+            });
+        }
+        MenuTarget::RestartEngine => crate::tray::restart_engine(app),
+        MenuTarget::Other => {}
+    }
+}
+
+/// Focus the window for `entry`, or create it with a fresh flow. Its flow
+/// is dropped when the window is destroyed.
+fn show_window<R: Runtime>(app: &AppHandle<R>, entry: Entry) {
+    if let Some(w) = app.get_webview_window(entry.label()) {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let core = core(app);
+    core.opened(entry);
+    let built = WebviewWindowBuilder::new(app, entry.label(), WebviewUrl::App(PAGE.into()))
+        .title(entry.title())
+        .inner_size(460.0, 420.0)
+        .resizable(false)
+        .minimizable(false)
+        .maximizable(false)
+        .center()
+        .build();
+    match built {
+        Ok(w) => {
+            let on_close = core.clone();
+            w.on_window_event(move |event| {
+                if let tauri::WindowEvent::Destroyed = event {
+                    on_close.closed(entry);
+                }
+            });
+            let _ = w.set_focus();
+        }
+        Err(e) => {
+            core.closed(entry);
+            eprintln!(
+                "Nestwork: cannot open the {} window: {}",
+                entry.label(),
+                clean_message(&e.to_string())
+            );
+        }
+    }
+}
+
+/// The app's setup core (Tauri state, created on first use).
+fn core<R: Runtime>(app: &AppHandle<R>) -> Core<SystemHost> {
+    if let Some(c) = app.try_state::<Core<SystemHost>>() {
+        return c.inner().clone();
+    }
+    let admin = RayAdmin::from_env();
+    app.manage(Core::new(SystemHost::new(&admin), admin));
+    app.state::<Core<SystemHost>>().inner().clone()
+}
+
+/// "Restart engine" (menu): stop the engine LaunchAgent if loaded, then
+/// install and load it again for this executable (S-M4). `repair` alone
+/// rewrites only a plist that names another exe, so it cannot restart an
+/// engine whose plist is current, nor create a missing one. Blocking.
+pub fn restart_engine() -> Result<(), String> {
+    let exe = current_exe().map_err(|e| format!("cannot find this app: {e}"))?;
+    let agents = Agents::for_user().map_err(|e| clean_message(&e.to_string()))?;
+    agents
+        .remove_engine()
+        .and_then(|()| agents.install_engine(&exe))
+        .map_err(|e| clean_message(&e.to_string()))
+}
+
+/// Open Rayfish.app with Launch Services. Blocking; bounded.
+fn open_rayfish_app() -> Result<(), String> {
+    let failed = || "Rayfish could not be opened.".to_owned();
+    let mut child = Command::new(OPEN)
+        .arg(RAYFISH_APP)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| failed())?;
+    let end = Instant::now() + OPEN_DEADLINE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err(failed()),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(failed());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host: what the flow's steps do on this Mac
+
+/// The blocking work behind the steps. [`SystemHost`] in the app; a fake in
+/// tests. Every method runs on a blocking thread.
+pub trait Host: Send + Sync + 'static {
+    /// S-M3's facts (file checks, `plutil`) with this probe.
+    fn facts(&self, probe: RayProbe, refusal: Option<Refusal>) -> SetupFacts;
+    /// The admin prompt (`privileged::run`).
+    fn privileged(&self, mode: Mode) -> Result<String, InstallError>;
+    /// Install or repair the engine LaunchAgent (S-M4). One clean line on error.
+    fn install_engine(&self) -> Result<(), String>;
+    fn open_rayfish_app(&self) -> Result<(), String>;
+}
+
+/// The real host.
+pub struct SystemHost {
+    paths: ProbePaths,
+}
+
+impl SystemHost {
+    fn new(admin: &RayAdmin) -> Self {
+        SystemHost {
+            paths: flow::probe_paths(
+                admin.client().socket(),
+                admin.socket_owner(),
+                rustix::process::getuid().as_raw(),
+            ),
+        }
+    }
+}
+
+impl Host for SystemHost {
+    fn facts(&self, probe: RayProbe, refusal: Option<Refusal>) -> SetupFacts {
+        setup::gather(&self.paths, probe, refusal)
+    }
+
+    fn privileged(&self, mode: Mode) -> Result<String, InstallError> {
+        crate::privileged::run(mode, rustix::process::getuid().as_raw())
+    }
+
+    fn install_engine(&self) -> Result<(), String> {
+        let exe = current_exe().map_err(|e| format!("cannot find this app: {e}"))?;
+        Agents::for_user()
+            .and_then(|a| a.install_engine(&exe))
+            .map_err(|e| clean_message(&e.to_string()))
+    }
+
+    fn open_rayfish_app(&self) -> Result<(), String> {
+        open_rayfish_app()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core
+
+/// One window's flow; `id` tells a reopened window from the one before.
+struct Slot {
+    id: u64,
+    flow: Flow,
+}
+
+/// The flows of the open windows and what their steps use. Cheap to clone.
+pub struct Core<H: Host> {
+    inner: Arc<Inner<H>>,
+}
+
+impl<H: Host> Clone for Core<H> {
+    fn clone(&self) -> Self {
+        Core {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+struct Inner<H> {
+    host: H,
+    admin: RayAdmin,
+    flows: Mutex<HashMap<Entry, Slot>>,
+    next_id: AtomicU64,
+    /// Create/Join tasks that ran to the end (tests: a closed window does
+    /// not stop one).
+    #[cfg(test)]
+    finished: AtomicU64,
+}
+
+fn entry_of(label: &str) -> Result<Entry, String> {
+    Entry::of_label(label).ok_or_else(|| REFUSED.to_owned())
+}
+
+impl<H: Host> Core<H> {
+    pub fn new(host: H, admin: RayAdmin) -> Self {
+        Core {
+            inner: Arc::new(Inner {
+                host,
+                admin,
+                flows: Mutex::new(HashMap::new()),
+                next_id: AtomicU64::new(1),
+                #[cfg(test)]
+                finished: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// A window for `entry` opened: a fresh flow.
+    pub fn opened(&self, entry: Entry) {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        self.flows().insert(
+            entry,
+            Slot {
+                id,
+                flow: Flow::new(entry),
+            },
+        );
+    }
+
+    /// The window for `entry` is gone: its flow too.
+    pub fn closed(&self, entry: Entry) {
+        self.flows().remove(&entry);
+    }
+
+    fn flows(&self) -> std::sync::MutexGuard<'_, HashMap<Entry, Slot>> {
+        self.inner.flows.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `f` on the window's current flow (created if missing).
+    fn current<T>(&self, entry: Entry, f: impl FnOnce(&mut Slot) -> T) -> T {
+        let mut flows = self.flows();
+        let slot = flows.entry(entry).or_insert_with(|| Slot {
+            id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
+            flow: Flow::new(entry),
+        });
+        f(slot)
+    }
+
+    /// `f` on the flow `id`, if that window is still open.
+    fn same<T>(&self, entry: Entry, id: u64, f: impl FnOnce(&mut Flow) -> T) -> Option<T> {
+        let mut flows = self.flows();
+        flows
+            .get_mut(&entry)
+            .filter(|s| s.id == id)
+            .map(|s| f(&mut s.flow))
+    }
+
+    fn view_of(&self, entry: Entry) -> View {
+        self.current(entry, |s| s.flow.view())
+    }
+
+    /// Start `busy` on the window's flow: its id, or `None` when a step
+    /// already runs (a double click).
+    fn begin(&self, entry: Entry, busy: Busy) -> Option<u64> {
+        self.current(entry, |s| s.flow.begin(busy).then_some(s.id))
+    }
+
+    pub fn view(&self, label: &str) -> Reply {
+        Ok(self.view_of(entry_of(label)?))
+    }
+
+    pub async fn check(&self, label: &str) -> Reply {
+        let entry = entry_of(label)?;
+        if let Some(id) = self.begin(entry, Busy::Checking) {
+            self.detect(entry, id).await;
+            self.same(entry, id, Flow::end);
+            self.run_tasks(entry, id).await;
+        }
+        Ok(self.view_of(entry))
+    }
+
+    pub async fn rayfish(&self, label: &str) -> Reply {
+        let entry = entry_of(label)?;
+        let started = self.current(entry, |s| {
+            let mode = s.flow.privileged_mode()?;
+            s.flow.begin(Busy::Rayfish(mode)).then_some((s.id, mode))
+        });
+        let Some((id, mode)) = started else {
+            // Not a Rayfish step, a step runs, or "Check again" is due.
+            return Ok(self.view_of(entry));
+        };
+        let core = self.clone();
+        detached(async move {
+            let host = core.inner.clone();
+            let result = tokio::task::spawn_blocking(move || host.host.privileged(mode))
+                .await
+                .unwrap_or_else(|_| Err(InstallError::Spawn("the setup step stopped".into())));
+            core.same(entry, id, |f| f.privileged_done(mode, &result));
+            if !matches!(result, Err(InstallError::Timeout { .. })) {
+                core.detect(entry, id).await;
+            }
+            core.same(entry, id, Flow::end);
+            core.run_tasks(entry, id).await;
+        })
+        .await;
+        Ok(self.view_of(entry))
+    }
+
+    pub async fn create(&self, label: &str, name: String) -> Reply {
+        let entry = entry_of(label)?;
+        if let Err(e) = flow::check_text_arg("network name", &name, MAX_NAME_INPUT) {
+            self.current(entry, |s| s.flow.fail(&e));
+            return Ok(self.view_of(entry));
+        }
+        let Some(id) = self.begin(entry, Busy::Creating) else {
+            return Ok(self.view_of(entry));
+        };
+        let core = self.clone();
+        detached(async move {
+            let result = flow::create(&core.inner.admin, &name).await;
+            core.network_done(entry, id, result).await;
+        })
+        .await;
+        Ok(self.view_of(entry))
+    }
+
+    /// `code` is the raw paste: capped here, then decoded by `flow::join`
+    /// (whitespace removed; any other odd character fails the decode).
+    pub async fn join(&self, label: &str, code: String) -> Reply {
+        let entry = entry_of(label)?;
+        if code.len() > MAX_CODE_INPUT {
+            drop(code);
+            self.current(entry, |s| {
+                s.flow
+                    .fail("invalid invite code: too long (an invite code has at most 120 characters)")
+            });
+            return Ok(self.view_of(entry));
+        }
+        let Some(id) = self.begin(entry, Busy::Joining) else {
+            return Ok(self.view_of(entry));
+        };
+        let core = self.clone();
+        detached(async move {
+            let result = flow::join(&core.inner.admin, &code).await;
+            drop(code);
+            core.network_done(entry, id, result).await;
+        })
+        .await;
+        Ok(self.view_of(entry))
+    }
+
+    pub async fn engine(&self, label: &str) -> Reply {
+        let entry = entry_of(label)?;
+        let retry = self.current(entry, |s| s.flow.retry_engine().then_some(s.id));
+        if let Some(id) = retry {
+            self.run_tasks(entry, id).await;
+        }
+        Ok(self.view_of(entry))
+    }
+
+    pub async fn open_rayfish(&self, label: &str) -> Reply {
+        let entry = entry_of(label)?;
+        let Some(id) = self.begin(entry, Busy::OpeningApp) else {
+            return Ok(self.view_of(entry));
+        };
+        let host = self.inner.clone();
+        let result = tokio::task::spawn_blocking(move || host.host.open_rayfish_app())
+            .await
+            .unwrap_or_else(|_| Err("Rayfish could not be opened.".into()));
+        self.same(entry, id, |f| {
+            if let Err(e) = &result {
+                f.fail(e);
+            }
+            f.end();
+        });
+        Ok(self.view_of(entry))
+    }
+
+    async fn network_done(
+        &self,
+        entry: Entry,
+        id: u64,
+        result: Result<flow::NetworkDone, flow::StepError>,
+    ) {
+        self.same(entry, id, |f| {
+            f.network_done(result);
+            f.end();
+        });
+        self.run_tasks(entry, id).await;
+        #[cfg(test)]
+        self.inner.finished.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Detect Rayfish for flow `id` (its refusal included). The caller holds
+    /// the flow's busy state.
+    async fn detect(&self, entry: Entry, id: u64) {
+        let reading = flow::read(self.inner.admin.client()).await;
+        let Some(refusal) = self.same(entry, id, |f| f.refusal()) else {
+            return;
+        };
+        let host = self.inner.clone();
+        let probe = reading.probe;
+        let facts = tokio::task::spawn_blocking(move || host.host.facts(probe, refusal)).await;
+        match facts {
+            Ok(facts) => {
+                let state = setup::detect(&facts);
+                self.same(entry, id, |f| f.detected(state, reading.on_network));
+            }
+            Err(_) => {
+                self.same(entry, id, |f| f.fail("Rayfish could not be checked."));
+            }
+        }
+    }
+
+    /// Run the steps the flow asks for without a click (the engine agent).
+    async fn run_tasks(&self, entry: Entry, id: u64) {
+        loop {
+            let next = self.same(entry, id, |f| {
+                f.next_task() == Some(Task::InstallEngine) && f.begin(Busy::Engine)
+            });
+            if next != Some(true) {
+                return;
+            }
+            let host = self.inner.clone();
+            let result = tokio::task::spawn_blocking(move || host.host.install_engine())
+                .await
+                .unwrap_or_else(|_| Err("the engine step stopped".into()));
+            self.same(entry, id, |f| {
+                f.engine_done(result);
+                f.end();
+            });
+        }
+    }
+}
+
+/// Run `fut` in its own task and wait for it: if the caller is dropped (the
+/// window closed), the task still runs to the end.
+async fn detached(fut: impl Future<Output = ()> + Send + 'static) {
+    let _ = tokio::spawn(fut).await;
+}
+
+#[cfg(test)]
+mod tests;

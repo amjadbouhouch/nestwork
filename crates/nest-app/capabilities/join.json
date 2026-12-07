@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "join",
+  "description": "The join window (S-M6): the setup flow's commands only. No core, shell, fs, http or other plugin permissions.",
+  "local": true,
+  "windows": [
+    "join"
+  ],
+  "permissions": [
+    "allow-setup-view",
+    "allow-setup-check",
+    "allow-setup-rayfish",
+    "allow-setup-create",
+    "allow-setup-join",
+    "allow-setup-engine",
+    "allow-setup-open-rayfish",
+    "allow-setup-close"
+  ]
+}

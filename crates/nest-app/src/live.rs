@@ -11,7 +11,6 @@
 //! change" at once never turn into a busy loop.
 
 use std::future::Future;
-use std::path::Path;
 use std::time::Duration;
 
 use nest_core::Paths;
@@ -19,13 +18,10 @@ use nest_core::control::client::ControlClient;
 use nest_core::engine::EngineView;
 use nest_core::ray::RayClient;
 use nest_core::ray::model::{Overview, clean_message};
+use nest_core::ray::mutate::SocketOwner;
+use nest_ui::setup::{self, ProbePaths};
 use nest_ui::view::{EngineState, LocalFacts};
 use tokio::time::{Instant, sleep};
-
-/// Rayfish.app's install path (plan §1.1 "Already installed").
-const RAYFISH_APP: &str = "/Applications/Rayfish.app";
-/// The standalone service's LaunchDaemon (rf:src/cli/service.rs:78-106).
-const RAYFISH_PLIST: &str = "/Library/LaunchDaemons/com.rayfish.vpn.plist";
 
 /// How often the loop may ask.
 #[derive(Debug, Clone, Copy)]
@@ -61,25 +57,42 @@ pub trait Source: Send + Sync + 'static {
 }
 
 /// The real sources: the engine's control socket, the Rayfish socket and
-/// two `stat`s.
+/// S-M3's file probes (the same the Setup window uses).
 #[derive(Debug, Clone)]
 pub struct Sources {
     control: ControlClient,
     ray: RayClient,
+    probe: ProbePaths,
 }
 
 impl Sources {
-    pub fn new(paths: &Paths) -> Self {
+    /// `owner`: who the app's `RayAdmin` accepts as the socket's owner.
+    pub fn new(paths: &Paths, owner: SocketOwner) -> Self {
+        let ray = RayClient::from_env();
+        let probe = nest_ui::setup::flow::probe_paths(
+            ray.socket(),
+            owner,
+            rustix::process::getuid().as_raw(),
+        );
         Self {
             control: ControlClient::new(paths),
-            ray: RayClient::from_env(),
+            ray,
+            probe,
         }
     }
 
     /// Sources over a given engine socket and Rayfish client (tests).
     #[cfg(test)]
     pub fn from_parts(control: ControlClient, ray: RayClient) -> Self {
-        Self { control, ray }
+        let probe = ProbePaths {
+            socket: ray.socket().to_owned(),
+            ..ProbePaths::system()
+        };
+        Self {
+            control,
+            ray,
+            probe,
+        }
     }
 }
 
@@ -97,9 +110,11 @@ impl Source for Sources {
     }
 
     async fn local_facts(&self) -> LocalFacts {
-        tokio::task::spawn_blocking(|| LocalFacts {
-            rayfish_app: Path::new(RAYFISH_APP).exists(),
-            service_installed: Path::new(RAYFISH_PLIST).exists(),
+        let probe = self.probe.clone();
+        tokio::task::spawn_blocking(move || LocalFacts {
+            app_installed: std::fs::symlink_metadata(&probe.app).is_ok(),
+            service: setup::service_facts(&probe),
+            socket: setup::socket_fact(&probe.socket, &probe.trusted_uids),
         })
         .await
         .unwrap_or_default()

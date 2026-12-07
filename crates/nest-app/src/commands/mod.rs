@@ -10,8 +10,17 @@ pub mod approvals;
 pub mod invite;
 pub mod setup;
 
-/// The invoke handler with every app command. None yet (S-M0).
+/// The invoke handler with every app command.
 pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static
 {
-    tauri::generate_handler![]
+    tauri::generate_handler![
+        setup::setup_view,
+        setup::setup_check,
+        setup::setup_rayfish,
+        setup::setup_create,
+        setup::setup_join,
+        setup::setup_engine,
+        setup::setup_open_rayfish,
+        setup::setup_close,
+    ]
 }

@@ -14,7 +14,7 @@
 //!   child never blocks on a full pipe.
 //!
 //! Blocking: call [`run`] from a blocking thread (`spawn_blocking`), never a
-//! runtime thread. S-M6 (Setup window) is the caller.
+//! runtime thread. The Setup window (S-M6, `commands::setup`) is the caller.
 
 use std::io::Read;
 use std::path::Path;
@@ -36,7 +36,6 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Run `mode` as root for `uid` (must be this process's uid). `Ok` carries
 /// the tail of the script's messages. See the module doc.
-#[allow(dead_code)] // S-M6 (Setup window) calls it.
 pub fn run(mode: Mode, uid: u32) -> Result<String, InstallError> {
     let own = rustix::process::getuid().as_raw();
     run_with(
