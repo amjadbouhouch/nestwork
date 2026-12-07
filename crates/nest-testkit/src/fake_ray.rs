@@ -737,10 +737,33 @@ async fn handle(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
 }
 
 /// A socket file nobody listens on (connect gets `ConnectionRefused`), in `dir`.
+///
+/// Dropping the listener is not enough: a child that another test thread is
+/// spawning at that moment holds a copy of the listener's fd between fork and
+/// exec (close-on-exec closes it only at exec). Until then the socket still
+/// listens, so a connect succeeds and then sees a reset instead of
+/// `ConnectionRefused`. Return only once a connect is refused: a socket whose
+/// last fd is closed never listens again.
 pub fn stale_socket(dir: &Path) -> PathBuf {
     let path = dir.join("stale.sock");
     drop(std::os::unix::net::UnixListener::bind(&path).expect("bind stale socket"));
+    wait_until_refused(&path, Duration::from_secs(10));
     path
+}
+
+/// Wait until connecting to the Unix socket at `path` is refused (no
+/// process holds its listener any more). Panics after `deadline`.
+fn wait_until_refused(path: &Path, deadline: Duration) {
+    let until = std::time::Instant::now() + deadline;
+    loop {
+        match std::os::unix::net::UnixStream::connect(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return,
+            Ok(_) if std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => panic!("{} still accepts connections: {other:?}", path.display()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2052,6 +2075,31 @@ mod tests {
         // `self` and ids still work; the flexible resolver adds literals.
         assert_eq!(r.resolve_flexible("self"), Some(endpoint_hex(1)));
         assert_eq!(r.resolve_flexible(&endpoint_hex(2)), Some(endpoint_hex(2)));
+    }
+
+    /// The listener fd lives on elsewhere for a while (as in a child between
+    /// fork and exec): waiting returns only after the last copy is closed,
+    /// and a connect is refused from then on.
+    #[test]
+    fn stale_socket_wait_outlasts_an_inherited_listener_fd() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let inherited = listener.try_clone().unwrap();
+        drop(listener);
+        // Without waiting, the socket still listens.
+        assert!(std::os::unix::net::UnixStream::connect(&path).is_ok());
+        let hold = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            drop(inherited);
+        });
+        wait_until_refused(&path, Duration::from_secs(10));
+        assert!(started.elapsed() >= hold, "{:?}", started.elapsed());
+        let err = std::os::unix::net::UnixStream::connect(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+        holder.join().unwrap();
     }
 
     #[test]
