@@ -1,0 +1,41 @@
+# Linux proof: the full gate (scripts/check.sh) on Linux, in the same image as
+# the old local Docker proof (~/.crew/nestwork/linux-test.sh), so Linux builds
+# no longer run on the developer's Mac. macOS runs check.sh locally.
+name: linux
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: rust:1.97.1-bookworm
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      # term_cmds tests: fish is installed below, so a missing fish is a failure.
+      NW_REQUIRE_FISH: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test shells and sftp-server
+        run: apt-get update -qq && apt-get install -y -qq openssh-sftp-server tcsh fish
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            target
+          key: linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: linux-
+      - name: scripts/check.sh
+        run: scripts/check.sh
