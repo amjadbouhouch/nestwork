@@ -11,16 +11,29 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use nest_core::clip::{ClipEvent, ClipSettings, ClipStatus};
+use nest_core::clip::{ClipEvent, ClipSettings, ClipStatus, concealed, transfer_timeout};
 use nest_core::control::ControlClient;
+use nest_core::link::DialOptions;
 use nest_core::{NestError, Paths};
 
 use super::engine::clean;
 use super::pending::{unix_now, when};
 
-/// Reply deadline for push/pull: the engine dials the peer first
-/// (its whole dial is bounded at 30 s, plus the transfer).
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(45);
+/// Extra wait for the engine's answer beyond its own bound on a transfer.
+const REPLY_MARGIN: Duration = Duration::from_secs(5);
+
+/// Reply deadline for push/pull: the engine's bound on one transfer
+/// (Rayfish lookup, dial, request, reply, close) plus a margin, so the
+/// engine's own error arrives before we give up.
+fn reply_timeout() -> Duration {
+    transfer_timeout(&DialOptions::default()) + REPLY_MARGIN
+}
+
+/// Printed by `clip auto on` where the OS cannot tell password-manager
+/// copies apart.
+const NO_CONCEALED_CHECK_WARNING: &str = "Warning: this machine cannot tell password-manager \
+     copies apart. With automatic sync on, every copy, passwords included, is sent to your \
+     approved machines, and they can read this clipboard.";
 
 /// Copy text between machines: push, pull, or automatic sync
 #[derive(Debug, clap::Args)]
@@ -62,14 +75,14 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     match args.command {
         Command::Push { peer } => {
             let r = client
-                .with_reply_timeout(TRANSFER_TIMEOUT)
+                .with_reply_timeout(reply_timeout())
                 .clip_push(&peer)
                 .await?;
             println!("Sent {} to {:?}.", bytes(r.bytes), clean(&r.peer));
         }
         Command::Pull { peer } => {
             let r = client
-                .with_reply_timeout(TRANSFER_TIMEOUT)
+                .with_reply_timeout(reply_timeout())
                 .clip_pull(&peer)
                 .await?;
             println!(
@@ -81,7 +94,12 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         Command::Auto { state } => {
             let on = matches!(state, OnOff::On);
             match client.clip_auto(on).await {
-                Ok(s) => println!("Automatic clipboard sync is {}.", on_off(s.auto)),
+                Ok(s) => {
+                    println!("Automatic clipboard sync is {}.", on_off(s.auto));
+                    if s.auto && !s.concealed_check {
+                        eprintln!("{NO_CONCEALED_CHECK_WARNING}");
+                    }
+                }
                 Err(NestError::EngineUnavailable { .. }) => {
                     let p = paths.clone();
                     tokio::task::spawn_blocking(move || ClipSettings { auto: on }.save(&p))
@@ -91,6 +109,9 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
                          it applies when `nestwork daemon` starts).",
                         on_off(on)
                     );
+                    if on && !concealed::SUPPORTED {
+                        eprintln!("{NO_CONCEALED_CHECK_WARNING}");
+                    }
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -133,8 +154,9 @@ fn render_status(s: &ClipStatus, now: u64) -> String {
         if s.concealed_check {
             "password-manager copies are never sent"
         } else {
-            "this OS cannot tell password-manager copies apart; keep auto sync off \
-             if you copy secrets"
+            "this OS cannot tell password-manager copies apart: while auto sync is \
+             on, every copy (passwords included) is sent to approved machines and they \
+             can read this clipboard; while it is off, nothing is shared"
         }
     );
     let _ = writeln!(out, "Limit:       {}", bytes(s.max_bytes));
@@ -188,9 +210,21 @@ mod tests {
         };
         let t = render_status(&s, 100);
         assert!(t.contains("Auto sync:   on"), "{t}");
-        assert!(t.contains("keep auto sync off"), "{t}");
+        assert!(t.contains("passwords included"), "{t}");
+        assert!(t.contains("while it is off, nothing is shared"), "{t}");
         assert!(t.contains("5 bytes \"desk?[2J\""), "{t}");
         assert!(!t.contains('\u{1b}'), "{t:?}");
         assert!(t.contains("Received:    1 (last: none)"), "{t}");
+    }
+
+    #[test]
+    fn reply_waits_longer_than_the_engine_may_take() {
+        let d = DialOptions::default();
+        assert!(reply_timeout() > transfer_timeout(&d));
+        // Lookup + dial + push write + reply read + close, as listed in the finding.
+        assert!(
+            reply_timeout()
+                > Duration::from_secs(5) + d.deadline + d.link.read_timeout + d.link.write_timeout
+        );
     }
 }

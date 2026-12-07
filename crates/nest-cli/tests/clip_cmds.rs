@@ -4,8 +4,10 @@
 //! nest-core/tests/clip.rs. No Rayfish, no network, no real clipboard.
 
 use std::process::{Output, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
+use nest_core::clip::{MemoryClipboard, concealed};
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
 use nest_testkit::homes::TempHome;
 use nest_testkit::two_engines::TestEngine;
@@ -42,6 +44,13 @@ async fn auto_setting_is_saved_when_no_engine_runs() {
         text(&out.stdout).contains("is on (saved"),
         "{}",
         text(&out.stdout)
+    );
+    // Warned where this OS has no concealed check (Linux), not on macOS.
+    assert_eq!(
+        text(&out.stderr).contains("passwords included"),
+        !concealed::SUPPORTED,
+        "{}",
+        text(&out.stderr)
     );
     let out = run(&home, &["clip", "status"]).await;
     assert!(text(&out.stdout).contains("Auto sync:   on (saved)"));
@@ -88,14 +97,56 @@ async fn auto_and_status_go_through_the_running_engine() {
     assert_eq!(out.status.code(), Some(0));
     assert!(!eng.engine().clip_status().auto);
 
-    // Rayfish is down for this engine: push fails with its message, exit 1.
-    let out = run(home, &["clip", "push", "desktop"]).await;
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    // No warning: this engine's clipboard tells password-manager copies apart.
+    let out = run(home, &["clip", "auto", "on"]).await;
     assert!(
-        text(&out.stderr).contains("clipboard"),
+        !text(&out.stderr).contains("Warning"),
         "{}",
         text(&out.stderr)
     );
+}
+
+#[tokio::test]
+async fn auto_on_warns_where_passwords_cannot_be_told_apart() {
+    let eng = TestEngine::start_with(TempHome::new().unwrap(), "a", |cfg| {
+        cfg.clip.clipboard = Arc::new(MemoryClipboard::new().without_concealed_check());
+    })
+    .await
+    .unwrap();
+    let out = run(eng.home(), &["clip", "auto", "on"]).await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(err.contains("every copy, passwords included"), "{err}");
+    assert!(err.contains("they can read this clipboard"), "{err}");
+    let out = run(eng.home(), &["clip", "status"]).await;
+    assert!(
+        text(&out.stdout).contains("cannot tell password-manager copies apart"),
+        "{}",
+        text(&out.stdout)
+    );
+    // Turning it off does not warn.
+    let out = run(eng.home(), &["clip", "auto", "off"]).await;
+    assert!(text(&out.stderr).is_empty(), "{}", text(&out.stderr));
+}
+
+#[tokio::test]
+async fn push_and_pull_exit_3_when_the_engine_cannot_reach_rayfish() {
+    let clip = MemoryClipboard::new();
+    let c = clip.clone();
+    let eng = TestEngine::start_with(TempHome::new().unwrap(), "a", move |cfg| {
+        cfg.clip.clipboard = Arc::new(c);
+    })
+    .await
+    .unwrap();
+    // Text to send, so push gets as far as looking the peer up in Rayfish.
+    clip.copy("ready to go");
+    for args in [["clip", "push", "desktop"], ["clip", "pull", "desktop"]] {
+        let out = run(eng.home(), &args).await;
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {err}");
+        assert!(err.contains("Rayfish is not running"), "{args:?}: {err}");
+    }
+    assert_eq!(eng.engine().clip_status().sent, 0);
 }
 
 #[tokio::test]
