@@ -5,8 +5,10 @@
 #                     └► build-linux (x86_64, aarch64) ┴► assemble ─► publish
 #
 # - verify: tag == v + workspace version, tag annotated and on main, CHANGELOG
-#   section, Rayfish pins == published sidecars, ci.yml green for the commit.
-#   Nothing builds before it passes.
+#   section, scripts lint (install.sh.in: sh -n under dash and bash,
+#   shellcheck), Rayfish pins == published sidecars, ci.yml green for the
+#   commit. Nothing builds before it passes. It hands the pins and the macOS
+#   Rayfish root script to `assemble`, which renders install.sh.
 # - Builds are clean: no cache (a tag build must not restore what other refs
 #   wrote), --locked, CARGO_INCREMENTAL=0. Every job checks its own archive.
 # - Only `publish` can write (contents, attestations, id-token); every other job
@@ -108,19 +110,31 @@ jobs:
           else
             scripts/release-steps.sh changelog "$VERSION" --or-unreleased
           fi
-      - name: Scripts lint (shellcheck)
+      - name: Scripts lint (shellcheck, install.sh.in under dash and bash)
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
           shellcheck --version
           shellcheck scripts/*.sh
+          shellcheck -s sh scripts/install.sh.in
+          dash -n scripts/install.sh.in
+          bash -n scripts/install.sh.in
       - name: Rayfish pins equal the published sidecars
         id: pins
         run: |
           rayfish=$(cargo metadata --format-version 1 --locked | scripts/release-steps.sh rayfish-tag)
-          cargo run -q --locked -p nest-ui --example rayfish_pins > "$RUNNER_TEMP/pins.txt"
-          scripts/release-steps.sh pins "$RUNNER_TEMP/pins.txt" \
+          mkdir install-inputs
+          cargo run -q --locked -p nest-ui --example rayfish_pins > install-inputs/pins.txt
+          cargo run -q --locked -p nest-ui --example rayfish_root_script > install-inputs/rayfish-root.sh
+          scripts/release-steps.sh pins install-inputs/pins.txt \
             "https://github.com/rayfish/rayfish/releases/download/$rayfish"
           echo "rayfish=$rayfish" >> "$GITHUB_OUTPUT"
+      # install.sh is rendered in `assemble`, once the archive hashes exist.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: install-inputs
+          path: install-inputs/
+          if-no-files-found: error
+          retention-days: 7
       - name: ci.yml passed for this commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -293,9 +307,19 @@ jobs:
           pattern: archive-*
           merge-multiple: true
           path: release/files
-      - name: SHA256SUMS and notes
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: install-inputs
+          path: install-inputs
+      - name: install.sh, SHA256SUMS and notes
         run: |
           scripts/release-steps.sh archives release/files "$VERSION"
+          scripts/release-steps.sh render-install scripts/install.sh.in release/files/install.sh \
+            "$VERSION" "$RAYFISH" release/files install-inputs/pins.txt install-inputs/rayfish-root.sh
+          dash -n release/files/install.sh
+          bash -n release/files/install.sh
+          command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
+          shellcheck -s sh release/files/install.sh
           scripts/release-steps.sh sums release/files > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" release/files/SHA256SUMS
           cat release/files/SHA256SUMS
