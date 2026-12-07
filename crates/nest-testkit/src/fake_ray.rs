@@ -120,12 +120,14 @@ impl Eq for Kind {}
 /// How Rayfish v0.5.21 resolves the `peer` field of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolver {
-    /// `resolve_peer_name` (used by `Ping`): `<hostname>` or `<hostname>.ray`
-    /// via Magic DNS (first network that has it), `self`, or an endpoint-id
-    /// prefix that names exactly one peer. **No IPv6 addresses.**
+    /// `resolve_peer_name` (used by `Ping`): a Magic DNS name (`<host>`,
+    /// `<host>.ray`, `<host>.<network>[.ray]`; exact, case-sensitive, valid
+    /// hostnames only), `self`, or an endpoint-id prefix that names exactly
+    /// one peer. **No IPv6 addresses.** See [`FakeStatus::resolve_peer`].
     Name,
     /// `resolve_peer_flexible` (firewall `--peer`): everything `Name` takes,
-    /// plus a mesh IPv6 of a roster peer.
+    /// plus a mesh IPv6 or a full device or user identity of a roster peer.
+    /// See [`FakeStatus::resolve_flexible`].
     Flexible,
 }
 
@@ -1018,6 +1020,18 @@ pub fn is_open_read(req: &IpcMessage) -> bool {
 
 /// `s` parsed as a Rayfish `EndpointId` (the type is not nameable from
 /// `ray_proto`, so it is taken from a `PeerStatus` field), in canonical hex.
+/// Rayfish's hostname rule (rf:src/hostname.rs:116-125): 1-63 characters
+/// of `a-z`, `0-9` and `-`, not starting or ending with `-`.
+fn is_valid_hostname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 fn parse_endpoint(s: &str) -> Option<String> {
     fn go<T: FromStr + ToString>(_like: &T, s: &str) -> Option<String> {
         s.parse::<T>().ok().map(|t| t.to_string())
@@ -1766,41 +1780,17 @@ impl FakeStatus {
         }
     }
 
-    /// `resolve_peer_flexible`, what `FirewallAdd` uses: Magic DNS name on
-    /// any network first (rf:src/daemon/network_registry.rs:1714-1738), then
-    /// a unique short-id prefix on any network (…:1815-1838), then a live
-    /// peer's mesh IPv6 (…:1748-1752), then a literal IPv6 or full device or
-    /// user identity (…:1753-1758, rf:src/membership.rs:255-270).
+    /// `resolve_peer_flexible`, what `FirewallAdd` uses
+    /// (rf:src/daemon/network_registry.rs:1744-1765): everything
+    /// [`Resolver::Name`] takes ([`FakeStatus::resolve_peer`]: Magic DNS
+    /// name, `self`, unique id prefix), then a live peer's mesh IPv6
+    /// (…:1748-1752), then a literal IPv6 or full device or user identity
+    /// of a roster member (…:1753-1758, rf:src/membership.rs:255-270).
     pub fn resolve_flexible(&self, selector: &str) -> Option<String> {
+        if let Some(id) = self.resolve_peer(Resolver::Name, selector) {
+            return Some(id);
+        }
         let peers = || self.networks.iter().flat_map(|n| n.peers.iter());
-        let name = selector.strip_suffix(".ray").unwrap_or(selector);
-        if let Some(p) = peers().find(|p| {
-            p.hostname
-                .as_deref()
-                .is_some_and(|h| h.eq_ignore_ascii_case(name))
-        }) {
-            return Some(p.endpoint_id.to_string());
-        }
-        if !selector.is_empty() {
-            let mut found: Option<String> = None;
-            for p in peers() {
-                let id = p.endpoint_id.to_string();
-                if !id.starts_with(selector) {
-                    continue;
-                }
-                match &found {
-                    None => found = Some(id),
-                    Some(f) if *f == id => {}
-                    Some(_) => {
-                        found = None;
-                        break;
-                    }
-                }
-            }
-            if found.is_some() {
-                return found;
-            }
-        }
         if let Ok(v6) = selector.parse::<Ipv6Addr>()
             && let Some(p) = peers().find(|p| p.ipv6 == v6)
         {
@@ -1813,6 +1803,39 @@ impl FakeStatus {
                     || p.user_identity.is_some_and(|u| u.to_string() == id)
             })
             .map(|p| p.endpoint_id.to_string())
+    }
+
+    /// The Magic DNS step of `resolve_peer_name`
+    /// (rf:src/daemon/network_registry.rs:1714-1738): `name` gets `.ray`
+    /// appended unless it ends with it, then `resolve_name`
+    /// (rf:src/dns/mod.rs:389-411) looks it up. `<host>.<network>.ray` (the
+    /// last dot splits) whose network this node has: only that network,
+    /// and a miss there is a miss (no fallback). Otherwise `<host>.ray`:
+    /// every network, first hit (Rayfish iterates a `HashMap`, so which one
+    /// is unspecified; tests must not rely on a name two networks give to
+    /// different peers). Lookups are exact and case-sensitive, and the table
+    /// only holds valid hostnames (rf:src/dns/mod.rs:174-177,
+    /// rf:src/hostname.rs:116-125: 1-63 of `a-z0-9-`, no leading or trailing
+    /// `-`), so `Desktop` never resolves by name. This node's own hostname is
+    /// in Rayfish's table too (rf:src/daemon/mesh/install.rs:190-194); the
+    /// fake does not model it.
+    fn magic_dns(&self, name: &str) -> Option<String> {
+        let stripped = name.strip_suffix(".ray").unwrap_or(name);
+        let lookup = |net: &NetworkStatus, host: &str| {
+            if !is_valid_hostname(host) {
+                return None;
+            }
+            net.peers
+                .iter()
+                .find(|p| p.hostname.as_deref() == Some(host))
+                .map(|p| p.endpoint_id.to_string())
+        };
+        if let Some((host, network)) = stripped.rsplit_once('.')
+            && let Some(net) = self.networks.iter().find(|n| n.name == network)
+        {
+            return lookup(net, host);
+        }
+        self.networks.iter().find_map(|n| lookup(n, stripped))
     }
 
     /// Rayfish's `device_user_map.resolve`: the user identity a device is
@@ -1829,25 +1852,22 @@ impl FakeStatus {
     }
 
     /// The endpoint id (hex) Rayfish would resolve `name` to, or `None`.
-    /// See [`Resolver`] for the rules.
+    /// See [`Resolver`] for the rules. `Name` is `resolve_peer_name`
+    /// (rf:src/daemon/network_registry.rs:1714-1738): Magic DNS
+    /// ([`FakeStatus::magic_dns`]), then `resolve_short_id_any_network`
+    /// (…:1815-1838): `self`, or an endpoint-id prefix naming exactly one
+    /// peer (the same peer on two networks counts once).
     pub fn resolve_peer(&self, resolver: Resolver, name: &str) -> Option<String> {
+        if resolver == Resolver::Flexible {
+            return self.resolve_flexible(name);
+        }
+        if let Some(id) = self.magic_dns(name) {
+            return Some(id);
+        }
         if name == "self" {
             return Some(endpoint_hex(self.seed));
         }
         let peers = || self.networks.iter().flat_map(|n| n.peers.iter());
-        // Magic DNS: `<host>.ray` (suffix optional); the first match wins.
-        let host = name.strip_suffix(".ray").unwrap_or(name);
-        if !host.is_empty()
-            && let Some(p) = peers().find(|p| {
-                p.hostname
-                    .as_deref()
-                    .is_some_and(|h| h.eq_ignore_ascii_case(host))
-            })
-        {
-            return Some(p.endpoint_id.to_string());
-        }
-        // Endpoint-id prefix naming exactly one peer (same peer on two
-        // networks counts once).
         if !name.is_empty() {
             let mut ids: Vec<String> = peers()
                 .map(|p| p.endpoint_id.to_string())
@@ -1858,12 +1878,6 @@ impl FakeStatus {
             if let [one] = ids.as_slice() {
                 return Some(one.clone());
             }
-        }
-        if resolver == Resolver::Flexible
-            && let Ok(ip) = name.parse::<Ipv6Addr>()
-            && let Some(p) = peers().find(|p| p.ipv6 == ip)
-        {
-            return Some(p.endpoint_id.to_string());
         }
         None
     }
@@ -1989,7 +2003,10 @@ mod tests {
         let r = roster();
         let name = |n: &str| r.resolve_peer(Resolver::Name, n);
         assert_eq!(name("desktop"), Some(endpoint_hex(2)));
-        assert_eq!(name("DESKTOP.ray"), Some(endpoint_hex(2)));
+        assert_eq!(name("desktop.ray"), Some(endpoint_hex(2)));
+        // Magic DNS lookups are exact: no case folding.
+        assert_eq!(name("DESKTOP.ray"), None);
+        assert_eq!(name("Desktop"), None);
         assert_eq!(name("self"), Some(endpoint_hex(1)));
         assert_eq!(name(&endpoint_hex(3)), Some(endpoint_hex(3)));
         assert_eq!(
@@ -2005,6 +2022,36 @@ mod tests {
             r.resolve_peer(Resolver::Flexible, &ipv6(1, 2).to_string()),
             Some(endpoint_hex(2))
         );
+    }
+
+    #[test]
+    fn magic_dns_forms_follow_rayfish() {
+        // rf:src/dns/mod.rs:389-411: `<host>.<net>.ray` looks in that
+        // network only; a network this node lacks makes it a plain (dotted,
+        // so never valid) hostname.
+        let mut r = roster();
+        r.networks[1]
+            .peers
+            .push(peer(5, Some("nas"), PeerState::Idle));
+        let name = |r: &FakeStatus, n: &str| r.resolve_peer(Resolver::Name, n);
+        assert_eq!(name(&r, "nas.work.ray"), Some(endpoint_hex(5)));
+        assert_eq!(name(&r, "nas.work"), Some(endpoint_hex(5)));
+        assert_eq!(
+            name(&r, "nas.home.ray"),
+            None,
+            "no fallback to other networks"
+        );
+        assert_eq!(name(&r, "nas.mars.ray"), None);
+        assert_eq!(name(&r, "desktop.home.ray"), Some(endpoint_hex(2)));
+        assert_eq!(name(&r, "nas.ray.ray"), None);
+        // A roster name Rayfish's table refuses never resolves by name
+        // (rf:src/dns/mod.rs:174-177, rf:src/hostname.rs:116-125).
+        r.networks[0].peers[0].hostname = Some("Desktop".into());
+        assert_eq!(name(&r, "Desktop"), None);
+        assert_eq!(r.resolve_flexible("Desktop"), None);
+        // `self` and ids still work; the flexible resolver adds literals.
+        assert_eq!(r.resolve_flexible("self"), Some(endpoint_hex(1)));
+        assert_eq!(r.resolve_flexible(&endpoint_hex(2)), Some(endpoint_hex(2)));
     }
 
     #[test]
