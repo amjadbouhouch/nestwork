@@ -374,7 +374,10 @@ Setup: on both machines, a terminal running `nestwork daemon`.
   stop the daemon, `mv ~/.nestwork/identity.key /tmp/identity.key.2`, start the daemon), so there
   is a new key to find. Then on `mac`: stop `nestwork daemon`, run the trust-reset, start the
   daemon again, and do the push, services, pending and approve steps above. Same results.
-  (Put the old key back afterwards if you want, then trust-reset and approve again.)
+  To go back to the original key afterwards: on `linux`, stop the daemon,
+  `mv /tmp/identity.key ~/.nestwork/identity.key` (the key moved first; `/tmp/identity.key.2` is
+  the one from the repeat), start the daemon; on `mac`, the trust-reset again. The original key
+  was approved in 11.5, so nothing needs approving.
 - [ ] **11.9 Files are private.**
   Do: `ls -l ~/.nestwork/identity.key ~/.nestwork/approvals.toml ~/.nestwork/known_peers.toml`
   Expect: all `-rw-------`.
