@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant};
 
 use nest_core::engine::EngineView;
 use nest_core::ray::model::{Conn, Machine, Online, Overview, clean_message, clean_name};
@@ -37,6 +38,11 @@ pub const MAX_PENDING_JOIN_ROWS: usize = 5;
 
 /// Longest error text shown in the toggle's error row (characters).
 pub const MAX_ERROR_CHARS: usize = 120;
+
+/// After Rayfish accepted `Up`/`Down`, the toggle shows the wanted state
+/// ("Connecting…" / "Disconnecting…") until a reading agrees, at most this
+/// long; then the reading wins as it is. The engine polls Rayfish every 5 s.
+pub const PENDING_TOGGLE_FOR: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
 // Inputs
@@ -159,6 +165,9 @@ pub struct MenuInput {
     pub toggle_busy: bool,
     /// The last `Up`/`Down` failed with this (already cleaned) message.
     pub toggle_error: Option<String>,
+    /// Rayfish accepted `Up` (true) / `Down` (false) and no reading shows it
+    /// yet ([`PendingToggle::settle`] decides how long).
+    pub pending_connected: Option<bool>,
     /// "Open at login" state; `None` = unknown (not read yet, or the
     /// LaunchAgents folder could not be read): the row is disabled.
     pub open_at_login: Option<bool>,
@@ -416,13 +425,29 @@ fn toggle_allowed(input: &MenuInput, overview: Option<&Overview>) -> bool {
 fn status_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
     let mut rows = Vec::new();
     let active = overview.is_some_and(|o| o.active);
-    rows.push(Row {
-        id: "connected".into(),
-        kind: RowKind::Check(active),
-        label: "Connected".into(),
-        enabled: toggle_allowed(input, overview) && !input.toggle_busy,
-        action: Some(Action::SetConnected(!active)),
-        children: Vec::new(),
+    rows.push(match input.pending_connected {
+        // Accepted, not visible in a reading yet: show where it is going.
+        Some(wanted) => Row {
+            id: "connected".into(),
+            kind: RowKind::Check(wanted),
+            label: if wanted {
+                "Connecting…"
+            } else {
+                "Disconnecting…"
+            }
+            .into(),
+            enabled: false,
+            action: Some(Action::SetConnected(!wanted)),
+            children: Vec::new(),
+        },
+        None => Row {
+            id: "connected".into(),
+            kind: RowKind::Check(active),
+            label: "Connected".into(),
+            enabled: toggle_allowed(input, overview) && !input.toggle_busy,
+            action: Some(Action::SetConnected(!active)),
+            children: Vec::new(),
+        },
     });
     if let Some(e) = &input.toggle_error {
         rows.push(Row::info(
@@ -768,6 +793,29 @@ fn clean_capped(s: &str, max: usize) -> String {
     let mut cut: String = cleaned.chars().take(max).collect();
     cut.push('…');
     cut
+}
+
+// ---------------------------------------------------------------------------
+// Pending toggle
+// ---------------------------------------------------------------------------
+
+/// A Connected change Rayfish accepted at `since` that no reading shows yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingToggle {
+    pub wanted: bool,
+    pub since: Instant,
+}
+
+impl PendingToggle {
+    /// What is left of `pending` given the reading's `active` (`None`: no
+    /// Rayfish reading) at `now`: cleared once the reading matches the wanted
+    /// state, or once [`PENDING_TOGGLE_FOR`] has passed (the reading is then
+    /// shown as it is, even if it disagrees).
+    pub fn settle(pending: Option<Self>, active: Option<bool>, now: Instant) -> Option<Self> {
+        pending.filter(|p| {
+            active != Some(p.wanted) && now.saturating_duration_since(p.since) < PENDING_TOGGLE_FOR
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

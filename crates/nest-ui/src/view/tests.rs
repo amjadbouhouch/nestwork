@@ -101,6 +101,7 @@ fn input(engine: EngineState) -> MenuInput {
         setup,
         toggle_busy: false,
         toggle_error: None,
+        pending_connected: None,
         open_at_login: None,
         login_busy: false,
         login_error: None,
@@ -815,6 +816,76 @@ fn toggle_error_is_one_capped_clean_line() {
     );
     assert!(e.label.chars().count() <= "Could not change: ".len() + MAX_ERROR_CHARS + 1);
     assert!(!e.enabled);
+}
+
+#[test]
+fn golden_disconnecting_while_reading_still_says_active() {
+    let mut i = reachable(home());
+    i.pending_connected = Some(false);
+    let got = text(&i);
+    assert!(
+        got.starts_with("[ ] Disconnecting…  (disabled)  => up\nThis Mac: mbp — fd00:1::1 >\n"),
+        "{got}"
+    );
+}
+
+#[test]
+fn golden_connecting_while_reading_still_says_standby() {
+    let mut o = home();
+    o.active = false;
+    let mut i = reachable(o);
+    i.pending_connected = Some(true);
+    let got = text(&i);
+    assert!(
+        got.starts_with(
+            "\
+[x] Connecting…  (disabled)  => down
+Standby: mesh traffic off; peers still see this Mac  (disabled)
+"
+        ),
+        "{got}"
+    );
+    // Same rows as the plain menu: the label and check change in place.
+    let mut plain = i.clone();
+    plain.pending_connected = None;
+    assert!(MenuModel::build(&i).same_shape(&MenuModel::build(&plain)));
+}
+
+#[test]
+fn pending_toggle_clears_on_a_matching_reading() {
+    let t0 = std::time::Instant::now();
+    let p = Some(PendingToggle {
+        wanted: false,
+        since: t0,
+    });
+    let soon = t0 + std::time::Duration::from_secs(1);
+    // Reading still active (old): kept.
+    assert_eq!(PendingToggle::settle(p, Some(true), soon), p);
+    // No Rayfish reading at all: kept (until the time limit).
+    assert_eq!(PendingToggle::settle(p, None, soon), p);
+    // Reading now in standby: cleared, the reading shows it.
+    assert_eq!(PendingToggle::settle(p, Some(false), soon), None);
+    assert_eq!(PendingToggle::settle(None, Some(true), soon), None);
+}
+
+#[test]
+fn pending_toggle_clears_after_ten_seconds_even_if_the_reading_disagrees() {
+    let t0 = std::time::Instant::now();
+    let p = Some(PendingToggle {
+        wanted: true,
+        since: t0,
+    });
+    let just_before = t0 + PENDING_TOGGLE_FOR - std::time::Duration::from_millis(1);
+    assert_eq!(PendingToggle::settle(p, Some(false), just_before), p);
+    assert_eq!(
+        PendingToggle::settle(p, Some(false), t0 + PENDING_TOGGLE_FOR),
+        None
+    );
+    assert_eq!(
+        PendingToggle::settle(p, None, t0 + PENDING_TOGGLE_FOR * 3),
+        None
+    );
+    assert_eq!(PENDING_TOGGLE_FOR, std::time::Duration::from_secs(10));
 }
 
 #[test]

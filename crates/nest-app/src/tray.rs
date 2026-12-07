@@ -3,8 +3,14 @@
 //!
 //! - State: the latest live reading ([`crate::live`]), the toggle's
 //!   in-flight slot and its last outcome live in [`Shared`] (Tauri state).
-//!   Any change calls [`refresh`], which builds a new model and hands it to
-//!   the main thread.
+//!   Any change calls [`refresh`], which posts a task to the main thread;
+//!   the task builds the model from the state *at that moment* and shows it.
+//!   Tasks run in posting order and each reads the newest state, so the last
+//!   one always shows the newest state (a model built earlier on another
+//!   thread can never land last). Locks: the task takes `state`, builds,
+//!   releases it, then takes `shown`; the two are never held together, and
+//!   neither is held across a call that can re-enter (`refresh` from the main
+//!   thread runs its task at once).
 //! - Rendering happens on the main thread only (Tauri/muda menus are
 //!   main-thread objects; tauri-2.12.7 `menu/mod.rs:26-40` hops there for
 //!   every call, and a call made on the main thread runs at once,
@@ -18,11 +24,13 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use nest_core::Paths;
 use nest_core::ray::mutate::RayAdmin;
 use nest_ui::view::{
-    Action, EngineState, InFlight, LocalFacts, MenuInput, MenuModel, Row, RowKind, Setup, menu_text,
+    Action, EngineState, InFlight, LocalFacts, MenuInput, MenuModel, PENDING_TOGGLE_FOR,
+    PendingToggle, Row, RowKind, Setup, menu_text,
 };
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -43,9 +51,12 @@ const TRAY_ID: &str = "nestwork";
 struct State {
     engine: EngineState,
     local: LocalFacts,
-    /// Rayfish refused `Up`/`Down` as managed by Rayfish.app.
+    /// Rayfish refused `Up`/`Down` as managed by Rayfish.app. Stays set
+    /// until the app restarts; S-M6's setup detection replaces it.
     app_refused: bool,
     toggle_error: Option<String>,
+    /// Rayfish accepted this Connected change; no reading shows it yet.
+    pending: Option<PendingToggle>,
     open_at_login: Option<bool>,
     login_error: Option<String>,
 }
@@ -74,17 +85,18 @@ enum Item<R: Runtime> {
 /// Build the tray icon and start the live loop. Called once from the Tauri
 /// `setup` hook (main thread).
 pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()> {
-    let state = State {
+    let mut state = State {
         engine: EngineState::Unknown,
         local: LocalFacts::default(),
         app_refused: false,
         toggle_error: None,
+        pending: None,
         open_at_login: None,
         login_error: None,
     };
     let toggle = InFlight::new();
     let login = InFlight::new();
-    let model = MenuModel::build(&input(&state, &toggle, &login));
+    let model = model_for(&mut state, false, false, Instant::now());
     let (menu, items) = build_menu(app, &model.rows)?;
 
     TrayIconBuilder::with_id(TRAY_ID)
@@ -133,27 +145,41 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn input(state: &State, toggle: &InFlight, login: &InFlight) -> MenuInput {
-    MenuInput {
+/// The model for `state` at `now`: first drops a pending Connected change
+/// that a reading confirmed or that is too old ([`PendingToggle::settle`]).
+fn model_for(state: &mut State, toggle_busy: bool, login_busy: bool, now: Instant) -> MenuModel {
+    let active = state.engine.overview().map(|o| o.active);
+    state.pending = PendingToggle::settle(state.pending, active, now);
+    MenuModel::build(&MenuInput {
         setup: Setup::detect(state.engine.overview(), state.local, state.app_refused),
         engine: state.engine.clone(),
-        toggle_busy: toggle.busy(),
+        toggle_busy,
         toggle_error: state.toggle_error.clone(),
+        pending_connected: state.pending.map(|p| p.wanted),
         open_at_login: state.open_at_login,
-        login_busy: login.busy(),
+        login_busy,
         login_error: state.login_error.clone(),
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
-    }
+    })
 }
 
-/// Build the model from the current state and show it (on the main thread).
+/// Show the current state: posts a task to the main thread that builds the
+/// model from the state as it is when the task runs (module docs).
 fn refresh<R: Runtime>(app: &AppHandle<R>) {
-    let Some(shared) = app.try_state::<Shared<R>>() else {
-        return;
-    };
-    let model = MenuModel::build(&input(&lock(&shared.state), &shared.toggle, &shared.login));
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        let Some(shared) = handle.try_state::<Shared<R>>() else {
+            return;
+        };
+        let model = {
+            let mut state = lock(&shared.state);
+            model_for(
+                &mut state,
+                shared.toggle.busy(),
+                shared.login.busy(),
+                Instant::now(),
+            )
+        };
         if let Err(e) = show(&handle, model) {
             eprintln!("Nestwork: cannot update the menu: {e}");
         }
@@ -320,21 +346,37 @@ fn toggle<R: Runtime>(app: &AppHandle<R>, shared: &Shared<R>, up: bool) {
     let Some(slot) = actions::begin_toggle(&shared.toggle) else {
         return;
     };
-    lock(&shared.state).toggle_error = None;
+    {
+        let mut s = lock(&shared.state);
+        s.toggle_error = None;
+        s.pending = None;
+    }
     refresh(app);
     let admin = shared.admin.clone();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let outcome = actions::run_toggle(&admin, slot, up).await;
+        let done = outcome == ToggleOutcome::Done;
         if let Some(shared) = handle.try_state::<Shared<R>>() {
             let mut s = lock(&shared.state);
             match outcome {
-                ToggleOutcome::Done => {}
+                ToggleOutcome::Done => {
+                    s.pending = Some(PendingToggle {
+                        wanted: up,
+                        since: Instant::now(),
+                    });
+                }
                 ToggleOutcome::AppMode => s.app_refused = true,
                 ToggleOutcome::Failed(msg) => s.toggle_error = Some(msg),
             }
         }
         refresh(&handle);
+        if done {
+            // No reading may come for a while (Watch waits up to 25 s):
+            // look again once the pending state has expired.
+            tokio::time::sleep(PENDING_TOGGLE_FOR).await;
+            refresh(&handle);
+        }
     });
 }
 
@@ -357,4 +399,89 @@ fn open_at_login<R: Runtime>(app: &AppHandle<R>, shared: &Shared<R>, on: bool) {
         }
         refresh(&handle);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use nest_core::engine::EngineView;
+    use nest_core::ray::model::Overview;
+
+    use super::*;
+
+    fn overview(active: bool) -> Overview {
+        Overview {
+            endpoint_id: "aa".repeat(32),
+            short_id: "aaaaaaaaaa".into(),
+            active,
+            daemon_version: "0.5.21".into(),
+            networks: Vec::new(),
+            pending_networks: Vec::new(),
+            inactive_networks: Vec::new(),
+            machines: Vec::new(),
+        }
+    }
+
+    fn state(active: bool, pending: Option<PendingToggle>) -> State {
+        State {
+            engine: EngineState::Reachable(EngineView {
+                version: 1,
+                overview: Some(overview(active)),
+                ..EngineView::default()
+            }),
+            local: LocalFacts {
+                rayfish_app: false,
+                service_installed: true,
+            },
+            app_refused: false,
+            toggle_error: None,
+            pending,
+            open_at_login: None,
+            login_error: None,
+        }
+    }
+
+    fn toggle_row(m: &MenuModel) -> (String, RowKind, bool) {
+        let r = m.find("connected").unwrap();
+        (r.label.clone(), r.kind, r.enabled)
+    }
+
+    /// What `refresh` builds from the state: the wanted state while the
+    /// reading lags, the reading once it matches (pending dropped from the
+    /// state too), and the reading again after the time limit.
+    #[test]
+    fn model_for_follows_pending_toggle_then_reading() {
+        let t0 = Instant::now();
+        let pending = Some(PendingToggle {
+            wanted: false,
+            since: t0,
+        });
+
+        let mut s = state(true, pending);
+        let m = model_for(&mut s, false, false, t0 + Duration::from_secs(1));
+        assert_eq!(
+            toggle_row(&m),
+            ("Disconnecting…".into(), RowKind::Check(false), false)
+        );
+        assert_eq!(s.pending, pending, "kept while the reading is old");
+
+        // The reading catches up.
+        s.engine = state(false, None).engine;
+        let m = model_for(&mut s, false, false, t0 + Duration::from_secs(2));
+        assert_eq!(
+            toggle_row(&m),
+            ("Connected".into(), RowKind::Check(false), true)
+        );
+        assert_eq!(s.pending, None);
+
+        // Never catches up: after the limit the reading is shown as it is.
+        let mut s = state(true, pending);
+        let m = model_for(&mut s, false, false, t0 + PENDING_TOGGLE_FOR);
+        assert_eq!(
+            toggle_row(&m),
+            ("Connected".into(), RowKind::Check(true), true)
+        );
+        assert_eq!(s.pending, None);
+    }
 }
