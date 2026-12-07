@@ -337,6 +337,21 @@ async fn engine_not_running_is_engine_unavailable() {
     assert!(matches!(err, NestError::EngineUnavailable { .. }), "{err}");
 }
 
+/// Dropping the handle (no `shutdown`) still removes both sockets: the accept
+/// tasks are cancelled, close their listeners and remove their own files.
+#[tokio::test]
+async fn dropped_engine_handle_removes_its_sockets() {
+    let home = TempHome::new().unwrap();
+    let p = home.paths().clone();
+    let handle = Engine::start(TestEngine::config(&home, "a")).await.unwrap();
+    assert!(p.control_socket().exists() && p.link_socket().exists());
+    drop(handle);
+    until("sockets removed", || {
+        !p.control_socket().exists() && !p.link_socket().exists()
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn two_engines_link_only_after_approval() {
     let two = TwoEngines::start().await;

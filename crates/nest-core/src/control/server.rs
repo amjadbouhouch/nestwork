@@ -205,12 +205,24 @@ impl AppLock {
     }
 }
 
+/// Longest wait for a connect probe of a socket path.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// A socket we bound, and the file identity of its path, so we only ever
 /// remove our own socket file.
 #[derive(Debug)]
 pub struct BoundSocket {
     pub listener: UnixListener,
     pub file: SocketFile,
+}
+
+impl BoundSocket {
+    /// Close the listener, then remove the socket file if it is still ours
+    /// ([`SocketFile::remove`]).
+    pub async fn close(self) {
+        drop(self.listener);
+        self.file.remove().await;
+    }
 }
 
 /// Path and identity of a socket file we created.
@@ -221,14 +233,41 @@ pub struct SocketFile {
 }
 
 impl SocketFile {
-    /// Remove the socket file if it is still the one we bound. Blocking, cheap.
-    pub fn remove(&self) {
-        if let Ok(m) = std::fs::symlink_metadata(&self.path)
-            && m.file_type().is_socket()
-            && FileId::of(&m) == self.id
-        {
-            let _ = std::fs::remove_file(&self.path);
+    /// Remove the socket file if it is still the one we bound. Call it only
+    /// after our listener is closed.
+    ///
+    /// `(dev, ino)` alone cannot tell: once our socket is unlinked, Linux may
+    /// give its inode to the next socket bound there (NW-30). So the path is
+    /// also probed like [`bind_socket`] probes a leftover: it is removed only
+    /// if connecting is refused, i.e. nobody listens on it. A live socket is
+    /// never removed, whoever bound it; a dead one with our identity is a
+    /// leftover either way. If our own listener were still open, the probe
+    /// connects and the file stays (the next start removes it as stale).
+    /// Limit: macOS also refuses a connect when the listener's backlog is
+    /// full, so a live socket that busy looks dead (as in `bind_socket`).
+    pub async fn remove(&self) {
+        if !self.is_ours() {
+            return;
         }
+        match tokio::time::timeout(PROBE_TIMEOUT, UnixStream::connect(&self.path)).await {
+            Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {
+                // Checked again right before the unlink.
+                if self.is_ours() {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+            Ok(Ok(_)) => {
+                tracing::debug!(path = %self.path.display(), "socket path is live; not removing it");
+            }
+            // Gone, timed out or unreadable: leave it.
+            _ => {}
+        }
+    }
+
+    /// The path is a socket (not a symlink) with the `(dev, ino)` we bound.
+    fn is_ours(&self) -> bool {
+        std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.file_type().is_socket() && FileId::of(&m) == self.id)
     }
 }
 
@@ -254,7 +293,7 @@ pub async fn bind_socket(path: &Path) -> Result<BoundSocket> {
                 path.display()
             )));
         }
-        match tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(path)).await {
+        match tokio::time::timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
             Ok(Ok(_)) => {
                 return Err(NestError::Config(format!(
                     "another process is listening on {}",
@@ -270,7 +309,7 @@ pub async fn bind_socket(path: &Path) -> Result<BoundSocket> {
             Err(_) => {
                 return Err(NestError::Timeout {
                     op: format!("probing {}", path.display()),
-                    after: Duration::from_secs(2),
+                    after: PROBE_TIMEOUT,
                 });
             }
         }
@@ -529,16 +568,72 @@ mod tests {
         let path = run.join("s.sock");
         let b = bind_socket(&path).await.unwrap();
         assert_eq!(mode(&path), 0o600);
-        // Replaced by someone else's socket: not ours, not removed. Ours is
-        // moved aside, not deleted, so its inode stays in use: after an
-        // unlink, Linux (ext4 on CI) may hand the same inode to the new
-        // socket, and then (dev, ino) cannot tell them apart.
+        // Replaced by someone else's socket with another (dev, ino): not
+        // ours, not removed, even once nobody listens on it. Ours is moved
+        // aside, so its inode stays in use (the unlink case is the next test).
         drop(b.listener);
         std::fs::rename(&path, run.join("old.sock")).unwrap();
         let other = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        b.file.remove();
+        b.file.remove().await;
         assert!(path.exists());
         drop(other);
+        b.file.remove().await;
+        assert!(path.exists(), "a dead socket that is not ours stays");
+    }
+
+    /// NW-30: after an unlink, Linux may give our freed inode to the next
+    /// socket bound at the path, so (dev, ino) matches someone else's socket.
+    /// APFS does not reuse inodes that fast, so the test forces the match
+    /// where the file system did not.
+    #[tokio::test]
+    async fn rebound_socket_with_our_inode_is_not_removed_while_live() {
+        let (_t, run) = tmp_run();
+        prepare_run_dir(&run, private_fs::current_uid()).unwrap();
+        let path = run.join("s.sock");
+        let b = bind_socket(&path).await.unwrap();
+        drop(b.listener);
+        std::fs::remove_file(&path).unwrap();
+        let other = UnixListener::bind(&path).unwrap();
+        let mut ours = b.file.clone();
+        ours.id = FileId::of(&std::fs::symlink_metadata(&path).unwrap());
+
+        ours.remove().await;
+        assert!(path.exists(), "a live socket was removed");
+        let _c = UnixStream::connect(&path).await.unwrap();
+        let _ = other.accept().await.unwrap();
+
+        // Once its listener is gone it is a leftover like ours: removed.
+        drop(other);
+        ours.remove().await;
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn closed_socket_is_removed_but_not_while_our_listener_is_open() {
+        let (_t, run) = tmp_run();
+        prepare_run_dir(&run, private_fs::current_uid()).unwrap();
+        let path = run.join("s.sock");
+        let b = bind_socket(&path).await.unwrap();
+        // Still listening: the probe connects, so the file stays.
+        b.file.remove().await;
+        assert!(path.exists());
+        b.close().await;
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn symlink_at_our_socket_path_is_not_followed_or_removed() {
+        let (_t, run) = tmp_run();
+        prepare_run_dir(&run, private_fs::current_uid()).unwrap();
+        let path = run.join("s.sock");
+        let aside = run.join("old.sock");
+        let b = bind_socket(&path).await.unwrap();
+        drop(b.listener);
+        std::fs::rename(&path, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &path).unwrap();
+        b.file.remove().await;
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert!(aside.exists(), "the link target was not touched");
     }
 
     #[tokio::test]

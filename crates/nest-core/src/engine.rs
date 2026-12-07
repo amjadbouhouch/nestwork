@@ -34,8 +34,8 @@ use crate::approvals::{ApprovalStore, Approvals, MAX_ENDPOINT_ID_LEN, MAX_NAME_L
 use crate::clip::{self, ClipOptions, ClipReport, ClipSettings, ClipStatus, ClipSync};
 use crate::config::Paths;
 use crate::control::server::{
-    AcceptConfig, Boundary, InstanceLock, Limits, ServerStats, SocketFile, accept_loop,
-    bind_socket, busy_frame, prepare_run_dir, serve_control,
+    AcceptConfig, Boundary, InstanceLock, Limits, ServerStats, accept_loop, bind_socket,
+    busy_frame, prepare_run_dir, serve_control,
 };
 use crate::control::{
     ControlError, ControlErrorCode, ControlRequest, ControlResponse, MAX_RESPONSE,
@@ -703,16 +703,19 @@ impl Engine {
         let link = match bind_socket(&paths.link_socket()).await {
             Ok(l) => l,
             Err(e) => {
-                control.file.remove();
+                control.close().await;
                 return Err(e);
             }
         };
         let mut tasks = Vec::new();
+        let mut socket_tasks = Vec::new();
 
+        // Each accept task removes its socket file once its listener is
+        // closed (`SocketFile::remove` probes the path, so it must be).
         let e = engine.clone();
         let limits = config.control.clone();
         let stats = engine.inner.control_stats.clone();
-        tasks.push(tokio::spawn(accept_loop(
+        let accept = accept_loop(
             control.listener,
             AcceptConfig {
                 what: "control",
@@ -723,10 +726,15 @@ impl Engine {
             },
             cancel.clone(),
             move |stream| serve_control(stream, e.clone(), limits.clone(), stats.clone()),
-        )));
+        );
+        let file = control.file;
+        socket_tasks.push(tokio::spawn(async move {
+            accept.await;
+            file.remove().await;
+        }));
 
         let e = engine.clone();
-        tasks.push(tokio::spawn(accept_loop(
+        let accept = accept_loop(
             link.listener,
             AcceptConfig {
                 what: "link",
@@ -746,7 +754,12 @@ impl Engine {
                     }
                 }
             },
-        )));
+        );
+        let file = link.file;
+        socket_tasks.push(tokio::spawn(async move {
+            accept.await;
+            file.remove().await;
+        }));
 
         tasks.push(tokio::spawn(poll_loop(engine.clone(), cancel.clone())));
         tasks.push(tokio::spawn(clip::watcher::run(
@@ -763,7 +776,7 @@ impl Engine {
             engine,
             cancel,
             tasks,
-            sockets: vec![control.file, link.file],
+            socket_tasks,
             _lock: Some(lock),
         })
     }
@@ -1210,12 +1223,16 @@ async fn poll_loop(engine: Engine, cancel: CancellationToken) {
 }
 
 /// A running engine. [`EngineHandle::shutdown`] stops it and removes both
-/// sockets; dropping it does the same without waiting for the tasks.
+/// sockets; dropping it does the same without waiting for the tasks (the
+/// sockets are then removed by their accept tasks as they end, if the
+/// runtime still runs; a socket left behind is removed at the next start).
 pub struct EngineHandle {
     engine: Engine,
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
-    sockets: Vec<SocketFile>,
+    /// Accept loops; each removes its socket file after closing its
+    /// listener, so they are cancelled, never aborted.
+    socket_tasks: Vec<JoinHandle<()>>,
     _lock: Option<InstanceLock>,
 }
 
@@ -1236,17 +1253,13 @@ impl EngineHandle {
     /// the lock.
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
-        for t in std::mem::take(&mut self.tasks) {
+        let tasks = std::mem::take(&mut self.socket_tasks)
+            .into_iter()
+            .chain(std::mem::take(&mut self.tasks));
+        for t in tasks {
             let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
         }
-        self.remove_sockets();
         tracing::info!("engine stopped");
-    }
-
-    fn remove_sockets(&mut self) {
-        for s in std::mem::take(&mut self.sockets) {
-            s.remove();
-        }
     }
 }
 
@@ -1256,7 +1269,7 @@ impl Drop for EngineHandle {
         for t in &self.tasks {
             t.abort();
         }
-        self.remove_sockets();
+        // `socket_tasks` end on the cancel and remove their sockets.
     }
 }
 
