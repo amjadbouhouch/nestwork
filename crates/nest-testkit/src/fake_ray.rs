@@ -477,6 +477,27 @@ impl FakeRay {
         self
     }
 
+    /// Store a mesh SSH grant as Rayfish would hold it in its config: `peer`
+    /// is the stored literal (a user identity hex, a device id or `*`).
+    pub fn add_ssh_grant(&self, network: &str, peer: &str, users: Vec<String>) -> &Self {
+        let mut script = self.shared.script.lock().unwrap();
+        let nets = &mut script.state.ssh.networks;
+        let idx = match nets.iter().position(|(n, _)| n == network) {
+            Some(i) => i,
+            None => {
+                nets.push((network.to_owned(), Vec::new()));
+                nets.len() - 1
+            }
+        };
+        nets[idx].1.retain(|r| r.peer != peer);
+        nets[idx].1.push(SshAllowView {
+            peer: peer.to_owned(),
+            users,
+        });
+        drop(script);
+        self
+    }
+
     /// Mesh SSH grants now: `(network, [(peer, users)])`.
     pub fn ssh_grants(&self) -> Vec<(String, Vec<SshRule>)> {
         let script = self.shared.script.lock().unwrap();
@@ -982,8 +1003,8 @@ impl FakeState {
 
     /// The allow-list entry Rayfish would store for `peer`: `*` or an
     /// existing rule's literal, else the peer resolved in the network or a
-    /// parsable endpoint id (rf:src/daemon/mesh/firewall.rs:754-796). The
-    /// fake has no paired devices, so device id = user identity.
+    /// parsable endpoint id, stored as that device's user identity
+    /// (rf:src/daemon/mesh/firewall.rs:754-796).
     fn ssh_entry(&self, roster: Option<&FakeStatus>, network: &str, peer: &str) -> Option<String> {
         let existing = self
             .ssh
@@ -993,9 +1014,13 @@ impl FakeState {
         if peer == "*" || existing {
             return Some(peer.to_owned());
         }
-        roster
+        // Stored as the device's **user identity**: device_user_map.resolve
+        // (rf:src/daemon/mesh/firewall.rs:784-791,
+        // rf:src/peers/device_user_map.rs:31-36).
+        let device = roster
             .and_then(|r| r.resolve_in_network(network, peer))
-            .or_else(|| parse_endpoint(peer))
+            .or_else(|| parse_endpoint(peer))?;
+        Some(roster.map_or(device.clone(), |r| r.user_of(&device)))
     }
 
     /// The answer when nothing was scripted: act on the state like Rayfish.
@@ -1405,8 +1430,13 @@ impl FakeStatus {
                 {
                     return Some(p.endpoint_id.to_string());
                 }
+                // A full id names a member by device id or paired user
+                // identity (rf:src/membership.rs:264-268, `matches_identity`).
                 if let Some(id) = parse_endpoint(selector)
-                    && let Some(p) = net.peers.iter().find(|p| p.endpoint_id.to_string() == id)
+                    && let Some(p) = net.peers.iter().find(|p| {
+                        p.endpoint_id.to_string() == id
+                            || p.user_identity.is_some_and(|u| u.to_string() == id)
+                    })
                 {
                     return Some(p.endpoint_id.to_string());
                 }
@@ -1417,16 +1447,34 @@ impl FakeStatus {
         if selector.is_empty() {
             return None;
         }
+        // Device or paired user identity prefix (rf:src/membership.rs:306-325).
         let hits: Vec<String> = net
             .peers
             .iter()
+            .filter(|p| {
+                p.endpoint_id.to_string().starts_with(selector)
+                    || p.user_identity
+                        .is_some_and(|u| u.to_string().starts_with(selector))
+            })
             .map(|p| p.endpoint_id.to_string())
-            .filter(|id| id.starts_with(selector))
             .collect();
         match hits.as_slice() {
             [one] => Some(one.clone()),
             _ => None,
         }
+    }
+
+    /// Rayfish's `device_user_map.resolve`: the user identity a device is
+    /// paired to, else the device itself (rf:src/peers/device_user_map.rs:31-36;
+    /// Status reports `user_identity` only when it differs,
+    /// rf:src/daemon/mesh/diagnostics.rs:632-633).
+    pub fn user_of(&self, device: &str) -> String {
+        self.networks
+            .iter()
+            .flat_map(|n| n.peers.iter())
+            .find(|p| p.endpoint_id.to_string() == device)
+            .and_then(|p| p.user_identity)
+            .map_or_else(|| device.to_owned(), |u| u.to_string())
     }
 
     /// The endpoint id (hex) Rayfish would resolve `name` to, or `None`.

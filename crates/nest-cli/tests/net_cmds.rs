@@ -13,8 +13,8 @@ use std::process::{Command, Output, Stdio};
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
 use nest_core::ray::mutate::{TRUST_USER_SOCKET_ENV, TRUST_USER_SOCKET_WARNING};
 use nest_testkit::fake_ray::{
-    Auth, FakeInvite, FakeRay, FakeStatus, Kind, Reply, endpoint_hex, invite_code, ipv6, network,
-    peer, short_hex,
+    Auth, FakeInvite, FakeRay, FakeStatus, Kind, Reply, endpoint_hex, endpoint_id, invite_code,
+    ipv6, network, peer, short_hex,
 };
 use nest_testkit::fake_ray::{
     RayMessage as IpcMessage, RayPeerState as PeerState, RayRole as NetworkRole,
@@ -519,7 +519,9 @@ fn ssh_access_grant_remove_and_status_golden() {
     assert_eq!(
         stdout(&out),
         format!(
-            "desktop ({}, on home, work) may now log in over mesh SSH on \"home\" as alice, bob.\n",
+            "desktop ({}, on home, work) may now log in over mesh SSH on \"home\" as alice, bob.\n\
+             Rayfish keeps this grant per Rayfish user: every device of the same user may log in \
+             too, including devices paired later.\n",
             short_hex(2)
         )
     );
@@ -658,4 +660,77 @@ fn lookup_misses_exit_1_usage_errors_exit_2() {
     assert_eq!(bad_id.status.code(), Some(2), "{}", stderr(&bad_id));
     let bad_user = Run::new(&ray).args(&["ssh-access", "grant", "home", "desktop", "-u", "a b"]);
     assert_eq!(bad_user.status.code(), Some(2), "{}", stderr(&bad_user));
+}
+
+/// desktop (2) is a device of Rayfish user 9; laptop-2 (5) is another device
+/// of the same user, on "home" too.
+fn paired_roster() -> FakeStatus {
+    let mut desktop = peer(2, Some("desktop"), PeerState::Active);
+    desktop.user_identity = Some(endpoint_id(9));
+    let mut other = peer(5, Some("laptop-2"), PeerState::Idle);
+    other.user_identity = Some(endpoint_id(9));
+    FakeStatus::new(1).network(network(
+        "home",
+        NetworkRole::Coordinator,
+        vec![desktop, other],
+    ))
+}
+
+#[test]
+fn ssh_grant_says_every_device_of_the_user_is_covered() {
+    let ray = FakeRay::start();
+    ray.on(Kind::status(), Reply::status(paired_roster()));
+    ray.set_ssh(true, 22);
+    let out = Run::new(&ray).args(&["ssh-access", "grant", "home", "desktop"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("every device of the same user may log in too"),
+        "{}",
+        stdout(&out)
+    );
+    // Rayfish stored the user identity, not the device.
+    assert_eq!(
+        ray.ssh_grants(),
+        [("home".to_owned(), vec![(endpoint_hex(9), vec![])])]
+    );
+}
+
+#[test]
+fn ssh_status_matches_grants_by_user_identity() {
+    let ray = FakeRay::start();
+    ray.on(Kind::status(), Reply::status(paired_roster()));
+    ray.set_ssh(true, 22);
+    ray.add_ssh_grant("home", &endpoint_hex(9), vec![]);
+    let out = Run::new(&ray).args(&["ssh-access", "status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "Rayfish user of desktop ({}, on home), laptop-2 ({}, on home)",
+            short_hex(2),
+            short_hex(5)
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("not on your networks"), "{text}");
+}
+
+#[test]
+fn ssh_remove_by_stored_user_identity_no_machine_shows() {
+    let ray = fake();
+    ray.set_ssh(true, 22);
+    ray.add_ssh_grant("home", &endpoint_hex(9), vec![]);
+    let out = Run::new(&ray).args(&["ssh-access", "remove", "home", &endpoint_hex(9)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(ray.ssh_grants().is_empty());
+    let wire: Vec<String> = changes(&ray)
+        .into_iter()
+        .filter_map(|m| match m {
+            IpcMessage::FirewallSshAllow {
+                peer, allow: false, ..
+            } => Some(peer),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(wire, [endpoint_hex(9)]);
 }

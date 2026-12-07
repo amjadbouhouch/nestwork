@@ -45,6 +45,11 @@ pub enum Action {
     },
 }
 
+/// Rayfish stores a grant under the Rayfish user identity of the device
+/// (rf:src/daemon/mesh/firewall.rs:784-791), not the device itself.
+pub const PER_USER_NOTE: &str = "Rayfish keeps this grant per Rayfish user: every device of \
+     the same user may log in too, including devices paired later.";
+
 /// Shown when the embedded SSH server is off.
 pub const SSH_OFF_HINT: &str = "Mesh SSH is off on this machine, so grants have no effect. \
      Turn it on with `ray ssh on`.";
@@ -72,6 +77,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             if users.iter().any(|u| u == "*") {
                 println!("That includes root.");
             }
+            println!("{PER_USER_NOTE}");
             print_off_hint(&admin).await;
         }
         Action::Remove { network, machine } => {
@@ -127,6 +133,16 @@ fn peer_text(g: &SshGrant, overview: &Overview) -> String {
         && m.endpoint_id == g.peer.to_ascii_lowercase()
     {
         return m.label();
+    }
+    // Grants are stored per Rayfish user identity: name every device of it.
+    let devices: Vec<String> = overview
+        .machines
+        .iter()
+        .filter(|m| m.holds_identity(&g.peer))
+        .map(|m| m.label())
+        .collect();
+    if !devices.is_empty() {
+        return format!("Rayfish user of {}", devices.join(", "));
     }
     if g.peer.len() == 64 && g.peer.bytes().all(|b| b.is_ascii_hexdigit()) {
         return format!("{} (not on your networks now)", &g.peer[..10]);

@@ -15,8 +15,8 @@ use nest_core::ray::mutate::{
     SocketOwner,
 };
 use nest_testkit::fake_ray::{
-    Auth, FakeInvite, FakeRay, FakeStatus, Kind, Reply, endpoint_hex, invite_code, ipv6, network,
-    peer, short_hex,
+    Auth, FakeInvite, FakeRay, FakeStatus, Kind, Reply, endpoint_hex, endpoint_id, invite_code,
+    ipv6, network, peer, short_hex,
 };
 use ray_proto::ipc::{IpcMessage, NetworkRole, PeerState};
 
@@ -839,6 +839,75 @@ async fn ssh_grant_and_remove_send_endpoint_ids() {
         a.ssh_grant("home", "desktop", vec!["a b".into()]).await,
         Err(NestError::Usage(_))
     ));
+}
+
+/// SSH grants are stored per Rayfish user identity
+/// (rf:src/daemon/mesh/firewall.rs:784-791).
+#[tokio::test]
+async fn ssh_grant_is_stored_under_the_user_identity() {
+    let mut desktop = peer(2, Some("desktop"), PeerState::Active);
+    desktop.user_identity = Some(endpoint_id(9));
+    let ray = FakeRay::start();
+    ray.on(
+        Kind::status(),
+        Reply::status(FakeStatus::new(1).network(network(
+            "home",
+            NetworkRole::Coordinator,
+            vec![desktop],
+        ))),
+    );
+    let a = admin(&ray);
+    a.ssh_grant("home", "desktop", vec![]).await.unwrap();
+    // The device id goes on the wire; Rayfish keeps the user identity.
+    assert!(matches!(
+        changes(&ray).as_slice(),
+        [IpcMessage::FirewallSshAllow { peer, allow: true, .. }] if *peer == endpoint_hex(2)
+    ));
+    assert_eq!(
+        ray.ssh_grants(),
+        [("home".to_owned(), vec![(endpoint_hex(9), vec![])])]
+    );
+    // Status matches by user identity too.
+    let overview = a.client().overview().await.unwrap();
+    let m = overview.find("desktop").unwrap();
+    assert!(m.holds_identity(&endpoint_hex(9)));
+    assert!(m.holds_identity(&endpoint_hex(2).to_uppercase()));
+    assert!(!m.holds_identity(&endpoint_hex(3)));
+}
+
+#[tokio::test]
+async fn ssh_remove_by_stored_full_id_no_machine_shows() {
+    let ray = fake();
+    ray.add_ssh_grant("home", &endpoint_hex(9), vec!["alice".into()]);
+    let a = admin(&ray);
+    // Changes only (the `FirewallSshShow` read is not one).
+    let writes = |ray: &FakeRay| -> Vec<IpcMessage> {
+        changes(ray)
+            .into_iter()
+            .filter(|m| !matches!(m, IpcMessage::FirewallSshShow))
+            .collect()
+    };
+    a.ssh_remove("home", &endpoint_hex(9).to_uppercase())
+        .await
+        .unwrap();
+    let sent = writes(&ray);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [IpcMessage::FirewallSshAllow { network, peer, users, allow: false }]
+                if network == "home" && *peer == endpoint_hex(9) && users.is_empty()
+        ),
+        "{sent:?}"
+    );
+    assert!(ray.ssh_grants().is_empty());
+
+    // A full id that is neither stored nor shown: refused, nothing sent.
+    assert!(a.ssh_remove("home", &endpoint_hex(8)).await.is_err());
+    assert!(writes(&ray).is_empty());
+    // A stored grant on another network does not count.
+    ray.add_ssh_grant("work", &endpoint_hex(8), vec![]);
+    assert!(a.ssh_remove("home", &endpoint_hex(8)).await.is_err());
+    assert!(writes(&ray).is_empty());
 }
 
 #[tokio::test]

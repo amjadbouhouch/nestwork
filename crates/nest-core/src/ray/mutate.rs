@@ -937,7 +937,34 @@ impl RayAdmin {
     }
 
     /// Remove `peer`'s SSH grant on `network` (`FirewallSshAllow{allow: false}`).
+    ///
+    /// Rayfish stores a grant under the **user identity** of the device it
+    /// was given for, so a grant can outlive every device that shows it. A
+    /// full 64-hex id equal to a stored grant on `network` is sent as that
+    /// literal, even when no machine shows it: Rayfish matches a stored
+    /// literal before it resolves any name (rf:src/daemon/mesh/firewall.rs:755-773),
+    /// so no hostname can capture it. Anything else must name a machine on
+    /// the network.
     pub async fn ssh_remove(&self, network: &str, peer: &str) -> Result<String> {
+        if peer.len() == 64 && is_hex(peer) {
+            self.status_with(network).await?;
+            let id = peer.to_ascii_lowercase();
+            let stored = self
+                .ssh_status()
+                .await?
+                .networks
+                .iter()
+                .any(|n| n.network == network && n.grants.iter().any(|g| g.peer == id));
+            if stored {
+                let msg = IpcMessage::FirewallSshAllow {
+                    network: network.to_owned(),
+                    peer: id,
+                    users: Vec::new(),
+                    allow: false,
+                };
+                return self.ok_message("ssh remove", msg).await;
+            }
+        }
         self.ssh_rule(network, peer, Vec::new(), false).await
     }
 
