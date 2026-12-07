@@ -469,8 +469,14 @@ pub enum PortProtocol {
 /// For an inbound rule, `peer` is the short id of the peer's Rayfish *user
 /// identity*, not of the device (rf:src/daemon/mesh/firewall.rs:52-58): match
 /// it against `Machine.user_identity`. `firewall_allow_port` replaces a rule
-/// with the same selector, including a deny rule, as Rayfish does. A network
-/// literally named `any` cannot be told apart from the any-network scope.
+/// with the same selector, including a deny rule, as Rayfish does.
+///
+/// `network` `any` is ambiguous: Rayfish writes the any-network scope as
+/// `any` (rf:src/firewall.rs:1214), and `any` is also a valid network name
+/// (rf:src/daemon/network_registry.rs:1370-1374, rf:src/hostname.rs:116-125).
+/// Rayfish's own CLI cannot tell them apart either
+/// (rf:src/cli/firewall.rs:493). Nestwork always reads `any` as the
+/// any-network scope; see `services` for what that means per check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirewallRule {
     pub index: usize,
@@ -1062,7 +1068,9 @@ impl RayAdmin {
 
     /// This machine's firewall (`FirewallShow`, an open read). With
     /// `network`, only the rules that apply there: scoped to it or to any
-    /// network. Each rule keeps its index in the whole list.
+    /// network. Each rule keeps its index in the whole list. A rule of a
+    /// network literally named `any` is listed for every network (see
+    /// [`FirewallRule`]): too many rules, never too few.
     pub async fn firewall_list(&self, network: Option<&str>) -> Result<FirewallList> {
         match self
             .client
