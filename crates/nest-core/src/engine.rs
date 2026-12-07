@@ -875,14 +875,15 @@ async fn poll_loop(engine: Engine, cancel: CancellationToken) {
             _ = cancel.cancelled() => return,
             r = active.wait_for(|n| *n > 0) => if r.is_err() { return },
         }
-        engine
-            .refresh_peers(
-                engine
-                    .inner
-                    .poll_interval
-                    .saturating_sub(Duration::from_millis(1)),
-            )
-            .await;
+        // A silent Rayfish must not hold up shutdown until its timeout.
+        let max_age = engine
+            .inner
+            .poll_interval
+            .saturating_sub(Duration::from_millis(1));
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = engine.refresh_peers(max_age) => {}
+        }
         tokio::select! {
             _ = cancel.cancelled() => return,
             _ = tokio::time::sleep(engine.inner.poll_interval) => {}

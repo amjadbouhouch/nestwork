@@ -474,6 +474,37 @@ async fn rayfish_is_polled_only_while_the_engine_is_used() {
 }
 
 #[tokio::test]
+async fn shutdown_does_not_wait_for_a_silent_rayfish() {
+    let ray = FakeRay::start();
+    ray.on(Kind::status(), Reply::hang());
+    let sock = ray.socket().to_owned();
+    let home = TempHome::new().unwrap();
+    let e = TestEngine::start_with(home, "a", |c| {
+        // Far longer than shutdown's own wait for each task (5 s): a poll
+        // stuck on this request would show as a slow shutdown.
+        c.ray = nest_core::ray::RayClient::new(sock).with_timeout(Duration::from_secs(60));
+        c.poll_interval = Duration::from_millis(50);
+    })
+    .await
+    .unwrap();
+    let guard = e.engine().activity();
+    until("the poll's Rayfish request", || {
+        ray.request_kinds()
+            .iter()
+            .any(|k| k.as_str() == Kind::status().name())
+    })
+    .await;
+    drop(guard);
+    let t = Instant::now();
+    e.stop().await;
+    let took = t.elapsed();
+    assert!(
+        took < Duration::from_secs(3),
+        "shutdown waited {took:?} for Rayfish"
+    );
+}
+
+#[tokio::test]
 async fn link_identity_is_learned_from_rayfish_when_not_given() {
     let ray = FakeRay::start();
     ray.on(Kind::status(), Reply::status(FakeStatus::new(1)));
