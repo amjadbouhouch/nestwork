@@ -107,15 +107,23 @@ impl Mode {
         }
     }
 
-    /// How long the whole osascript run may take, password dialog included.
-    /// Install/update: download (curl stops at 60 s) + `ray install` (waits up
-    /// to 30 s for the daemon). Start: the script waits up to 20 s for the
-    /// socket.
+    /// How long the whole osascript run may take. The clock starts before the
+    /// password dialog, which a person may take a minute or more to answer, so
+    /// the dialog dominates the short modes.
+    /// - Install/update, 6 min: the dialog, then the download (curl
+    ///   `--connect-timeout 15 --max-time 240`: 31-34 MB needs only ~1.2
+    ///   Mbit/s in 240 s), then `ray install` (waits up to 30 s for the daemon,
+    ///   rf:src/cli/update.rs:503) and `set-operator`.
+    /// - Grant and start, 3 min: the dialog, then `set-operator`, or
+    ///   `launchctl load` plus up to 20 s waiting for the socket.
+    ///
+    /// Past the deadline osascript is killed and reaped; a root script already
+    /// past the dialog may still finish, so the caller detects again
+    /// ([`InstallError::Timeout`] says so) instead of prompting at once.
     pub fn deadline(self) -> Duration {
         match self {
-            Mode::Install | Mode::Update => Duration::from_secs(90),
-            Mode::Start => Duration::from_secs(60),
-            Mode::Grant => Duration::from_secs(45),
+            Mode::Install | Mode::Update => Duration::from_secs(6 * 60),
+            Mode::Grant | Mode::Start => Duration::from_secs(3 * 60),
         }
     }
 
@@ -357,7 +365,7 @@ do_install() {
 
   tmp=$("$MKTEMP" -d "$TMP_PARENT/nestwork-ray.XXXXXX") || { tmp=''; fail 20 'cannot create a private temporary directory'; }
   entry_ok "$tmp" d || fail 20 'the temporary directory is not private'
-  "$CURL" -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -o "$tmp/ray" "$url" </dev/null ||
+  "$CURL" -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 240 -o "$tmp/ray" "$url" </dev/null ||
     fail 12 'downloading Rayfish failed; nothing was installed. Check the network connection and try again'
   sum=$("$SHASUM" -a 256 "$tmp/ray") || fail 10 'cannot check the download; nothing was installed'
   [ "${sum%% *}" = "$sha" ] || fail 10 'the download did not match the pinned SHA-256; nothing was installed'

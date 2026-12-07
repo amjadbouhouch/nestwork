@@ -169,6 +169,26 @@ fn applescript_embeds_the_exact_root_script_and_passes_argv_quoted() {
 }
 
 #[test]
+fn deadlines_leave_room_for_the_dialog_and_a_slow_line() {
+    // Changing these is a decision (review S-M3 r1): the dialog alone may take
+    // a minute; the download may take up to curl's 240 s.
+    assert_eq!(Mode::Install.deadline(), Duration::from_secs(360));
+    assert_eq!(Mode::Update.deadline(), Duration::from_secs(360));
+    assert_eq!(Mode::Grant.deadline(), Duration::from_secs(180));
+    assert_eq!(Mode::Start.deadline(), Duration::from_secs(180));
+    // curl's own limits sit inside the install deadline with time to spare
+    // for `ray install` (30 s) and the dialog.
+    let body = SCRIPT_BODY;
+    assert_eq!(
+        body.matches("--connect-timeout 15 --max-time 240 ").count(),
+        1
+    );
+    assert!(
+        Duration::from_secs(15 + 240 + 30) + Duration::from_secs(60) <= Mode::Install.deadline()
+    );
+}
+
+#[test]
 fn applescript_literal_escapes_quotes_backslashes_and_breaks() {
     let text = "a\"b\\c\nd\te\r'f";
     let lit = applescript_literal(text);
@@ -629,7 +649,7 @@ const INSTALL_D: &str = "install [-d] [-o] [root] [-g] [wheel] [-m] [0755]";
 
 fn curl_line(url: &str) -> String {
     format!(
-        "curl [-fsSL] [--proto] [=https] [--proto-redir] [=https] [--tlsv1.2] [--connect-timeout] [15] [--max-time] [60] [-o] [<tmp>/ray] [{url}]"
+        "curl [-fsSL] [--proto] [=https] [--proto-redir] [=https] [--tlsv1.2] [--connect-timeout] [15] [--max-time] [240] [-o] [<tmp>/ray] [{url}]"
     )
 }
 

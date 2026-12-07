@@ -297,23 +297,47 @@ echo 'nestwork-setup: done'"#,
     }
 
     #[test]
-    fn deadline_kills_the_child() {
+    fn deadline_kills_the_child_and_holds_the_guard_until_reaped() {
         if me() == 0 {
             return;
         }
-        let flag = AtomicBool::new(false);
-        let fake = Fake::new(r#"echo $$ > "$D/pid"; exec sleep 30"#);
-        let start = Instant::now();
+        let flag = Arc::new(AtomicBool::new(false));
+        let fake = Arc::new(Fake::new(r#"echo $$ > "$D/pid"; exec sleep 30"#));
         // Long enough for the fake to start (macOS checks a new executable on
         // its first run), far shorter than its 30 s sleep.
         let deadline = Duration::from_secs(3);
-        let got = fake.run(&flag, Mode::Start, deadline);
+        let start = Instant::now();
+        let timed_out = {
+            let (fake, flag) = (fake.clone(), flag.clone());
+            std::thread::spawn(move || fake.run(&flag, Mode::Start, deadline))
+        };
+        while !fake.file("pid").exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "fake never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // While the run that will time out is still going: no second prompt.
+        assert_eq!(
+            fake.run(&flag, Mode::Grant, SECS_5),
+            Err(InstallError::InProgress)
+        );
+        let got = timed_out.join().unwrap();
         assert_eq!(got, Err(InstallError::Timeout { after: deadline }));
+        assert!(
+            got.unwrap_err()
+                .to_string()
+                .contains("may still be running")
+        );
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "{:?}",
             start.elapsed()
         );
+        // The guard is released only after the child was killed and reaped
+        // (`wait_until` kills + waits before `run_with` returns and drops it):
+        // by now the pid is gone and the flag is free.
         let pid = std::fs::read_to_string(fake.file("pid")).unwrap();
         let alive = Command::new("/bin/kill")
             .args(["-0", pid.trim()])
