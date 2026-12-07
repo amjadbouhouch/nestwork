@@ -255,12 +255,27 @@ async fn direct_tcpip_reaches_a_loopback_service() {
         vec![("127.0.0.1".to_string(), u32::from(port))]
     );
 
-    // Closed port → channel refused.
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    assert!(s.open_direct_tcpip("127.0.0.1", closed).await.is_err());
+    // Closed port → channel refused, fast. A freed port can be taken by a
+    // parallel test before we dial it, so try a few fresh ones; one must be
+    // refused. (A bound but not listening socket would keep the port, but
+    // macOS then drops the SYN and the dial only times out.)
+    let mut refused = false;
+    for _ in 0..5 {
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let started = std::time::Instant::now();
+        if s.open_direct_tcpip("127.0.0.1", closed).await.is_err() {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "refusal must be fast"
+            );
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "a closed port must refuse the channel");
 }
 
 #[tokio::test]
