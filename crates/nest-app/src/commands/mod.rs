@@ -14,6 +14,12 @@ pub mod setup;
 pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static
 {
     tauri::generate_handler![
+        invite::invite_networks,
+        invite::invite_list,
+        invite::invite_create,
+        invite::invite_qr,
+        invite::invite_copy,
+        invite::invite_revoke,
         approvals::approvals_load,
         approvals::approvals_decide_request,
         approvals::approvals_decide_engine,
