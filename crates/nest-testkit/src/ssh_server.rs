@@ -12,7 +12,7 @@
 //!     .host_key_seed([7; 32])       // fixed key; default is random
 //!     .home_dir("/tmp/some/dir")    // cwd + HOME of exec/shell/sftp children
 //!     // fault knobs: .never_confirm_channel_opens() .never_answer_requests() .never_finish_exec()
-//!     //   .never_close_after_exit() .never_grant_window()
+//!     //   .never_close_after_exit() .never_grant_window() .never_answer_close()
 //!     .start()
 //!     .await?;
 //! let _addr = server.addr();        // [::1]:<port>
@@ -130,6 +130,8 @@ pub struct Recorded {
     pub channel_closes: usize,
     /// Pids sent SIGHUP because the client closed their channel.
     pub hangups: Vec<u32>,
+    /// Bytes received on PTY shell channels, in order.
+    pub pty_input: Vec<u8>,
 }
 
 /// Builder for [`TestSshServer`]. Start with [`TestSshServer::builder`].
@@ -152,6 +154,7 @@ struct Stalls {
     exec_output: bool,
     close_after_exit: bool,
     window: bool,
+    close: bool,
 }
 
 impl TestSshServerBuilder {
@@ -184,6 +187,14 @@ impl TestSshServerBuilder {
     /// the client can open channels and send requests but no data.
     pub fn never_grant_window(mut self) -> Self {
         self.stalls.window = true;
+        self
+    }
+
+    /// A peer that hangs when the client closes a channel: the close is never
+    /// handled (no hangup, no CLOSE back) and the connection answers nothing
+    /// after it, keepalives included.
+    pub fn never_answer_close(mut self) -> Self {
+        self.stalls.close = true;
         self
     }
 
@@ -505,6 +516,9 @@ impl server::Handler for ConnHandler {
         // channel, so hang up what still runs under it. Rayfish signals the
         // process group of a PTY session; here every child is a single
         // process in the test runner's group, so only that pid is signalled.
+        if self.shared.stalls.close {
+            std::future::pending::<()>().await;
+        }
         self.channels.remove(&channel);
         self.ptys.remove(&channel);
         let pid = self
@@ -739,41 +753,42 @@ impl server::Handler for ConnHandler {
     }
 }
 
-/// Run `cmd` with stdin/stdout(/stderr) wired to the channel, then end the
-/// channel like Rayfish does (`rf:src/ssh.rs:695-710`): `exit-status` for a
-/// normal exit, `exit-signal` (no status) for a child killed by a signal.
-/// Whether `pid` is still running: exists and is not a zombie. A process the
-/// server hung up stays a zombie until its `run_piped` task reaps it, which
-/// can be late when that task is still blocked on channel output, so
-/// `kill -0` alone would call it alive. Reads `/proc` on Linux, `ps` elsewhere.
-pub fn process_running(pid: u32) -> bool {
+/// One-letter state of `pid` as `ps` shows it (`R`, `S`, `T` stopped,
+/// `Z` zombie, …), or `None` if there is no such process. Reads `/proc` on
+/// Linux, `ps` elsewhere.
+pub fn process_state(pid: u32) -> Option<char> {
     #[cfg(target_os = "linux")]
     {
         // /proc/<pid>/stat: "<pid> (<comm>) <state> ..."; comm may hold ')'.
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat
-                .rsplit_once(')')
-                .and_then(|(_, rest)| rest.trim_start().chars().next())
-                .is_some_and(|state| state != 'Z' && state != 'X'),
-            Err(_) => false,
-        }
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.trim_start().chars().next()
     }
     #[cfg(not(target_os = "linux"))]
     {
         let out = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
             .stderr(Stdio::null())
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {
-                let stat = String::from_utf8_lossy(&o.stdout);
-                stat.trim().chars().next().is_some_and(|c| c != 'Z')
-            }
-            _ => false,
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
         }
+        String::from_utf8_lossy(&out.stdout).trim().chars().next()
     }
 }
 
+/// Whether `pid` is still running: exists and is not a zombie. A process the
+/// server hung up stays a zombie until its `run_piped` task reaps it, which
+/// can be late when that task is still blocked on channel output, so
+/// `kill -0` alone would call it alive.
+pub fn process_running(pid: u32) -> bool {
+    process_state(pid).is_some_and(|state| state != 'Z' && state != 'X')
+}
+
+/// Run `cmd` with stdin/stdout(/stderr) wired to the channel, then end the
+/// channel like Rayfish does (`rf:src/ssh.rs:695-710`): `exit-status` for a
+/// normal exit, `exit-signal` (no status) for a child killed by a signal.
 async fn run_piped(
     channel: Channel<Msg>,
     mut cmd: Command,
@@ -919,7 +934,10 @@ async fn run_pty_stub(channel: Channel<Msg>, shared: Arc<Shared>, pid: ChildPid)
     let mut exit_code: Option<u32> = None;
     'outer: while let Some(msg) = rx.wait().await {
         let data = match msg {
-            ChannelMsg::Data { data } => data,
+            ChannelMsg::Data { data } => {
+                shared.record(|r| r.pty_input.extend_from_slice(&data));
+                data
+            }
             ChannelMsg::Eof => {
                 exit_code = Some(0);
                 break;
