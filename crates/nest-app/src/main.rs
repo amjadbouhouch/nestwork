@@ -1,15 +1,22 @@
 //! `nestwork-app` (`Nestwork` inside Nestwork.app): the macOS menu bar app (Tauri v2 glue only; logic lives in nest-ui).
 //!
 //! Startup does no file writes and no network calls until the app really
-//! starts: `--help`/`--version` print and exit, `--engine` is reserved for the
-//! engine LaunchAgent (S-M4). Only then is the single-instance lock taken
-//! (`run/app.lock`); a second launch exits 0 without a second tray icon.
+//! starts: `--help`/`--version` print and exit. `--engine` runs the engine
+//! headless for the LaunchAgent (`headless.rs`, S-M4), with no Tauri/AppKit
+//! setup at all. Otherwise the single-instance lock is taken
+//! (`run/app.lock`; a second launch exits 0 without a second tray icon), and
+//! LaunchAgents that name an old exe path are repaired in the background
+//! (`agents.rs`).
 //!
 //! Other OSes build a stub that says "macOS only" and exits 2, with no
 //! webview or GTK dependency.
 
 #[cfg(target_os = "macos")]
+mod agents;
+#[cfg(target_os = "macos")]
 mod commands;
+#[cfg(target_os = "macos")]
+mod headless;
 #[cfg(target_os = "macos")]
 mod privileged;
 #[cfg(target_os = "macos")]
@@ -43,10 +50,7 @@ fn main() -> ExitCode {
             println!("Nestwork {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Mode::Engine => {
-            eprintln!("Nestwork: --engine is not yet implemented");
-            ExitCode::from(exit::USAGE)
-        }
+        Mode::Engine => headless::run(),
         Mode::Usage(msg) => {
             eprintln!("Nestwork: {msg}\n\n{USAGE}");
             ExitCode::from(exit::USAGE)
@@ -57,9 +61,12 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "macos")]
 const USAGE: &str = "\
-Usage: Nestwork [--help | --version]
+Usage: Nestwork [--help | --version | --engine]
 
 Starts the Nestwork menu bar app (one per user; a second start exits).
+
+  --engine   run the Nestwork engine in the foreground, without the menu
+             (what the engine LaunchAgent runs; SIGTERM stops it)
 ";
 
 /// What the command line asks for.
@@ -69,7 +76,7 @@ enum Mode {
     App,
     Help,
     Version,
-    /// Run the engine headless (LaunchAgent). Reserved; S-M4.
+    /// Run the engine headless (the engine LaunchAgent).
     Engine,
     Usage(String),
 }
@@ -109,6 +116,8 @@ fn run_app() -> ExitCode {
             return ExitCode::from(exit::FAILURE);
         }
     };
+
+    agents::repair_in_background();
 
     let app = match tauri::Builder::default()
         .invoke_handler(commands::handler())

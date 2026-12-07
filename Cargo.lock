@@ -3237,9 +3237,11 @@ version = "0.1.0"
 dependencies = [
  "nest-core",
  "nest-ui",
+ "rustix",
  "tauri",
  "tauri-build",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
