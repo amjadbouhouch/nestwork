@@ -59,10 +59,6 @@ impl fmt::Display for NotImplemented {
 
 impl std::error::Error for NotImplemented {}
 
-pub fn not_implemented(command: &'static str) -> anyhow::Result<ExitCode> {
-    Err(NotImplemented(command).into())
-}
-
 /// Left-aligned text table: a header row, then `rows`, two spaces between
 /// columns, no trailing spaces. Cells must already be cleaned for display.
 pub fn table(header: &[&str], rows: &[Vec<String>]) -> String {
@@ -113,8 +109,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn not_implemented_helper_errors_with_message_and_exit_2() {
-        let err = not_implemented("status").unwrap_err();
+    fn not_implemented_errors_with_message_and_exit_2() {
+        let err = anyhow::Error::from(NotImplemented("status"));
         assert_eq!(err.to_string(), "`nestwork status` is not yet implemented");
         assert_eq!(exit_code(&err), ExitCode::from(exit::USAGE));
         assert_eq!(exit::USAGE, 2);
