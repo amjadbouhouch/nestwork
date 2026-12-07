@@ -13,13 +13,14 @@ use crate::commands;
 /// Open the window (or run the setup step) for `kind`.
 pub fn open<R: Runtime>(app: &AppHandle<R>, kind: OpenKind) {
     match kind {
+        OpenKind::AddDevice => crate::commands::invite::open_window(app),
         OpenKind::SetupRayfish
         | OpenKind::StartRayfish
         | OpenKind::UpdateRayfish
         | OpenKind::JoinNetwork
         | OpenKind::OpenRayfishApp
         | OpenKind::RestartEngine => commands::setup::open(app, kind),
-        OpenKind::AddDevice => {}
+        // Not built yet (S-M8).
         OpenKind::Approvals => {}
     }
 }

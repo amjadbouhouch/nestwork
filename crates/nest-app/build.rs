@@ -14,6 +14,12 @@ const APP_COMMANDS: &[&str] = &[
     "setup_engine",
     "setup_open_rayfish",
     "setup_close",
+    "invite_networks",
+    "invite_list",
+    "invite_create",
+    "invite_qr",
+    "invite_copy",
+    "invite_revoke",
 ];
 
 fn main() {

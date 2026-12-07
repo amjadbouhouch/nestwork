@@ -111,7 +111,9 @@ async fn invite_code_never_in_logs_errors_or_view() {
     run(&mut flow, join(&short, &pasted).await);
     ray.once(
         join_kind(),
-        Reply::ok("join request sent - waiting for coordinator approval (run `ray status` to check)"),
+        Reply::ok(
+            "join request sent - waiting for coordinator approval (run `ray status` to check)",
+        ),
     );
     run(&mut flow, join(&admin, &pasted).await);
     run(&mut flow, join(&admin, &code[..code.len() - 1]).await);

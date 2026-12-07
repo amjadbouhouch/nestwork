@@ -111,7 +111,10 @@ fn step(v: &View) -> String {
     match &v.screen {
         Screen::Checking => "checking".into(),
         Screen::Rayfish { mode, button, .. } => {
-            format!("{mode}{}", if button.is_some() { "" } else { ":check-only" })
+            format!(
+                "{mode}{}",
+                if button.is_some() { "" } else { ":check-only" }
+            )
         }
         Screen::RayfishApp { .. } => "app".into(),
         Screen::Blocked { .. } => "blocked".into(),
@@ -122,7 +125,10 @@ fn step(v: &View) -> String {
 }
 
 fn message(v: &View) -> String {
-    v.message.as_ref().map(|l| l.text.clone()).unwrap_or_default()
+    v.message
+        .as_ref()
+        .map(|l| l.text.clone())
+        .unwrap_or_default()
 }
 
 /// Wait (bounded) until `f` holds.
@@ -145,7 +151,10 @@ async fn other_windows_are_refused_and_nothing_runs() {
         assert_eq!(core.view(label).unwrap_err(), REFUSED);
         assert_eq!(core.check(label).await.unwrap_err(), REFUSED);
         assert_eq!(core.rayfish(label).await.unwrap_err(), REFUSED);
-        assert_eq!(core.create(label, "home".into()).await.unwrap_err(), REFUSED);
+        assert_eq!(
+            core.create(label, "home".into()).await.unwrap_err(),
+            REFUSED
+        );
         let e = core.join(label, code.clone()).await.unwrap_err();
         assert_eq!(e, REFUSED);
         assert_eq!(core.engine(label).await.unwrap_err(), REFUSED);
@@ -207,7 +216,10 @@ async fn bad_codes_send_nothing_and_are_not_echoed() {
         assert!(msg.starts_with("invalid invite code"), "{msg}");
         assert!(v.message.as_ref().unwrap().error);
         assert!(!shown.contains(&code[..12]), "code echoed: {shown}");
-        assert!(!shown.contains(&code[code.len() - 12..]), "code echoed: {shown}");
+        assert!(
+            !shown.contains(&code[code.len() - 12..]),
+            "code echoed: {shown}"
+        );
         assert_eq!(step(&v), "network", "still on the join step");
         assert_eq!(v.busy, None, "button enabled again");
     }
@@ -264,7 +276,9 @@ async fn queued_join_installs_the_engine_and_says_waiting() {
     // rf:src/daemon/mesh/create_join.rs:444
     ray.once(
         join_kind(),
-        Reply::ok("join request sent - waiting for coordinator approval (run `ray status` to check)"),
+        Reply::ok(
+            "join request sent - waiting for coordinator approval (run `ray status` to check)",
+        ),
     );
     let v = core.join("join", invite_code(7, 8, 9)).await.unwrap();
     match &v.screen {
@@ -315,7 +329,10 @@ async fn window_closed_mid_join_still_completes() {
         let core = core.clone();
         async move { core.join("join", invite_code(7, 8, 9)).await }
     });
-    until(Duration::from_secs(5), || ray.request_kinds().contains(&"Join".to_owned())).await;
+    until(Duration::from_secs(5), || {
+        ray.request_kinds().contains(&"Join".to_owned())
+    })
+    .await;
     // The window goes away: its command future is dropped, its flow removed.
     call.abort();
     core.closed(Entry::Join);
@@ -346,7 +363,10 @@ async fn not_operator_leads_to_grant_access() {
     let v = core.join("join", invite_code(7, 8, 9)).await.unwrap();
     assert_eq!(step(&v), "grant", "{v:?}");
     assert!(!v.message.as_ref().unwrap().error, "not a generic error");
-    assert!(core.inner.host.prompts.lock().unwrap().is_empty(), "no prompt by itself");
+    assert!(
+        core.inner.host.prompts.lock().unwrap().is_empty(),
+        "no prompt by itself"
+    );
 
     // Rechecking keeps the refusal: still the Grant step.
     assert_eq!(step(&core.check("join").await.unwrap()), "grant");
@@ -355,10 +375,7 @@ async fn not_operator_leads_to_grant_access() {
     let v = core.rayfish("join").await.unwrap();
     assert_eq!(*core.inner.host.prompts.lock().unwrap(), [Mode::Grant]);
     assert_eq!(step(&v), "network");
-    assert_eq!(
-        message(&v),
-        "Your account may now change Rayfish settings."
-    );
+    assert_eq!(message(&v), "Your account may now change Rayfish settings.");
 }
 
 // -- create ------------------------------------------------------------------------
@@ -390,7 +407,10 @@ async fn create_errors_are_one_line_and_success_moves_on() {
         assert!(!msg.contains('\n'));
         assert_eq!(step(&v), "network");
     }
-    let long = core.create("join", "a".repeat(MAX_NAME_INPUT + 1)).await.unwrap();
+    let long = core
+        .create("join", "a".repeat(MAX_NAME_INPUT + 1))
+        .await
+        .unwrap();
     assert_eq!(message(&long), "The network name is too long.");
     // Only "home" reached Rayfish; every other case was refused locally.
     assert_eq!(ray.request_kinds(), ["Create"]);
@@ -437,7 +457,10 @@ async fn install_prompt_runs_on_click_then_moves_on() {
     let ray = fake_ray();
     let core = core_with(&ray, not_installed());
     assert_eq!(step(&core.check("setup").await.unwrap()), "install");
-    assert!(core.inner.host.prompts.lock().unwrap().is_empty(), "detecting never prompts");
+    assert!(
+        core.inner.host.prompts.lock().unwrap().is_empty(),
+        "detecting never prompts"
+    );
 
     // Rayfish runs after the install.
     *core.inner.host.probe.lock().unwrap() = None;
@@ -491,7 +514,11 @@ async fn timeout_offers_check_again_which_detects_not_prompts() {
         "no detection right after a timeout"
     );
     core.rayfish("setup").await.unwrap();
-    assert_eq!(core.inner.host.prompts.lock().unwrap().len(), 1, "no second prompt");
+    assert_eq!(
+        core.inner.host.prompts.lock().unwrap().len(),
+        1,
+        "no second prompt"
+    );
 
     // Check again: the script finished meanwhile.
     *core.inner.host.probe.lock().unwrap() = None;
@@ -513,7 +540,10 @@ async fn double_click_on_the_prompt_button_prompts_once() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         core.rayfish("setup").await
     });
-    assert!(b.unwrap().busy.is_some(), "second click saw the step running");
+    assert!(
+        b.unwrap().busy.is_some(),
+        "second click saw the step running"
+    );
     a.unwrap();
     assert_eq!(core.inner.host.prompts.lock().unwrap().len(), 1);
 }

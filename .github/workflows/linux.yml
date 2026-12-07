@@ -37,5 +37,9 @@ jobs:
             target
           key: linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: linux-
+      # HOME=/root: Actions sets HOME=/github/home, owned by the runner's uid,
+      # not root; the install-script tests need a temp parent whose whole
+      # chain is owned by root or the test user (nest-ui install/tests.rs
+      # safe_parent), as on a developer machine.
       - name: scripts/check.sh
-        run: scripts/check.sh
+        run: HOME=/root scripts/check.sh

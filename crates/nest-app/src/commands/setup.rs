@@ -436,8 +436,9 @@ impl<H: Host> Core<H> {
         if code.len() > MAX_CODE_INPUT {
             drop(code);
             self.current(entry, |s| {
-                s.flow
-                    .fail("invalid invite code: too long (an invite code has at most 120 characters)")
+                s.flow.fail(
+                    "invalid invite code: too long (an invite code has at most 120 characters)",
+                )
             });
             return Ok(self.view_of(entry));
         }

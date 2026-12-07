@@ -28,6 +28,9 @@ use nest_core::ray::mutate::check_ray_label;
 
 use crate::setup::{Arch, RayProbe, Refusal, ServiceFacts, SetupFacts, SetupState, SocketFact};
 
+/// Invite window logic (S-M7).
+pub mod invite;
+
 /// The Rayfish version this Nestwork is built against: one pin, in
 /// [`crate::install::RAYFISH_VERSION`] (next to the binary hashes).
 pub const SUPPORTED_RAYFISH: &str = crate::install::RAYFISH_VERSION;
@@ -151,12 +154,11 @@ impl Setup {
             },
             // A version we cannot read is treated as newer: never offer a
             // downgrade.
-            SetupState::TooNew { version: v, .. } | SetupState::UnknownVersion { version: v, .. } => {
-                Setup::OtherVersion {
-                    side: VersionSide::Newer,
-                    version: version(v),
-                }
-            }
+            SetupState::TooNew { version: v, .. }
+            | SetupState::UnknownVersion { version: v, .. } => Setup::OtherVersion {
+                side: VersionSide::Newer,
+                version: version(v),
+            },
             SetupState::Stopped { safe: true } => Setup::NotRunning,
             SetupState::Stopped { safe: false } => Setup::UnsafeService,
             SetupState::AppMode { .. } => Setup::AppMode,

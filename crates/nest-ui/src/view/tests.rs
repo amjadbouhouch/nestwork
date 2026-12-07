@@ -1116,7 +1116,11 @@ fn restart_engine_busy_and_error_rows() {
     let row = m.find("engine-action").unwrap();
     assert_eq!(row.label, "Restarting engine…");
     assert!(!row.enabled);
-    assert_eq!(m.action("engine-action"), None, "a click while busy does nothing");
+    assert_eq!(
+        m.action("engine-action"),
+        None,
+        "a click while busy does nothing"
+    );
     assert!(m.same_shape(&idle), "updated in place");
 
     let mut failed = base.clone();

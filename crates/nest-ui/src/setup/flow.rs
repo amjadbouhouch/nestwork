@@ -185,8 +185,14 @@ pub async fn read(client: &RayClient) -> Reading {
 /// A network step that worked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkDone {
-    Created { name: String, my_ipv6: String },
-    Joined { network: String, my_ipv6: String },
+    Created {
+        name: String,
+        my_ipv6: String,
+    },
+    Joined {
+        network: String,
+        my_ipv6: String,
+    },
     /// Queued for a coordinator's approval.
     Queued,
 }
@@ -228,7 +234,9 @@ pub async fn create(admin: &RayAdmin, name: &str) -> Result<NetworkDone, StepErr
 pub async fn join(admin: &RayAdmin, raw: &str) -> Result<NetworkDone, StepError> {
     let code = code_from_input(raw).map_err(|e| StepError::of(&e))?;
     match admin.join(&code, JoinOptions::default()).await {
-        Ok(JoinOutcome::Joined { network, my_ipv6 }) => Ok(NetworkDone::Joined { network, my_ipv6 }),
+        Ok(JoinOutcome::Joined { network, my_ipv6 }) => {
+            Ok(NetworkDone::Joined { network, my_ipv6 })
+        }
         Ok(JoinOutcome::Queued { .. }) => Ok(NetworkDone::Queued),
         Err(e) => Err(StepError::of(&e)),
     }
@@ -338,17 +346,26 @@ pub enum Screen {
         button: Option<&'static str>,
     },
     /// Rayfish.app runs the network: "Open Rayfish" only.
-    RayfishApp { running: bool, text: &'static str },
+    RayfishApp {
+        running: bool,
+        text: &'static str,
+    },
     /// Nothing setup can do; "Check again".
-    Blocked { text: String },
+    Blocked {
+        text: String,
+    },
     /// Create a network or join one.
     Network {
         pick: Pick,
         default_name: &'static str,
     },
     /// The engine LaunchAgent is being installed, or failed ("Try again").
-    Engine { failed: bool },
-    Done { text: String },
+    Engine {
+        failed: bool,
+    },
+    Done {
+        text: String,
+    },
 }
 
 /// The whole window state for the page.

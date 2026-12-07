@@ -22,5 +22,11 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         setup::setup_engine,
         setup::setup_open_rayfish,
         setup::setup_close,
+        invite::invite_networks,
+        invite::invite_list,
+        invite::invite_create,
+        invite::invite_qr,
+        invite::invite_copy,
+        invite::invite_revoke,
     ]
 }

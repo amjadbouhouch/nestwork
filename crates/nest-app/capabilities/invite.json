@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "invite",
+  "description": "Add a device window (S-M7): invite commands only, for the invite window only. No core or plugin permissions.",
+  "local": true,
+  "windows": ["invite"],
+  "permissions": [
+    "allow-invite-networks",
+    "allow-invite-list",
+    "allow-invite-create",
+    "allow-invite-qr",
+    "allow-invite-copy",
+    "allow-invite-revoke"
+  ]
+}

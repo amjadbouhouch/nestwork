@@ -63,9 +63,19 @@ fn first_screen_table() {
             Entry::Setup,
             "update",
         ),
-        (SetupState::Stopped { safe: true }, false, Entry::Setup, "start"),
+        (
+            SetupState::Stopped { safe: true },
+            false,
+            Entry::Setup,
+            "start",
+        ),
         // An unsafe service is reinstalled, never started.
-        (SetupState::Stopped { safe: false }, false, Entry::Setup, "update"),
+        (
+            SetupState::Stopped { safe: false },
+            false,
+            Entry::Setup,
+            "update",
+        ),
         (
             SetupState::Ready {
                 active: true,
@@ -76,8 +86,18 @@ fn first_screen_table() {
             Entry::Join,
             "grant",
         ),
-        (SetupState::AppMode { running: true }, false, Entry::Setup, "app"),
-        (SetupState::AppMode { running: false }, true, Entry::Join, "app"),
+        (
+            SetupState::AppMode { running: true },
+            false,
+            Entry::Setup,
+            "app",
+        ),
+        (
+            SetupState::AppMode { running: false },
+            true,
+            Entry::Join,
+            "app",
+        ),
         (
             SetupState::TooNew {
                 version: s("0.6.0"),
@@ -114,7 +134,11 @@ fn first_screen_table() {
     ];
     for (state, on_network, entry, want) in table {
         let f = flow(entry, state.clone(), on_network);
-        assert_eq!(step(&f), want, "{state:?} on_network={on_network} {entry:?}");
+        assert_eq!(
+            step(&f),
+            want,
+            "{state:?} on_network={on_network} {entry:?}"
+        );
     }
     assert_eq!(step(&Flow::new(Entry::Setup)), "checking");
 }
@@ -165,7 +189,10 @@ fn rayfish_step_texts() {
             text,
             button,
         } => {
-            assert_eq!((mode, title, button), ("update", "Update Rayfish", Some("Update Rayfish…")));
+            assert_eq!(
+                (mode, title, button),
+                ("update", "Update Rayfish", Some("Update Rayfish…"))
+            );
             assert!(text.starts_with("Rayfish 0.5.3 is installed; this Nestwork needs 0.5.21."));
         }
         other => panic!("{other:?}"),
@@ -188,7 +215,10 @@ fn privileged_mode_only_on_a_rayfish_step_and_never_while_busy() {
     assert_eq!(f.privileged_mode(), Some(Mode::Install));
     assert!(f.begin(Busy::Rayfish(Mode::Install)));
     assert_eq!(f.privileged_mode(), None, "one prompt at a time");
-    assert!(!f.begin(Busy::Rayfish(Mode::Install)), "second click ignored");
+    assert!(
+        !f.begin(Busy::Rayfish(Mode::Install)),
+        "second click ignored"
+    );
     f.end();
     assert_eq!(f.privileged_mode(), Some(Mode::Install));
 
@@ -237,7 +267,10 @@ fn timeout_offers_check_again_not_a_second_prompt() {
     let v = f.view();
     assert!(matches!(v.screen, Screen::Rayfish { button: None, .. }));
     let msg = v.message.unwrap();
-    assert!(msg.error && msg.text.contains("may still be running"), "{msg:?}");
+    assert!(
+        msg.error && msg.text.contains("may still be running"),
+        "{msg:?}"
+    );
     assert_eq!(f.privileged_mode(), None);
 
     // Check again: still not installed → the button is back.
@@ -301,7 +334,9 @@ fn app_refusal_switches_to_app_screen() {
 #[test]
 fn failed_network_step_stays_with_one_error_line() {
     let mut f = flow(Entry::Setup, ready(true), false);
-    f.network_done(Err(StepError::Failed("Rayfish: already\nin network".into())));
+    f.network_done(Err(StepError::Failed(
+        "Rayfish: already\nin network".into(),
+    )));
     assert_eq!(step(&f), "network:create");
     assert_eq!(
         f.view().message,
@@ -344,7 +379,10 @@ fn engine_step_after_network_then_done() {
     let Screen::Done { text } = f.screen() else {
         panic!("{:?}", f.screen())
     };
-    assert!(text.starts_with("Created the network \u{201C}home\u{201D}"), "{text}");
+    assert!(
+        text.starts_with("Created the network \u{201C}home\u{201D}"),
+        "{text}"
+    );
     assert!(!f.retry_engine(), "nothing to retry");
 }
 
@@ -431,7 +469,11 @@ fn probe_paths_trust_what_the_admin_trusts() {
     let p = probe_paths(std::path::Path::new("/tmp/x.sock"), SocketOwner::Root, 501);
     assert_eq!(p.socket, std::path::Path::new("/tmp/x.sock"));
     assert_eq!(p.trusted_uids, [0]);
-    let p = probe_paths(std::path::Path::new("/tmp/x.sock"), SocketOwner::CurrentUser, 501);
+    let p = probe_paths(
+        std::path::Path::new("/tmp/x.sock"),
+        SocketOwner::CurrentUser,
+        501,
+    );
     assert_eq!(p.trusted_uids, [0, 501]);
     assert_eq!(p.plist, ProbePaths::system().plist);
 }
@@ -449,7 +491,10 @@ fn window_labels() {
 
 #[test]
 fn text_args_are_capped_and_have_no_control_characters() {
-    assert_eq!(check_text_arg("network name", "home", MAX_NAME_INPUT), Ok(()));
+    assert_eq!(
+        check_text_arg("network name", "home", MAX_NAME_INPUT),
+        Ok(())
+    );
     let long = "a".repeat(MAX_NAME_INPUT + 1);
     let e = check_text_arg("network name", &long, MAX_NAME_INPUT).unwrap_err();
     assert_eq!(e, "The network name is too long.");
@@ -552,7 +597,9 @@ async fn join_outcomes() {
     // rf:src/daemon/mesh/create_join.rs:444 (queued for approval)
     ray.once(
         join_kind(),
-        Reply::ok("join request sent - waiting for coordinator approval (run `ray status` to check)"),
+        Reply::ok(
+            "join request sent - waiting for coordinator approval (run `ray status` to check)",
+        ),
     );
     assert_eq!(join(&admin(&ray), &code).await, Ok(NetworkDone::Queued));
     ray.once(
