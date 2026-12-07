@@ -112,6 +112,7 @@ async fn start_node_with(me: Spec, all: &[Spec], opts: NodeOpts) -> Node {
             poll_interval: POLL,
             debounce: opts.debounce,
             dial: mesh_dial_options(opts.deadline),
+            ..ClipOptions::default()
         };
     })
     .await;
