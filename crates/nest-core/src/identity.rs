@@ -1577,10 +1577,9 @@ mod tests {
             let dir = paths.home().join("sub");
             std::fs::create_dir(&dir).unwrap();
             let pre = private_fs::lstat(&dir).unwrap();
-            std::fs::remove_dir(&dir).unwrap_or_else(|_| {
-                // Still held open by `pre`: move it aside instead.
-                std::fs::rename(&dir, paths.home().join("aside")).unwrap()
-            });
+            // Moved aside, not deleted: `pre` holds it open, and a deleted
+            // name may linger until that handle closes.
+            std::fs::rename(&dir, paths.home().join("aside")).unwrap();
             junction(&real_dir(&t), &dir);
             let msg = private_fs::open_checked(&dir, &pre)
                 .unwrap_err()

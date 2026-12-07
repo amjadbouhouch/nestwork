@@ -252,8 +252,15 @@ impl BoundSocket {
     /// Close the listener, then remove the socket file if it is still ours
     /// ([`SocketFile::remove`]).
     pub async fn close(self) {
-        drop(self.listener);
-        self.file.remove().await;
+        // The listener closes at the end of this block, before the file goes.
+        let file = {
+            let Self {
+                listener: _closed,
+                file,
+            } = self;
+            file
+        };
+        file.remove().await;
     }
 }
 
@@ -434,7 +441,7 @@ pub(crate) async fn accept_loop<F, Fut>(
                 if let Err(uid) = boundary.allows(&stream) {
                     stats.refused_uid.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(socket = what, peer_uid = ?uid, "refused a connection from another uid");
-                    drop(stream);
+                    // `continue` drops `stream`: the connection closes here.
                     continue;
                 }
                 let Ok(permit) = slots.clone().try_acquire_owned() else {
@@ -444,7 +451,7 @@ pub(crate) async fn accept_loop<F, Fut>(
                         // Non-blocking: a full socket buffer just loses the notice.
                         let _ = stream.try_write(bytes);
                     }
-                    drop(stream);
+                    // `continue` drops `stream`: the connection closes here.
                     continue;
                 };
                 stats.active.fetch_add(1, Ordering::SeqCst);
