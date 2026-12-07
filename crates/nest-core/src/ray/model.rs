@@ -26,6 +26,25 @@ pub const MAX_MESSAGE_CHARS: usize = 300;
 /// Hard bound on any stored daemon/peer string (memory guard, not a display cut).
 pub const MAX_TEXT_CHARS: usize = 4096;
 
+/// Mesh addresses as text (`"fd00::1"`) in every serde format. The binary
+/// form (16 bytes) fails inside the control protocol's tagged enums: serde
+/// buffers their fields as human-readable content and then expects a string.
+mod ipv6_text {
+    use std::net::Ipv6Addr;
+
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(ip: &Ipv6Addr, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(ip)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Ipv6Addr, D::Error> {
+        let text = std::borrow::Cow::<'de, str>::deserialize(d)?;
+        text.parse().map_err(D::Error::custom)
+    }
+}
+
 /// Coarse liveness as Nestwork shows it.
 ///
 /// Rayfish's `Idle` means "no live link, presumed reachable": it is shown as
@@ -95,6 +114,7 @@ impl fmt::Display for Conn {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineNetwork {
     pub name: String,
+    #[serde(with = "ipv6_text")]
     pub ipv6: Ipv6Addr,
     /// The machine holds this network's key.
     pub is_coordinator: bool,
@@ -186,6 +206,7 @@ pub struct NetworkInfo {
     pub name: String,
     /// `coordinator`, `member` or `direct`.
     pub role: String,
+    #[serde(with = "ipv6_text")]
     pub my_ipv6: Ipv6Addr,
     pub my_hostname: Option<String>,
     /// Peers listed on this network (not counting us).

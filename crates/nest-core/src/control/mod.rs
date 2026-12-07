@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::clip::{ClipReport, ClipStatus};
-use crate::engine::{EngineEntry, EngineStatus};
+use crate::engine::{EngineEntry, EngineStatus, EngineView};
 use crate::error::{NestError, Result};
 use crate::services::PeerServices;
 
@@ -79,6 +79,20 @@ pub enum ControlRequest {
         #[serde(default)]
         peer: String,
     },
+    /// [`Engine::view`](crate::engine::Engine::view) (menu bar, S-M2):
+    /// the cached Rayfish overview, engine approvals and the state version.
+    Overview,
+    /// [`Engine::watch`](crate::engine::Engine::watch) (S-M2): long-poll.
+    /// Answered with [`ControlResponse::View`] as soon as the state version
+    /// differs from `since`, or with the same version after `wait_ms` (0 or
+    /// more than the engine's cap: the cap,
+    /// [`WATCH_MAX_WAIT`](crate::engine::WATCH_MAX_WAIT)).
+    Watch {
+        #[serde(default)]
+        since: u64,
+        #[serde(default)]
+        wait_ms: u64,
+    },
     /// A request type this build does not know.
     #[serde(other)]
     Unknown,
@@ -100,12 +114,15 @@ impl ControlRequest {
             ControlRequest::ClipAuto { .. } => "ClipAuto",
             ControlRequest::ClipStatus => "ClipStatus",
             ControlRequest::ListServices { .. } => "ListServices",
+            ControlRequest::Overview => "Overview",
+            ControlRequest::Watch { .. } => "Watch",
             ControlRequest::Unknown => "Unknown",
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// Not `Eq`: `View` carries RTTs (`f64`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ControlResponse {
     Status(EngineStatus),
@@ -122,6 +139,8 @@ pub enum ControlResponse {
     ClipDone(ClipReport),
     /// A peer's services (`ListServices`).
     Services(PeerServices),
+    /// Engine state for a menu (`Overview`, `Watch`).
+    View(EngineView),
     Error(ControlError),
     #[serde(other)]
     Unknown,
@@ -360,6 +379,11 @@ mod tests {
             ControlRequest::ClipStatus,
             ControlRequest::ListServices {
                 peer: "desktop".into(),
+            },
+            ControlRequest::Overview,
+            ControlRequest::Watch {
+                since: u64::MAX,
+                wait_ms: 25_000,
             },
         ];
         for r in reqs {
