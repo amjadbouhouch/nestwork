@@ -1,1 +1,756 @@
 //! Local listening ports (listeners crate, `spawn_blocking`), classified by bind address. Slice S9.
+//!
+//! - [`scan`]: TCP sockets in `LISTEN` on this machine, one [`Service`] per
+//!   port (IPv4 and IPv6 sockets merged), classified as [`Bind::Wildcard`],
+//!   [`Bind::Loopback`] or [`Bind::SpecificIp`]. Without root, sockets of
+//!   other users' processes may be missing (the OS hides them).
+//! - [`reach`]: can a mesh peer reach a service, given this machine's
+//!   firewall? Rayfish denies inbound TCP by default; an allow rule opens a
+//!   port. A `0.0.0.0` listener is bridged onto the mesh IPv6 by Rayfish's
+//!   v4bridge, a `::` listener is reached directly, and a loopback listener
+//!   is never bridged (rf:src/v4bridge.rs:1-45): only an SSH forward reaches
+//!   it (`forward`).
+//! - [`list_for_link`] answers nest-link `ListServices` (the link server
+//!   serves approved engines only); [`remote`] asks another engine and
+//!   cleans what it answers (peer-supplied text).
+//! - Firewall helpers for `share` / `unshare`: [`nestwork_rule`] says which
+//!   rules Nestwork could have made for a port, [`unshare_plan`] picks the
+//!   rules to remove and never picks a default or a suggested rule unless
+//!   asked by name.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::error::{NestError, Result};
+use crate::link::LinkClient;
+use crate::link::rpc::{ErrorCode, RpcError, ServiceInfo, ServiceList};
+use crate::ray::Machine;
+use crate::ray::model::clean_name;
+use crate::ray::mutate::{FirewallList, FirewallRule};
+
+/// Most services kept from one remote answer (a frame is at most 1 MiB anyway).
+pub const MAX_REMOTE_SERVICES: usize = 4096;
+
+/// How a port's listeners are bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Bind {
+    /// At least one listener on `0.0.0.0` or `::`: reachable over the mesh
+    /// when the firewall allows it.
+    Wildcard,
+    /// Only `127.0.0.0/8` / `::1`: never bridged; use an SSH forward.
+    Loopback,
+    /// Bound to particular addresses (reachable over the mesh only when one
+    /// of them is this machine's mesh IPv6).
+    SpecificIp,
+}
+
+impl Bind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Bind::Wildcard => "wildcard",
+            Bind::Loopback => "loopback",
+            Bind::SpecificIp => "specific-ip",
+        }
+    }
+
+    /// Exact wire names only.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "wildcard" => Some(Bind::Wildcard),
+            "loopback" => Some(Bind::Loopback),
+            "specific-ip" => Some(Bind::SpecificIp),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Bind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One listening TCP port on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Service {
+    pub port: u16,
+    pub bind: Bind,
+    /// Every address a listener on this port is bound to; IPv4-mapped IPv6
+    /// shown as IPv4. Sorted, no duplicates.
+    pub addrs: Vec<IpAddr>,
+    /// Names of the listening processes (cleaned for display). Sorted, no
+    /// duplicates; empty when unknown.
+    pub processes: Vec<String>,
+}
+
+impl Service {
+    /// The process names joined with `, `, or `None` when unknown.
+    pub fn process_label(&self) -> Option<String> {
+        (!self.processes.is_empty()).then(|| self.processes.join(", "))
+    }
+
+    /// Bound to one of `mesh_ips` (this machine's mesh IPv6 addresses).
+    pub fn on_mesh_address(&self, mesh_ips: &[Ipv6Addr]) -> bool {
+        self.addrs
+            .iter()
+            .any(|a| matches!(a, IpAddr::V6(v6) if mesh_ips.contains(v6)))
+    }
+}
+
+/// `::ffff:a.b.c.d` → `a.b.c.d`; anything else unchanged.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// Classify a port by the addresses its listeners are bound to.
+pub fn bind_of(addrs: &[IpAddr]) -> Bind {
+    let addrs: Vec<IpAddr> = addrs.iter().copied().map(canonical).collect();
+    if addrs.iter().any(IpAddr::is_unspecified) {
+        Bind::Wildcard
+    } else if !addrs.is_empty() && addrs.iter().all(IpAddr::is_loopback) {
+        Bind::Loopback
+    } else {
+        Bind::SpecificIp
+    }
+}
+
+/// Group listening sockets by port and classify each port. Input: the
+/// socket address and the process name, if known. Port 0 is skipped.
+/// Output is sorted by port.
+pub fn classify(sockets: impl IntoIterator<Item = (SocketAddr, Option<String>)>) -> Vec<Service> {
+    let mut by_port: BTreeMap<u16, (BTreeSet<IpAddr>, BTreeSet<String>)> = BTreeMap::new();
+    for (addr, process) in sockets {
+        if addr.port() == 0 {
+            continue;
+        }
+        let entry = by_port.entry(addr.port()).or_default();
+        entry.0.insert(canonical(addr.ip()));
+        if let Some(name) = process
+            .map(|p| clean_name(p.trim()))
+            .filter(|p| !p.is_empty())
+        {
+            entry.1.insert(name);
+        }
+    }
+    by_port
+        .into_iter()
+        .map(|(port, (addrs, processes))| {
+            let addrs: Vec<IpAddr> = addrs.into_iter().collect();
+            Service {
+                port,
+                bind: bind_of(&addrs),
+                addrs,
+                processes: processes.into_iter().collect(),
+            }
+        })
+        .collect()
+}
+
+/// Only one scan at a time: it walks every process's sockets.
+static SCAN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// TCP listeners on this machine, one [`Service`] per port, sorted by port.
+/// Runs the OS query on a blocking thread.
+pub async fn scan() -> Result<Vec<Service>> {
+    let _one = SCAN.lock().await;
+    let sockets = tokio::task::spawn_blocking(|| {
+        // The listeners error is a non-Send Box<dyn Error>: make it text here.
+        listeners::get_all()
+            .map(|all| {
+                all.into_iter()
+                    .filter(|l| {
+                        l.protocol == listeners::Protocol::TCP
+                            && l.state == listeners::SocketState::Listen
+                    })
+                    .map(|l| (l.socket, Some(l.process.name)))
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| NestError::Io(std::io::Error::other(e)))?
+    .map_err(|why| {
+        NestError::Io(std::io::Error::other(format!(
+            "cannot list listening ports: {}",
+            clean_name(&why)
+        )))
+    })?;
+    Ok(classify(sockets))
+}
+
+// ---------------------------------------------------------------------------
+// nest-link
+
+/// Wire form of a scan.
+pub fn to_wire(services: &[Service]) -> ServiceList {
+    ServiceList {
+        services: services
+            .iter()
+            .map(|s| ServiceInfo {
+                port: s.port,
+                bind: s.bind.as_str().to_owned(),
+                process: s.process_label(),
+            })
+            .collect(),
+    }
+}
+
+/// Answer a nest-link `ListServices`. The link server calls this only for
+/// an approved engine (S5 approval check).
+pub async fn list_for_link() -> std::result::Result<ServiceList, RpcError> {
+    match scan().await {
+        Ok(services) => {
+            tracing::debug!(count = services.len(), "link: services listed");
+            Ok(to_wire(&services))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "link: service scan failed");
+            Err(RpcError::new(
+                ErrorCode::Internal,
+                "cannot list listening ports",
+            ))
+        }
+    }
+}
+
+/// A service another engine reported. Text fields are cleaned: safe to print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteService {
+    pub port: u16,
+    /// `None`: the peer sent a bind kind this build does not know.
+    pub bind: Option<Bind>,
+    pub process: Option<String>,
+}
+
+/// Clean a peer's answer: drop port 0, unknown bind kinds become `None`,
+/// process names cleaned and cut, at most [`MAX_REMOTE_SERVICES`], sorted by
+/// port.
+pub fn from_wire(list: ServiceList) -> Vec<RemoteService> {
+    let mut out: Vec<RemoteService> = list
+        .services
+        .into_iter()
+        .filter(|s| s.port != 0)
+        .take(MAX_REMOTE_SERVICES)
+        .map(|s| RemoteService {
+            port: s.port,
+            bind: Bind::parse(&s.bind),
+            process: s
+                .process
+                .map(|p| clean_name(p.trim()))
+                .filter(|p| !p.is_empty()),
+        })
+        .collect();
+    out.sort_by_key(|s| s.port);
+    out
+}
+
+/// Ask another engine for its listening services over an authenticated link.
+pub async fn remote<S>(client: &mut LinkClient<S>) -> Result<Vec<RemoteService>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    Ok(from_wire(client.list_services().await?))
+}
+
+// ---------------------------------------------------------------------------
+// Firewall: who can reach a port, and which rules Nestwork owns
+
+/// `*`, `443` or `8000-9000` (Rayfish's `rule_view` port forms) covers `port`.
+pub fn rule_port_covers(spec: &str, port: u16) -> bool {
+    if spec == "*" {
+        return true;
+    }
+    match spec.split_once('-') {
+        Some((a, b)) => match (a.parse::<u16>(), b.parse::<u16>()) {
+            (Ok(a), Ok(b)) => (a..=b).contains(&port),
+            _ => false,
+        },
+        None => spec.parse::<u16>() == Ok(port),
+    }
+}
+
+/// `rule` allows inbound TCP to `port` (from some peer, on some network).
+pub fn allows_inbound_tcp(rule: &FirewallRule, port: u16) -> bool {
+    rule.direction == "in"
+        && rule.action == "allow"
+        && (rule.protocol == "tcp" || rule.protocol == "any")
+        && rule_port_covers(&rule.port, port)
+}
+
+/// What a mesh peer can do with a local service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    /// The firewall is off or allows all inbound traffic.
+    Open,
+    /// These allow rules open the port.
+    Shared(Vec<FirewallRule>),
+    /// Reachable address, but no rule opens the port.
+    NotShared,
+    /// Loopback only: never bridged; use `forward`.
+    LoopbackOnly,
+    /// Bound to addresses the mesh does not reach.
+    OtherAddress,
+}
+
+/// Can mesh peers reach `service`? `mesh_ips`: this machine's mesh IPv6
+/// addresses (`Overview.networks[].my_ipv6`).
+pub fn reach(service: &Service, firewall: &FirewallList, mesh_ips: &[Ipv6Addr]) -> Reach {
+    match service.bind {
+        Bind::Loopback => return Reach::LoopbackOnly,
+        Bind::SpecificIp if !service.on_mesh_address(mesh_ips) => return Reach::OtherAddress,
+        _ => {}
+    }
+    if firewall.disabled || firewall.default_inbound == "allow" {
+        return Reach::Open;
+    }
+    let rules: Vec<FirewallRule> = firewall
+        .rules
+        .iter()
+        .filter(|r| allows_inbound_tcp(r, service.port))
+        .cloned()
+        .collect();
+    if rules.is_empty() {
+        Reach::NotShared
+    } else {
+        Reach::Shared(rules)
+    }
+}
+
+/// How an inbound firewall rule names a machine: the short id (10 hex) of
+/// its Rayfish *user identity*, else of the device
+/// (rf:src/daemon/mesh/firewall.rs:44-58, rf:src/firewall.rs:1196-1200).
+pub fn firewall_peer_id(machine: &Machine) -> String {
+    let id = machine
+        .user_identity
+        .as_deref()
+        .unwrap_or(&machine.endpoint_id);
+    id.chars().take(10).collect::<String>().to_ascii_lowercase()
+}
+
+/// Which rules `unshare` may consider.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnshareFilter<'a> {
+    pub port: u16,
+    /// Only rules scoped to this network.
+    pub network: Option<&'a str>,
+    /// Only rules for this peer (as [`firewall_peer_id`] gives it).
+    pub peer: Option<&'a str>,
+    /// Also rules suggested by this network (or `ssh`), named by the user.
+    pub suggested_by: Option<&'a str>,
+}
+
+/// A rule of the shape `share` sends: inbound, allow, TCP, exactly `port`,
+/// scoped to one named network, any peer or one peer id. Ranges, `any`
+/// protocol and any-network rules are never Nestwork's.
+pub fn nestwork_shape(rule: &FirewallRule, port: u16) -> bool {
+    rule.direction == "in"
+        && rule.action == "allow"
+        && rule.protocol == "tcp"
+        && rule.port == port.to_string()
+        && rule.network != "any"
+        && (rule.peer == "any" || is_short_id(&rule.peer))
+}
+
+fn is_short_id(s: &str) -> bool {
+    s.len() == 10 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `rule` has the share shape and matches the filter's network and peer
+/// (origin not checked).
+fn matches_filter(rule: &FirewallRule, f: &UnshareFilter<'_>) -> bool {
+    nestwork_shape(rule, f.port)
+        && f.network.is_none_or(|n| rule.network == n)
+        && f.peer.is_none_or(|p| rule.peer.eq_ignore_ascii_case(p))
+}
+
+/// `rule` is one Nestwork could have made and the filter selects: share
+/// shape, added locally (no `suggested_by`).
+pub fn nestwork_rule(rule: &FirewallRule, f: &UnshareFilter<'_>) -> bool {
+    rule.suggested_by.is_none() && matches_filter(rule, f)
+}
+
+/// What `unshare` will do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnsharePlan {
+    /// To remove, highest index first (so earlier indices stay valid).
+    pub remove: Vec<FirewallRule>,
+    /// Same shape but suggested by a network (or `ssh`) and not named: kept.
+    pub kept_suggested: Vec<FirewallRule>,
+}
+
+/// Pick the rules to remove for `f`. A suggested rule is removed only when
+/// `f.suggested_by` names its origin exactly.
+pub fn unshare_plan(list: &FirewallList, f: &UnshareFilter<'_>) -> UnsharePlan {
+    let mut plan = UnsharePlan::default();
+    for rule in list.rules.iter().filter(|r| matches_filter(r, f)) {
+        match rule.suggested_by.as_deref() {
+            None => plan.remove.push(rule.clone()),
+            Some(by) if f.suggested_by == Some(by) => plan.remove.push(rule.clone()),
+            Some(_) => plan.kept_suggested.push(rule.clone()),
+        }
+    }
+    plan.remove.sort_by_key(|r| std::cmp::Reverse(r.index));
+    plan
+}
+
+/// An identical local rule already exists: `share` sends nothing.
+pub fn existing_share<'a>(
+    list: &'a FirewallList,
+    port: u16,
+    network: &str,
+    peer: Option<&str>,
+) -> Option<&'a FirewallRule> {
+    let peer = peer.unwrap_or("any");
+    list.rules.iter().find(|r| {
+        r.direction == "in"
+            && r.action == "allow"
+            && r.protocol == "tcp"
+            && r.port == port.to_string()
+            && r.network == network
+            && r.peer.eq_ignore_ascii_case(peer)
+    })
+}
+
+/// A rule with the same selector (Rayfish's `same_selector`: everything
+/// but action and origin) that `share` would replace, e.g. a deny rule.
+pub fn replaced_by_share<'a>(
+    list: &'a FirewallList,
+    port: u16,
+    network: &str,
+    peer: Option<&str>,
+) -> Option<&'a FirewallRule> {
+    let peer = peer.unwrap_or("any");
+    list.rules.iter().find(|r| {
+        r.direction == "in"
+            && r.protocol == "tcp"
+            && r.port == port.to_string()
+            && r.network == network
+            && r.peer.eq_ignore_ascii_case(peer)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
+
+    fn v4(ip: [u8; 4], port: u16) -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), port))
+    }
+
+    fn v6(ip: &str, port: u16) -> SocketAddr {
+        SocketAddr::V6(SocketAddrV6::new(ip.parse().unwrap(), port, 0, 0))
+    }
+
+    fn rule(index: usize, port: &str, peer: &str, network: &str) -> FirewallRule {
+        FirewallRule {
+            index,
+            direction: "in".into(),
+            action: "allow".into(),
+            protocol: "tcp".into(),
+            port: port.into(),
+            peer: peer.into(),
+            network: network.into(),
+            suggested_by: None,
+        }
+    }
+
+    fn icmp(index: usize) -> FirewallRule {
+        FirewallRule {
+            protocol: "icmp".into(),
+            port: "*".into(),
+            network: "any".into(),
+            ..rule(index, "*", "any", "any")
+        }
+    }
+
+    fn list(rules: Vec<FirewallRule>) -> FirewallList {
+        FirewallList {
+            default_inbound: "deny".into(),
+            default_outbound: "allow".into(),
+            reject: false,
+            disabled: false,
+            rules,
+        }
+    }
+
+    #[test]
+    fn classify_merges_v4_v6_per_port() {
+        let s = classify([
+            (v4([0, 0, 0, 0], 3000), Some("node".into())),
+            (v6("::", 3000), Some("node".into())),
+            (v4([127, 0, 0, 1], 5432), Some("postgres".into())),
+            (v6("::1", 5432), Some("postgres".into())),
+            (v4([192, 168, 1, 4], 8080), None),
+            (v6("::ffff:127.0.0.1", 9000), Some("a".into())),
+            (v4([127, 0, 0, 1], 9000), Some("b".into())),
+            (v4([0, 0, 0, 0], 0), None),
+        ]);
+        let got: Vec<(u16, Bind, usize)> =
+            s.iter().map(|s| (s.port, s.bind, s.addrs.len())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (3000, Bind::Wildcard, 2),
+                (5432, Bind::Loopback, 2),
+                (8080, Bind::SpecificIp, 1),
+                // v4-mapped 127.0.0.1 is the same address as 127.0.0.1.
+                (9000, Bind::Loopback, 1),
+            ]
+        );
+        assert_eq!(s[0].processes, vec!["node".to_owned()]);
+        assert_eq!(s[2].process_label(), None);
+        assert_eq!(s[3].process_label().as_deref(), Some("a, b"));
+    }
+
+    #[test]
+    fn bind_rules() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(bind_of(&[ip("127.0.0.1"), ip("0.0.0.0")]), Bind::Wildcard);
+        assert_eq!(bind_of(&[ip("::ffff:0.0.0.0")]), Bind::Wildcard);
+        assert_eq!(bind_of(&[ip("127.0.0.2"), ip("::1")]), Bind::Loopback);
+        assert_eq!(
+            bind_of(&[ip("127.0.0.1"), ip("10.0.0.1")]),
+            Bind::SpecificIp
+        );
+        assert_eq!(bind_of(&[]), Bind::SpecificIp);
+    }
+
+    #[test]
+    fn process_names_from_the_os_are_cleaned() {
+        let s = classify([(v4([0, 0, 0, 0], 1), Some("ev\x1b[2Jil\u{202E}".into()))]);
+        assert!(!s[0].processes[0].contains('\x1b'));
+        assert!(!s[0].processes[0].contains('\u{202E}'));
+    }
+
+    #[test]
+    fn remote_answer_is_cleaned_and_capped() {
+        let mut services: Vec<ServiceInfo> = (1..=5000)
+            .map(|p| ServiceInfo {
+                port: p,
+                bind: "wildcard".into(),
+                process: None,
+            })
+            .collect();
+        services[0] = ServiceInfo {
+            port: 0,
+            bind: "wildcard".into(),
+            process: None,
+        };
+        services[1] = ServiceInfo {
+            port: 2,
+            bind: "\x1b]0;x\x07".into(),
+            process: Some("\x1b[31mred\u{202E}\n".into()),
+        };
+        let out = from_wire(ServiceList { services });
+        assert_eq!(out.len(), MAX_REMOTE_SERVICES);
+        assert_eq!(out[0].port, 2);
+        assert_eq!(out[0].bind, None);
+        let p = out[0].process.as_deref().unwrap();
+        assert!(
+            p.chars().all(|c| !c.is_control() && c != '\u{202E}'),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_keeps_bind_and_process() {
+        let s = classify([(v4([127, 0, 0, 1], 22), Some("sshd".into()))]);
+        let back = from_wire(to_wire(&s));
+        assert_eq!(
+            back,
+            vec![RemoteService {
+                port: 22,
+                bind: Some(Bind::Loopback),
+                process: Some("sshd".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn port_specs() {
+        assert!(rule_port_covers("*", 1));
+        assert!(rule_port_covers("3000", 3000));
+        assert!(!rule_port_covers("3000", 3001));
+        assert!(rule_port_covers("8000-9000", 8080));
+        assert!(!rule_port_covers("8000-9000", 9001));
+        assert!(!rule_port_covers("x-1", 1));
+        assert!(!rule_port_covers("", 1));
+    }
+
+    #[test]
+    fn reach_follows_bind_and_firewall() {
+        let svc = |bind: Bind, addrs: &[&str]| Service {
+            port: 3000,
+            bind,
+            addrs: addrs.iter().map(|a| a.parse().unwrap()).collect(),
+            processes: vec![],
+        };
+        let mesh: Ipv6Addr = "fd00::1:1".parse().unwrap();
+        let fw = list(vec![icmp(0)]);
+        let wild = svc(Bind::Wildcard, &["0.0.0.0"]);
+        assert_eq!(reach(&wild, &fw, &[mesh]), Reach::NotShared);
+        assert_eq!(
+            reach(&svc(Bind::Loopback, &["127.0.0.1"]), &fw, &[mesh]),
+            Reach::LoopbackOnly
+        );
+        assert_eq!(
+            reach(&svc(Bind::SpecificIp, &["10.0.0.2"]), &fw, &[mesh]),
+            Reach::OtherAddress
+        );
+        assert_eq!(
+            reach(&svc(Bind::SpecificIp, &["fd00::1:1"]), &fw, &[mesh]),
+            Reach::NotShared
+        );
+        let open = list(vec![icmp(0), rule(1, "2000-4000", "any", "home")]);
+        assert!(matches!(reach(&wild, &open, &[]), Reach::Shared(r) if r.len() == 1));
+        let mut off = list(vec![]);
+        off.disabled = true;
+        assert_eq!(reach(&wild, &off, &[]), Reach::Open);
+    }
+
+    #[test]
+    fn unshare_plan_keeps_defaults_suggestions_and_foreign_shapes() {
+        let suggested = FirewallRule {
+            suggested_by: Some("home".into()),
+            ..rule(3, "3000", "any", "home")
+        };
+        let ssh = FirewallRule {
+            suggested_by: Some("ssh".into()),
+            ..rule(4, "3000", "any", "any")
+        };
+        let fw = list(vec![
+            rule(0, "3000", "0a1b2c3d4e", "home"),
+            icmp(1),
+            rule(2, "3000", "any", "home"),
+            suggested.clone(),
+            ssh.clone(),
+            rule(5, "3000", "any", "any"), // any network: not ours
+            rule(6, "3000-3001", "any", "home"), // range: not ours
+            FirewallRule {
+                protocol: "any".into(),
+                ..rule(7, "3000", "any", "home")
+            },
+            FirewallRule {
+                action: "deny".into(),
+                ..rule(8, "3000", "any", "home")
+            },
+            rule(9, "3000", "any except laptop", "home"),
+            rule(10, "3001", "any", "home"),
+        ]);
+        let f = UnshareFilter {
+            port: 3000,
+            ..Default::default()
+        };
+        let plan = unshare_plan(&fw, &f);
+        let idx: Vec<usize> = plan.remove.iter().map(|r| r.index).collect();
+        assert_eq!(idx, vec![2, 0], "highest index first");
+        assert_eq!(plan.kept_suggested, vec![suggested.clone()]);
+
+        // Peer and network filters.
+        let only_any = unshare_plan(
+            &fw,
+            &UnshareFilter {
+                peer: Some("any"),
+                network: Some("home"),
+                ..f.clone()
+            },
+        );
+        assert_eq!(
+            only_any.remove.iter().map(|r| r.index).collect::<Vec<_>>(),
+            vec![2]
+        );
+        let peer = unshare_plan(
+            &fw,
+            &UnshareFilter {
+                peer: Some("0A1B2C3D4E"),
+                ..f.clone()
+            },
+        );
+        assert_eq!(
+            peer.remove.iter().map(|r| r.index).collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert!(
+            unshare_plan(
+                &fw,
+                &UnshareFilter {
+                    network: Some("work"),
+                    ..f.clone()
+                }
+            )
+            .remove
+            .is_empty()
+        );
+
+        // A suggestion goes only when named exactly.
+        let named = unshare_plan(
+            &fw,
+            &UnshareFilter {
+                suggested_by: Some("home"),
+                ..f.clone()
+            },
+        );
+        assert_eq!(
+            named.remove.iter().map(|r| r.index).collect::<Vec<_>>(),
+            vec![3, 2, 0]
+        );
+        assert!(named.kept_suggested.is_empty());
+        // The SSH passthrough is any-network: never the share shape.
+        let ssh_named = unshare_plan(
+            &fw,
+            &UnshareFilter {
+                suggested_by: Some("ssh"),
+                ..f
+            },
+        );
+        assert!(!ssh_named.remove.contains(&ssh));
+    }
+
+    #[test]
+    fn existing_and_replaced_rules() {
+        let deny = FirewallRule {
+            action: "deny".into(),
+            ..rule(0, "3000", "any", "home")
+        };
+        let fw = list(vec![deny.clone(), rule(1, "3000", "0a1b2c3d4e", "home")]);
+        assert_eq!(existing_share(&fw, 3000, "home", None), None);
+        assert_eq!(replaced_by_share(&fw, 3000, "home", None), Some(&deny));
+        assert_eq!(
+            existing_share(&fw, 3000, "home", Some("0a1b2c3d4e")).map(|r| r.index),
+            Some(1)
+        );
+        assert_eq!(existing_share(&fw, 3000, "work", Some("0a1b2c3d4e")), None);
+    }
+
+    #[test]
+    fn firewall_peer_id_prefers_user_identity() {
+        use crate::ray::{MachineNetwork, Online};
+        let mut m = Machine {
+            endpoint_id: "ab".repeat(32),
+            short_id: "ababababab".into(),
+            hostname: None,
+            networks: vec![MachineNetwork {
+                name: "home".into(),
+                ipv6: Ipv6Addr::LOCALHOST,
+                is_coordinator: false,
+            }],
+            state: Online::Online,
+            conn: None,
+            rtt_ms: None,
+            is_coordinator: false,
+            own_device: false,
+            user_identity: None,
+            incompatible: false,
+        };
+        assert_eq!(firewall_peer_id(&m), "ababababab");
+        m.user_identity = Some("CD".repeat(32));
+        assert_eq!(firewall_peer_id(&m), "cdcdcdcdcd");
+    }
+}
