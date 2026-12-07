@@ -88,6 +88,12 @@ impl Paths {
         self.home.join("approvals.toml")
     }
 
+    /// Cross-process lock taken around every read-modify-write of
+    /// [`Paths::approvals`] (engine and CLI). Holds no data. 0600.
+    pub fn approvals_lock(&self) -> PathBuf {
+        self.home.join("approvals.lock")
+    }
+
     /// Pinned SSH host keys per Rayfish endpoint id. 0600.
     pub fn known_peers(&self) -> PathBuf {
         self.home.join("known_peers.toml")
@@ -119,6 +125,7 @@ impl Paths {
             self.config_file(),
             self.identity_key(),
             self.approvals(),
+            self.approvals_lock(),
             self.known_peers(),
             self.run_dir(),
             self.control_socket(),

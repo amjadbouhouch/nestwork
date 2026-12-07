@@ -1,1 +1,559 @@
 //! Control socket server: 0700 dir, 0600 socket, uid check per connection, lock, caps. Slice S6.
+//!
+//! The same accept loop serves `run/control.sock` and `run/link.sock`:
+//! - `run/` is created 0700; startup is refused if it is a symlink, not a
+//!   directory, group/other accessible, or owned by another uid ([`prepare_run_dir`]);
+//! - one engine per home: an exclusive lock on `run/engine.lock` ([`InstanceLock`]);
+//! - a socket path already there is removed only if it is a socket and
+//!   connecting to it gets `ConnectionRefused` (a dead engine's leftover),
+//!   like Rayfish's `bind_ipc_socket` (rf `src/daemon/mesh/bootstrap.rs:1116-1150`);
+//!   then the new socket is set to 0600 ([`BoundSocket`]);
+//! - every accepted connection: the peer's uid (`SO_PEERCRED`/`getpeereid`,
+//!   via [`Boundary`]) must equal ours, else it is closed before a byte is
+//!   read or written. For the link socket this holds too: Rayfish opens
+//!   `direct-streamlocal` connections from a child that has become the login
+//!   account (rf `src/ssh.rs:40-44`), so the peer uid is the user's;
+//! - at most [`Limits::max_connections`] connections per socket; one more is
+//!   told "busy" (control) or just closed (link) without being read;
+//! - every request frame has a size cap and a read timeout; garbage or an
+//!   oversize frame closes that connection only.
+
+use std::fs::File;
+use std::future::Future;
+use std::io::ErrorKind;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::Paths;
+use crate::control::{
+    ControlError, ControlRequest, ControlResponse, MAX_REQUEST, MAX_RESPONSE, frame_bytes,
+    read_frame, write_frame,
+};
+use crate::engine::Engine;
+use crate::error::{NestError, Result};
+use crate::identity::private_fs::{self, FileId};
+use crate::link::codec::decode;
+
+/// Longest socket path we bind (macOS `sun_path` is 104 bytes with the NUL).
+pub const MAX_SOCKET_PATH: usize = 103;
+
+/// Returns the uid of the process on the other end of a Unix stream.
+pub type PeerUidFn = Arc<dyn Fn(&UnixStream) -> std::io::Result<u32> + Send + Sync>;
+
+/// Who may use our sockets and own our runtime dir.
+///
+/// The only constructor is [`Boundary::default`]: our real uid and the
+/// kernel's peer credentials. Tests simulate another uid (they cannot change
+/// uid) with the setters behind the `test-boundary` cargo feature, which only
+/// `nest-testkit` turns on; shipped builds (CLI, later the UI) cannot weaken
+/// the check.
+///
+/// A peer engine whose mesh SSH login is root reaches `run/link.sock` as
+/// uid 0 (Rayfish connects as the login account) and is refused like any
+/// other uid that is not ours.
+#[derive(Clone)]
+pub struct Boundary {
+    /// The only uid allowed to connect, and the required owner of `run/`.
+    pub(crate) owner_uid: u32,
+    /// How the peer's uid is read from an accepted connection.
+    pub(crate) peer_uid: PeerUidFn,
+}
+
+impl Default for Boundary {
+    fn default() -> Self {
+        Self {
+            owner_uid: private_fs::current_uid(),
+            peer_uid: Arc::new(|s: &UnixStream| s.peer_cred().map(|c| c.uid())),
+        }
+    }
+}
+
+impl std::fmt::Debug for Boundary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Boundary")
+            .field("owner_uid", &self.owner_uid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Boundary {
+    /// The only uid allowed to connect.
+    pub fn owner_uid(&self) -> u32 {
+        self.owner_uid
+    }
+
+    /// Tests only: expect `uid` as the owner of `run/` and of peers.
+    #[cfg(feature = "test-boundary")]
+    pub fn set_owner_uid(&mut self, uid: u32) {
+        self.owner_uid = uid;
+    }
+
+    /// Tests only: read the peer's uid with `f` instead of the kernel.
+    #[cfg(feature = "test-boundary")]
+    pub fn set_peer_uid(&mut self, f: PeerUidFn) {
+        self.peer_uid = f;
+    }
+
+    /// Is the peer of `stream` our own uid? An error reading the credentials
+    /// counts as "no".
+    pub fn allows(&self, stream: &UnixStream) -> std::result::Result<(), Option<u32>> {
+        match (self.peer_uid)(stream) {
+            Ok(uid) if uid == self.owner_uid => Ok(()),
+            Ok(uid) => Err(Some(uid)),
+            Err(_) => Err(None),
+        }
+    }
+}
+
+/// Caps and timeouts of one socket server.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Most connections served at once.
+    pub max_connections: usize,
+    /// Wait for each request frame (the first one too).
+    pub read_timeout: Duration,
+    /// Write of each response frame.
+    pub write_timeout: Duration,
+    /// Largest request frame body.
+    pub max_request: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_connections: 32,
+            read_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_secs(5),
+            max_request: MAX_REQUEST,
+        }
+    }
+}
+
+/// Counters of one accept loop (diagnostics and tests).
+#[derive(Debug, Default)]
+pub struct ServerStats {
+    /// Connections being served now.
+    pub active: AtomicUsize,
+    /// Connections closed because the peer uid was not ours.
+    pub refused_uid: AtomicU64,
+    /// Connections closed because `max_connections` were busy.
+    pub refused_busy: AtomicU64,
+    /// Request frames read (control socket only).
+    pub requests: AtomicU64,
+}
+
+/// Create `run/` 0700 if missing; refuse it if it is a symlink, not a dir,
+/// open to group/other, or not owned by `owner_uid`. Blocking.
+pub fn prepare_run_dir(dir: &Path, owner_uid: u32) -> Result<()> {
+    private_fs::ensure_private_dir_owned(dir, owner_uid)
+}
+
+/// The single-instance lock of one home. Released when dropped (or when the
+/// process dies); the file itself stays.
+#[derive(Debug)]
+pub struct InstanceLock {
+    _file: File,
+}
+
+impl InstanceLock {
+    /// Take the lock on [`Paths::engine_lock`] without waiting.
+    /// `run/` must already be prepared. Blocking.
+    pub fn acquire(paths: &Paths) -> Result<Self> {
+        let file = private_fs::open_lock_file(&paths.engine_lock())?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(NestError::EngineAlreadyRunning {
+                lock: paths.engine_lock(),
+                socket: paths.control_socket(),
+            }),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+}
+
+/// A socket we bound, and the file identity of its path, so we only ever
+/// remove our own socket file.
+#[derive(Debug)]
+pub struct BoundSocket {
+    pub listener: UnixListener,
+    pub file: SocketFile,
+}
+
+/// Path and identity of a socket file we created.
+#[derive(Debug, Clone)]
+pub struct SocketFile {
+    pub path: PathBuf,
+    id: FileId,
+}
+
+impl SocketFile {
+    /// Remove the socket file if it is still the one we bound. Blocking, cheap.
+    pub fn remove(&self) {
+        if let Ok(m) = std::fs::symlink_metadata(&self.path)
+            && m.file_type().is_socket()
+            && FileId::of(&m) == self.id
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Bind a Unix socket at `path` (its dir already prepared), mode 0600.
+///
+/// Something already at `path`: a symlink or non-socket is refused; a socket
+/// that accepts a connection means another engine listens (refused); a socket
+/// that refuses (`ConnectionRefused`) is a dead engine's leftover and is
+/// removed. Any other connect error is returned and nothing is removed.
+pub async fn bind_socket(path: &Path) -> Result<BoundSocket> {
+    if path.as_os_str().len() > MAX_SOCKET_PATH {
+        return Err(NestError::Config(format!(
+            "socket path {} is {} bytes; Unix sockets allow {MAX_SOCKET_PATH}. \
+             Set NEST_HOME to a shorter directory",
+            path.display(),
+            path.as_os_str().len()
+        )));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() {
+            return Err(NestError::Config(format!(
+                "{} exists and is not a socket; Nestwork will not replace it. Remove it",
+                path.display()
+            )));
+        }
+        match tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(path)).await {
+            Ok(Ok(_)) => {
+                return Err(NestError::Config(format!(
+                    "another process is listening on {}",
+                    path.display()
+                )));
+            }
+            Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {
+                tracing::info!(path = %path.display(), "removing stale socket");
+                std::fs::remove_file(path)?;
+            }
+            Ok(Err(e)) if e.kind() == ErrorKind::NotFound => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                return Err(NestError::Timeout {
+                    op: format!("probing {}", path.display()),
+                    after: Duration::from_secs(2),
+                });
+            }
+        }
+    }
+    let listener = UnixListener::bind(path)?;
+    // The dir is 0700 already; 0600 on the socket is the second fence.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(BoundSocket {
+        listener,
+        file: SocketFile {
+            path: path.to_owned(),
+            id: FileId::of(&meta),
+        },
+    })
+}
+
+/// Settings of one [`accept_loop`].
+pub(crate) struct AcceptConfig {
+    /// Socket name for logs.
+    pub what: &'static str,
+    pub boundary: Boundary,
+    pub max_connections: usize,
+    /// Bytes written (non-blocking, best effort) to a connection refused for
+    /// being over the cap, before it is closed.
+    pub busy_reply: Option<Vec<u8>>,
+    pub stats: Arc<ServerStats>,
+}
+
+/// Accept connections until `cancel`; check each peer's uid before anything
+/// else, cap concurrent connections, and run `serve` per connection. On
+/// return, every connection task is aborted.
+pub(crate) async fn accept_loop<F, Fut>(
+    listener: UnixListener,
+    cfg: AcceptConfig,
+    cancel: CancellationToken,
+    serve: F,
+) where
+    F: Fn(UnixStream) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let AcceptConfig {
+        what,
+        boundary,
+        max_connections,
+        busy_reply,
+        stats,
+    } = cfg;
+    let slots = Arc::new(Semaphore::new(max_connections));
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            accepted = listener.accept() => {
+                let stream = match accepted {
+                    Ok((s, _)) => s,
+                    Err(e) => {
+                        // EMFILE and the like: back off instead of spinning.
+                        tracing::warn!(socket = what, error = %e, "accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                // The uid check comes first: nothing is read from or written
+                // to a connection of another user.
+                if let Err(uid) = boundary.allows(&stream) {
+                    stats.refused_uid.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(socket = what, peer_uid = ?uid, "refused a connection from another uid");
+                    drop(stream);
+                    continue;
+                }
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    stats.refused_busy.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(socket = what, max = max_connections, "too many connections; refusing one");
+                    if let Some(bytes) = &busy_reply {
+                        // Non-blocking: a full socket buffer just loses the notice.
+                        let _ = stream.try_write(bytes);
+                    }
+                    drop(stream);
+                    continue;
+                };
+                stats.active.fetch_add(1, Ordering::SeqCst);
+                let fut = serve(stream);
+                let stats = stats.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    fut.await;
+                    stats.active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        }
+    }
+    tasks.shutdown().await;
+}
+
+/// The control socket's "busy" answer, pre-encoded.
+pub(crate) fn busy_frame() -> Vec<u8> {
+    frame_bytes(&ControlResponse::Error(ControlError::busy()), MAX_RESPONSE).unwrap_or_default()
+}
+
+/// Serve one control connection: request → [`Engine::handle`] → response,
+/// until EOF, a read timeout, or a frame that is oversize or does not decode
+/// (then the connection is closed without a reply).
+pub(crate) async fn serve_control(
+    mut stream: UnixStream,
+    engine: Engine,
+    limits: Limits,
+    stats: Arc<ServerStats>,
+) {
+    let _active = engine.activity();
+    loop {
+        let body = match tokio::time::timeout(
+            limits.read_timeout,
+            read_frame(&mut stream, limits.max_request),
+        )
+        .await
+        {
+            Ok(Ok(Some(body))) => body,
+            Ok(Ok(None)) => return,
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "control: bad frame; closing");
+                return;
+            }
+            Err(_) => {
+                tracing::debug!("control: read timeout; closing");
+                return;
+            }
+        };
+        stats.requests.fetch_add(1, Ordering::Relaxed);
+        let Ok(req) = decode::<ControlRequest>(&body) else {
+            tracing::debug!(len = body.len(), "control: undecodable request; closing");
+            return;
+        };
+        tracing::debug!(request = req.kind(), "control: request");
+        let resp = engine.handle(req).await;
+        match tokio::time::timeout(
+            limits.write_timeout,
+            write_frame(&mut stream, &resp, MAX_RESPONSE),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(NestError::Protocol(_))) => {
+                // Response over the cap: say so instead of dropping the line.
+                let err = ControlResponse::Error(ControlError::new(
+                    crate::control::ControlErrorCode::Failed,
+                    "response too large",
+                ));
+                let _ = tokio::time::timeout(
+                    limits.write_timeout,
+                    write_frame(&mut stream, &err, MAX_RESPONSE),
+                )
+                .await;
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    fn tmp_run() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let run = t.path().join("run");
+        (t, run)
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::symlink_metadata(p).unwrap().mode() & 0o777
+    }
+
+    #[test]
+    fn run_dir_is_created_0700() {
+        let (_t, run) = tmp_run();
+        prepare_run_dir(&run, private_fs::current_uid()).unwrap();
+        assert_eq!(mode(&run), 0o700);
+        // Idempotent.
+        prepare_run_dir(&run, private_fs::current_uid()).unwrap();
+    }
+
+    #[test]
+    fn run_dir_symlink_is_refused() {
+        let (t, run) = tmp_run();
+        let real = t.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&real, &run).unwrap();
+        let msg = prepare_run_dir(&run, private_fs::current_uid())
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("symlink"), "{msg}");
+    }
+
+    /// Tests cannot chown to another uid, so the expected owner is changed
+    /// instead: the dir (owned by us) is then "owned by another uid".
+    #[test]
+    fn run_dir_owned_by_another_uid_is_refused() {
+        let (_t, run) = tmp_run();
+        let me = private_fs::current_uid();
+        prepare_run_dir(&run, me).unwrap();
+        let other = me.wrapping_add(1);
+        let msg = prepare_run_dir(&run, other).unwrap_err().to_string();
+        assert!(msg.contains("owned by uid"), "{msg}");
+        assert!(msg.contains(&format!("uid {other}")), "{msg}");
+    }
+
+    #[test]
+    fn run_dir_open_to_others_is_refused() {
+        let (_t, run) = tmp_run();
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let msg = prepare_run_dir(&run, private_fs::current_uid())
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("chmod 700"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn socket_is_0600_and_removed_only_if_ours() {
+        let (_t, run) = tmp_run();
+        prepare_run_dir(&run, private_fs::current_uid()).unwrap();
+        let path = run.join("s.sock");
+        let b = bind_socket(&path).await.unwrap();
+        assert_eq!(mode(&path), 0o600);
+        // Replaced by someone else's socket: not ours, not removed.
+        drop(b.listener);
+        std::fs::remove_file(&path).unwrap();
+        let other = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        b.file.remove();
+        assert!(path.exists());
+        drop(other);
+    }
+
+    #[tokio::test]
+    async fn stale_socket_is_removed_and_rebound() {
+        let (_t, run) = tmp_run();
+        prepare_run_dir(&run, private_fs::current_uid()).unwrap();
+        let path = run.join("s.sock");
+        // A dead engine's socket: bound, then the listener is gone.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        let b = bind_socket(&path).await.unwrap();
+        // The new socket works.
+        let _c = UnixStream::connect(&path).await.unwrap();
+        let _ = b.listener.accept().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_socket_is_not_removed() {
+        let (_t, run) = tmp_run();
+        prepare_run_dir(&run, private_fs::current_uid()).unwrap();
+        let path = run.join("s.sock");
+        let live = UnixListener::bind(&path).unwrap();
+        let msg = bind_socket(&path).await.unwrap_err().to_string();
+        assert!(msg.contains("another process is listening"), "{msg}");
+        // Still the live one.
+        let _c = UnixStream::connect(&path).await.unwrap();
+        let _ = live.accept().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_socket_or_symlink_at_socket_path_is_refused() {
+        let (t, run) = tmp_run();
+        prepare_run_dir(&run, private_fs::current_uid()).unwrap();
+        let path = run.join("s.sock");
+        std::fs::write(&path, "x").unwrap();
+        assert!(bind_socket(&path).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+        std::fs::remove_file(&path).unwrap();
+        let target = t.path().join("elsewhere.sock");
+        drop(std::os::unix::net::UnixListener::bind(&target).unwrap());
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let msg = bind_socket(&path).await.unwrap_err().to_string();
+        assert!(msg.contains("not a socket"), "{msg}");
+        assert!(target.exists(), "the link target was not touched");
+    }
+
+    #[tokio::test]
+    async fn too_long_socket_path_is_a_clear_error() {
+        let (t, _) = tmp_run();
+        let long = t.path().join("x".repeat(120));
+        let msg = bind_socket(&long.join("c.sock"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("NEST_HOME"), "{msg}");
+    }
+
+    #[test]
+    fn second_instance_lock_is_refused() {
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let paths = Paths::at(t.path().join("home")).unwrap();
+        private_fs::ensure_private_dir(paths.home()).unwrap();
+        prepare_run_dir(&paths.run_dir(), private_fs::current_uid()).unwrap();
+        let first = InstanceLock::acquire(&paths).unwrap();
+        let err = InstanceLock::acquire(&paths).unwrap_err();
+        assert!(
+            matches!(err, NestError::EngineAlreadyRunning { .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("already running"));
+        drop(first);
+        InstanceLock::acquire(&paths).unwrap();
+        assert_eq!(mode(&paths.engine_lock()), 0o600);
+    }
+}
