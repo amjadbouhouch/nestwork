@@ -8,14 +8,15 @@
 
 use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use tokio::net::UnixStream;
 
 use crate::config::Paths;
 use crate::control::{
-    ControlRequest, ControlResponse, MAX_REQUEST, MAX_RESPONSE, read_frame, write_frame,
+    ControlError, ControlErrorCode, ControlRequest, ControlResponse, MAX_REQUEST, MAX_RESPONSE,
+    read_frame, write_frame,
 };
 use crate::engine::{EngineEntry, EngineStatus};
 use crate::error::{NestError, Result};
@@ -43,15 +44,6 @@ impl ControlClient {
             socket: paths.control_socket(),
             reply_timeout: REPLY_TIMEOUT,
         }
-    }
-
-    pub fn with_reply_timeout(mut self, d: Duration) -> Self {
-        self.reply_timeout = d;
-        self
-    }
-
-    pub fn socket(&self) -> &Path {
-        &self.socket
     }
 
     fn unavailable(&self) -> NestError {
@@ -109,7 +101,8 @@ impl ControlClient {
                 self.socket.display()
             ))),
             // macOS: the engine already closed (e.g. busy), so there is no
-            // peer to ask. Nothing is sent; only an error it left is read.
+            // peer to ask. Nothing is sent, and since the peer's uid was not
+            // checked, none of its text is shown (see `closed_early`).
             Err(e) if e.kind() == ErrorKind::NotConnected => Err(closed_early(stream).await),
             Err(e) => Err(e.into()),
         }
@@ -131,10 +124,16 @@ impl ControlClient {
         };
         let body = match tokio::time::timeout(after, exchange).await {
             Ok(Ok(Some(body))) => body,
-            Ok(Ok(None)) => {
-                return Err(NestError::Protocol(
-                    "the engine closed the connection without a reply".into(),
-                ));
+            Ok(Ok(None)) => return Err(closed_without_reply()),
+            // The engine closing with our request unread shows up as EOF on
+            // macOS, but as ECONNRESET (read) or EPIPE (write) on Linux.
+            Ok(Err(NestError::Io(e)))
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return Err(closed_without_reply());
             }
             Ok(Err(e)) => return Err(e),
             Err(_) => {
@@ -214,10 +213,15 @@ impl ControlClient {
     }
 }
 
-/// The engine closed the connection before we sent anything: read the error
-/// it may have left (e.g. "busy"), and only an error.
+fn closed_without_reply() -> NestError {
+    NestError::Protocol("the engine closed the connection without a reply".into())
+}
+
+/// The engine closed the connection before we could check its uid (macOS
+/// `getpeereid` → ENOTCONN). Read what it may have left, but show only fixed
+/// local text: a `Busy` code becomes our own busy message, anything else
+/// "closed without a reply". Text from an unverified peer is never printed.
 async fn closed_early(mut stream: UnixStream) -> NestError {
-    let closed = || NestError::Protocol("the engine closed the connection without a reply".into());
     match tokio::time::timeout(
         Duration::from_secs(1),
         read_frame(&mut stream, MAX_RESPONSE),
@@ -225,10 +229,12 @@ async fn closed_early(mut stream: UnixStream) -> NestError {
     .await
     {
         Ok(Ok(Some(body))) => match decode::<ControlResponse>(&body) {
-            Ok(ControlResponse::Error(e)) => e.into_nest(),
-            _ => closed(),
+            Ok(ControlResponse::Error(e)) if e.code == ControlErrorCode::Busy => {
+                ControlError::busy().into_nest()
+            }
+            _ => closed_without_reply(),
         },
-        _ => closed(),
+        _ => closed_without_reply(),
     }
 }
 
