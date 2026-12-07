@@ -15,7 +15,7 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 - crates/nest-cli: binary `nestwork`. `main.rs` holds the subcommand enum; each subcommand lives in `src/cmd/<name>.rs` with its own `Args` (clap) and `async fn run(args) -> anyhow::Result<ExitCode>`.
 - crates/nest-testkit: test-only helpers: fake_ray.rs, ssh_server.rs, homes.rs (TempHome), two_engines.rs.
 - Home dir: `~/.nestwork`, or `$NEST_HOME` (absolute). All paths come from `nest_core::Paths`; never build them by hand.
-- Exit codes: 0 ok, 1 error, 2 usage or not yet implemented, 3 Rayfish daemon or engine not running. Mapping in `cmd/mod.rs`.
+- Exit codes: 0 ok, 1 error, 2 usage or not yet implemented, 3 Rayfish daemon or engine not running. Mapping in `cmd/mod.rs`. Exception: `exec` and `shell` exit 255 for every failure after argument parsing (like OpenSSH; usage stays 2), so a remote `exit 1` stays distinguishable; remote exit status and 128+n for signals pass through.
 
 ## Rules
 - Async = tokio. No blocking calls on runtime threads (use spawn_blocking for arboard/listeners).
