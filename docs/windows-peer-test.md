@@ -5,6 +5,10 @@ Real-machine test of `nestwork` on this Mac against Windows peers that run **onl
 run by an agent on each Windows machine. Names used here: network `home`, Mac `mac`,
 Windows machines `win1`, `win2`.
 
+No admin on Windows: the agent follows [windows-peer-setup-no-admin.md](windows-peer-setup-no-admin.md).
+If it ends on **Path B (WSL)** the peer is Linux: login user `hello`, check 8 uses `win1:/home`,
+and check 9 must print the machine name (bash, no PowerShell gap).
+
 What this can prove: Rayfish control from `nestwork`, mesh SSH shell, SFTP browsing,
 port forward and port sharing against real Rayfish v0.5.21.
 What it cannot: clipboard, `services`, `pending/approve` (they need the `nestwork` engine on the peer).
