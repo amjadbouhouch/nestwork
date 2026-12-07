@@ -465,6 +465,12 @@ pub enum PortProtocol {
 /// control characters removed: `direction` `in`/`out`, `action`
 /// `allow`/`deny`, `protocol` `tcp`/`udp`/`icmp`/`any`, `port` `*`, `443` or
 /// `8000-9000`, `peer` `any` or a short id, `network` `any` or a name.
+///
+/// For an inbound rule, `peer` is the short id of the peer's Rayfish *user
+/// identity*, not of the device (rf:src/daemon/mesh/firewall.rs:52-58): match
+/// it against `Machine.user_identity`. `firewall_allow_port` replaces a rule
+/// with the same selector, including a deny rule, as Rayfish does. A network
+/// literally named `any` cannot be told apart from the any-network scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirewallRule {
     pub index: usize,
@@ -541,7 +547,7 @@ fn refuse_id_spoof(status: &NodeStatus, network: Option<&str>, id: &str) -> Resu
         });
     if spoof {
         return Err(NestError::Protocol(
-            "another machine on this network uses this machine's id as its hostname, so \
+            "another machine on one of your networks uses this machine's id as its hostname, so \
              Rayfish could pick the wrong machine; nothing was sent"
                 .into(),
         ));

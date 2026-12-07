@@ -40,7 +40,9 @@ pub enum Action {
     Remove {
         /// Network (as `nestwork status` names it)
         network: String,
-        /// Machine: hostname, short id, endpoint id or mesh IPv6
+        /// Machine: hostname, short id, endpoint id or mesh IPv6; or the full
+        /// 64-character id of a stored grant, as `ssh-access status` shows it
+        /// for machines that left
         machine: String,
     },
 }
@@ -145,7 +147,8 @@ fn peer_text(g: &SshGrant, overview: &Overview) -> String {
         return format!("Rayfish user of {}", devices.join(", "));
     }
     if g.peer.len() == 64 && g.peer.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return format!("{} (not on your networks now)", &g.peer[..10]);
+        // Full id: `ssh-access remove` takes it as the stored grant literal.
+        return format!("{} (not on your networks now)", g.peer.to_ascii_lowercase());
     }
     format!("{:?}", clean_name(&g.peer))
 }

@@ -720,7 +720,19 @@ fn ssh_remove_by_stored_user_identity_no_machine_shows() {
     let ray = fake();
     ray.set_ssh(true, 22);
     ray.add_ssh_grant("home", &endpoint_hex(9), vec![]);
-    let out = Run::new(&ray).args(&["ssh-access", "remove", "home", &endpoint_hex(9)]);
+    // The user learns the id from `status`, not from the test: take it from there.
+    let out = Run::new(&ray).args(&["ssh-access", "status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    let shown = text
+        .split_whitespace()
+        .find(|w| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_else(|| {
+            panic!("status must show the full id of a grant no machine shows: {text}")
+        })
+        .to_owned();
+    assert!(text.contains("not on your networks now"), "{text}");
+    let out = Run::new(&ray).args(&["ssh-access", "remove", "home", &shown]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(ray.ssh_grants().is_empty());
     let wire: Vec<String> = changes(&ray)
