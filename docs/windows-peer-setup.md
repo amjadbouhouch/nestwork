@@ -31,6 +31,9 @@ whoami
 ```
 
 Expect: `True`; `AMD64` or `ARM64`; `whoami` prints `<computer>\<user>`.
+If the first line is `False`, also run `net localgroup Administrators` and report it, then stop.
+The user must restart this session elevated: from the desktop, "Run as administrator";
+over OpenSSH, log in as a member of Administrators (Windows OpenSSH gives those an elevated session).
 If `whoami` starts with a domain or `AzureAD\`, report it: Rayfish mesh SSH supports **local accounts only**.
 Note the `<user>` part: it is `WINDOWS_USER` below.
 
