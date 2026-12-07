@@ -192,6 +192,31 @@ impl TwoEngines {
     }
 }
 
+/// Wait (up to 5 s) until nothing holds `run/engine.lock`. The stopped
+/// engine closed its lock file, but a child process another test forked at
+/// that moment can hold a copy of the descriptor until it execs, so an
+/// immediate restart could see `EngineAlreadyRunning` (seen on macOS CI).
+/// Waiting here, not retrying the start, keeps the home: a failed start
+/// would consume it.
+async fn wait_for_lock_free(paths: &Paths) {
+    let lock = paths.engine_lock();
+    for _ in 0..100 {
+        let free = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&lock)
+            .map(|f| f.try_lock().is_ok())
+            .unwrap_or(true);
+        if free {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "{} still locked 5 s after the engine stopped",
+        lock.display()
+    );
+}
+
 fn link_config() -> LinkConfig {
     LinkConfig {
         handshake_timeout: Duration::from_secs(5),
@@ -367,6 +392,7 @@ impl MeshNode {
     pub async fn restart(&mut self, between: impl FnOnce(&TempHome)) {
         let home = self.eng.take().expect("engine running").stop().await;
         between(&home);
+        wait_for_lock_free(home.paths()).await;
         self.eng = Some(Self::start_engine(home, self.spec, &self.ray, &self.configure).await);
     }
 
