@@ -38,6 +38,7 @@ use crate::identity::{Identity, PublicKey, private_fs};
 use crate::link::rpc::{ClipboardContent, ClipboardPush, RpcError};
 use crate::link::{LinkConfig, LinkHandler, LinkPeer, LinkServer, LocalInfo};
 use crate::ray::{Machine, Overview, RayClient};
+use crate::services::{self, PeerServices};
 
 /// Default Rayfish poll period while the engine is in use.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -761,6 +762,10 @@ impl Engine {
             }
             ControlRequest::ClipAuto { on } => self.clip_auto(on).await.map(ControlResponse::Clip),
             ControlRequest::ClipStatus => Ok(ControlResponse::Clip(self.clip_status())),
+            ControlRequest::ListServices { peer } => self
+                .list_services(&peer)
+                .await
+                .map(ControlResponse::Services),
             ControlRequest::Unknown => {
                 return ControlResponse::Error(ControlError::new(
                     ControlErrorCode::Unsupported,
@@ -815,6 +820,38 @@ impl Engine {
 
     pub fn clip_status(&self) -> ClipStatus {
         self.inner.clip.status()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Services of another machine (S9)
+// ---------------------------------------------------------------------------
+
+impl Engine {
+    /// `nestwork services <peer>`: the peer engine's listening services,
+    /// asked over nest-link like `clip pull`. The peer answers approved
+    /// engines only (`NotApproved` names our fingerprint), and we use the
+    /// answer only from an engine approved here (by key). Every step has a
+    /// deadline (Rayfish client, dial, link read/write;
+    /// [`DialOptions::call_timeout`](crate::link::DialOptions::call_timeout));
+    /// the link is closed in the background, bounded.
+    pub async fn list_services(&self, peer: &str) -> Result<PeerServices> {
+        let _active = self.activity();
+        let (machine, local) = self.machine_to_dial(peer).await?;
+        let dialer = self.inner.clip.dialer();
+        let mut link = dialer.dial(&machine, &local).await?;
+        let label = link.label().to_owned();
+        let res = async {
+            dialer
+                .ensure_approved(&link, &machine, "nothing was listed", NestError::Services)
+                .await?;
+            services::remote(&mut link).await
+        }
+        .await;
+        dialer.close_later(link);
+        let list = res?;
+        tracing::info!(peer = %label, count = list.len(), "services listed");
+        Ok(PeerServices::new(label, &list))
     }
 }
 

@@ -25,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::clip::{ClipReport, ClipStatus};
 use crate::engine::{EngineEntry, EngineStatus};
 use crate::error::{NestError, Result};
+use crate::services::PeerServices;
 
 pub use client::ControlClient;
 
@@ -72,6 +73,12 @@ pub enum ControlRequest {
     },
     /// [`Engine::clip_status`](crate::engine::Engine::clip_status) (S8).
     ClipStatus,
+    /// [`Engine::list_services`](crate::engine::Engine::list_services) (S9):
+    /// `nestwork services <peer>`.
+    ListServices {
+        #[serde(default)]
+        peer: String,
+    },
     /// A request type this build does not know.
     #[serde(other)]
     Unknown,
@@ -92,6 +99,7 @@ impl ControlRequest {
             ControlRequest::ClipPull { .. } => "ClipPull",
             ControlRequest::ClipAuto { .. } => "ClipAuto",
             ControlRequest::ClipStatus => "ClipStatus",
+            ControlRequest::ListServices { .. } => "ListServices",
             ControlRequest::Unknown => "Unknown",
         }
     }
@@ -112,6 +120,8 @@ pub enum ControlResponse {
     Clip(ClipStatus),
     /// A finished `ClipPush` / `ClipPull`.
     ClipDone(ClipReport),
+    /// A peer's services (`ListServices`).
+    Services(PeerServices),
     Error(ControlError),
     #[serde(other)]
     Unknown,
@@ -348,6 +358,9 @@ mod tests {
             },
             ControlRequest::ClipAuto { on: true },
             ControlRequest::ClipStatus,
+            ControlRequest::ListServices {
+                peer: "desktop".into(),
+            },
         ];
         for r in reqs {
             let body = encode(&r).unwrap();

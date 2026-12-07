@@ -189,6 +189,11 @@ pub enum NestError {
     #[error("clipboard: {0}")]
     Clipboard(String),
 
+    /// Another machine's services list could not be used (S9), e.g. the
+    /// engine answering there is not approved here. Engine-made text only.
+    #[error("services: {0}")]
+    Services(String),
+
     /// Mesh SSH refused the login user.
     #[error("{peer} refused SSH login as {user}. {hint}")]
     NotAuthorized {

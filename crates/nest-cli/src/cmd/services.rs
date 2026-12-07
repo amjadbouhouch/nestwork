@@ -5,14 +5,18 @@
 //! machine's Rayfish firewall). Works without Rayfish; the MESH column is
 //! then `?`.
 //!
-//! With a peer: that machine's list over nest-link (it answers approved
-//! engines only). Not wired yet: it needs the engine-link dial of slice S8.
+//! With a peer: that machine's list over nest-link, asked by the running
+//! engine (`nestwork daemon`) like `clip pull`: the peer answers approved
+//! engines only, and its answer is used only if it is approved here.
 
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv6Addr};
 use std::process::ExitCode;
+use std::time::Duration;
 
-use nest_core::NestError;
+use nest_core::Paths;
+use nest_core::control::ControlClient;
+use nest_core::link::DialOptions;
 use nest_core::ray::Overview;
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{FirewallList, FirewallRule, RayAdmin};
@@ -26,18 +30,31 @@ use nest_core::services::{self, Bind, Reach, RemoteService, Service};
 /// use `nestwork forward` from the other machine.
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// Machine to ask instead of this one (not available yet)
+    /// Machine to ask instead of this one: name, short id or endpoint id
+    /// (see `nestwork peers`). Needs `nestwork daemon` running here, and
+    /// each machine's engine approved on the other
     pub peer: Option<String>,
 }
 
+/// Extra wait for the engine's answer beyond its own bound on the call.
+const REPLY_MARGIN: Duration = Duration::from_secs(5);
+
+/// Reply deadline for `services <peer>`: the engine's bound on one
+/// dial-and-ask (Rayfish lookup, dial, request, reply) plus a margin, so the
+/// engine's own error arrives before we give up.
+fn reply_timeout() -> Duration {
+    DialOptions::default().call_timeout() + REPLY_MARGIN
+}
+
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
-    if args.peer.is_some() {
-        return Err(NestError::Usage(
-            "listing another machine's services is not available yet; run \
-             `nestwork services` on that machine"
-                .into(),
-        )
-        .into());
+    if let Some(peer) = args.peer {
+        let paths = Paths::from_env()?;
+        let (label, list) = ControlClient::new(&paths)
+            .with_reply_timeout(reply_timeout())
+            .list_services(&peer)
+            .await?;
+        print!("{}", render_remote(&label, &list));
+        return Ok(ExitCode::SUCCESS);
     }
     let services = services::scan().await?;
     let admin = RayAdmin::from_env();
@@ -147,15 +164,8 @@ pub fn render_local(services: &[Service], mesh: Option<(&Overview, &FirewallList
     out
 }
 
-/// A peer's list (text already cleaned by `services::from_wire`). Used once
-/// `services <peer>` is wired to the S8 engine-link dial.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to `services <peer>` after the S8 dial lands"
-    )
-)]
+/// A peer's list. `label` and the rows must already be cleaned
+/// (`PeerServices::cleaned`); the label is printed quoted only.
 pub fn render_remote(label: &str, services: &[RemoteService]) -> String {
     if services.is_empty() {
         return format!("Nothing listens on TCP on {label:?} (that its user can see).\n");
@@ -176,6 +186,17 @@ pub fn render_remote(label: &str, services: &[RemoteService]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_waits_longer_than_the_engine_may_take() {
+        let d = DialOptions::default();
+        assert!(reply_timeout() > d.call_timeout());
+        // Lookup + dial + request write + reply read.
+        assert!(
+            reply_timeout()
+                > Duration::from_secs(5) + d.deadline + d.link.read_timeout + d.link.write_timeout
+        );
+    }
 
     #[test]
     fn remote_render_shows_cleaned_rows() {
