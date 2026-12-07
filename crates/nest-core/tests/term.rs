@@ -2,15 +2,13 @@
 //! The local terminal is a fake ([`FakeTerm`]): no real TTY, no Rayfish.
 
 use std::fs;
-use std::io;
-use std::sync::{Arc, Mutex};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use nest_core::NestError;
 use nest_core::ssh::{self, ConnectOptions, PtySpec, SshPeer, SshSession};
-use nest_core::term::{
-    self, Controls, LocalSignal, Outcome, RawMode, SessionIo, TermSize, Terminal,
-};
+use nest_core::term::{self, Controls, LocalSignal, Outcome, RawMode, SessionIo, TermSize};
+use nest_testkit::fake_term::FakeTerm;
 use nest_testkit::homes::TempHome;
 use nest_testkit::ssh_server::{TestSshServer, TestSshServerBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
@@ -19,26 +17,6 @@ use tokio::sync::mpsc;
 const USER: &str = "alice";
 /// Generous wait for anything that should happen at once (loaded CI box).
 const WAIT: Duration = Duration::from_secs(20);
-
-#[derive(Clone, Default)]
-struct FakeTerm(Arc<Mutex<Vec<&'static str>>>);
-
-impl FakeTerm {
-    fn log(&self) -> Vec<&'static str> {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-impl Terminal for FakeTerm {
-    fn enter_raw(&self) -> io::Result<()> {
-        self.0.lock().unwrap().push("enter");
-        Ok(())
-    }
-    fn leave_raw(&self) -> io::Result<()> {
-        self.0.lock().unwrap().push("leave");
-        Ok(())
-    }
-}
 
 struct Rig {
     _home: TempHome,
@@ -139,7 +117,7 @@ async fn bounded<T>(f: impl std::future::Future<Output = T>) -> T {
 #[tokio::test]
 async fn shell_pty_echo_hi_resize_and_term_in_pty_req() {
     let r = rig().await;
-    let t = FakeTerm::default();
+    let t = FakeTerm::new();
     let raw = RawMode::new(t.clone());
     let (io, mut stdin, mut stdout, _stderr) = pipes();
     let (resize_tx, resize_rx) = mpsc::channel(4);
@@ -190,7 +168,7 @@ async fn shell_pty_echo_hi_resize_and_term_in_pty_req() {
 #[tokio::test]
 async fn shell_tilde_dot_at_line_start_disconnects_mid_line_does_not() {
     let r = rig().await;
-    let t = FakeTerm::default();
+    let t = FakeTerm::new();
     let raw = RawMode::new(t.clone());
     let (io, mut stdin, mut stdout, _stderr) = pipes();
     let spec = pty();
@@ -202,7 +180,8 @@ async fn shell_tilde_dot_at_line_start_disconnects_mid_line_does_not() {
         stdin.write_all(b"echo a~.b\r").await.unwrap();
         read_until(&mut stdout, &mut seen, b"\r\na~.b\r\n").await;
         stdin.write_all(b"~~echo x\r").await.unwrap();
-        read_until(&mut stdout, &mut seen, b"~echo x").await;
+        // One `~` reached the shell: the stub echoes `~echo x` after its prompt.
+        read_until(&mut stdout, &mut seen, b"$ ~echo x").await;
         // Split across writes: Enter, then `~`, then `.`.
         stdin.write_all(b"~").await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -239,7 +218,7 @@ async fn shell_passes_nul_and_invalid_utf8_both_ways() {
 #[tokio::test]
 async fn shell_peer_drop_restores_terminal_and_exits_255() {
     let r = rig().await;
-    let t = FakeTerm::default();
+    let t = FakeTerm::new();
     let raw = RawMode::new(t.clone());
     let (io, _stdin, mut stdout, _stderr) = pipes();
     let spec = pty();
@@ -265,7 +244,7 @@ async fn shell_peer_drop_restores_terminal_and_exits_255() {
 #[tokio::test]
 async fn shell_local_sigterm_restores_terminal_with_143() {
     let r = rig().await;
-    let t = FakeTerm::default();
+    let t = FakeTerm::new();
     let raw = RawMode::new(t.clone());
     let (io, _stdin, mut stdout, _stderr) = pipes();
     let (stop_tx, stop_rx) = mpsc::channel(1);
@@ -290,7 +269,7 @@ async fn shell_local_sigterm_restores_terminal_with_143() {
 #[tokio::test]
 async fn shell_without_pty_uses_pipes_and_never_enters_raw_mode() {
     let r = rig().await;
-    let t = FakeTerm::default();
+    let t = FakeTerm::new();
     let raw = RawMode::new(t.clone());
     let (io, mut stdin, mut stdout, _stderr) = pipes();
     let shell = term::open_shell(&r.session, None, Some(&raw), io, Controls::default());
@@ -377,8 +356,52 @@ async fn exec_exit_signal_reports_name_and_128_plus_n() {
     }
 }
 
+/// argv that writes its pid to `pid` in the remote home, then sleeps as that
+/// same process (`exec` keeps it one process under dash too).
+fn sleeper() -> Vec<String> {
+    ["exec", "sh", "-c", "echo $$ > pid; exec sleep 60"]
+        .map(String::from)
+        .to_vec()
+}
+
+/// The pid the remote command wrote to `<dir>/pid`.
+async fn remote_pid(dir: &Path) -> u32 {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Ok(text) = fs::read_to_string(dir.join("pid"))
+            && let Ok(pid) = text.trim().parse()
+        {
+            return pid;
+        }
+        assert!(Instant::now() < deadline, "remote command wrote no pid");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// The remote process must be gone soon after the session ended
+/// (the server hangs it up when our side closes the channel).
+async fn assert_gone(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "remote process {pid} still runs after the session ended"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
-async fn exec_local_stop_signal_closes_session_with_128_plus_n() {
+async fn exec_local_stop_signal_closes_session_and_remote_process() {
     let r = rig().await;
     let (io, _stdin, _stdout, _stderr) = pipes();
     let (stop_tx, stop_rx) = mpsc::channel(1);
@@ -386,20 +409,231 @@ async fn exec_local_stop_signal_closes_session_with_128_plus_n() {
         stop: Some(stop_rx),
         ..Controls::default()
     };
-    let argv = ["sleep", "60"].map(String::from).to_vec();
+    let argv = sleeper();
     let started = Instant::now();
     let exec = term::exec(&r.session, &argv, io, controls);
     let driver = async {
-        r.srv
-            .wait_for(WAIT, |rec| !rec.exec_commands.is_empty())
-            .await;
+        let pid = remote_pid(&r.dir).await;
         stop_tx.send(LocalSignal::Term).await.unwrap();
+        pid
     };
-    let (outcome, ()) = bounded(async { tokio::join!(exec, driver) }).await;
+    // No outer bound: if the stop were ignored, `sleep 60` would end the
+    // session after a minute with status 0 and the asserts below fail.
+    let (outcome, pid) = tokio::join!(exec, driver);
     let outcome = outcome.unwrap();
     assert_eq!(outcome, Outcome::Interrupted(LocalSignal::Term));
     assert_eq!(outcome.exit_code(), 143);
-    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_gone(pid).await;
+    assert!(r.srv.recorded().hangups.contains(&pid));
+}
+
+#[tokio::test]
+async fn shell_tilde_dot_hangs_up_the_remote_process() {
+    let r = rig().await;
+    let (io, mut stdin, mut stdout, _stderr) = pipes();
+    let spec = pty();
+    let shell = term::open_shell(&r.session, Some(&spec), None, io, Controls::default());
+    let driver = async {
+        let mut seen = Vec::new();
+        read_until(&mut stdout, &mut seen, b"$ ").await;
+        stdin
+            .write_all(b"exec sh -c 'echo $$ > pid; exec sleep 60'\r")
+            .await
+            .unwrap();
+        let pid = remote_pid(&r.dir).await;
+        stdin.write_all(b"~.").await.unwrap();
+        pid
+    };
+    let (outcome, pid) = bounded(async { tokio::join!(shell, driver) }).await;
+    assert_eq!(outcome.unwrap(), Outcome::Disconnected);
+    assert_gone(pid).await;
+}
+
+#[tokio::test]
+async fn exec_deadline_hangs_up_the_remote_process() {
+    let r = rig().await;
+    let (io, _stdin, _stdout, _stderr) = pipes();
+    let controls = Controls {
+        deadline: Some(Duration::from_secs(1)),
+        ..Controls::default()
+    };
+    let argv = sleeper();
+    let exec = term::exec(&r.session, &argv, io, controls);
+    let (outcome, pid) = bounded(async { tokio::join!(exec, remote_pid(&r.dir)) }).await;
+    assert!(
+        matches!(outcome, Err(NestError::Timeout { .. })),
+        "{outcome:?}"
+    );
+    assert_gone(pid).await;
+}
+
+#[tokio::test]
+async fn shell_tilde_dot_works_when_the_peer_grants_no_window() {
+    // The peer never lets us send a byte: typed input queues up, but `~.`
+    // must still be seen and end the session.
+    let r = rig_with(TestSshServer::builder().never_grant_window(), as_alice()).await;
+    let t = FakeTerm::new();
+    let raw = RawMode::new(t.clone());
+    let (io, mut stdin, mut stdout, _stderr) = pipes();
+    let spec = pty();
+    let shell = term::open_shell(&r.session, Some(&spec), Some(&raw), io, Controls::default());
+    let driver = async {
+        let mut seen = Vec::new();
+        read_until(&mut stdout, &mut seen, b"$ ").await;
+        stdin.write_all(b"echo stuck\r").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stdin.write_all(b"~.").await.unwrap();
+    };
+    let (outcome, ()) = bounded(async { tokio::join!(shell, driver) }).await;
+    assert_eq!(outcome.unwrap(), Outcome::Disconnected);
+    assert_eq!(t.log(), ["enter", "leave"]);
+}
+
+/// An exec whose stdout reader never reads: output piles up locally.
+fn stuck_stdout_pipes() -> (
+    SessionIo<DuplexStream, DuplexStream, DuplexStream>,
+    DuplexStream,
+    DuplexStream,
+) {
+    let (stdin, stdin_w) = duplex(1024);
+    let (stdout, stdout_r) = duplex(64);
+    let (stderr, _stderr_r) = duplex(64);
+    (
+        SessionIo {
+            stdin,
+            stdout,
+            stderr,
+        },
+        stdin_w,
+        stdout_r,
+    )
+}
+
+fn flood_argv() -> Vec<String> {
+    ["exec", "sh", "-c", "echo $$ > pid; exec yes"]
+        .map(String::from)
+        .to_vec()
+}
+
+#[tokio::test]
+async fn blocked_stdout_still_honors_the_deadline() {
+    let r = rig().await;
+    let (io, _stdin, _stdout_never_read) = stuck_stdout_pipes();
+    let controls = Controls {
+        deadline: Some(Duration::from_millis(500)),
+        ..Controls::default()
+    };
+    let started = Instant::now();
+    let argv = flood_argv();
+    let exec = term::exec(&r.session, &argv, io, controls);
+    let (outcome, pid) = bounded(async { tokio::join!(exec, remote_pid(&r.dir)) }).await;
+    assert!(
+        matches!(outcome, Err(NestError::Timeout { .. })),
+        "{outcome:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_gone(pid).await;
+}
+
+#[tokio::test]
+async fn blocked_stdout_still_honors_a_stop_signal() {
+    let r = rig().await;
+    let (io, _stdin, _stdout_never_read) = stuck_stdout_pipes();
+    let (stop_tx, stop_rx) = mpsc::channel(1);
+    let controls = Controls {
+        stop: Some(stop_rx),
+        ..Controls::default()
+    };
+    let argv = flood_argv();
+    let exec = term::exec(&r.session, &argv, io, controls);
+    let driver = async {
+        let pid = remote_pid(&r.dir).await;
+        // Let the local output queue fill up first.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stop_tx.send(LocalSignal::Int).await.unwrap();
+        pid
+    };
+    let (outcome, pid) = bounded(async { tokio::join!(exec, driver) }).await;
+    assert_eq!(outcome.unwrap(), Outcome::Interrupted(LocalSignal::Int));
+    assert_gone(pid).await;
+}
+
+#[tokio::test]
+async fn exit_status_without_close_ends_after_the_op_timeout() {
+    let r = rig_with(
+        TestSshServer::builder().never_close_after_exit(),
+        fast_ops(),
+    )
+    .await;
+    let (io, ..) = pipes();
+    let argv = ["sh", "-c", "exit 5"].map(String::from).to_vec();
+    let started = Instant::now();
+    let outcome = bounded(term::exec(&r.session, &argv, io, Controls::default())).await;
+    assert_eq!(outcome.unwrap(), Outcome::Exited(5));
+    let took = started.elapsed();
+    // Waited for the close (300 ms op timeout), not much longer.
+    assert!(
+        took >= Duration::from_millis(250) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+}
+
+// ---- raw mode guard (unit level, fake terminal) ----
+
+#[test]
+fn raw_scope_restores_on_drop_and_once() {
+    let t = FakeTerm::new();
+    let raw = RawMode::new(t.clone());
+    {
+        let _s = raw.enter().unwrap();
+        assert!(raw.is_raw());
+    }
+    assert!(!raw.is_raw());
+    raw.restore();
+    drop(raw);
+    assert_eq!(t.log(), ["enter", "leave"]);
+}
+
+#[test]
+fn raw_mode_restores_on_drop_without_scope_and_via_restorer() {
+    let t = FakeTerm::new();
+    let raw = RawMode::new(t.clone());
+    std::mem::forget(raw.enter().unwrap());
+    let r = raw.restorer();
+    r.restore();
+    r.restore();
+    assert!(!raw.is_raw());
+    std::mem::forget(raw.enter().unwrap());
+    drop(raw);
+    assert_eq!(t.log(), ["enter", "leave", "enter", "leave"]);
+}
+
+#[test]
+fn raw_scope_restores_when_the_thread_panics() {
+    let t = FakeTerm::new();
+    let t2 = t.clone();
+    let res = std::thread::spawn(move || {
+        let raw = RawMode::new(t2);
+        let _s = raw.enter().unwrap();
+        panic!("boom");
+    })
+    .join();
+    assert!(res.is_err());
+    assert_eq!(t.log(), ["enter", "leave"]);
+}
+
+#[test]
+fn failed_enter_is_not_raw() {
+    let t = FakeTerm::failing();
+    let raw = RawMode::new(t.clone());
+    assert!(raw.enter().is_err());
+    assert!(!raw.is_raw());
+    assert!(t.log().iter().all(|e| *e != "enter"));
 }
 
 // ---- a hung server: every wait ends at a deadline ----
@@ -425,7 +659,7 @@ async fn hung_server_channel_open_times_out_for_shell_and_exec() {
         fast_ops(),
     )
     .await;
-    let t = FakeTerm::default();
+    let t = FakeTerm::new();
     let raw = RawMode::new(t.clone());
     let started = Instant::now();
     let (io, ..) = pipes();
@@ -446,7 +680,7 @@ async fn hung_server_channel_open_times_out_for_shell_and_exec() {
 #[tokio::test]
 async fn hung_server_unanswered_requests_time_out() {
     let r = rig_with(TestSshServer::builder().never_answer_requests(), fast_ops()).await;
-    let t = FakeTerm::default();
+    let t = FakeTerm::new();
     let raw = RawMode::new(t.clone());
     let (io, ..) = pipes();
     let spec = pty();

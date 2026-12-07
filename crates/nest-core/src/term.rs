@@ -10,11 +10,14 @@
 //! - [`open_shell`]: login shell on the peer; the **remote** allocates the PTY
 //!   (`pty-req` with `TERM` and the size); the caller supplies raw mode.
 //! - [`exec`]: one command, no PTY; each argv element is quoted for the remote
-//!   POSIX shell ([`quote_command`]), so nothing is expanded there.
-//! - Input and output run in separate tasks: output never waits on stdin and
-//!   the session end never waits on it either (see [`detached_stdin`]).
+//!   login shell ([`quote_command`]), so nothing is expanded there.
+//! - Input, output and resizes each run in their own task. The session loop
+//!   only routes: a stalled peer (no window) or a stalled local stdout never
+//!   stops `~.`, a stop signal or the deadline from being seen. The session
+//!   end never waits on stdin (see [`detached_stdin`]).
 //! - `~.` at the start of a line disconnects (PTY sessions only, like OpenSSH;
-//!   [`EscapeParser`]).
+//!   [`EscapeParser`]). The parser sees every byte read, even while earlier
+//!   input still waits for the peer to accept it.
 //!
 //! Deadlines: channel opens and `pty-req`/`shell`/`exec` answers are bounded
 //! by the session's op timeout (S3). Each `window-change` we send is bounded
@@ -23,6 +26,7 @@
 //! caller sets [`Controls::deadline`]; a dead connection is caught by the
 //! session keepalive.
 
+use std::future::Future;
 use std::io::{self, Read};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -50,6 +54,14 @@ pub const FALLBACK_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
 
 /// Read size for stdin.
 const INPUT_CHUNK: usize = 16 * 1024;
+
+/// Typed input held while the peer accepts none (window 0). Past this, with
+/// the escape on, further input is read only to watch for `~.` and dropped;
+/// without the escape, reading pauses.
+const MAX_QUEUED_INPUT: usize = 4 << 20;
+
+/// Output messages queued for the local stdout/stderr writer.
+const OUTPUT_QUEUE: usize = 32;
 
 // ---------------------------------------------------------------------------
 // Raw mode guard
@@ -247,10 +259,18 @@ fn state_after(b: u8) -> EscState {
 // ---------------------------------------------------------------------------
 
 /// One string for the SSH `exec` request. Rayfish runs it as
-/// `<login shell> -c <string>` (rf:src/ssh/session_env.rs:100-103), so every
-/// argument is single-quoted for a POSIX shell, `'` written as `'\''`: the
-/// remote program gets exactly these arguments, nothing expanded.
-/// (fish and csh treat a backslash or newline inside quotes differently.)
+/// `<login shell from passwd> -c <string>` (rf:src/ssh/session_env.rs:100-103,
+/// rf:src/ssh/login.rs:33), so the quoting must hold in every common login
+/// shell, not only POSIX `sh`. Each argument is single-quoted; `'` and `\`
+/// are written *outside* the quotes as `\'` and `\\` (close quote, escaped
+/// character, reopen). Inside single quotes fish treats `\'` and `\\` as
+/// escapes, so a bare `\` there could end the quote early; outside quotes a
+/// backslash escapes the next character in sh, bash, zsh, fish, csh and tcsh
+/// alike. The remote program gets exactly these arguments, nothing expanded.
+///
+/// csh/tcsh limits (they fail, never run something else): an argument with a
+/// newline is an "Unmatched '" error, and `!` may trigger history
+/// substitution ("Event not found").
 pub fn quote_command(argv: &[String]) -> Result<String> {
     if argv.is_empty() {
         return Err(NestError::Usage(
@@ -269,13 +289,16 @@ pub fn quote_command(argv: &[String]) -> Result<String> {
         .join(" "))
 }
 
-/// `arg` in single quotes for a POSIX shell.
+/// `arg` quoted for the remote login shell (see [`quote_command`]).
 pub fn quote_arg(arg: &str) -> String {
     let mut q = String::with_capacity(arg.len() + 2);
     q.push('\'');
     for c in arg.chars() {
-        if c == '\'' {
-            q.push_str("'\\''");
+        if c == '\'' || c == '\\' {
+            q.push('\'');
+            q.push('\\');
+            q.push(c);
+            q.push('\'');
         } else {
             q.push(c);
         }
@@ -327,16 +350,24 @@ pub fn pty_spec(term: Option<&str>, size: Option<TermSize>) -> PtySpec {
 pub enum LocalSignal {
     Hup,
     Int,
+    Quit,
     Term,
+    /// Stop from another process (`kill -TSTP`); in raw mode Ctrl-Z is a byte.
+    Tstp,
 }
 
 impl LocalSignal {
-    /// Same number on macOS and Linux.
+    /// This platform's signal number.
     pub fn number(self) -> u8 {
         match self {
             LocalSignal::Hup => 1,
             LocalSignal::Int => 2,
+            LocalSignal::Quit => 3,
             LocalSignal::Term => 15,
+            #[cfg(target_os = "linux")]
+            LocalSignal::Tstp => 20,
+            #[cfg(not(target_os = "linux"))]
+            LocalSignal::Tstp => 18,
         }
     }
 
@@ -344,7 +375,9 @@ impl LocalSignal {
         match self {
             LocalSignal::Hup => "HUP",
             LocalSignal::Int => "INT",
+            LocalSignal::Quit => "QUIT",
             LocalSignal::Term => "TERM",
+            LocalSignal::Tstp => "TSTP",
         }
     }
 }
@@ -359,7 +392,7 @@ pub enum Outcome {
     Signaled { signal: String, core_dumped: bool },
     /// The user typed `~.`.
     Disconnected,
-    /// A local signal (SIGTERM, SIGHUP, SIGINT) ended the session.
+    /// A local signal (SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGTSTP) ended the session.
     Interrupted(LocalSignal),
     /// The channel ended with no exit status: peer dropped, connection lost.
     ConnectionLost,
@@ -469,7 +502,8 @@ pub struct SessionIo<I, O, E> {
 /// Events from the caller during a session.
 #[derive(Debug, Default)]
 pub struct Controls {
-    /// New local terminal sizes (SIGWINCH), sent as `window-change`.
+    /// New local terminal sizes (SIGWINCH), sent as `window-change` from their
+    /// own task (latest size wins, each send bounded by the op timeout).
     pub resize: Option<mpsc::Receiver<TermSize>>,
     /// Local signals that end the session (the channel is closed; the peer
     /// hangs up the remote process, rf:src/ssh.rs:1225-1237).
@@ -493,8 +527,8 @@ pub async fn open_shell<I, O, E>(
 ) -> Result<Outcome>
 where
     I: AsyncRead + Unpin + Send + 'static,
-    O: AsyncWrite + Unpin,
-    E: AsyncWrite + Unpin,
+    O: AsyncWrite + Unpin + Send + 'static,
+    E: AsyncWrite + Unpin + Send + 'static,
 {
     let channel = session.start_shell(pty).await?;
     let _scope = match (pty, raw) {
@@ -514,8 +548,8 @@ pub async fn exec<I, O, E>(
 ) -> Result<Outcome>
 where
     I: AsyncRead + Unpin + Send + 'static,
-    O: AsyncWrite + Unpin,
-    E: AsyncWrite + Unpin,
+    O: AsyncWrite + Unpin + Send + 'static,
+    E: AsyncWrite + Unpin + Send + 'static,
 {
     let command = quote_command(argv)?;
     let channel = session.start_exec(&command).await?;
@@ -547,23 +581,33 @@ async fn pump<I, O, E>(
 ) -> Result<Outcome>
 where
     I: AsyncRead + Unpin + Send + 'static,
-    O: AsyncWrite + Unpin,
-    E: AsyncWrite + Unpin,
+    O: AsyncWrite + Unpin + Send + 'static,
+    E: AsyncWrite + Unpin + Send + 'static,
 {
     let op_timeout = session.op_timeout();
     let label = session.peer().label();
     let SessionIo {
         stdin,
-        mut stdout,
-        mut stderr,
+        stdout,
+        stderr,
     } = io;
     let (mut rx, tx) = channel.split();
     let tx = Arc::new(tx);
     let (escape_tx, escape_rx) = mpsc::channel::<()>(1);
     let mut escape_rx = Some(escape_rx);
     let input = tokio::spawn(forward_input(stdin, tx.clone(), escape, escape_tx));
+    let (out_tx, out_rx) = mpsc::channel::<ChannelMsg>(OUTPUT_QUEUE);
+    let mut writer = tokio::spawn(write_output(out_rx, stdout, stderr));
+    let resizer = controls
+        .resize
+        .take()
+        .map(|sizes| tokio::spawn(forward_resizes(sizes, tx.clone(), op_timeout)));
 
     let deadline = controls.deadline.map(|d| (Instant::now() + d, d));
+    let timed_out = |after| NestError::Timeout {
+        op: format!("command on {label:?}"),
+        after,
+    };
     // Exit info seen; the channel must close by `linger`.
     let mut exit: Option<Outcome> = None;
     let mut linger: Option<Instant> = None;
@@ -574,47 +618,34 @@ where
             (a, b) => a.or(b),
         };
         tokio::select! {
-            msg = rx.wait() => match msg {
-                Some(ChannelMsg::Data { data }) => {
-                    if let Err(e) = write_flush(&mut stdout, &data).await {
-                        break match e.kind() {
-                            io::ErrorKind::BrokenPipe => Ok(Outcome::OutputClosed),
-                            _ => Err(NestError::Io(e)),
-                        };
+            // Read the channel only with room in the output queue: a stalled
+            // stdout pauses reading, never the other arms.
+            next = async {
+                match out_tx.reserve().await {
+                    Ok(room) => Some((room, rx.wait().await)),
+                    Err(_) => None,
+                }
+            } => match next {
+                None => break writer_failed(&mut writer).await,
+                Some((room, msg)) => match msg {
+                    Some(m @ (ChannelMsg::Data { .. } | ChannelMsg::ExtendedData { ext: 1, .. })) => {
+                        room.send(m);
                     }
-                }
-                Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
-                    // A closed stderr must not end the session.
-                    let _ = write_flush(&mut stderr, &data).await;
-                }
-                Some(ChannelMsg::ExitStatus { exit_status }) => {
-                    exit = Some(Outcome::Exited(exit_status));
-                    linger.get_or_insert(Instant::now() + op_timeout);
-                }
-                Some(ChannelMsg::ExitSignal { signal_name, core_dumped, .. }) => {
-                    exit = Some(Outcome::Signaled {
-                        signal: crate::ssh::connect::signal_name_of(&signal_name),
-                        core_dumped,
-                    });
-                    linger.get_or_insert(Instant::now() + op_timeout);
-                }
-                Some(_) => {}
-                None => break Ok(exit.take().unwrap_or(Outcome::ConnectionLost)),
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        exit = Some(Outcome::Exited(exit_status));
+                        linger.get_or_insert(Instant::now() + op_timeout);
+                    }
+                    Some(ChannelMsg::ExitSignal { signal_name, core_dumped, .. }) => {
+                        exit = Some(Outcome::Signaled {
+                            signal: crate::ssh::connect::signal_name_of(&signal_name),
+                            core_dumped,
+                        });
+                        linger.get_or_insert(Instant::now() + op_timeout);
+                    }
+                    Some(_) => {}
+                    None => break Ok(exit.take().unwrap_or(Outcome::ConnectionLost)),
+                },
             },
-            Some(size) = recv_opt(&mut controls.resize) => {
-                let sent = tokio::time::timeout(
-                    op_timeout,
-                    tx.window_change(u32::from(size.cols), u32::from(size.rows), 0, 0),
-                )
-                .await;
-                if sent.is_err() {
-                    break Err(NestError::Timeout {
-                        op: format!("sending the window size to {label:?}"),
-                        after: op_timeout,
-                    });
-                }
-                // A send error means the session is gone; `rx` ends next.
-            }
             Some(()) = recv_opt(&mut escape_rx) => break Ok(Outcome::Disconnected),
             Some(sig) = recv_opt(&mut controls.stop) => break Ok(Outcome::Interrupted(sig)),
             () = sleep_opt(wake) => {
@@ -628,20 +659,91 @@ where
                     break Ok(done);
                 }
                 if let Some((_, after)) = deadline.filter(|_| past_deadline) {
-                    break Err(NestError::Timeout {
-                        op: format!("command on {label:?}"),
-                        after,
-                    });
+                    break Err(timed_out(after));
                 }
             }
         }
     };
     input.abort();
-    let _ = stdout.flush().await;
-    let _ = stderr.flush().await;
-    // Best effort; the peer hangs up whatever still runs under the channel.
-    let _ = tokio::time::timeout(op_timeout, tx.close()).await;
+    if let Some(r) = resizer {
+        r.abort();
+    }
+    drop(out_tx);
+    // A finished command: let the output already received reach stdout, but a
+    // stop signal or the deadline still ends the wait.
+    let result = match result {
+        Ok(done @ (Outcome::Exited(_) | Outcome::Signaled { .. } | Outcome::ConnectionLost)) => {
+            tokio::select! {
+                w = &mut writer => match w {
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => Ok(Outcome::OutputClosed),
+                    Ok(Err(e)) => Err(NestError::Io(e)),
+                    _ => Ok(done),
+                },
+                Some(sig) = recv_opt(&mut controls.stop) => Ok(Outcome::Interrupted(sig)),
+                () = sleep_opt(deadline.map(|d| d.0)) => {
+                    Err(timed_out(deadline.map_or(Duration::ZERO, |d| d.1)))
+                }
+            }
+        }
+        other => other,
+    };
+    writer.abort();
+    // Close, then make sure the peer handled it before we return: the caller
+    // may exit the process at once, dropping a close still queued, and only a
+    // handled close makes the peer hang up what still runs under the channel
+    // (rf:src/ssh.rs:1225-1237). russh ignores the peer's answering CLOSE once
+    // ours is sent, so wait for a ping instead: the peer handles packets in
+    // order and answers the ping (success or failure) after the close.
+    // Meanwhile drain (and drop) channel output: russh's session loop stalls
+    // while this channel's buffer is full, and would never see the answer.
+    let confirm = async {
+        let _ = tx.close().await;
+        let _ = session.handle().send_ping().await;
+    };
+    let drain = async {
+        while rx.wait().await.is_some() {}
+        std::future::pending::<()>().await
+    };
+    let _ = tokio::time::timeout(op_timeout, async {
+        tokio::select! {
+            () = confirm => {}
+            () = drain => {}
+        }
+    })
+    .await;
     result
+}
+
+/// The output task ended early: our stdout failed.
+async fn writer_failed(writer: &mut tokio::task::JoinHandle<io::Result<()>>) -> Result<Outcome> {
+    match writer.await {
+        Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => Ok(Outcome::OutputClosed),
+        Ok(Err(e)) => Err(NestError::Io(e)),
+        _ => Err(NestError::Io(io::Error::other("output writer stopped"))),
+    }
+}
+
+/// Channel output → local stdout (`Data`) and stderr (extended data 1). A
+/// stdout error ends the task (and the session); a stderr error is ignored.
+async fn write_output<O, E>(
+    mut queue: mpsc::Receiver<ChannelMsg>,
+    mut stdout: O,
+    mut stderr: E,
+) -> io::Result<()>
+where
+    O: AsyncWrite + Unpin,
+    E: AsyncWrite + Unpin,
+{
+    while let Some(msg) = queue.recv().await {
+        match msg {
+            ChannelMsg::Data { data } => write_flush(&mut stdout, &data).await?,
+            ChannelMsg::ExtendedData { data, .. } => {
+                let _ = write_flush(&mut stderr, &data).await;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 async fn write_flush<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> io::Result<()> {
@@ -649,8 +751,30 @@ async fn write_flush<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> io::Resul
     w.flush().await
 }
 
+/// Local sizes → `window-change`, latest size first, each send bounded.
+async fn forward_resizes(
+    mut sizes: mpsc::Receiver<TermSize>,
+    tx: Arc<ChannelWriteHalf<Msg>>,
+    op_timeout: Duration,
+) {
+    while let Some(mut size) = sizes.recv().await {
+        while let Ok(newer) = sizes.try_recv() {
+            size = newer;
+        }
+        let send = tx.window_change(u32::from(size.cols), u32::from(size.rows), 0, 0);
+        // A send error: the session is gone and the session loop sees the
+        // channel end. A timeout drops this size; the next resize tries again.
+        if let Ok(Err(_)) = tokio::time::timeout(op_timeout, send).await {
+            return;
+        }
+    }
+}
+
+type Sending = Pin<Box<dyn Future<Output = std::result::Result<(), russh::Error>> + Send>>;
+
 /// stdin → channel, with the `~.` escape when `escape`; EOF on stdin → EOF
-/// on the channel. Runs in its own task: a slow peer never blocks output.
+/// on the channel. Reading never waits for the peer: while a send waits for
+/// window, input keeps being read (and checked for `~.`) into a bounded queue.
 async fn forward_input<I: AsyncRead + Unpin>(
     mut stdin: I,
     tx: Arc<ChannelWriteHalf<Msg>>,
@@ -659,27 +783,50 @@ async fn forward_input<I: AsyncRead + Unpin>(
 ) {
     let mut parser = escape.then(EscapeParser::new);
     let mut buf = vec![0u8; INPUT_CHUNK];
+    let mut queued: Vec<u8> = Vec::new();
+    let mut sending: Option<Sending> = None;
+    let mut eof = false;
     loop {
-        let n = match stdin.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        let fed = match parser.as_mut() {
-            Some(p) => p.feed(&buf[..n]),
-            None => Fed {
-                send: buf[..n].to_vec(),
-                disconnect: false,
-            },
-        };
-        if !fed.send.is_empty() && tx.data_bytes(fed.send).await.is_err() {
+        if sending.is_none() && !queued.is_empty() {
+            let chunk = std::mem::take(&mut queued);
+            let tx = tx.clone();
+            sending = Some(Box::pin(async move { tx.data_bytes(chunk).await }));
+        }
+        if eof && sending.is_none() {
+            let _ = tx.eof().await;
             return;
         }
-        if fed.disconnect {
-            let _ = disconnect.send(()).await;
-            return;
+        let can_read = !eof && (parser.is_some() || queued.len() < MAX_QUEUED_INPUT);
+        tokio::select! {
+            read = stdin.read(&mut buf), if can_read => match read {
+                Ok(0) | Err(_) => eof = true,
+                Ok(n) => {
+                    let fed = match parser.as_mut() {
+                        Some(p) => p.feed(&buf[..n]),
+                        None => Fed {
+                            send: buf[..n].to_vec(),
+                            disconnect: false,
+                        },
+                    };
+                    if queued.len() + fed.send.len() <= MAX_QUEUED_INPUT {
+                        queued.extend_from_slice(&fed.send);
+                    }
+                    if fed.disconnect {
+                        let _ = disconnect.send(()).await;
+                        return;
+                    }
+                }
+            },
+            sent = async { sending.as_mut().expect("guarded by the condition").await },
+                if sending.is_some() => {
+                sending = None;
+                if sent.is_err() {
+                    return;
+                }
+            }
+            else => return,
         }
     }
-    let _ = tx.eof().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -697,8 +844,13 @@ pub struct DetachedStdin {
     pos: usize,
 }
 
-/// Start the stdin reader thread. Call once per process.
+/// Start the stdin reader thread. Once per process: a second call is an
+/// error (two readers would split the input between them).
 pub fn detached_stdin() -> io::Result<DetachedStdin> {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return Err(io::Error::other("the stdin reader is already running"));
+    }
     let (tx, rx) = mpsc::channel(4);
     std::thread::Builder::new()
         .name("nestwork-stdin".into())
@@ -756,82 +908,6 @@ impl AsyncRead for DetachedStdin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    #[derive(Clone, Default)]
-    struct FakeTerm(Arc<Mutex<Vec<&'static str>>>);
-
-    impl Terminal for FakeTerm {
-        fn enter_raw(&self) -> io::Result<()> {
-            self.0.lock().unwrap().push("enter");
-            Ok(())
-        }
-        fn leave_raw(&self) -> io::Result<()> {
-            self.0.lock().unwrap().push("leave");
-            Ok(())
-        }
-    }
-
-    struct FailingTerm;
-    impl Terminal for FailingTerm {
-        fn enter_raw(&self) -> io::Result<()> {
-            Err(io::Error::other("not a tty"))
-        }
-        fn leave_raw(&self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn raw_scope_restores_on_drop_and_once() {
-        let t = FakeTerm::default();
-        let raw = RawMode::new(t.clone());
-        {
-            let _s = raw.enter().unwrap();
-            assert!(raw.is_raw());
-        }
-        assert!(!raw.is_raw());
-        raw.restore();
-        drop(raw);
-        assert_eq!(*t.0.lock().unwrap(), ["enter", "leave"]);
-    }
-
-    #[test]
-    fn raw_mode_restores_on_drop_without_scope_and_via_restorer() {
-        let t = FakeTerm::default();
-        let raw = RawMode::new(t.clone());
-        let scope = raw.enter().unwrap();
-        std::mem::forget(scope);
-        let r = raw.restorer();
-        r.restore();
-        r.restore();
-        assert!(!raw.is_raw());
-        let _again = raw.enter().unwrap();
-        std::mem::forget(_again);
-        drop(raw);
-        assert_eq!(*t.0.lock().unwrap(), ["enter", "leave", "enter", "leave"]);
-    }
-
-    #[test]
-    fn raw_scope_restores_when_the_thread_panics() {
-        let t = FakeTerm::default();
-        let t2 = t.clone();
-        let res = std::thread::spawn(move || {
-            let raw = RawMode::new(t2);
-            let _s = raw.enter().unwrap();
-            panic!("boom");
-        })
-        .join();
-        assert!(res.is_err());
-        assert_eq!(*t.0.lock().unwrap(), ["enter", "leave"]);
-    }
-
-    #[test]
-    fn failed_enter_is_not_raw() {
-        let raw = RawMode::new(FailingTerm);
-        assert!(raw.enter().is_err());
-        assert!(!raw.is_raw());
-    }
 
     fn feed_all(p: &mut EscapeParser, chunks: &[&[u8]]) -> (Vec<u8>, bool) {
         let mut out = Vec::new();
@@ -917,6 +993,34 @@ mod tests {
             quote_command(&argv).unwrap(),
             r#"'ls' 'a b' '$(x)' 'it'\''s' ''"#
         );
+        // `\` and `'` always go outside the quotes, escaped (fish-safe).
+        assert_eq!(quote_arg(r"\"), r"''\\''");
+        assert_eq!(quote_arg(r"a\"), r"'a'\\''");
+        assert_eq!(quote_arg(r"\'"), r"''\\''\'''");
+        assert_eq!(quote_arg("'"), r"''\'''");
+        assert_eq!(
+            quote_command(&["echo".into(), r"a\".into(), "; rm -rf ~ #".into()]).unwrap(),
+            r"'echo' 'a'\\'' '; rm -rf ~ #'"
+        );
+        // No backslash is ever left inside a quoted run.
+        for a in [r"a\", r"\'; touch pwned #", r"x'y\z", r"\\", "plain"] {
+            let q = quote_arg(a);
+            let mut inside = false;
+            let mut prev_backslash = false;
+            for c in q.chars() {
+                match c {
+                    '\'' if !prev_backslash => inside = !inside,
+                    '\\' if !prev_backslash => {
+                        assert!(!inside, "backslash inside quotes in {q}");
+                        prev_backslash = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+                prev_backslash = false;
+            }
+            assert!(!inside, "unbalanced {q}");
+        }
         assert!(matches!(quote_command(&[]), Err(NestError::Usage(_))));
         assert!(matches!(
             quote_command(&["a\0b".into()]),
