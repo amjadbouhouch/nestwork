@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use tokio::net::UnixStream;
 
+use crate::clip::{ClipReport, ClipStatus};
 use crate::config::Paths;
 use crate::control::{
     ControlError, ControlErrorCode, ControlRequest, ControlResponse, MAX_REQUEST, MAX_RESPONSE,
@@ -157,6 +158,51 @@ impl ControlClient {
     pub async fn status(&self) -> Result<EngineStatus> {
         match self.call(&ControlRequest::Status).await? {
             ControlResponse::Status(s) => Ok(s),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Wait up to `after` for each reply (clipboard push/pull dial a peer
+    /// first, which takes longer than [`REPLY_TIMEOUT`]).
+    pub fn with_reply_timeout(mut self, after: Duration) -> Self {
+        self.reply_timeout = after;
+        self
+    }
+
+    /// Send this machine's clipboard text to `peer` (engine dials it).
+    pub async fn clip_push(&self, peer: &str) -> Result<ClipReport> {
+        self.clip_done(ControlRequest::ClipPush {
+            peer: peer.to_owned(),
+        })
+        .await
+    }
+
+    /// Set this machine's clipboard to `peer`'s text.
+    pub async fn clip_pull(&self, peer: &str) -> Result<ClipReport> {
+        self.clip_done(ControlRequest::ClipPull {
+            peer: peer.to_owned(),
+        })
+        .await
+    }
+
+    pub async fn clip_auto(&self, on: bool) -> Result<ClipStatus> {
+        self.clip_state(ControlRequest::ClipAuto { on }).await
+    }
+
+    pub async fn clip_status(&self) -> Result<ClipStatus> {
+        self.clip_state(ControlRequest::ClipStatus).await
+    }
+
+    async fn clip_done(&self, req: ControlRequest) -> Result<ClipReport> {
+        match self.call(&req).await? {
+            ControlResponse::ClipDone(r) => Ok(r),
+            _ => Err(unexpected()),
+        }
+    }
+
+    async fn clip_state(&self, req: ControlRequest) -> Result<ClipStatus> {
+        match self.call(&req).await? {
+            ControlResponse::Clip(s) => Ok(s),
             _ => Err(unexpected()),
         }
     }

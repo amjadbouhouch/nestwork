@@ -29,6 +29,9 @@ use crate::link::rpc::{
     RequestFrame, Response, ResponseFrame, RpcError, ServiceList,
 };
 
+/// `NotApproved::peer` when this server is the one refusing (logs only).
+const REFUSED_HERE: &str = "this machine";
+
 /// Timeouts and limits of one link endpoint (server or client).
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
@@ -207,7 +210,10 @@ impl<H: LinkHandler> LinkServer<H> {
                                 )),
                             })
                             .await;
-                        return Err(NestError::NotApproved { peer: peer.name });
+                        return Err(NestError::NotApproved {
+                            peer: REFUSED_HERE.into(),
+                            fingerprint: peer.key.fingerprint(),
+                        });
                     }
                     (f.id, self.dispatch(&peer, f.call).await)
                 }
@@ -278,11 +284,8 @@ impl<H: LinkHandler> LinkServer<H> {
                 // Best effort: the client learns why before we close.
                 let _ = io.send(&AuthResult::NotApproved).await;
                 Err(NestError::NotApproved {
-                    peer: if claimed_name.is_empty() {
-                        fingerprint
-                    } else {
-                        claimed_name
-                    },
+                    peer: REFUSED_HERE.into(),
+                    fingerprint,
                 })
             }
         }
