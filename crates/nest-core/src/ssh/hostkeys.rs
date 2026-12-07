@@ -8,15 +8,14 @@
 //! - The file is 0600 in a 0700 directory; a symlinked file or directory, or
 //!   looser modes, are refused with a fix hint. Writes are atomic (temp file +
 //!   rename) and serialized with an exclusive lock on a sibling lock file.
+//!   The file checks are the shared ones of `identity::private_fs`.
 //! - A file that does not parse is an error that names the file. It is never
 //!   overwritten or "repaired".
 //!
 //! Every function here does blocking file I/O: call it from `spawn_blocking`.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Paths;
 use crate::error::{NestError, Result};
+use crate::identity::private_fs;
 
 /// Current `known_peers.toml` format version.
 pub const FORMAT_VERSION: u32 = 1;
@@ -127,11 +127,6 @@ impl KnownPeers {
     /// Sibling lock file that serializes writers (`known_peers.toml.lock`).
     fn lock_file(&self) -> PathBuf {
         sibling(&self.file, "lock")
-    }
-
-    /// Temp file for atomic replace (`known_peers.toml.tmp`). Used only under the lock.
-    fn temp_file(&self) -> PathBuf {
-        sibling(&self.file, "tmp")
     }
 
     /// Check `key` for `endpoint_id`; pin it if nothing is pinned yet.
@@ -256,23 +251,17 @@ impl KnownPeers {
     }
 
     /// Take the store lock. An exclusive lock (writers) also creates the home
-    /// dir (0700) if missing.
+    /// dir (0700) if missing; a shared one (readers) is taken only when the
+    /// file exists, so the dir does too.
     fn lock(&self, kind: Lock) -> Result<File> {
         match kind {
-            Lock::Exclusive => ensure_private_dir(&self.dir)?,
-            Lock::Shared => check_private_dir(&self.dir)?,
+            Lock::Exclusive => private_fs::ensure_private_dir(&self.dir)?,
+            Lock::Shared => {
+                private_fs::check_private_dir(&self.dir)?;
+            }
         }
         let path = self.lock_file();
-        refuse_symlink(&path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(o_nofollow())
-            .open(&path)
-            .map_err(|e| io_context(e, &path))?;
+        let file = private_fs::open_lock_file(&path)?;
         match kind {
             Lock::Exclusive => file.lock(),
             Lock::Shared => file.lock_shared(),
@@ -281,36 +270,15 @@ impl KnownPeers {
         Ok(file)
     }
 
-    /// Read and parse the file. `Ok(None)` if it does not exist.
+    /// Read and parse the file. `Ok(None)` if it (or the home dir) does not exist.
     fn read(&self) -> Result<Option<FileFormat>> {
-        check_private_dir(&self.dir)?;
         let path = &self.file;
-        let meta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(io_context(e, path)),
+        let bytes = match private_fs::read_private_file(path, MAX_FILE_BYTES) {
+            Ok(b) => b,
+            Err(NestError::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(e),
         };
-        check_private_file(path, &meta)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(o_nofollow())
-            .open(path)
-            .map_err(|e| io_context(e, path))?;
-        let opened = file.metadata().map_err(|e| io_context(e, path))?;
-        if opened.ino() != meta.ino() || opened.dev() != meta.dev() {
-            return Err(NestError::Config(format!(
-                "{} changed while it was being opened; try again",
-                path.display()
-            )));
-        }
-        let mut text = String::new();
-        (&mut file)
-            .take(MAX_FILE_BYTES + 1)
-            .read_to_string(&mut text)
-            .map_err(|e| corrupt(path, &e.to_string()))?;
-        if text.len() as u64 > MAX_FILE_BYTES {
-            return Err(corrupt(path, "file is larger than 1 MiB"));
-        }
+        let text = String::from_utf8(bytes).map_err(|e| corrupt(path, &e.to_string()))?;
         let data: FileFormat = toml::from_str(&text).map_err(|e| corrupt(path, &e.to_string()))?;
         if data.version != FORMAT_VERSION {
             return Err(corrupt(
@@ -328,34 +296,14 @@ impl KnownPeers {
         Ok(Some(data))
     }
 
-    /// Atomic replace: write `known_peers.toml.tmp` (0600), fsync, rename, fsync dir.
-    /// Caller holds the lock.
+    /// Atomic replace (0600 temp file, fsync, rename, fsync dir). Caller
+    /// holds the lock.
     fn write(&self, data: &FileFormat) -> Result<()> {
         let text = toml::to_string(data)
             .map_err(|e| NestError::Config(format!("cannot encode known peers: {e}")))?;
-        let tmp = self.temp_file();
-        match fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_context(e, &tmp)),
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| io_context(e, &tmp))?;
         let header = "# Nestwork pinned SSH host keys, by Rayfish endpoint id.\n\
                       # Remove one with `nestwork trust-reset <peer>`; do not edit by hand.\n";
-        file.write_all(header.as_bytes())
-            .and_then(|()| file.write_all(text.as_bytes()))
-            .and_then(|()| file.sync_all())
-            .map_err(|e| io_context(e, &tmp))?;
-        drop(file);
-        fs::rename(&tmp, &self.file).map_err(|e| io_context(e, &self.file))?;
-        File::open(&self.dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| io_context(e, &self.dir))?;
+        private_fs::write_private_file_atomic(&self.file, format!("{header}{text}").as_bytes())?;
         Ok(())
     }
 }
@@ -404,10 +352,13 @@ fn display_peer(name: &str, endpoint_id: &str) -> String {
     }
 }
 
-/// Endpoint ids become TOML keys and log fields: keep them short and plain.
+/// Endpoint ids become TOML keys, log fields and the argument of the
+/// `nestwork trust-reset <id>` hint: keep them short and plain, and never
+/// starting with `-` (pasted, that would be an option, not the id).
 pub fn validate_endpoint_id(id: &str) -> Result<()> {
     let ok = !id.is_empty()
         && id.len() <= MAX_ENDPOINT_ID_LEN
+        && !id.starts_with('-')
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
@@ -495,116 +446,12 @@ fn exists_no_follow(path: &Path) -> Result<bool> {
     }
 }
 
-fn refuse_symlink(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(NestError::Config(format!(
-            "{} is a symlink; Nestwork refuses symlinks for secret files. \
-             Remove it (`rm {}`) and try again",
-            path.display(),
-            path.display()
-        ))),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_context(e, path)),
-    }
-}
-
-/// The file must be a regular file (not a symlink) with no group/other bits.
-fn check_private_file(path: &Path, meta: &fs::Metadata) -> Result<()> {
-    if meta.file_type().is_symlink() {
-        return refuse_symlink(path);
-    }
-    if !meta.file_type().is_file() {
-        return Err(NestError::Config(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(NestError::Config(format!(
-            "{} has mode {mode:04o}; it must be readable by you only. Fix: chmod 600 '{}'",
-            path.display(),
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-/// The directory must exist, be a real directory (not a symlink) and be 0700.
-fn check_private_dir(dir: &Path) -> Result<()> {
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_context(e, dir)),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(NestError::Config(format!(
-            "{} is a symlink; Nestwork refuses a symlinked home. \
-             Replace it with a real directory (mode 700), or set NEST_HOME to the real path",
-            dir.display()
-        )));
-    }
-    if !meta.is_dir() {
-        return Err(NestError::Config(format!(
-            "{} is not a directory",
-            dir.display()
-        )));
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(NestError::Config(format!(
-            "{} has mode {mode:04o}; it must be private. Fix: chmod 700 '{}'",
-            dir.display(),
-            dir.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Create the home dir with 0700 if it is missing, then check it.
-fn ensure_private_dir(dir: &Path) -> Result<()> {
-    if !exists_no_follow(dir)? {
-        match fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-        {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(io_context(e, dir)),
-        }
-    }
-    check_private_dir(dir)
-}
-
-/// `O_NOFOLLOW`: the open fails on a symlink (closes the lstat→open race).
-fn o_nofollow() -> i32 {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        0x0100
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // x86, x86_64, riscv, loongarch, s390x: 0o400000; arm/aarch64: 0o100000.
-        if cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
-            0o100000
-        } else {
-            0o400000
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
-    {
-        0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use russh::keys::PrivateKey;
     use russh::keys::ssh_key::private::Ed25519Keypair;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
     fn key(seed: u8) -> PublicKey {
         PrivateKey::from(Ed25519Keypair::from_seed(&[seed; 32]))
@@ -653,7 +500,13 @@ mod tests {
         assert_eq!(mode(h.paths.home()), 0o700);
         assert_eq!(mode(&h.paths.known_peers()), 0o600);
         assert_eq!(mode(&store.lock_file()), 0o600);
-        assert!(!store.temp_file().exists());
+        // No temp file left behind: only the store and its lock.
+        let mut names: Vec<String> = fs::read_dir(h.paths.home())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["known_peers.toml", "known_peers.toml.lock"]);
     }
 
     #[test]
@@ -775,7 +628,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            msg.contains("symlink") && msg.contains("real directory"),
+            msg.contains("symlink") && msg.contains("Replace it with the real"),
             "{msg}"
         );
         assert_eq!(
@@ -798,6 +651,41 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(msg.contains("symlink"), "{msg}");
+    }
+
+    #[test]
+    fn symlinked_lock_file_is_refused_and_not_followed() {
+        let h = home();
+        let store = KnownPeers::new(&h.paths);
+        store.check_or_pin("peer1", "d", &key(1)).unwrap();
+        let target = h.paths.home().join("target");
+        fs::write(&target, b"keep").unwrap();
+        fs::remove_file(store.lock_file()).unwrap();
+        symlink(&target, store.lock_file()).unwrap();
+        for result in [
+            store.check_or_pin("peer1", "d", &key(1)).map(|_| ()),
+            store.list().map(|_| ()),
+        ] {
+            let msg = result.unwrap_err().to_string();
+            assert!(msg.contains("symlink"), "{msg}");
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn name_refresh_rewrites_the_file_0600() {
+        // A rename (name refresh) writes a fresh 0600 file, never a looser one.
+        let h = home();
+        let store = KnownPeers::new(&h.paths);
+        store.check_or_pin("peer1", "old", &key(1)).unwrap();
+        store.check_or_pin("peer1", "new", &key(1)).unwrap();
+        assert_eq!(store.get("peer1").unwrap().unwrap().name, "new");
+        let mode = fs::metadata(h.paths.known_peers())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
@@ -898,7 +786,16 @@ mod tests {
     fn invalid_endpoint_id_is_refused() {
         let h = home();
         let store = KnownPeers::new(&h.paths);
-        for id in ["", "a b", "x\n", "../etc", &"a".repeat(200)] {
+        for id in [
+            "",
+            "a b",
+            "x\n",
+            "../etc",
+            &"a".repeat(200),
+            "-h",
+            "--help",
+            "-",
+        ] {
             assert!(store.check_or_pin(id, "n", &key(1)).is_err(), "{id:?}");
         }
         assert!(!h.paths.known_peers().exists());
@@ -994,24 +891,5 @@ mod tests {
                 Err(e) => panic!("{e}"),
             }
         }
-    }
-
-    #[test]
-    fn o_nofollow_refuses_a_symlink_on_open() {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("t");
-        fs::write(&target, "x").unwrap();
-        let link = tmp.path().join("l");
-        symlink(&target, &link).unwrap();
-        let err = OpenOptions::new()
-            .read(true)
-            .custom_flags(o_nofollow())
-            .open(&link)
-            .unwrap_err();
-        // ELOOP on both macOS and Linux.
-        assert_eq!(
-            err.raw_os_error(),
-            Some(if cfg!(target_os = "macos") { 62 } else { 40 })
-        );
     }
 }

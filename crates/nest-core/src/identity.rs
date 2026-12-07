@@ -914,12 +914,15 @@ mod tests {
         std::fs::write(&target, "x").unwrap();
         let link = tmp.path().join("l");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(private_fs::o_nofollow())
-                .open(&link)
-                .is_err()
+        let err = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(private_fs::o_nofollow())
+            .open(&link)
+            .unwrap_err();
+        // ELOOP on both macOS and Linux: the flag value is right for this target.
+        assert_eq!(
+            err.raw_os_error(),
+            Some(if cfg!(target_os = "macos") { 62 } else { 40 })
         );
     }
 

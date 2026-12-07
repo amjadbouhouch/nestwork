@@ -76,7 +76,7 @@ impl SshPeer {
     }
 
     /// Name for messages: the display name, else the endpoint id, with
-    /// control and bidi-override characters removed and the length capped.
+    /// control, zero-width and bidi characters removed and the length capped.
     /// The name is chosen by the peer: show it as a quoted label only, never
     /// inside a command the user is told to run.
     pub fn label(&self) -> String {
@@ -87,7 +87,33 @@ impl SshPeer {
             name
         }
     }
+
+    /// Label for SSH errors: the sanitized name plus the short endpoint id,
+    /// as in `desk (a1b2c3d4e5)`, so two machines that share a name are told
+    /// apart. Without a name (or when the name is the short id itself), the
+    /// short id alone. A quoted label, never part of a command hint.
+    pub fn error_label(&self) -> String {
+        let name = sanitize_label(&self.name);
+        let short = self.short_id();
+        if name.is_empty() || name == short {
+            short
+        } else {
+            format!("{name} ({short})")
+        }
+    }
+
+    /// The first [`SHORT_ID_CHARS`] characters of the endpoint id, as
+    /// Rayfish prints a short id (iroh `fmt_short`), sanitized for display.
+    pub fn short_id(&self) -> String {
+        sanitize_label(&self.endpoint_id)
+            .chars()
+            .take(SHORT_ID_CHARS)
+            .collect()
+    }
 }
+
+/// Length of a short endpoint id: Rayfish prints the first 5 bytes as hex.
+pub const SHORT_ID_CHARS: usize = 10;
 
 /// The SSH target for `machine`: mesh SSH port from `[ssh.ports]` in
 /// `config.toml` if set for it (endpoint id first, then exact name), else
@@ -135,15 +161,12 @@ pub async fn mesh_ssh_port(client: &RayClient) -> Result<u16> {
 /// Longest label shown in messages.
 const MAX_LABEL_CHARS: usize = 64;
 
-/// Drop control characters (incl. ESC), Unicode bidi controls and backticks
-/// (they delimit commands in our hints); cap length.
+/// Drop control characters (incl. ESC), zero-width and bidi characters (the
+/// shared list, [`crate::ray::model::is_unsafe_char`]) and backticks (they
+/// delimit commands in our hints); cap length.
 pub(crate) fn sanitize_label(text: &str) -> String {
     text.chars()
-        .filter(|c| {
-            !c.is_control()
-                && *c != '`'
-                && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-        })
+        .filter(|c| !crate::ray::model::is_unsafe_char(*c) && *c != '`')
         .take(MAX_LABEL_CHARS)
         .collect()
 }
@@ -252,7 +275,7 @@ pub fn login_user(
             NestError::Config(format!(
                 "cannot tell the local user name (USER and LOGNAME are unset); \
                  set it for {} in config.toml under [ssh.users]",
-                peer.label()
+                peer.error_label()
             ))
         })?,
     };
@@ -363,6 +386,38 @@ mod tests {
         assert_eq!(long.label().chars().count(), 64);
         assert_eq!(SshPeer::new("id\n", None, "\x1b").label(), "id");
         assert_eq!(SshPeer::new("id", None, "a`id`b").label(), "aidb");
+        assert_eq!(p.error_label(), "evil]0;pwnname (id)");
+        assert_eq!(long.error_label(), format!("{} (id)", "x".repeat(64)));
+    }
+
+    #[test]
+    fn label_drops_zero_width_and_every_bidi_control() {
+        let hidden = [
+            '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}', '\u{061C}', '\u{200E}',
+            '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}',
+            '\u{2067}', '\u{2068}', '\u{2069}', '\u{2028}', '\u{2029}',
+        ];
+        for c in hidden {
+            let p = SshPeer::new("id", None, format!("de{c}sk"));
+            assert_eq!(p.label(), "desk", "U+{:04X}", c as u32);
+            assert_eq!(p.error_label(), "desk (id)", "U+{:04X}", c as u32);
+        }
+        // Visible non-ASCII stays.
+        assert_eq!(SshPeer::new("id", None, "bürö").label(), "bürö");
+    }
+
+    #[test]
+    fn label_tells_same_named_machines_apart_by_short_id() {
+        let a = SshPeer::new("a1b2c3d4e5".to_owned() + &"0".repeat(54), None, "desk");
+        let b = SshPeer::new("f6e5d4c3b2".to_owned() + &"0".repeat(54), None, "desk");
+        assert_eq!(a.error_label(), "desk (a1b2c3d4e5)");
+        assert_eq!(b.error_label(), "desk (f6e5d4c3b2)");
+        assert_ne!(a.error_label(), b.error_label());
+        // A peer without a hostname is named by its short id: shown once.
+        let c = SshPeer::new("a1b2c3d4e5ff", None, "a1b2c3d4e5");
+        assert_eq!(c.error_label(), "a1b2c3d4e5");
+        let d = SshPeer::new("0123456789abcdef", None, "");
+        assert_eq!(d.error_label(), "0123456789");
     }
 
     #[test]
