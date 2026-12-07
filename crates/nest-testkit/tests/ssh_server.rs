@@ -339,3 +339,56 @@ async fn stop_refuses_new_connections() {
         "{err:?}"
     );
 }
+
+#[tokio::test]
+async fn windows_peer_sftp_stub_answers_realpath_with_the_windows_home() {
+    let home = TempHome::new().unwrap();
+    let srv = TestSshServer::builder()
+        .allow_user("u")
+        .windows_peer("/C:/Users/u")
+        .start()
+        .await
+        .unwrap();
+    let s = session(&srv, &home).await;
+    let sftp = nest_core::files::Sftp::start(&s).await.unwrap();
+    assert_eq!(sftp.home().await.unwrap(), "/C:/Users/u");
+    // Anything else is OP_UNSUPPORTED, an error, never a hang.
+    let err = tokio::time::timeout(WAIT, sftp.list("/C:/Users", 10))
+        .await
+        .unwrap();
+    assert!(err.is_err(), "{err:?}");
+}
+
+#[tokio::test]
+async fn windows_peer_refuses_exec_requests_like_rayfish_on_windows() {
+    let home = TempHome::new().unwrap();
+    let srv = TestSshServer::builder()
+        .allow_user("u")
+        .windows_peer("/C:/Users/u")
+        .start()
+        .await
+        .unwrap();
+    let s = session(&srv, &home).await;
+    // rf:src/ssh_windows.rs:534-541: over 32 000 bytes or a NUL → channel-failure.
+    for bad in ["x".repeat(32_001), "a\0b".to_string()] {
+        assert!(s.start_exec(&bad).await.is_err(), "{} bytes", bad.len());
+    }
+    let ok = s
+        .exec(&"x".repeat(32_000), 1024, WAIT)
+        .await
+        .expect("32 000 bytes are accepted");
+    assert!(ok.exit_status.is_some());
+}
+
+#[tokio::test]
+async fn no_sftp_refuses_the_subsystem() {
+    let home = TempHome::new().unwrap();
+    let srv = TestSshServer::builder()
+        .allow_user("u")
+        .no_sftp()
+        .start()
+        .await
+        .unwrap();
+    let s = session(&srv, &home).await;
+    assert!(s.open_subsystem("sftp").await.is_err());
+}

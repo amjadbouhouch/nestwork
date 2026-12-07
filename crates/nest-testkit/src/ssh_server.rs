@@ -11,6 +11,7 @@
 //!     .allow_user("alice")          // or .allow_any_user()
 //!     .host_key_seed([7; 32])       // fixed key; default is random
 //!     .home_dir("/tmp/some/dir")    // cwd + HOME of exec/shell/sftp children
+//!     // Windows-shaped peer: .windows_peer("/C:/Users/alice")   SFTP off: .no_sftp()
 //!     // fault knobs: .never_confirm_channel_opens() .never_answer_requests() .never_finish_exec()
 //!     //   .never_close_after_exit() .never_grant_window() .never_answer_close()
 //!     .start()
@@ -33,7 +34,13 @@
 //!   runs each line with `/bin/sh -c` and prints its output with CRLF,
 //!   `exit [n]` or Ctrl-D on an empty line ends with status n. `window_change`
 //!   requests are recorded.
-//! - `sftp` subsystem: pipes to the system `sftp-server` ([`sftp_server_path`]).
+//! - `sftp` subsystem: pipes to the system `sftp-server` ([`sftp_server_path`]);
+//!   refused (`channel-failure`) with `.no_sftp()`, as Rayfish on Windows does
+//!   without `sftp-server.exe` (rf:src/ssh_windows.rs:703-716). With
+//!   `.windows_peer(home)` an in-process SFTP v3 stub answers `INIT` and
+//!   `REALPATH` (every path → `home`, as Windows OpenSSH's sftp-server does
+//!   for `.`) and `OP_UNSUPPORTED` to anything else, and exec requests are
+//!   checked like Rayfish on Windows checks them (see `windows_peer`).
 //! - `direct-tcpip`: connects to host:port from this machine.
 //! - `direct-streamlocal`: connects to the Unix socket path.
 
@@ -142,6 +149,8 @@ pub struct TestSshServerBuilder {
     host_key: Option<PrivateKey>,
     home_dir: Option<PathBuf>,
     sftp_server: Option<PathBuf>,
+    no_sftp: bool,
+    windows_home: Option<String>,
     login_shell: Option<PathBuf>,
     stalls: Stalls,
 }
@@ -190,9 +199,10 @@ impl TestSshServerBuilder {
         self
     }
 
-    /// A peer that hangs when the client closes a channel: the close is never
-    /// handled (no hangup, no CLOSE back) and the connection answers nothing
-    /// after it, keepalives included.
+    /// A peer that hangs when the client closes the channel of a command
+    /// (exec or shell): the close is never handled (no hangup, no CLOSE back)
+    /// and the connection answers nothing after it, keepalives included.
+    /// Closing other channels (an SFTP probe) works.
     pub fn never_answer_close(mut self) -> Self {
         self.stalls.close = true;
         self
@@ -242,6 +252,30 @@ impl TestSshServerBuilder {
         self
     }
 
+    /// Refuse the `sftp` subsystem (`channel-failure`), like Rayfish on a
+    /// Windows machine without `sftp-server.exe` (rf:src/ssh_windows.rs:709-716).
+    pub fn no_sftp(mut self) -> Self {
+        self.no_sftp = true;
+        self
+    }
+
+    /// Look like Rayfish on Windows where it matters to `exec`:
+    /// - SFTP is an in-process stub whose `REALPATH` answers `home` (use the
+    ///   `/C:/Users/<name>` form of Windows OpenSSH's sftp-server,
+    ///   PowerShell/openssh-portable@588d479 contrib/win32/win32compat/misc.c:1080;
+    ///   one NAME with name = long name = the path and empty attributes,
+    ///   sftp-server.c:1275-1279 and 619-639 there);
+    /// - an exec request that is not UTF-8, is over 32 000 bytes or contains
+    ///   NUL gets `channel-failure` (rf:src/ssh_windows.rs:534-541).
+    ///
+    /// Accepted exec commands still run as `<login_shell> -c <command>`
+    /// (there is no PowerShell here): set `.login_shell` to a stub and
+    /// check `recorded().exec_commands`.
+    pub fn windows_peer(mut self, home: impl Into<String>) -> Self {
+        self.windows_home = Some(home.into());
+        self
+    }
+
     /// Bind `[::1]:0` and start accepting.
     pub async fn start(self) -> std::io::Result<TestSshServer> {
         let host_key = self.host_key.unwrap_or_else(random_host_key);
@@ -272,7 +306,15 @@ impl TestSshServerBuilder {
                 Some(self.users)
             },
             home_dir: self.home_dir,
-            sftp_server: self.sftp_server.or_else(sftp_server_path),
+            sftp: match (self.no_sftp, self.windows_home.clone()) {
+                (true, _) => SftpMode::Off,
+                (false, Some(home)) => SftpMode::Stub(home),
+                (false, None) => match self.sftp_server.or_else(sftp_server_path) {
+                    Some(path) => SftpMode::Server(path),
+                    None => SftpMode::Off,
+                },
+            },
+            windows_exec: self.windows_home.is_some(),
             login_shell: self.login_shell.unwrap_or_else(|| PathBuf::from("/bin/sh")),
             stalls: self.stalls,
             recorded: tx,
@@ -371,12 +413,24 @@ struct Shared {
     /// `None` = any user.
     users: Option<Vec<String>>,
     home_dir: Option<PathBuf>,
-    sftp_server: Option<PathBuf>,
+    sftp: SftpMode,
+    /// Check exec requests like Rayfish on Windows (`windows_peer`).
+    windows_exec: bool,
     login_shell: PathBuf,
     stalls: Stalls,
     recorded: watch::Sender<Recorded>,
     /// Connection and channel tasks, aborted by `drop_connections`.
     tasks: Mutex<Vec<AbortHandle>>,
+}
+
+/// What answers the `sftp` subsystem.
+enum SftpMode {
+    /// The system (or given) `sftp-server`.
+    Server(PathBuf),
+    /// The in-process stub of `windows_peer`, with this home.
+    Stub(String),
+    /// `channel-failure`.
+    Off,
 }
 
 impl Shared {
@@ -516,7 +570,9 @@ impl server::Handler for ConnHandler {
         // channel, so hang up what still runs under it. Rayfish signals the
         // process group of a PTY session; here every child is a single
         // process in the test runner's group, so only that pid is signalled.
-        if self.shared.stalls.close {
+        // Only the channel of a command (exec/shell) stalls: `nestwork exec`
+        // closes its SFTP probe channel before it starts the command.
+        if self.shared.stalls.close && self.children.contains_key(&channel) {
             std::future::pending::<()>().await;
         }
         self.channels.remove(&channel);
@@ -610,6 +666,13 @@ impl server::Handler for ConnHandler {
         if self.shared.stalls.requests {
             return Ok(());
         }
+        // rf:src/ssh_windows.rs:534-541: strict UTF-8, at most 32 000 bytes, no NUL.
+        if self.shared.windows_exec
+            && (std::str::from_utf8(data).is_err() || data.len() > 32_000 || data.contains(&0))
+        {
+            session.channel_failure(channel)?;
+            return Ok(());
+        }
         let Some(ch) = self.channels.remove(&channel) else {
             session.channel_failure(channel)?;
             return Ok(());
@@ -665,9 +728,8 @@ impl server::Handler for ConnHandler {
         if self.shared.stalls.requests {
             return Ok(());
         }
-        let sftp = self.shared.sftp_server.clone();
-        match (name, sftp, self.channels.remove(&channel)) {
-            ("sftp", Some(path), Some(ch)) => {
+        match (name, &self.shared.sftp, self.channels.remove(&channel)) {
+            ("sftp", SftpMode::Server(path), Some(ch)) => {
                 session.channel_success(channel)?;
                 let cmd = self.shared.command(path);
                 self.shared.spawn(run_piped(
@@ -678,6 +740,10 @@ impl server::Handler for ConnHandler {
                     ChildPid::default(),
                     false,
                 ));
+            }
+            ("sftp", SftpMode::Stub(home), Some(ch)) => {
+                session.channel_success(channel)?;
+                self.shared.spawn(sftp_stub(ch, home.clone()));
             }
             (_, _, ch) => {
                 if let Some(ch) = ch {
@@ -750,6 +816,69 @@ impl server::Handler for ConnHandler {
             }
         });
         Ok(())
+    }
+}
+
+/// Largest SFTP packet the stub reads (OpenSSH's `SFTP_MAX_MSG_LENGTH`).
+const SFTP_STUB_MAX_PACKET: usize = 256 * 1024;
+
+/// SFTP v3 stub of `windows_peer`: `INIT` → `VERSION 3`; `REALPATH` → one
+/// NAME (`home`, `home`, empty attrs); anything else → `STATUS
+/// OP_UNSUPPORTED`. Ends on EOF or a malformed packet.
+async fn sftp_stub(channel: Channel<Msg>, home: String) {
+    use tokio::io::AsyncReadExt;
+    const INIT: u8 = 1;
+    const VERSION: u8 = 2;
+    const REALPATH: u8 = 16;
+    const STATUS: u8 = 101;
+    const NAME: u8 = 104;
+    const OP_UNSUPPORTED: u32 = 8;
+    fn put_str(out: &mut Vec<u8>, s: &str) {
+        out.extend((s.len() as u32).to_be_bytes());
+        out.extend(s.as_bytes());
+    }
+    let mut stream = channel.into_stream();
+    loop {
+        let mut len = [0u8; 4];
+        if stream.read_exact(&mut len).await.is_err() {
+            return;
+        }
+        let len = u32::from_be_bytes(len) as usize;
+        if len == 0 || len > SFTP_STUB_MAX_PACKET {
+            return;
+        }
+        let mut packet = vec![0u8; len];
+        if stream.read_exact(&mut packet).await.is_err() {
+            return;
+        }
+        let mut reply = Vec::new();
+        match (packet[0], packet.get(1..5)) {
+            (INIT, _) => {
+                reply.push(VERSION);
+                reply.extend(3u32.to_be_bytes());
+            }
+            (REALPATH, Some(id)) => {
+                reply.push(NAME);
+                reply.extend(id);
+                reply.extend(1u32.to_be_bytes());
+                put_str(&mut reply, &home);
+                put_str(&mut reply, &home);
+                reply.extend(0u32.to_be_bytes()); // attribute flags: none
+            }
+            (_, Some(id)) => {
+                reply.push(STATUS);
+                reply.extend(id);
+                reply.extend(OP_UNSUPPORTED.to_be_bytes());
+                put_str(&mut reply, "unsupported");
+                put_str(&mut reply, "");
+            }
+            (_, None) => return,
+        }
+        let mut frame = (reply.len() as u32).to_be_bytes().to_vec();
+        frame.extend(reply);
+        if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err() {
+            return;
+        }
     }
 }
 

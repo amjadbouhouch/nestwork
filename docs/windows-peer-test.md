@@ -59,13 +59,39 @@ Tick each. Write what differs in section C, with the exact output.
 | 6 | `nestwork ls win1:` | Windows home folder listing, includes `nestwork-test.txt` |
 | 7 | `nestwork cat win1:nestwork-test.txt` | `hello from win1` |
 | 8 | `nestwork ls win1:/C:/Users` | the Users folder (Windows SFTP path form) |
-| 9 | `nestwork exec win1 -- hostname` | **Known gap, expected wrong:** prints the word `hostname` instead of the machine name. `exec` quotes for POSIX/fish/csh shells; Windows mesh SSH runs PowerShell, where `'hostname'` is a string. Record the output. |
+| 9 | `nestwork exec win1 -- hostname` | the machine name (nestwork sees the `/C:/…` SFTP home and quotes for PowerShell), no note on stderr. Then run section B2. |
 | 10 | `nestwork ssh-access status` | Mac's own mesh SSH state (Windows grants live on Windows: `ray ssh show` there) |
 | 11 | `python3 -m http.server 8765 --bind ::` (2nd terminal), then `nestwork share 8765 --network home --peer win1` | share confirmed. On win1: `curl.exe -6 http://mac.home.ray:8765/` returns a directory listing |
 | 12 | `nestwork unshare 8765 --network home` | `Done.`; on win1 the same `curl.exe` now fails |
 | 13 | Optional, if win1 has a service on 127.0.0.1 (`netstat -ano \| findstr 127.0.0.1 \| findstr LISTENING` there): `nestwork forward win1:<port>` | `127.0.0.1:<port>` on the Mac reaches it |
 | 14 | On win1: `ray ssh deny home mac`; then on Mac `nestwork shell win1` | refused, hint mentions mesh SSH access; exit 255 |
 | 15 | On win1: `ray ssh allow home mac -u <WINDOWS_USER>` again; `nestwork shell win1` | works again |
+
+## B2. `exec` on a native Windows peer (Path A only)
+
+Background: [exec-windows.md](exec-windows.md). Skip on Path B (WSL is Linux: bash quoting, as on
+any Unix peer). Commands are typed in zsh/bash on the Mac.
+
+Once on win1 (PowerShell, as WINDOWS_USER), make an argument printer:
+```powershell
+Set-Content -Path "$HOME\argv.ps1" -Value '$args | ForEach-Object { "[$_]" }'
+```
+
+| # | Do (on the Mac) | Expect |
+|---|---|---|
+| 9.1 | `nestwork exec win1 -- cmd /c exit 7; echo $?` | `7` |
+| 9.2 | `nestwork exec win1 -- powershell -NoProfile -Command 'exit 5'; echo $?` | `5` |
+| 9.3 | `nestwork exec win1 -- Get-Item 'C:\no\such'; echo $?` | PowerShell error text, `1` |
+| 9.4 | `nestwork exec win1 -- nosuchcommand; echo $?` | "not recognized" error, `1` |
+| 9.5 | `nestwork exec win1 -- Write-Output 'a b' '$env:USERNAME' '$(hostname)' 'a;b\|c&d' '(1){2}@3#4' "it's" 'x’y' '-Recurse' '`n' '日本 🦀'` | each argument on its own line, exactly as typed (no user name, no host name, `` `n `` stays two characters) |
+| 9.6 | `nestwork exec win1 -- powershell -NoProfile -ExecutionPolicy Bypass -File argv.ps1 'a b' '$x' 'C:\My Files' 'x;y' '日本'` | `[a b]` `[$x]` `[C:\My Files]` `[x;y]` `[日本]` (one per line: a program got the same arguments) |
+| 9.7 | `nestwork exec win1 -- Write-Output 'say "hi"'; echo $?` | `nestwork: word 2 of the command contains a double quote …`, `255`, nothing run |
+| 9.8 | `nestwork exec win1 -- Write-Output ''; echo $?` | `nestwork: word 2 of the command is empty …`, `255` |
+| 9.9 | `nestwork exec win1 -- powershell -NoProfile -Command 'Get-ChildItem \| Select-Object -First 3'` | three entries of the home folder |
+| 9.10 | `code='Write-Output "q""q"'; nestwork exec win1 -- powershell -NoProfile -EncodedCommand "$(printf %s "$code" \| iconv -t UTF-16LE \| base64 \| tr -d '\n')"` | `q"q` |
+| 9.11 | `printf 'a\nb\n' \| nestwork exec win1 -- findstr b` | `b` (stdin reaches the program) |
+
+In the table, `\|` is a plain `|` (escaped for Markdown). Record any output that differs in section C (rows 9.1–9.11).
 
 ## C. Results
 

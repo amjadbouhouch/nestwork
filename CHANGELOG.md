@@ -18,3 +18,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   may use this machine's clipboard and services (`pending`, `approve`, `deny`, `revoke`).
 - macOS menu bar app: installs or starts Rayfish with one password prompt, creates or joins a
   network, shows your devices, and keeps the engine running at login.
+- `nestwork exec` to Windows peers: the command is quoted for Windows PowerShell, so arguments
+  arrive unchanged and the program's exit code comes back; arguments PowerShell 5.1 cannot pass
+  (empty, with `"`) are refused ([docs/exec-windows.md](docs/exec-windows.md)).

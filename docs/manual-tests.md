@@ -283,6 +283,9 @@ Do every check from `mac` to `linux` and from `linux` to `mac`.
 
 ## 10. Exec and quoting under the peer's login shell
 
+Windows peers run PowerShell instead: checks in [windows-peer-test.md](windows-peer-test.md)
+section B2, background in [exec-windows.md](exec-windows.md).
+
 Repeat 10.2–10.4 with the login shell on the peer set to each of bash, zsh, fish and tcsh
 (`chsh -s $(which fish)` etc. on `linux`; log out of nothing, the next exec uses it).
 

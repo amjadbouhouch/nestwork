@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use nest_core::NestError;
-use nest_core::term::{self, Controls, LocalSignal, SessionIo};
+use nest_core::term::{self, Controls, LocalSignal, RemoteShell, SessionIo};
 
 use super::{remote, session};
 
@@ -20,6 +20,15 @@ use super::{remote, session};
 /// script on the peer, or join them with `;`. For a pipeline, run a shell
 /// yourself:
 /// `nestwork exec desktop -- sh -c 'ls | wc -l'`.
+///
+/// Windows peers run the command with Windows PowerShell, found from the
+/// peer's SFTP home folder (`/C:/Users/…`). The first word is run with `&`
+/// (a program, script, cmdlet or alias) and every argument is a literal
+/// string. Windows PowerShell 5.1 cannot pass some arguments to programs
+/// unchanged, so for a Windows peer an empty argument, one with `"`, or one
+/// with a space that ends in `\` is refused (exit 255). For a pipeline:
+/// `nestwork exec win1 -- powershell -NoProfile -Command 'Get-Process | Select -First 3'`.
+/// If SFTP does not answer, the peer is taken for Unix (a note says so).
 ///
 /// No terminal (PTY) is allocated; stdout and stderr stay separate; stdin is
 /// forwarded and its end is passed on. Ctrl-C (SIGINT), SIGTERM, SIGHUP and
@@ -60,12 +69,25 @@ const STOP: &[LocalSignal] = &[
 ];
 
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
-    // Bad arguments: usage error, exit 2, nothing sent.
+    // Bad arguments: usage error, exit 2, nothing sent. These checks hold
+    // for every peer; the Windows-only ones need the peer's shell, known
+    // after connecting (`term::quote_powershell`, exit 255 like any error there).
     let argv = utf8_argv(args.command)?;
     term::quote_command(&argv)?;
     session::run(async {
         let (_machine, peer) = remote::resolve_peer(&args.peer).await?;
         let ssh = remote::connect(&peer, args.user.as_deref()).await?;
+        let shell = match term::detect_shell(&ssh).await {
+            Some(shell) => shell,
+            None => {
+                session::say(&format!(
+                    "could not tell whether {:?} runs Windows (no SFTP answer); quoting \
+                     the command for a Unix shell",
+                    ssh.peer().label()
+                ));
+                RemoteShell::Posix
+            }
+        };
         let controls = Controls {
             resize: None,
             stop: Some(session::stop_signals(STOP, None)?),
@@ -76,7 +98,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             stdout: tokio::io::stdout(),
             stderr: tokio::io::stderr(),
         };
-        let result = term::exec(&ssh, &argv, io, controls).await;
+        let result = term::exec(&ssh, shell, &argv, io, controls).await;
         session::finish(ssh, result).await
     })
     .await
