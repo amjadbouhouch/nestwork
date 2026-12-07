@@ -105,7 +105,8 @@ fn rule_scope(rule: &FirewallRule, overview: &Overview) -> String {
 
 fn mesh_text(s: &Service, overview: &Overview, fw: &FirewallList) -> String {
     let mesh_ips: Vec<Ipv6Addr> = overview.networks.iter().map(|n| n.my_ipv6).collect();
-    match services::reach(s, fw, &mesh_ips) {
+    let any_net = services::has_network_named_any(overview);
+    match services::reach(s, fw, &mesh_ips, any_net) {
         Reach::Open => "yes (firewall allows all)".into(),
         Reach::Shared(rules) => {
             let scopes: Vec<String> = rules.iter().map(|r| rule_scope(r, overview)).collect();
@@ -147,7 +148,7 @@ pub fn render_local(services: &[Service], mesh: Option<(&Overview, &FirewallList
     let not_shared = mesh.is_some_and(|(o, fw)| {
         services.iter().any(|s| {
             let ips: Vec<Ipv6Addr> = o.networks.iter().map(|n| n.my_ipv6).collect();
-            services::reach(s, fw, &ips) == Reach::NotShared
+            services::reach(s, fw, &ips, services::has_network_named_any(o)) == Reach::NotShared
         })
     });
     if not_shared {

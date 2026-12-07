@@ -28,9 +28,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::error::{NestError, Result};
 use crate::link::LinkClient;
 use crate::link::rpc::{ErrorCode, RpcError, ServiceInfo, ServiceList};
-use crate::ray::Machine;
 use crate::ray::model::clean_name;
 use crate::ray::mutate::{FirewallList, FirewallRule};
+use crate::ray::{Machine, Overview};
 
 /// Most services kept from one remote answer. Chosen so the worst case
 /// re-encoded for the control socket (about 300 bytes per entry) stays under
@@ -344,7 +344,14 @@ pub enum Reach {
 
 /// Can mesh peers reach `service`? `mesh_ips`: this machine's mesh IPv6
 /// addresses (`Overview.networks[].my_ipv6`).
-pub fn reach(service: &Service, firewall: &FirewallList, mesh_ips: &[Ipv6Addr]) -> Reach {
+/// `any_is_a_network`: this machine has a network named `any`
+/// ([`has_network_named_any`]); see [`UnshareFilter::any_is_a_network`].
+pub fn reach(
+    service: &Service,
+    firewall: &FirewallList,
+    mesh_ips: &[Ipv6Addr],
+    any_is_a_network: bool,
+) -> Reach {
     match service.bind {
         Bind::Loopback => return Reach::LoopbackOnly,
         Bind::SpecificIp if !service.on_mesh_address(mesh_ips) => return Reach::OtherAddress,
@@ -354,6 +361,7 @@ pub fn reach(service: &Service, firewall: &FirewallList, mesh_ips: &[Ipv6Addr]) 
         firewall,
         &UnshareFilter {
             port: service.port,
+            any_is_a_network,
             ..UnshareFilter::default()
         },
     );
@@ -410,6 +418,19 @@ pub struct UnshareFilter<'a> {
     /// gets in through a `home` rule. `None` = roster unknown: rules on any
     /// network count for [`still_open`].
     pub reach_networks: Option<&'a [String]>,
+    /// This machine has a network literally named `any` ([`has_network_named_any`]):
+    /// a rule shown on network `any` may then be scoped to that network
+    /// only, so a deny rule there no longer proves other networks closed.
+    pub any_is_a_network: bool,
+}
+
+/// This machine has a network (joined, pending or saved) literally named
+/// `any`, which `FirewallShow` cannot tell apart from the any-network scope
+/// (rf:src/firewall.rs:1214).
+pub fn has_network_named_any(overview: &Overview) -> bool {
+    overview.networks.iter().any(|n| n.name == "any")
+        || overview.pending_networks.iter().any(|n| n == "any")
+        || overview.inactive_networks.iter().any(|(n, _)| n == "any")
 }
 
 /// The networks whose rules apply to traffic from machines on `network`
@@ -438,14 +459,12 @@ pub fn networks_in_reach(machines: &[Machine], network: &str, peer: Option<&str>
 /// Network `any`: `FirewallShow` writes the any-network scope and a network
 /// literally named `any` the same way (rf:src/firewall.rs:1214; Rayfish's
 /// CLI conflates them too, rf:src/cli/firewall.rs:493). Nestwork reads it as
-/// the any-network scope everywhere. Effects: `share` refuses a network
-/// named `any`, and `unshare` never removes an `any` rule (both safe). In
-/// [`still_open`] an `any` allow rule is listed for every network (more
-/// warnings, never fewer), but an `any` *deny* rule is taken to cover every
-/// network: on a node that really has a network named `any`, a deny rule
-/// scoped to it can hide a later allow rule or the default-allow policy for
-/// other networks. That needs a network named `any` plus a deny rule on it;
-/// Rayfish gives no way to tell.
+/// the any-network scope, erring toward "still open": `share` refuses a
+/// network named `any`, and `unshare` never removes an `any` rule. In
+/// [`still_open`] an `any` allow rule is listed for every network, and an
+/// `any` deny rule covers every network only when this machine has no
+/// network named `any` ([`UnshareFilter::any_is_a_network`]); otherwise the
+/// search goes on and [`StillOpen::AmbiguousAnyDeny`] says why.
 pub fn nestwork_shape(rule: &FirewallRule, port: u16) -> bool {
     rule.direction == "in"
         && rule.action == "allow"
@@ -498,6 +517,10 @@ pub enum StillOpen {
     DefaultAllow,
     /// This allow rule (any origin, range, any protocol, …) lets it in.
     Rule(FirewallRule),
+    /// This deny rule on network `any` was not taken as closing the port:
+    /// this machine has a network named `any`, so the rule may cover only
+    /// that network. Listed after the entries it did not stop.
+    AmbiguousAnyDeny(FirewallRule),
 }
 
 /// `rule` applies to *some* traffic in `f`'s scope (network, peer). A rule
@@ -537,9 +560,17 @@ pub fn still_open(list: &FirewallList, f: &UnshareFilter<'_>) -> Vec<StillOpen> 
         return vec![StillOpen::FirewallOff];
     }
     let mut out = Vec::new();
+    // A deny on `any` that may be the real network `any` (see
+    // `UnshareFilter::any_is_a_network`): not trusted to cover the scope.
+    let mut skipped: Option<(&FirewallRule, usize)> = None;
     for rule in &list.rules {
         if denies_inbound_tcp(rule, f.port) && covers_scope(rule, f) {
-            return out;
+            let ambiguous = f.any_is_a_network && rule.network == "any" && f.network != Some("any");
+            if !ambiguous {
+                return with_note(out, skipped);
+            }
+            skipped.get_or_insert((rule, out.len()));
+            continue;
         }
         if allows_inbound_tcp(rule, f.port) && overlaps_scope(rule, f) {
             out.push(StillOpen::Rule(rule.clone()));
@@ -547,6 +578,16 @@ pub fn still_open(list: &FirewallList, f: &UnshareFilter<'_>) -> Vec<StillOpen> 
     }
     if list.default_inbound == "allow" {
         out.push(StillOpen::DefaultAllow);
+    }
+    with_note(out, skipped)
+}
+
+/// Append the skipped ambiguous deny rule when something after it was found.
+fn with_note(mut out: Vec<StillOpen>, skipped: Option<(&FirewallRule, usize)>) -> Vec<StillOpen> {
+    if let Some((rule, before)) = skipped
+        && out.len() > before
+    {
+        out.push(StillOpen::AmbiguousAnyDeny(rule.clone()));
     }
     out
 }
@@ -742,24 +783,24 @@ mod tests {
         let mesh: Ipv6Addr = "fd00::1:1".parse().unwrap();
         let fw = list(vec![icmp(0)]);
         let wild = svc(Bind::Wildcard, &["0.0.0.0"]);
-        assert_eq!(reach(&wild, &fw, &[mesh]), Reach::NotShared);
+        assert_eq!(reach(&wild, &fw, &[mesh], false), Reach::NotShared);
         assert_eq!(
-            reach(&svc(Bind::Loopback, &["127.0.0.1"]), &fw, &[mesh]),
+            reach(&svc(Bind::Loopback, &["127.0.0.1"]), &fw, &[mesh], false),
             Reach::LoopbackOnly
         );
         assert_eq!(
-            reach(&svc(Bind::SpecificIp, &["10.0.0.2"]), &fw, &[mesh]),
+            reach(&svc(Bind::SpecificIp, &["10.0.0.2"]), &fw, &[mesh], false),
             Reach::OtherAddress
         );
         assert_eq!(
-            reach(&svc(Bind::SpecificIp, &["fd00::1:1"]), &fw, &[mesh]),
+            reach(&svc(Bind::SpecificIp, &["fd00::1:1"]), &fw, &[mesh], false),
             Reach::NotShared
         );
         let open = list(vec![icmp(0), rule(1, "2000-4000", "any", "home")]);
-        assert!(matches!(reach(&wild, &open, &[]), Reach::Shared(r) if r.len() == 1));
+        assert!(matches!(reach(&wild, &open, &[], false), Reach::Shared(r) if r.len() == 1));
         let mut off = list(vec![]);
         off.disabled = true;
-        assert_eq!(reach(&wild, &off, &[]), Reach::Open);
+        assert_eq!(reach(&wild, &off, &[], false), Reach::Open);
     }
 
     #[test]
@@ -902,6 +943,60 @@ mod tests {
         assert!(still_open(&allow, &f).is_empty());
         allow.disabled = true;
         assert_eq!(still_open(&allow, &f), vec![StillOpen::FirewallOff]);
+    }
+
+    /// With a network literally named `any`, a deny rule shown on `any` may
+    /// be that network's only: it must not hide an allow on `work`.
+    #[test]
+    fn deny_on_any_does_not_prove_closed_when_a_network_is_named_any() {
+        let deny_any = FirewallRule {
+            action: "deny".into(),
+            ..rule(0, "3000", "any", "any")
+        };
+        let allow_work = rule(1, "3000", "any", "work");
+        let fw = list(vec![deny_any.clone(), allow_work.clone()]);
+        let f = UnshareFilter {
+            port: 3000,
+            ..UnshareFilter::default()
+        };
+        // No network named `any`: the deny covers everything.
+        assert!(still_open(&fw, &f).is_empty());
+        let ambiguous = UnshareFilter {
+            any_is_a_network: true,
+            ..f.clone()
+        };
+        assert_eq!(
+            still_open(&fw, &ambiguous),
+            vec![
+                StillOpen::Rule(allow_work.clone()),
+                StillOpen::AmbiguousAnyDeny(deny_any.clone())
+            ]
+        );
+        // Asking about network `any` itself: the deny covers it either way.
+        let on_any = UnshareFilter {
+            network: Some("any"),
+            ..ambiguous.clone()
+        };
+        assert!(still_open(&fw, &on_any).is_empty());
+        // Nothing after the deny: closed either way, no note.
+        assert!(still_open(&list(vec![deny_any.clone()]), &ambiguous).is_empty());
+        // Default allow behind it counts too.
+        let mut allow = list(vec![deny_any]);
+        allow.default_inbound = "allow".into();
+        assert!(still_open(&allow, &f).is_empty());
+        assert_eq!(still_open(&allow, &ambiguous)[0], StillOpen::DefaultAllow);
+        // The MESH column: shared, not "not shared".
+        let wild = Service {
+            port: 3000,
+            bind: Bind::Wildcard,
+            addrs: vec!["::".parse().unwrap()],
+            processes: vec![],
+        };
+        assert_eq!(reach(&wild, &fw, &[], false), Reach::NotShared);
+        assert_eq!(
+            reach(&wild, &fw, &[], true),
+            Reach::Shared(vec![allow_work])
+        );
     }
 
     #[test]
