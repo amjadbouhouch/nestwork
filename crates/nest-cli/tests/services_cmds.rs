@@ -623,10 +623,10 @@ fn any_roster() -> FakeStatus {
 /// `FirewallShow` writes a rule scoped to a network named "any" exactly as
 /// an any-network rule (rf:src/firewall.rs:1214). With such a network here,
 /// a deny on "any" may cover only that network, so it must not let unshare
-/// say "Done." while a rule on "work" still lets the port in.
-#[test]
-fn unshare_with_a_network_named_any_does_not_trust_a_deny_on_any() {
-    let ray = daemon(any_roster());
+/// say "Done." while a rule on "work" still lets the port in. `says`: how
+/// the reason names where that network is listed.
+fn unshare_does_not_trust_a_deny_on_any(roster: FakeStatus, says: &str) {
+    let ray = daemon(roster);
     let (_l, port) = wildcard_listener();
     let p = port.to_string();
     ray.add_suggested_rule("work", port);
@@ -645,7 +645,7 @@ fn unshare_with_a_network_named_any_does_not_trust_a_deny_on_any() {
     assert!(err.contains("still reachable"), "{err}");
     assert!(err.contains("suggested by network \"work\""), "{err}");
     assert!(
-        err.contains("this machine is on a network named \"any\"")
+        err.contains(&format!("this machine {says}"))
             && err.contains("cannot prove the rule closes the port"),
         "{err}"
     );
@@ -655,6 +655,26 @@ fn unshare_with_a_network_named_any_does_not_trust_a_deny_on_any() {
         matches!(sent.as_slice(), [RayMessage::FirewallRemove { .. }]),
         "{sent:?}"
     );
+}
+
+#[test]
+fn unshare_with_a_network_named_any_does_not_trust_a_deny_on_any() {
+    unshare_does_not_trust_a_deny_on_any(any_roster(), "is on a network named \"any\"");
+}
+
+/// The same for a network named "any" that is only pending or saved: the
+/// text says which, not "is on" (NW-17d).
+#[test]
+fn unshare_with_a_pending_or_saved_network_named_any_says_which() {
+    let mut pending = any_roster();
+    pending.networks.retain(|n| n.name != "any");
+    pending.pending_networks = vec!["any".into()];
+    unshare_does_not_trust_a_deny_on_any(pending, "has a pending join to a network named \"any\"");
+
+    let mut saved = any_roster();
+    saved.networks.retain(|n| n.name != "any");
+    saved.inactive_networks = vec![("any".into(), None)];
+    unshare_does_not_trust_a_deny_on_any(saved, "has a saved (not active) network named \"any\"");
 }
 
 #[test]
