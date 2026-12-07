@@ -424,13 +424,35 @@ pub struct UnshareFilter<'a> {
     pub any_is_a_network: bool,
 }
 
-/// This machine has a network (joined, pending or saved) literally named
-/// `any`, which `FirewallShow` cannot tell apart from the any-network scope
-/// (rf:src/firewall.rs:1214).
+/// Where this machine's network named `any` is listed ([`network_named_any`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnyNetwork {
+    /// Joined (`Overview.networks`).
+    Joined,
+    /// Asked to join, not admitted yet (`Overview.pending_networks`).
+    Pending,
+    /// Saved but not active (`Overview.inactive_networks`).
+    Saved,
+}
+
+/// This machine's network (joined, pending or saved, in that order of
+/// preference) literally named `any`, which `FirewallShow` cannot tell apart
+/// from the any-network scope (rf:src/firewall.rs:1214).
+pub fn network_named_any(overview: &Overview) -> Option<AnyNetwork> {
+    if overview.networks.iter().any(|n| n.name == "any") {
+        Some(AnyNetwork::Joined)
+    } else if overview.pending_networks.iter().any(|n| n == "any") {
+        Some(AnyNetwork::Pending)
+    } else if overview.inactive_networks.iter().any(|(n, _)| n == "any") {
+        Some(AnyNetwork::Saved)
+    } else {
+        None
+    }
+}
+
+/// [`network_named_any`] is `Some`.
 pub fn has_network_named_any(overview: &Overview) -> bool {
-    overview.networks.iter().any(|n| n.name == "any")
-        || overview.pending_networks.iter().any(|n| n == "any")
-        || overview.inactive_networks.iter().any(|(n, _)| n == "any")
+    network_named_any(overview).is_some()
 }
 
 /// The networks whose rules apply to traffic from machines on `network`
@@ -665,6 +687,59 @@ mod tests {
             reject: false,
             disabled: false,
             rules,
+        }
+    }
+
+    fn overview(joined: &[&str], pending: &[&str], saved: &[&str]) -> Overview {
+        Overview {
+            endpoint_id: String::new(),
+            short_id: String::new(),
+            active: true,
+            daemon_version: String::new(),
+            networks: joined
+                .iter()
+                .map(|n| crate::ray::model::NetworkInfo {
+                    name: (*n).into(),
+                    role: "member".into(),
+                    my_ipv6: Ipv6Addr::LOCALHOST,
+                    my_hostname: None,
+                    peers: 0,
+                    online: 0,
+                    incompatible: None,
+                    pending_requests: 0,
+                })
+                .collect(),
+            pending_networks: pending.iter().map(|n| (*n).into()).collect(),
+            inactive_networks: saved.iter().map(|n| ((*n).into(), None)).collect(),
+            machines: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn network_named_any_from_each_source() {
+        let cases = [
+            (overview(&["home"], &[], &[]), None),
+            (
+                overview(&["any", "home"], &[], &[]),
+                Some(AnyNetwork::Joined),
+            ),
+            (
+                overview(&["home"], &["any"], &[]),
+                Some(AnyNetwork::Pending),
+            ),
+            (overview(&["home"], &[], &["any"]), Some(AnyNetwork::Saved)),
+            // Joined wins over the others; pending over saved.
+            (
+                overview(&["any"], &["any"], &["any"]),
+                Some(AnyNetwork::Joined),
+            ),
+            (overview(&[], &["any"], &["any"]), Some(AnyNetwork::Pending)),
+            // Only the exact name.
+            (overview(&["Any", "any-1"], &["anyx"], &[" any"]), None),
+        ];
+        for (o, want) in cases {
+            assert_eq!(network_named_any(&o), want, "{o:?}");
+            assert_eq!(has_network_named_any(&o), want.is_some());
         }
     }
 
