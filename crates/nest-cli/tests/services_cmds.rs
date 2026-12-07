@@ -444,6 +444,79 @@ fn unshare_without_matching_rule_sends_nothing() {
     assert!(changes(&ray).is_empty());
 }
 
+/// Rayfish matches a rule's network against every network the peer shares
+/// with us (rf:src/firewall.rs:577-583): a "home" rule still lets in a
+/// machine that is on "work" and "home".
+#[test]
+fn unshare_network_counts_rules_on_networks_its_machines_share() {
+    let (_l, port) = wildcard_listener();
+    let p = port.to_string();
+    let both = || {
+        let mut desktop = peer(2, Some("desktop"), RayPeerState::Active);
+        desktop.user_identity = Some(endpoint_id(9));
+        desktop
+    };
+
+    // "desktop" is on both networks: unsharing on "work" leaves "home" open
+    // to it.
+    let status = FakeStatus::new(1)
+        .network(network("home", RayRole::Member, vec![both()]))
+        .network(network("work", RayRole::Member, vec![both()]));
+    let ray = daemon(status);
+    for net in ["home", "work"] {
+        let out = run(&ray, &["share", &p, "--network", net]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    }
+    let _ = changes(&ray);
+    let out = run(&ray, &["unshare", &p, "--network", "work"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("Done"), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "removed 1 rule(s), but TCP port {port} is still reachable"
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("inbound allow TCP {port}, network \"home\"")),
+        "names the home rule: {err}"
+    );
+    let rules = ray.firewall_rules();
+    assert!(
+        rules.iter().any(|r| r.network == "home" && r.port == p),
+        "home rule kept: {rules:?}"
+    );
+    assert!(!rules.iter().any(|r| r.network == "work"), "{rules:?}");
+
+    // Nobody on "work" is on "home": the home rule does not count, and the
+    // "Done." line names the scope it checked.
+    let status = FakeStatus::new(1)
+        .network(network("home", RayRole::Member, vec![both()]))
+        .network(network(
+            "work",
+            RayRole::Member,
+            vec![peer(3, Some("nas"), RayPeerState::Idle)],
+        ));
+    let ray = daemon(status);
+    for net in ["home", "work"] {
+        assert_eq!(
+            run(&ray, &["share", &p, "--network", net]).status.code(),
+            Some(0)
+        );
+    }
+    let _ = changes(&ray);
+    let out = run(&ray, &["unshare", &p, "--network", "work"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains(&format!(
+            "Done. Nothing else lets TCP port {port} in from machines on network \"work\"."
+        )),
+        "{}",
+        stdout(&out)
+    );
+}
+
 #[test]
 fn unshare_never_removes_a_default_or_suggested_rule() {
     let ray = daemon(home_roster());
@@ -476,6 +549,10 @@ fn unshare_never_removes_a_default_or_suggested_rule() {
         "{err}"
     );
     assert!(err.contains("`ray ssh off`"), "{err}");
+    assert!(
+        err.contains("also stops `nestwork shell`, `exec`, `ls`, `cat` and `forward`"),
+        "{err}"
+    );
     assert!(
         !err.contains("`ray firewall auto-accept home"),
         "no network name in a command: {err}"

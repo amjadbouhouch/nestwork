@@ -13,8 +13,11 @@
 //! Afterwards the firewall is read again and everything that still lets the
 //! port in (for that network / peer) is listed: other rules (ranges, any
 //! network, any protocol, suggested, the mesh SSH passthrough), an inbound
-//! default of `allow`, or a disabled firewall. "Done." only when nothing
-//! does; otherwise exit 1.
+//! default of `allow`, or a disabled firewall. With `--network`, a rule on
+//! another network counts when a machine on the chosen network is on that
+//! one too: Rayfish matches a rule's network against every network the peer
+//! shares with us (rf:src/firewall.rs:577-583). "Done." only when nothing
+//! does, and it names the scope it checked; otherwise exit 1.
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -62,7 +65,7 @@ fn peer_rule_id(overview: &Overview, name: &str) -> anyhow::Result<String> {
 }
 
 /// Who a rule lets in: "any machine", a known machine's label, or the id.
-pub fn rule_who(rule: &FirewallRule, overview: &Overview) -> String {
+fn rule_who(rule: &FirewallRule, overview: &Overview) -> String {
     if rule.peer == "any" {
         return "any machine".to_owned();
     }
@@ -130,8 +133,9 @@ fn still_open_text(port: u16, open: &[StillOpen], overview: &Overview) -> String
     }
     if ssh {
         out.push_str(
-            "The mesh SSH passthrough exists while mesh SSH is on; `ray ssh off` removes it \
-             (and turns mesh SSH off).\n",
+            "The mesh SSH passthrough exists while mesh SSH is on; `ray ssh off` removes it. \
+             That turns mesh SSH off, which also stops `nestwork shell`, `exec`, `ls`, \
+             `cat` and `forward` from reaching this machine.\n",
         );
     }
     let other = open
@@ -146,6 +150,18 @@ fn still_open_text(port: u16, open: &[StillOpen], overview: &Overview) -> String
     out
 }
 
+/// What the "Done." line was checked for, so it never claims more: empty
+/// for every machine, else " from machines on network "x"" / " from peer
+/// <id>" (the id is the rule's 10-hex peer id, not peer-supplied text).
+fn scope_text(f: &UnshareFilter<'_>) -> String {
+    match (f.network, f.peer) {
+        (None, None) => String::new(),
+        (None, Some(p)) => format!(" from peer {p}"),
+        (Some(n), None) => format!(" from machines on network {:?}", clean_name(n)),
+        (Some(n), Some(p)) => format!(" from peer {p} on network {:?}", clean_name(n)),
+    }
+}
+
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let admin = RayAdmin::from_env();
     let overview = admin.client().overview().await?;
@@ -153,10 +169,17 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         Some(name) => Some(peer_rule_id(&overview, name)?),
         None => None,
     };
+    // Rules on other networks still let in a machine on `--network` that is
+    // on those networks too (rf:src/firewall.rs:577-583).
+    let reach = args
+        .network
+        .as_deref()
+        .map(|n| services::networks_in_reach(&overview.machines, n, peer.as_deref()));
     let filter = UnshareFilter {
         port: args.port,
         network: args.network.as_deref(),
         peer: peer.as_deref(),
+        reach_networks: reach.as_deref(),
     };
     let firewall = admin.firewall_list(None).await?;
     let plan = services::unshare_plan(&firewall, &filter);
@@ -195,7 +218,11 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let after = admin.firewall_list(None).await?;
     let open = services::still_open(&after, &filter);
     if open.is_empty() {
-        println!("Done. Nothing else lets TCP port {} in.", args.port);
+        println!(
+            "Done. Nothing else lets TCP port {} in{}.",
+            args.port,
+            scope_text(&filter)
+        );
         return Ok(ExitCode::SUCCESS);
     }
     Err(anyhow::anyhow!(

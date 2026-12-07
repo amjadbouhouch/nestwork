@@ -13,10 +13,10 @@
 //! - [`list_for_link`] answers nest-link `ListServices` (the link server
 //!   serves approved engines only); [`remote`] asks another engine and
 //!   cleans what it answers (peer-supplied text).
-//! - Firewall helpers for `share` / `unshare`: [`nestwork_rule`] says which
+//! - Firewall helpers for `share` / `unshare`: [`nestwork_shape`] says which
 //!   rules Nestwork could have made for a port, [`unshare_plan`] picks the
-//!   rules to remove and never picks a default or a suggested rule unless
-//!   asked by name.
+//!   rules to remove and never picks a default or a suggested rule, and
+//!   [`still_open`] lists what still lets the port in afterwards.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -359,6 +359,32 @@ pub struct UnshareFilter<'a> {
     pub network: Option<&'a str>,
     /// Only rules for this peer (as [`firewall_peer_id`] gives it).
     pub peer: Option<&'a str>,
+    /// With `network`: every network some machine in scope also shares
+    /// with us ([`networks_in_reach`]). Rayfish matches a rule's network
+    /// against *every* network the sending peer shares with us
+    /// (rf:src/firewall.rs:577-583), so a machine on both `work` and `home`
+    /// gets in through a `home` rule. `None` = roster unknown: rules on any
+    /// network count for [`still_open`].
+    pub reach_networks: Option<&'a [String]>,
+}
+
+/// The networks whose rules apply to traffic from machines on `network`
+/// (only the machine `peer`, as [`firewall_peer_id`] gives it, when set):
+/// `network` itself plus every other network those machines share with us.
+pub fn networks_in_reach(machines: &[Machine], network: &str, peer: Option<&str>) -> Vec<String> {
+    let mut out = vec![network.to_owned()];
+    let in_scope = machines.iter().filter(|m| {
+        m.networks.iter().any(|n| n.name == network)
+            && peer.is_none_or(|p| firewall_peer_id(m).eq_ignore_ascii_case(p))
+    });
+    for m in in_scope {
+        for n in &m.networks {
+            if !out.contains(&n.name) {
+                out.push(n.name.clone());
+            }
+        }
+    }
+    out
 }
 
 /// A rule of the shape `share` sends: inbound, allow, TCP, exactly `port`,
@@ -391,24 +417,20 @@ pub struct UnsharePlan {
     /// Local rules of the share shape: to remove, highest index first (so
     /// earlier indices stay valid).
     pub remove: Vec<FirewallRule>,
-    /// Same shape but suggested by a network: never removed. Rayfish puts
-    /// them back from the network's signed suggestions
-    /// (rf:src/daemon/mesh/reconverge.rs:72-118).
-    pub kept_suggested: Vec<FirewallRule>,
 }
 
 /// Pick the rules to remove for `f`: local rules of the share shape only.
+/// A rule a network suggested is never picked: Rayfish puts it back from the
+/// network's signed suggestions (rf:src/daemon/mesh/reconverge.rs:72-118).
 pub fn unshare_plan(list: &FirewallList, f: &UnshareFilter<'_>) -> UnsharePlan {
-    let mut plan = UnsharePlan::default();
-    for rule in list.rules.iter().filter(|r| matches_filter(r, f)) {
-        if rule.suggested_by.is_none() {
-            plan.remove.push(rule.clone());
-        } else {
-            plan.kept_suggested.push(rule.clone());
-        }
-    }
-    plan.remove.sort_by_key(|r| std::cmp::Reverse(r.index));
-    plan
+    let mut remove: Vec<FirewallRule> = list
+        .rules
+        .iter()
+        .filter(|r| matches_filter(r, f) && r.suggested_by.is_none())
+        .cloned()
+        .collect();
+    remove.sort_by_key(|r| std::cmp::Reverse(r.index));
+    UnsharePlan { remove }
 }
 
 /// Why a port may still be reachable.
@@ -422,9 +444,14 @@ pub enum StillOpen {
     Rule(FirewallRule),
 }
 
-/// `rule` applies to *some* traffic in `f`'s scope (network, peer).
+/// `rule` applies to *some* traffic in `f`'s scope (network, peer). A rule
+/// on another network applies when a machine in scope is on that network
+/// too (see [`UnshareFilter::reach_networks`]).
 fn overlaps_scope(rule: &FirewallRule, f: &UnshareFilter<'_>) -> bool {
-    let net = rule.network == "any" || f.network.is_none_or(|n| rule.network == n);
+    let net = rule.network == "any"
+        || f.network.is_none_or(|n| {
+            rule.network == n || f.reach_networks.is_none_or(|r| r.contains(&rule.network))
+        });
     let peer = rule.peer == "any"
         || rule.peer.starts_with("any except")
         || f.peer.is_none_or(|p| rule.peer.eq_ignore_ascii_case(p));
@@ -714,8 +741,8 @@ mod tests {
         };
         let plan = unshare_plan(&fw, &f);
         let idx: Vec<usize> = plan.remove.iter().map(|r| r.index).collect();
+        // Never the suggested rule (3) or the SSH passthrough (4).
         assert_eq!(idx, vec![2, 0], "highest index first");
-        assert_eq!(plan.kept_suggested, vec![suggested.clone()]);
 
         // Peer and network filters.
         let only_any = unshare_plan(
@@ -752,9 +779,6 @@ mod tests {
             .remove
             .is_empty()
         );
-
-        // The SSH passthrough is any-network: never the share shape.
-        assert!(!plan.kept_suggested.contains(&ssh));
     }
 
     #[test]
@@ -793,6 +817,27 @@ mod tests {
         };
         assert!(still_open(&list(vec![other.clone()]), &one_peer).is_empty());
         assert_eq!(still_open(&list(vec![other]), &f).len(), 1);
+        // A rule on "home" reaches a "work" request when a machine on "work"
+        // is on "home" too (Rayfish checks every shared network), and when
+        // the roster is unknown.
+        let home_rule = list(vec![rule(0, "3000", "any", "home")]);
+        let work = UnshareFilter {
+            network: Some("work"),
+            ..f.clone()
+        };
+        assert_eq!(still_open(&home_rule, &work).len(), 1, "roster unknown");
+        let only_work = ["work".to_owned()];
+        let apart = UnshareFilter {
+            reach_networks: Some(&only_work),
+            ..work.clone()
+        };
+        assert!(still_open(&home_rule, &apart).is_empty());
+        let both = ["work".to_owned(), "home".to_owned()];
+        let shared = UnshareFilter {
+            reach_networks: Some(&both),
+            ..work.clone()
+        };
+        assert_eq!(still_open(&home_rule, &shared).len(), 1);
         // Default allow and firewall off.
         let mut allow = list(vec![]);
         allow.default_inbound = "allow".into();
