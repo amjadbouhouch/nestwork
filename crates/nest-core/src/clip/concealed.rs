@@ -143,7 +143,7 @@ mod tests {
         let s = pasteboard_state();
         assert!(!s.concealed && s.change_count.is_none());
         assert_eq!(change_count(), None);
-        assert!(!SUPPORTED);
+        const { assert!(!SUPPORTED) };
     }
 
     fn probes(states: Vec<PasteboardState>) -> impl FnMut() -> PasteboardState {

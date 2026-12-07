@@ -949,7 +949,7 @@ mod tests {
             (ErrorCode::Refused, SHARING_OFF_MSG)
         );
         assert!(e.message.contains("`nestwork clip auto on`"));
-        assert!(SHARING_OFF_MSG.len() <= 200, "{}", SHARING_OFF_MSG.len());
+        const { assert!(SHARING_OFF_MSG.len() <= 200) };
         assert_eq!(
             f.clip.reads(),
             reads,
