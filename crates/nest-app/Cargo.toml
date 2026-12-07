@@ -24,6 +24,8 @@ workspace = true
 tauri.workspace = true
 nest-core.workspace = true
 nest-ui.workspace = true
+tokio.workspace = true         # S-M4: --engine runs Engine::start (as nestwork daemon)
+rustix.workspace = true        # S-M4: getuid() for launchctl's gui/<uid> domain
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 tauri-build.workspace = true

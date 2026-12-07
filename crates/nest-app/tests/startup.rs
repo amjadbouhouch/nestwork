@@ -1,29 +1,42 @@
-//! The app binary (`nestwork-app`; `Nestwork` inside the .app) before Tauri starts: options, no startup work, and the
-//! single-instance lock. None of these paths open a window or need a display.
+//! The app binary (`nestwork-app`; `Nestwork` inside the .app) before Tauri starts: options, no startup work, the
+//! single-instance lock, and `--engine` (the engine LaunchAgent, S-M4). None of these paths open a window or need a
+//! display; none needs a Rayfish daemon (NEST_RAY_SOCKET points at nothing, as the CLI daemon tests do).
 #![cfg(target_os = "macos")]
 
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use nest_core::Paths;
-use nest_core::control::server::AppLock;
+use nest_core::config::NEST_RAY_SOCKET_ENV;
+use nest_core::control::server::{AppLock, InstanceLock, prepare_run_dir};
 
 const BIN: &str = env!("CARGO_BIN_EXE_nestwork-app");
 
-/// Run the binary with its own HOME and NEST_HOME (env set on the child only).
-/// Fails the test instead of hanging if it is still running after 20 s
-/// (e.g. it got past the lock and started the event loop).
-fn run(home: &Path, args: &[&str]) -> Output {
-    let mut child = Command::new(BIN)
-        .args(args)
+/// The binary with its own HOME, NEST_HOME and a Rayfish socket path nothing
+/// listens on (env set on the child only).
+fn command(home: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args)
         .env("HOME", home.join("user"))
         .env("NEST_HOME", home.join("nest"))
+        .env(NEST_RAY_SOCKET_ENV, home.join("no-rayfish.sock"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    cmd
+}
+
+/// Run the binary (see [`command`]). Fails the test instead of hanging if it
+/// is still running after 20 s (e.g. it got past the lock and started the
+/// event loop).
+fn run(home: &Path, args: &[&str]) -> Output {
+    wait(command(home, args).spawn().unwrap(), args)
+}
+
+fn wait(mut child: Child, args: &[&str]) -> Output {
     let deadline = Instant::now() + Duration::from_secs(20);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
@@ -56,15 +69,6 @@ fn help_and_version_print_and_touch_no_files() {
         format!("Nestwork {}", env!("CARGO_PKG_VERSION"))
     );
     assert_eq!(entries(t.path()), 0, "startup created files");
-}
-
-#[test]
-fn engine_flag_is_reserved_exit_2_and_touches_no_files() {
-    let t = tmp();
-    let out = run(t.path(), &["--engine"]);
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not yet implemented"));
-    assert_eq!(entries(t.path()), 0);
 }
 
 #[test]
@@ -107,4 +111,94 @@ fn app_binary_name_does_not_collide_with_the_cli_on_apfs() {
     // same file as nest-cli's `nestwork` in target/debug.
     let name = Path::new(BIN).file_name().unwrap().to_str().unwrap();
     assert!(!name.eq_ignore_ascii_case("nestwork"), "{name}");
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn kill(child: &Child, sig: &str) {
+    let st = Command::new("kill")
+        .args([sig, &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+
+/// Start `--engine` and wait until its control socket accepts a connection.
+fn start_engine(t: &Path) -> Child {
+    let mut child = command(t, &["--engine"]).spawn().unwrap();
+    let control = Paths::at(t.join("nest")).unwrap().control_socket();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if UnixStream::connect(&control).is_ok() {
+            return child;
+        }
+        if child.try_wait().unwrap().is_some() {
+            panic!("engine exited early: {:?}", child.wait_with_output());
+        }
+        assert!(Instant::now() < deadline, "engine never became ready");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn engine_stops_cleanly_on_sigterm_and_sigint_and_removes_sockets() {
+    let t = tmp();
+    let p = Paths::at(t.path().join("nest")).unwrap();
+    for sig in ["-TERM", "-INT"] {
+        let child = start_engine(t.path());
+        assert!(p.control_socket().exists() && p.link_socket().exists());
+        kill(&child, sig);
+        let out = wait(child, &["--engine"]);
+        assert_eq!(out.status.code(), Some(0), "{sig}: {}", stderr(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Nestwork engine stopped."),
+            "{out:?}"
+        );
+        assert!(
+            !p.control_socket().exists(),
+            "{sig}: control.sock left behind"
+        );
+        assert!(!p.link_socket().exists(), "{sig}: link.sock left behind");
+    }
+    // No app lock, no Tauri: the engine mode never took the app lock.
+    assert!(!p.app_lock().exists());
+}
+
+#[test]
+fn engine_exits_0_when_another_engine_holds_the_lock() {
+    // As with a terminal `nestwork daemon` running: launchd must not respawn
+    // the agent (KeepAlive {SuccessfulExit=false}).
+    let t = tmp();
+    let p = Paths::at(t.path().join("nest")).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(p.home())
+        .unwrap();
+    prepare_run_dir(&p.run_dir(), own_uid(&p)).unwrap();
+    let _held = InstanceLock::acquire(&p).unwrap();
+    let out = run(t.path(), &["--engine"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let err = stderr(&out);
+    assert!(err.contains("already running"), "{err}");
+    assert_eq!(err.lines().count(), 1, "one line: {err}");
+    assert!(!p.control_socket().exists());
+}
+
+#[test]
+fn engine_with_an_unusable_home_exits_1() {
+    let t = tmp();
+    std::fs::create_dir(t.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(t.path().join("real"), t.path().join("nest")).unwrap();
+    let out = run(t.path(), &["--engine"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(stderr(&out).contains("symlink"), "{out:?}");
+    assert_eq!(entries(&t.path().join("real")), 0);
+}
+
+/// Our uid, read from the home we just created.
+fn own_uid(p: &Paths) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p.home()).unwrap().uid()
 }
