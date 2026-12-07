@@ -37,11 +37,11 @@
 //! pass, anything else gets Rayfish's exact permission-denied text when the
 //! caller is not the operator); then each handler's own checks for
 //! `InviteCreate/List/Revoke`, `Requests`, `Accept/DenyRequest`, `Kick`,
-//! `FirewallSshAllow` and `Join` (network exists, coordinator role, peer
+//! `FirewallSshAllow`, `FirewallAdd/Remove` and `Join` (network exists, coordinator role, peer
 //! resolved within the network by [`FakeStatus::resolve_in_network`],
 //! `reusable` + `hostname`, …); then a scripted reply if there is one; else
 //! the fake acts on its own state (invite ledger, pending requests, SSH
-//! grants) the way Rayfish does, e.g. a repeated `InviteRevoke` answers `Ok`
+//! grants, firewall rules) the way Rayfish does, e.g. a repeated `InviteRevoke` answers `Ok`
 //! again. Each rule cites its Rayfish source line.
 
 use std::collections::{HashMap, VecDeque};
@@ -54,12 +54,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use ray_proto::GroupMode;
 use ray_proto::ipc::{
-    self, ConnType, ConnectionInfo, ConnectionQuality, InactiveNetwork, InviteInfo, IpcMessage,
-    KickTarget, MeshVersionMismatch, NetworkRole, NetworkStatus, NodeStatus, PeerState, PeerStatus,
-    PendingRequestInfo, SshAllowView,
+    self, ConnType, ConnectionInfo, ConnectionQuality, FirewallRuleView, InactiveNetwork,
+    InviteInfo, IpcMessage, KickTarget, MeshVersionMismatch, NetworkRole, NetworkStatus,
+    NodeStatus, PeerState, PeerStatus, PendingRequestInfo, SshAllowView,
 };
+use ray_proto::{Action as FwAction, Direction, GroupMode, Protocol};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
@@ -498,6 +498,18 @@ impl FakeRay {
         self
     }
 
+    /// The firewall rules now, as `FirewallShow` lists them.
+    pub fn firewall_rules(&self) -> Vec<FirewallRuleView> {
+        let script = self.shared.script.lock().unwrap();
+        script
+            .state
+            .firewall
+            .rules
+            .iter()
+            .map(FakeFwRule::view)
+            .collect()
+    }
+
     /// Mesh SSH grants now: `(network, [(peer, users)])`.
     pub fn ssh_grants(&self) -> Vec<(String, Vec<SshRule>)> {
         let script = self.shared.script.lock().unwrap();
@@ -748,6 +760,132 @@ impl Default for FakeSsh {
     }
 }
 
+/// One firewall rule, like Rayfish's `FirewallRule` (rf:src/firewall.rs):
+/// `port` None = any port; `peer` None = any peer, else a full id hex.
+#[derive(Debug, Clone, PartialEq)]
+struct FakeFwRule {
+    direction: Direction,
+    action: FwAction,
+    protocol: Protocol,
+    port: Option<(u16, u16)>,
+    peer: Option<String>,
+    network: Option<String>,
+}
+
+impl FakeFwRule {
+    /// `same_selector`: everything but the action (rf:src/firewall.rs:206-212).
+    fn same_selector(&self, other: &Self) -> bool {
+        self.direction == other.direction
+            && self.protocol == other.protocol
+            && self.port == other.port
+            && self.peer == other.peer
+            && self.network == other.network
+    }
+
+    /// `rule_view` (rf:src/firewall.rs:1196-1229): the peer as its short id
+    /// (`fmt_short`, 10 hex), the port as `*`, `443` or `8000-9000`.
+    fn view(&self) -> FirewallRuleView {
+        FirewallRuleView {
+            direction: self.direction,
+            action: self.action,
+            protocol: self.protocol,
+            port: match self.port {
+                None => "*".into(),
+                Some((a, b)) if a == b => a.to_string(),
+                Some((a, b)) => format!("{a}-{b}"),
+            },
+            peer: self
+                .peer
+                .as_deref()
+                .map_or_else(|| "any".into(), |p| p[..10].to_owned()),
+            network: self.network.clone().unwrap_or_else(|| "any".into()),
+            suggested_by: None,
+        }
+    }
+}
+
+/// A fresh Rayfish firewall: inbound deny, outbound allow, and the seeded
+/// "allow in icmp" rule (rf:src/firewall.rs:282-317).
+#[derive(Debug, Clone)]
+struct FakeFirewall {
+    rules: Vec<FakeFwRule>,
+}
+
+impl Default for FakeFirewall {
+    fn default() -> Self {
+        Self {
+            rules: vec![FakeFwRule {
+                direction: Direction::In,
+                action: FwAction::Allow,
+                protocol: Protocol::Icmp,
+                port: None,
+                peer: None,
+                network: None,
+            }],
+        }
+    }
+}
+
+/// `parse_port_list` / `parse_port_range` with their exact error texts
+/// (anyhow `to_string` shows the outer context only)
+/// (rf:src/firewall.rs:948-993).
+fn parse_port_list(spec: &str) -> Result<Vec<(u16, u16)>, String> {
+    let mut out = Vec::new();
+    for item in spec.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        if item == "*" {
+            out.push((0, u16::MAX));
+        } else if let Some((a, b)) = item.split_once('-') {
+            let a: u16 = a.parse().map_err(|_| "invalid start port".to_owned())?;
+            let b: u16 = b.parse().map_err(|_| "invalid end port".to_owned())?;
+            if a > b {
+                return Err(format!("start port ({a}) must be <= end port ({b})"));
+            }
+            out.push((a, b));
+        } else {
+            let p: u16 = item.parse().map_err(|_| "invalid port number".to_owned())?;
+            out.push((p, p));
+        }
+    }
+    if out.is_empty() {
+        return Err("no valid port given".into());
+    }
+    Ok(out)
+}
+
+/// What `firewall_add` builds from a `FirewallAdd` before it edits the
+/// config: one port range per list item, and the peer resolved flexibly then
+/// mapped by direction (rf:src/daemon/mesh/firewall.rs:21-67).
+type FwAddPlan = (Vec<Option<(u16, u16)>>, Option<String>);
+
+fn firewall_add_plan(
+    roster: Option<&FakeStatus>,
+    direction: Direction,
+    port: Option<&str>,
+    peer: Option<&str>,
+) -> Result<FwAddPlan, String> {
+    let ports = match port {
+        Some(spec) => parse_port_list(spec)?.into_iter().map(Some).collect(),
+        None => vec![None],
+    };
+    let peer = match peer {
+        None => None,
+        Some(sel) => {
+            let device = roster
+                .and_then(|r| r.resolve_flexible(sel))
+                .ok_or_else(|| {
+                    format!("unknown peer '{sel}' (try a hostname, mesh IP, short id, or identity)")
+                })?;
+            // Inbound matches the user identity, outbound the device
+            // (rf:src/daemon/mesh/firewall.rs:52-58).
+            Some(match direction {
+                Direction::In => roster.map_or(device.clone(), |r| r.user_of(&device)),
+                Direction::Out => device,
+            })
+        }
+    };
+    Ok((ports, peer))
+}
+
 /// Mutable network state behind the S2 requests.
 #[derive(Debug, Default)]
 struct FakeState {
@@ -755,6 +893,7 @@ struct FakeState {
     invites: HashMap<String, Vec<FakeInvite>>,
     pending: HashMap<String, Vec<FakePending>>,
     ssh: FakeSsh,
+    firewall: FakeFirewall,
     minted: u32,
 }
 
@@ -941,6 +1080,23 @@ impl FakeState {
                 }
                 if net(network).is_none() {
                     return err(format!("no such network: {network}"));
+                }
+                None
+            }
+            // rf:src/daemon/mesh/firewall.rs:21-67 (checks before the edit)
+            IpcMessage::FirewallAdd {
+                direction,
+                port,
+                peer,
+                ..
+            } => firewall_add_plan(roster, *direction, port.as_deref(), peer.as_deref())
+                .err()
+                .and_then(err),
+            // rf:src/daemon/mesh/firewall.rs:111-126
+            IpcMessage::FirewallRemove { index } => {
+                let len = self.firewall.rules.len();
+                if *index >= len {
+                    return err(format!("index {index} out of range (have {len} rules)"));
                 }
                 None
             }
@@ -1195,6 +1351,61 @@ impl FakeState {
                     );
                 }
                 Some(Reply::ok(message))
+            }
+            // rf:src/daemon/mesh/firewall.rs:68-109
+            IpcMessage::FirewallAdd {
+                direction,
+                action,
+                protocol,
+                port,
+                peer,
+                network,
+            } => {
+                let (ports, peer) =
+                    firewall_add_plan(roster, *direction, port.as_deref(), peer.as_deref()).ok()?;
+                for port in &ports {
+                    let rule = FakeFwRule {
+                        direction: *direction,
+                        action: *action,
+                        protocol: *protocol,
+                        port: *port,
+                        peer: peer.clone(),
+                        network: network.clone(),
+                    };
+                    self.firewall.rules.retain(|r| !r.same_selector(&rule));
+                    self.firewall.rules.insert(0, rule);
+                }
+                let count = ports.len();
+                let plural = if count == 1 { "rule" } else { "rules" };
+                let unknown = network
+                    .as_deref()
+                    .filter(|n| !roster.is_some_and(|r| r.networks.iter().any(|x| &x.name == n)));
+                Some(Reply::ok(match unknown {
+                    Some(n) => {
+                        format!("{count} {plural} added (note: not currently on network '{n}')")
+                    }
+                    None => format!("{count} {plural} added"),
+                }))
+            }
+            // rf:src/daemon/mesh/firewall.rs:111-126
+            IpcMessage::FirewallRemove { index } => {
+                if *index >= self.firewall.rules.len() {
+                    return None;
+                }
+                self.firewall.rules.remove(*index);
+                Some(Reply::ok("rule removed"))
+            }
+            // rf:src/daemon/mesh/firewall.rs:128-137, ray-proto/src/ipc.rs:637-651
+            IpcMessage::FirewallShow => {
+                let rules: Vec<FirewallRuleView> =
+                    self.firewall.rules.iter().map(FakeFwRule::view).collect();
+                Some(Reply::with(move || IpcMessage::FirewallState {
+                    default_inbound: FwAction::Deny,
+                    default_outbound: FwAction::Allow,
+                    reject: false,
+                    disabled: false,
+                    rules: rules.clone(),
+                }))
             }
             IpcMessage::FirewallSshShow => {
                 let ssh = self.ssh.clone();
@@ -1462,6 +1673,55 @@ impl FakeStatus {
             [one] => Some(one.clone()),
             _ => None,
         }
+    }
+
+    /// `resolve_peer_flexible`, what `FirewallAdd` uses: Magic DNS name on
+    /// any network first (rf:src/daemon/network_registry.rs:1714-1738), then
+    /// a unique short-id prefix on any network (…:1815-1838), then a live
+    /// peer's mesh IPv6 (…:1748-1752), then a literal IPv6 or full device or
+    /// user identity (…:1753-1758, rf:src/membership.rs:255-270).
+    pub fn resolve_flexible(&self, selector: &str) -> Option<String> {
+        let peers = || self.networks.iter().flat_map(|n| n.peers.iter());
+        let name = selector.strip_suffix(".ray").unwrap_or(selector);
+        if let Some(p) = peers().find(|p| {
+            p.hostname
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(name))
+        }) {
+            return Some(p.endpoint_id.to_string());
+        }
+        if !selector.is_empty() {
+            let mut found: Option<String> = None;
+            for p in peers() {
+                let id = p.endpoint_id.to_string();
+                if !id.starts_with(selector) {
+                    continue;
+                }
+                match &found {
+                    None => found = Some(id),
+                    Some(f) if *f == id => {}
+                    Some(_) => {
+                        found = None;
+                        break;
+                    }
+                }
+            }
+            if found.is_some() {
+                return found;
+            }
+        }
+        if let Ok(v6) = selector.parse::<Ipv6Addr>()
+            && let Some(p) = peers().find(|p| p.ipv6 == v6)
+        {
+            return Some(p.endpoint_id.to_string());
+        }
+        let id = parse_endpoint(selector)?;
+        peers()
+            .find(|p| {
+                p.endpoint_id.to_string() == id
+                    || p.user_identity.is_some_and(|u| u.to_string() == id)
+            })
+            .map(|p| p.endpoint_id.to_string())
     }
 
     /// Rayfish's `device_user_map.resolve`: the user identity a device is
@@ -1905,5 +2165,158 @@ mod tests {
         assert!(path.exists());
         let err = std::os::unix::net::UnixStream::connect(&path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    fn fw_add(port: Option<&str>, peer: Option<&str>, network: Option<&str>) -> IpcMessage {
+        IpcMessage::FirewallAdd {
+            direction: Direction::In,
+            action: FwAction::Allow,
+            protocol: Protocol::Tcp,
+            port: port.map(str::to_owned),
+            peer: peer.map(str::to_owned),
+            network: network.map(str::to_owned),
+        }
+    }
+
+    fn ok_of(r: IpcMessage) -> String {
+        match r {
+            IpcMessage::Ok { message } => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn firewall_add_checks_ports_and_peers_like_rayfish() {
+        let ray = FakeRay::start();
+        ray.set_roster(roster());
+        for (spec, want) in [
+            ("http", "invalid port number"),
+            ("70000", "invalid port number"),
+            ("x-80", "invalid start port"),
+            ("80-y", "invalid end port"),
+            ("90-80", "start port (90) must be <= end port (80)"),
+            (" , ", "no valid port given"),
+        ] {
+            assert_eq!(error_of(&ray, fw_add(Some(spec), None, None)).await, want);
+        }
+        assert_eq!(
+            error_of(&ray, fw_add(Some("22"), Some("nobody"), None)).await,
+            "unknown peer 'nobody' (try a hostname, mesh IP, short id, or identity)"
+        );
+        // Comma list: one rule per item, each inserted first.
+        let r = ask(&ray, fw_add(Some("80,443"), Some("desktop"), Some("home"))).await;
+        assert_eq!(ok_of(r.unwrap()), "2 rules added");
+        let r = ask(&ray, fw_add(Some("22"), None, Some("elsewhere"))).await;
+        assert_eq!(
+            ok_of(r.unwrap()),
+            "1 rule added (note: not currently on network 'elsewhere')"
+        );
+        let ports: Vec<(String, String, String)> = ray
+            .firewall_rules()
+            .into_iter()
+            .map(|v| (v.port, v.peer, v.network))
+            .collect();
+        assert_eq!(
+            ports,
+            [
+                ("22".into(), "any".into(), "elsewhere".into()),
+                ("443".into(), short_hex(2), "home".into()),
+                ("80".into(), short_hex(2), "home".into()),
+                ("*".into(), "any".into(), "any".into()),
+            ]
+        );
+        // Same selector, other action: replaces, moves to the front.
+        let deny = IpcMessage::FirewallAdd {
+            direction: Direction::In,
+            action: FwAction::Deny,
+            protocol: Protocol::Tcp,
+            port: Some("80".into()),
+            peer: Some(endpoint_hex(2)),
+            network: Some("home".into()),
+        };
+        ok_of(ask(&ray, deny).await.unwrap());
+        let rules = ray.firewall_rules();
+        assert_eq!(rules.len(), 4);
+        assert_eq!(
+            (rules[0].action, rules[0].port.as_str()),
+            (FwAction::Deny, "80")
+        );
+    }
+
+    #[tokio::test]
+    async fn firewall_add_resolves_peers_flexibly_and_maps_inbound_to_user() {
+        let mut r = roster();
+        r.networks[1].peers[1].user_identity = Some(endpoint_id(9));
+        let ray = FakeRay::start();
+        ray.set_roster(r.clone());
+        // Name on any network, short id, mesh IPv6, user identity.
+        assert_eq!(r.resolve_flexible("desktop.ray"), Some(endpoint_hex(2)));
+        assert_eq!(r.resolve_flexible(&short_hex(3)), Some(endpoint_hex(3)));
+        assert_eq!(
+            r.resolve_flexible(&ipv6(1, 3).to_string()),
+            Some(endpoint_hex(3))
+        );
+        assert_eq!(r.resolve_flexible(&endpoint_hex(9)), Some(endpoint_hex(3)));
+        assert_eq!(r.resolve_flexible(&endpoint_hex(8)), None);
+        // Inbound keeps the user identity, outbound the device.
+        ok_of(
+            ask(&ray, fw_add(Some("22"), Some(&short_hex(3)), None))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(ray.firewall_rules()[0].peer, short_hex(9));
+        let out = IpcMessage::FirewallAdd {
+            direction: Direction::Out,
+            action: FwAction::Allow,
+            protocol: Protocol::Tcp,
+            port: Some("22".into()),
+            peer: Some(short_hex(3)),
+            network: None,
+        };
+        ok_of(ask(&ray, out).await.unwrap());
+        assert_eq!(ray.firewall_rules()[0].peer, short_hex(3));
+    }
+
+    #[tokio::test]
+    async fn firewall_remove_and_show_like_rayfish() {
+        let ray = FakeRay::start();
+        ray.set_roster(roster());
+        match ask(&ray, IpcMessage::FirewallShow).await.unwrap() {
+            IpcMessage::FirewallState {
+                default_inbound,
+                default_outbound,
+                reject,
+                disabled,
+                rules,
+            } => {
+                assert_eq!(default_inbound, FwAction::Deny);
+                assert_eq!(default_outbound, FwAction::Allow);
+                assert!(!reject && !disabled);
+                assert_eq!(rules.len(), 1);
+                assert_eq!(rules[0].protocol, Protocol::Icmp);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            error_of(&ray, IpcMessage::FirewallRemove { index: 1 }).await,
+            "index 1 out of range (have 1 rules)"
+        );
+        let r = ask(&ray, IpcMessage::FirewallRemove { index: 0 }).await;
+        assert_eq!(ok_of(r.unwrap()), "rule removed");
+        assert!(ray.firewall_rules().is_empty());
+        // Show is an open read; Add and Remove need the operator.
+        ray.set_auth(Auth::NotOperator);
+        assert!(matches!(
+            ask(&ray, IpcMessage::FirewallShow).await.unwrap(),
+            IpcMessage::FirewallState { .. }
+        ));
+        assert_eq!(
+            error_of(&ray, fw_add(Some("22"), None, None)).await,
+            NOT_OPERATOR_MESSAGE
+        );
+        assert_eq!(
+            error_of(&ray, IpcMessage::FirewallRemove { index: 0 }).await,
+            NOT_OPERATOR_MESSAGE
+        );
     }
 }

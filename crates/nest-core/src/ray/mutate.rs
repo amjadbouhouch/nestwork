@@ -1,5 +1,5 @@
 //! Changes to the Rayfish network with operator rights: invites, join, join
-//! requests, mesh SSH grants, kick. Slice S2. **High review.**
+//! requests, mesh SSH grants, firewall port rules, kick. Slice S2. **High review.**
 //!
 //! Every change goes through [`RayAdmin`], which, before it sends anything:
 //! 1. checks arguments locally (invite code decode and length, `reusable` with
@@ -24,7 +24,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ray_proto::invite::{MAX_CODE_LEN, decode_invite_code};
-use ray_proto::ipc::{IpcMessage, NodeStatus};
+use ray_proto::ipc::{FirewallRuleView, IpcMessage, NodeStatus};
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
 
@@ -453,6 +453,60 @@ fn is_hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Transport of a port rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortProtocol {
+    Tcp,
+    Udp,
+}
+
+/// One firewall rule as `FirewallShow` lists it. `index` is its place in the
+/// whole list (what `FirewallRemove` takes). Text fields are Rayfish's, with
+/// control characters removed: `direction` `in`/`out`, `action`
+/// `allow`/`deny`, `protocol` `tcp`/`udp`/`icmp`/`any`, `port` `*`, `443` or
+/// `8000-9000`, `peer` `any` or a short id, `network` `any` or a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallRule {
+    pub index: usize,
+    pub direction: String,
+    pub action: String,
+    pub protocol: String,
+    pub port: String,
+    pub peer: String,
+    pub network: String,
+    /// The network that suggested it (or `ssh`); None = added locally.
+    pub suggested_by: Option<String>,
+}
+
+impl FirewallRule {
+    fn from_view(index: usize, v: &FirewallRuleView) -> Self {
+        Self {
+            index,
+            direction: v.direction.to_string(),
+            action: v.action.to_string(),
+            protocol: v.protocol.to_string(),
+            port: clean_text(&v.port),
+            peer: clean_text(&v.peer),
+            network: clean_text(&v.network),
+            suggested_by: v.suggested_by.as_deref().map(clean_text),
+        }
+    }
+}
+
+/// This machine's firewall (`FirewallShow`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallList {
+    /// `allow` or `deny` for traffic no rule matches.
+    pub default_inbound: String,
+    pub default_outbound: String,
+    /// Denied packets get a reset or unreachable reply instead of a drop.
+    pub reject: bool,
+    /// The firewall is off: every packet is allowed.
+    pub disabled: bool,
+    /// First match wins, in this order.
+    pub rules: Vec<FirewallRule>,
+}
+
 /// Resolve `name` to a machine on `network`. The roster entry (its id) is
 /// what goes to Rayfish.
 fn machine_on<'a>(overview: &'a Overview, network: &str, name: &str) -> Result<&'a Machine> {
@@ -467,15 +521,24 @@ fn machine_on<'a>(overview: &'a Overview, network: &str, name: &str) -> Result<&
     Ok(m)
 }
 
-/// Refuse to send `id` when a peer on `network` uses it as its hostname:
-/// Rayfish would pick that peer instead (exact hostname match comes first).
-fn refuse_id_spoof(status: &NodeStatus, network: &str, id: &str) -> Result<()> {
+/// Refuse to send `id` when a peer uses it as its hostname: Rayfish would
+/// pick that peer instead (a name match comes first). `network` = Some: the
+/// peers of that network (network-scoped resolvers); None: every network
+/// (`FirewallAdd` resolves by Magic DNS name on any network,
+/// rf:src/daemon/network_registry.rs:1714-1738). Compared without case, as
+/// DNS names are.
+fn refuse_id_spoof(status: &NodeStatus, network: Option<&str>, id: &str) -> Result<()> {
     let spoof = status
         .networks
         .iter()
-        .filter(|n| n.name == network)
+        .filter(|n| network.is_none_or(|w| n.name == w))
         .flat_map(|n| n.peers.iter())
-        .any(|p| p.hostname.as_deref() == Some(id) && p.endpoint_id.to_string() != id);
+        .any(|p| {
+            p.hostname
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(id))
+                && p.endpoint_id.to_string() != id
+        });
     if spoof {
         return Err(NestError::Protocol(
             "another machine on this network uses this machine's id as its hostname, so \
@@ -978,7 +1041,7 @@ impl RayAdmin {
         let status = self.status_with(network).await?;
         let overview = Overview::from_status(&status);
         let machine = machine_on(&overview, network, peer)?;
-        refuse_id_spoof(&status, network, &machine.endpoint_id)?;
+        refuse_id_spoof(&status, Some(network), &machine.endpoint_id)?;
         let msg = IpcMessage::FirewallSshAllow {
             network: network.to_owned(),
             peer: machine.endpoint_id.clone(),
@@ -987,6 +1050,100 @@ impl RayAdmin {
         };
         self.ok_message(if allow { "ssh grant" } else { "ssh remove" }, msg)
             .await
+    }
+
+    // -- firewall ----------------------------------------------------------
+
+    /// This machine's firewall (`FirewallShow`, an open read). With
+    /// `network`, only the rules that apply there: scoped to it or to any
+    /// network. Each rule keeps its index in the whole list.
+    pub async fn firewall_list(&self, network: Option<&str>) -> Result<FirewallList> {
+        match self
+            .client
+            .request("firewall show", IpcMessage::FirewallShow)
+            .await?
+        {
+            IpcMessage::FirewallState {
+                default_inbound,
+                default_outbound,
+                reject,
+                disabled,
+                rules,
+            } => Ok(FirewallList {
+                default_inbound: default_inbound.to_string(),
+                default_outbound: default_outbound.to_string(),
+                reject,
+                disabled,
+                rules: rules
+                    .iter()
+                    .take(10_000)
+                    .enumerate()
+                    .map(|(i, v)| FirewallRule::from_view(i, v))
+                    .filter(|r| network.is_none_or(|n| r.network == "any" || r.network == n))
+                    .collect(),
+            }),
+            _ => Err(unexpected("firewall show")),
+        }
+    }
+
+    /// Allow inbound `protocol` traffic to `port` on `network`, from `peer`
+    /// (any name `nestwork peers` shows, on that network) or from any peer.
+    /// Sends `FirewallAdd{direction: in, action: allow}` with the peer as its
+    /// full endpoint id. Rayfish keys an inbound peer rule on the peer's
+    /// Rayfish user identity, so every device of that user matches it
+    /// (rf:src/daemon/mesh/firewall.rs:44-58). Returns Rayfish's message.
+    pub async fn firewall_allow_port(
+        &self,
+        network: &str,
+        port: u16,
+        protocol: PortProtocol,
+        peer: Option<&str>,
+    ) -> Result<String> {
+        if port == 0 {
+            return Err(NestError::Usage("port must be 1 to 65535".into()));
+        }
+        let status = self.status_with(network).await?;
+        let peer = match peer {
+            None => None,
+            Some(name) => {
+                let overview = Overview::from_status(&status);
+                let machine = machine_on(&overview, network, name)?;
+                refuse_id_spoof(&status, None, &machine.endpoint_id)?;
+                Some(machine.endpoint_id.clone())
+            }
+        };
+        let msg = IpcMessage::FirewallAdd {
+            direction: ray_proto::Direction::In,
+            action: ray_proto::Action::Allow,
+            protocol: match protocol {
+                PortProtocol::Tcp => ray_proto::Protocol::Tcp,
+                PortProtocol::Udp => ray_proto::Protocol::Udp,
+            },
+            port: Some(port.to_string()),
+            peer,
+            network: Some(network.to_owned()),
+        };
+        self.ok_message("firewall add", msg).await
+    }
+
+    /// Remove `rule`, as [`Self::firewall_list`] gave it. Rayfish removes by
+    /// index only, so this reads `FirewallShow` again right before sending
+    /// and refuses with [`NestError::Changed`] (nothing sent) when the rule at
+    /// `rule.index` is not `rule` any more.
+    ///
+    /// A small race window remains: a change made between that read and
+    /// Rayfish acting on `FirewallRemove` is not caught, and the rule then at
+    /// that index is removed.
+    pub async fn firewall_remove(&self, rule: &FirewallRule) -> Result<String> {
+        let now = self.firewall_list(None).await?;
+        if now.rules.get(rule.index) != Some(rule) {
+            return Err(NestError::Changed(format!(
+                "the firewall rule at index {} is not the one you chose any more",
+                rule.index
+            )));
+        }
+        let msg = IpcMessage::FirewallRemove { index: rule.index };
+        self.ok_message("firewall remove", msg).await
     }
 
     // -- kick --------------------------------------------------------------
@@ -1024,7 +1181,7 @@ impl RayAdmin {
         if coordinator_here {
             return Err(coordinator_error());
         }
-        refuse_id_spoof(&status, network, &machine.endpoint_id)?;
+        refuse_id_spoof(&status, Some(network), &machine.endpoint_id)?;
         let msg = IpcMessage::Kick {
             network: network.to_owned(),
             peer: machine.endpoint_id.clone(),

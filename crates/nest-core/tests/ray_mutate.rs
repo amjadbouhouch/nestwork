@@ -11,8 +11,8 @@ use nest_core::NestError;
 use nest_core::ray::RayClient;
 use nest_core::ray::client::{APP_MODE_FIX, OPERATOR_FIX};
 use nest_core::ray::mutate::{
-    InviteCode, InviteOptions, JoinOptions, JoinOutcome, KickOutcome, RayAdmin, RevokeOutcome,
-    SocketOwner,
+    FirewallRule, InviteCode, InviteOptions, JoinOptions, JoinOutcome, KickOutcome, PortProtocol,
+    RayAdmin, RevokeOutcome, SocketOwner,
 };
 use nest_testkit::fake_ray::{
     Auth, FakeInvite, FakeRay, FakeStatus, Kind, Reply, endpoint_hex, endpoint_id, invite_code,
@@ -923,6 +923,188 @@ async fn ssh_status_reports_server_off() {
         .await
         .unwrap();
     assert!(msg.contains("mesh SSH is off"), "{msg}");
+}
+
+// ---------------------------------------------------------------------------
+// firewall (core only)
+
+/// Changes only: neither `Status` nor the `FirewallShow` re-read.
+fn fw_changes(ray: &FakeRay) -> Vec<IpcMessage> {
+    changes(ray)
+        .into_iter()
+        .filter(|m| !matches!(m, IpcMessage::FirewallShow))
+        .collect()
+}
+
+fn rule(index: usize, protocol: &str, port: &str, peer: &str, network: &str) -> FirewallRule {
+    FirewallRule {
+        index,
+        direction: "in".into(),
+        action: "allow".into(),
+        protocol: protocol.into(),
+        port: port.into(),
+        peer: peer.into(),
+        network: network.into(),
+        suggested_by: None,
+    }
+}
+
+#[tokio::test]
+async fn firewall_allow_port_sends_exact_add() {
+    let ray = fake();
+    let a = admin(&ray);
+    let msg = a
+        .firewall_allow_port("home", 8080, PortProtocol::Tcp, Some("desktop"))
+        .await
+        .unwrap();
+    assert_eq!(msg, "1 rule added");
+    a.firewall_allow_port("home", 53, PortProtocol::Udp, None)
+        .await
+        .unwrap();
+    let sent = fw_changes(&ray);
+    let [first, second] = sent.as_slice() else {
+        panic!("{sent:?}")
+    };
+    let IpcMessage::FirewallAdd {
+        direction,
+        action,
+        protocol,
+        port,
+        peer,
+        network,
+    } = first
+    else {
+        panic!("{first:?}")
+    };
+    assert_eq!(*direction, ray_proto::Direction::In);
+    assert_eq!(*action, ray_proto::Action::Allow);
+    assert_eq!(*protocol, ray_proto::Protocol::Tcp);
+    assert_eq!(port.as_deref(), Some("8080"));
+    assert_eq!(peer.as_deref(), Some(endpoint_hex(2).as_str()));
+    assert_eq!(network.as_deref(), Some("home"));
+    assert!(
+        matches!(
+            second,
+            IpcMessage::FirewallAdd {
+                direction: ray_proto::Direction::In,
+                action: ray_proto::Action::Allow,
+                protocol: ray_proto::Protocol::Udp,
+                port: Some(p),
+                peer: None,
+                network: Some(n),
+            } if p == "53" && n == "home"
+        ),
+        "{second:?}"
+    );
+
+    let list = a.firewall_list(None).await.unwrap();
+    assert_eq!(list.default_inbound, "deny");
+    assert_eq!(list.default_outbound, "allow");
+    assert_eq!(
+        list.rules,
+        [
+            rule(0, "udp", "53", "any", "home"),
+            rule(1, "tcp", "8080", &short_hex(2), "home"),
+            rule(2, "icmp", "*", "any", "any"),
+        ]
+    );
+    // Filtered by network: indices stay those of the whole list.
+    let work = a.firewall_list(Some("work")).await.unwrap();
+    assert_eq!(work.rules, [rule(2, "icmp", "*", "any", "any")]);
+
+    // Local refusals send nothing.
+    assert!(matches!(
+        a.firewall_allow_port("home", 0, PortProtocol::Tcp, None)
+            .await,
+        Err(NestError::Usage(_))
+    ));
+    assert!(matches!(
+        a.firewall_allow_port("hmoe", 22, PortProtocol::Tcp, None)
+            .await,
+        Err(NestError::UnknownNetwork { .. })
+    ));
+    assert!(matches!(
+        a.firewall_allow_port("work", 22, PortProtocol::Tcp, Some("boss"))
+            .await,
+        Err(NestError::NoMatch(_))
+    ));
+    assert!(fw_changes(&ray).is_empty());
+}
+
+#[tokio::test]
+async fn firewall_peer_id_used_as_hostname_on_any_network_is_refused() {
+    // On "work", seed 5 names itself after desktop's id (upper case: DNS
+    // names match without case). FirewallAdd resolves names on any network.
+    let mut r = roster();
+    r.networks[1].peers.push(peer(
+        5,
+        Some(&endpoint_hex(2).to_uppercase()),
+        PeerState::Idle,
+    ));
+    let ray = FakeRay::start();
+    ray.on(Kind::status(), Reply::status(r));
+    let err = admin(&ray)
+        .firewall_allow_port("home", 22, PortProtocol::Tcp, Some("desktop"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, NestError::Protocol(_)), "{err:?}");
+    assert!(fw_changes(&ray).is_empty());
+}
+
+#[tokio::test]
+async fn firewall_remove_sends_index_after_recheck() {
+    let ray = fake();
+    let a = admin(&ray);
+    a.firewall_allow_port("home", 8080, PortProtocol::Tcp, None)
+        .await
+        .unwrap();
+    fw_changes(&ray);
+    let icmp = a.firewall_list(None).await.unwrap().rules[1].clone();
+    assert_eq!(icmp.protocol, "icmp");
+    ray.take_requests();
+    assert_eq!(a.firewall_remove(&icmp).await.unwrap(), "rule removed");
+    let sent = ray.take_requests();
+    let kinds: Vec<&IpcMessage> = sent
+        .iter()
+        .filter(|m| !matches!(m, IpcMessage::Status))
+        .collect();
+    // Re-read first, then the remove by index.
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [
+                IpcMessage::FirewallShow,
+                IpcMessage::FirewallRemove { index: 1 }
+            ]
+        ),
+        "{kinds:?}"
+    );
+    assert_eq!(ray.firewall_rules().len(), 1);
+    assert_eq!(ray.firewall_rules()[0].port, "8080");
+}
+
+#[tokio::test]
+async fn firewall_remove_refuses_stale_index() {
+    let ray = fake();
+    let a = admin(&ray);
+    let icmp = a.firewall_list(None).await.unwrap().rules[0].clone();
+    // Someone adds a rule: it goes first, the ICMP rule moves to index 1.
+    a.firewall_allow_port("home", 22, PortProtocol::Tcp, None)
+        .await
+        .unwrap();
+    fw_changes(&ray);
+    let err = a.firewall_remove(&icmp).await.unwrap_err();
+    assert!(matches!(err, NestError::Changed(_)), "{err:?}");
+    assert!(err.to_string().contains("nothing was changed"), "{err}");
+    // An index past the end: refused too.
+    let mut gone = icmp.clone();
+    gone.index = 9;
+    assert!(matches!(
+        a.firewall_remove(&gone).await,
+        Err(NestError::Changed(_))
+    ));
+    assert!(fw_changes(&ray).is_empty(), "no FirewallRemove sent");
+    assert_eq!(ray.firewall_rules().len(), 2);
 }
 
 // ---------------------------------------------------------------------------
