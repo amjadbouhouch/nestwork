@@ -15,7 +15,9 @@ use nest_testkit::fake_ray::{
     peer,
 };
 use nest_testkit::homes::TempHome;
-use nest_testkit::ssh_server::{TestSshServer, TestSshServerBuilder, process_running};
+use nest_testkit::ssh_server::{
+    TestSshServer, TestSshServerBuilder, process_running, process_state,
+};
 use tokio::io::AsyncWriteExt;
 
 const USER: &str = "alice";
@@ -194,6 +196,15 @@ const HOSTILE: &[&str] = &[
     "",
     "&& touch pwned5",
     "\x01\x1b[2J",
+    // csh/tcsh history: `!#` is "the line so far" even inside single quotes.
+    "!#",
+    "a!!b",
+    "!",
+    "x!",
+    "!-2",
+    "!$",
+    "\\!",
+    "';touch pwned1;'!#",
 ];
 
 /// Run `printf '%s\0' <args>` on the peer and check each argument arrived as
@@ -219,10 +230,7 @@ async fn assert_args_arrive(e: &Env, args: &[&str]) {
 async fn exec_hostile_arguments_reach_the_program_unchanged() {
     let e = env().await;
     fs::write(e.home_dir.join("a b"), b"").unwrap();
-    let mut args = HOSTILE.to_vec();
-    // POSIX shells also keep a newline and `!` inside quotes.
-    args.extend(["line1\nline2", "!!"]);
-    assert_args_arrive(&e, &args).await;
+    assert_args_arrive(&e, HOSTILE).await;
     // The README example: `ls "a b" '$(x)'` gets exactly two arguments.
     let out = e.run(&["exec", "desktop", "--", "ls", "a b", "$(x)"]).await;
     assert_eq!(text(&out.stdout), "a b\n");
@@ -244,14 +252,41 @@ async fn hostile_args_under(shell: &str) {
     }
     let e = env_with(TestSshServer::builder().login_shell(shell)).await;
     assert_args_arrive(&e, HOSTILE).await;
-    // csh/tcsh refuse a newline inside quotes: an error, nothing run.
-    let out = e
-        .run(&["exec", "desktop", "--", "printf", "%s", "x\n; touch pwned1"])
-        .await;
-    if shell.ends_with("csh") {
-        assert_ne!(out.status.code(), Some(0), "{shell}: newline");
+    assert_newlines_refused(&e).await;
+    println!(
+        "{}: ran",
+        Path::new(shell).file_name().unwrap().to_string_lossy()
+    );
+}
+
+/// The csh line-by-line injection: line 2 of the `-c` text is balanced and
+/// would run. Refused before anything is dialed.
+async fn assert_newlines_refused(e: &Env) {
+    let before = e.srv.recorded().connections;
+    for argv in [
+        &[
+            "exec",
+            "desktop",
+            "--",
+            "printf",
+            "x\n; touch pwned1; echo ",
+            "\ny",
+        ][..],
+        &["exec", "desktop", "--", "printf", "%s", "a\rb"][..],
+    ] {
+        let out = e.run(argv).await;
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains("newline") && err.contains("script"), "{err}");
     }
+    assert_eq!(e.srv.recorded().connections, before, "nothing dialed");
     assert!(!e.home_dir.join("pwned1").exists());
+}
+
+#[tokio::test]
+async fn exec_newline_in_an_argument_is_refused_with_exit_2() {
+    let e = env().await;
+    assert_newlines_refused(&e).await;
 }
 
 #[tokio::test]
@@ -270,7 +305,13 @@ async fn exec_hostile_arguments_under_fish() {
             return hostile_args_under(fish).await;
         }
     }
-    eprintln!("skip: fish is not installed");
+    // The Linux proof image installs fish; NW_REQUIRE_FISH=1 makes a missing
+    // fish a failure instead of a skip.
+    assert!(
+        std::env::var_os("NW_REQUIRE_FISH").is_none(),
+        "fish is not installed"
+    );
+    println!("fish: skipped, not installed");
 }
 
 #[tokio::test]
@@ -624,4 +665,114 @@ async fn exec_timeout_ends_even_when_stdout_is_never_read() {
         "{:?}",
         started.elapsed()
     );
+}
+
+// ---- local signals ----
+
+async fn send_signal(sig: &str, pid: u32) {
+    let ok = tokio::process::Command::new("kill")
+        .args([&format!("-{sig}"), &pid.to_string()])
+        .status()
+        .await
+        .unwrap()
+        .success();
+    assert!(ok, "kill -{sig} {pid}");
+}
+
+#[tokio::test]
+async fn exec_sigquit_ends_session_with_131() {
+    let e = env().await;
+    let child = command(
+        e.ray.socket(),
+        &e.nest,
+        &[
+            "exec", "--user", USER, "desktop", "--", "exec", "sh", "-c", SLEEPER,
+        ],
+    )
+    .spawn()
+    .unwrap();
+    let remote = remote_pid(&e.home_dir).await;
+    send_signal("QUIT", child.id().unwrap()).await;
+    let out = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("nestwork ignored SIGQUIT")
+        .unwrap();
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(131), "{err}");
+    assert!(err.contains("interrupted by SIGQUIT"), "{err}");
+    assert_gone(remote).await;
+}
+
+#[tokio::test]
+async fn exec_second_signal_exits_at_once_when_the_close_hangs() {
+    // The peer never handles our close, so after the first SIGTERM the
+    // session waits up to the op timeout (15 s) for it.
+    let e = env_with(TestSshServer::builder().never_answer_close()).await;
+    let child = command(
+        e.ray.socket(),
+        &e.nest,
+        &[
+            "exec", "--user", USER, "desktop", "--", "exec", "sh", "-c", SLEEPER,
+        ],
+    )
+    .spawn()
+    .unwrap();
+    let remote = remote_pid(&e.home_dir).await;
+    let pid = child.id().unwrap();
+    send_signal("TERM", pid).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    send_signal("TERM", pid).await;
+    let out = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("nestwork never exited")
+        .unwrap();
+    let took = started.elapsed();
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(143), "{err}");
+    assert!(err.contains("SIGTERM again"), "{err}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // Nobody hung it up (the peer is stuck); clean up.
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &remote.to_string()])
+        .status();
+}
+
+#[tokio::test]
+async fn shell_without_a_terminal_stops_on_sigtstp() {
+    let e = env().await;
+    let mut child = command(
+        e.ray.socket(),
+        &e.nest,
+        &["shell", "--user", USER, "desktop"],
+    )
+    .stdin(Stdio::piped())
+    // Own process group, whose parent (this test) is outside it: the kernel
+    // discards SIGTSTP for an orphaned process group, which the test runner's
+    // group may be.
+    .process_group(0)
+    .spawn()
+    .unwrap();
+    let _stdin = child.stdin.take().unwrap();
+    let (_, started) = e
+        .srv
+        .wait_for(Duration::from_secs(20), |r| r.shells > 0)
+        .await;
+    assert!(started, "shell never started");
+    let pid = child.id().unwrap();
+    send_signal("TSTP", pid).await;
+    // Default action: stopped, not ended (no raw terminal to protect).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match process_state(pid) {
+            Some('T') => break,
+            state => assert!(
+                std::time::Instant::now() < deadline,
+                "nestwork not stopped: {state:?}, {:?}",
+                child.try_wait()
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    child.kill().await.unwrap();
 }

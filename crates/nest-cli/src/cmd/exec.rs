@@ -14,9 +14,11 @@ use super::{remote, session};
 /// Everything after PEER (or after `--`) is the command and its arguments.
 /// Each argument reaches the remote program exactly as typed: nestwork
 /// quotes it for the remote login shell (sh, bash, zsh, fish, csh/tcsh), so
-/// `$x`, `*`, `;`, quotes and backslashes are not interpreted there. Under
-/// csh/tcsh an argument with a newline or `!` fails instead. For a pipeline,
-/// run a shell yourself: `nestwork exec desktop -- sh -c 'ls | wc -l'`.
+/// `$x`, `*`, `;`, `!`, quotes and backslashes are not interpreted there.
+/// Arguments with a newline are refused (exit 2): not every login shell can
+/// take one safely; put multi-line commands in a script on the peer, or join
+/// them with `;`. For a pipeline, run a shell yourself:
+/// `nestwork exec desktop -- sh -c 'ls | wc -l'`.
 ///
 /// No terminal (PTY) is allocated; stdout and stderr stay separate; stdin is
 /// forwarded and its end is passed on. Ctrl-C (SIGINT), SIGTERM, SIGHUP and

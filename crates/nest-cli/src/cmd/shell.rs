@@ -6,8 +6,10 @@
 //! instead of killing or stopping us), the `RawMode` guard restores on drop,
 //! a second signal restores and exits at once, and a panic hook restores on a
 //! panic in any thread. Only SIGKILL and SIGSTOP can leave it raw (`reset`
-//! fixes that). SIGTSTP from another process ends the session (restore,
-//! exit 128+n) rather than suspending it; Ctrl-Z itself is sent to the peer.
+//! fixes that). With a terminal, SIGTSTP from another process ends the
+//! session (restore, exit 128+n) rather than suspending it with the terminal
+//! raw; Ctrl-Z itself is sent to the peer. Without a terminal (no raw mode)
+//! SIGTSTP keeps its default and stops nestwork like any other program.
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -65,8 +67,17 @@ const STOP: &[LocalSignal] = &[
     LocalSignal::Hup,
     LocalSignal::Int,
     LocalSignal::Quit,
-    LocalSignal::Tstp,
 ];
+
+/// [`STOP`], plus SIGTSTP with a terminal: suspending with the terminal in raw
+/// mode would leave it unusable, so it ends the session instead.
+fn stop_signals_for(interactive: bool) -> Vec<LocalSignal> {
+    let mut which = STOP.to_vec();
+    if interactive {
+        which.push(LocalSignal::Tstp);
+    }
+    which
+}
 
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     session::run(async {
@@ -94,7 +105,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
                 None
             },
             stop: Some(session::stop_signals(
-                STOP,
+                &stop_signals_for(interactive),
                 raw.as_ref().map(RawMode::restorer),
             )?),
             deadline: None,
@@ -131,6 +142,13 @@ fn resize_events() -> std::io::Result<mpsc::Receiver<TermSize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tstp_is_caught_only_with_a_terminal() {
+        assert!(stop_signals_for(true).contains(&LocalSignal::Tstp));
+        assert!(!stop_signals_for(false).contains(&LocalSignal::Tstp));
+        assert!(stop_signals_for(false).contains(&LocalSignal::Quit));
+    }
 
     #[test]
     #[ignore = "needs a real terminal on stdin (run with `cargo test -- --ignored` in a terminal)"]
