@@ -37,7 +37,9 @@ pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 pub const KEEPALIVE_MAX: usize = 3;
 
 /// Hint appended to "offline" and "timed out" connect errors.
-const SSH_ON_HINT: &str = "if the machine is up, turn mesh SSH on there with `ray ssh on`";
+const SSH_ON_HINT: &str = "if the machine is up, turn mesh SSH on there with `ray ssh on`; \
+     if its mesh SSH port differs from this one, set it for that machine under \
+     [ssh.ports] in config.toml";
 
 /// Knobs for [`connect_with`]. `Default` = the production values.
 #[derive(Debug, Clone)]

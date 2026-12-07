@@ -19,6 +19,7 @@ use serde::Deserialize;
 
 use crate::config::Paths;
 use crate::error::{NestError, Result};
+use crate::ray::{Machine, RayClient};
 
 pub use connect::{
     ConnectOptions, DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_OP_TIMEOUT,
@@ -62,6 +63,18 @@ impl SshPeer {
         self
     }
 
+    /// The SSH target for a machine found with `Overview::find` (S1): its
+    /// endpoint id, mesh IPv6 (`Machine::ipv6`, `None` if Rayfish reported
+    /// none) and name, on `ssh_port` (see [`mesh_ssh_port`]).
+    pub fn from_machine(machine: &Machine, ssh_port: u16) -> Self {
+        Self {
+            endpoint_id: machine.endpoint_id.clone(),
+            ipv6: machine.ipv6(),
+            ssh_port,
+            name: machine.name().to_owned(),
+        }
+    }
+
     /// Name for messages: the display name, else the endpoint id, with
     /// control and bidi-override characters removed and the length capped.
     /// The name is chosen by the peer: show it as a quoted label only, never
@@ -74,6 +87,49 @@ impl SshPeer {
             name
         }
     }
+}
+
+/// The SSH target for `machine`: mesh SSH port from `[ssh.ports]` in
+/// `config.toml` if set for it (endpoint id first, then exact name), else
+/// this machine's own port from Rayfish ([`mesh_ssh_port`]; only asked when
+/// no override applies).
+pub async fn peer_for_machine(
+    paths: &Paths,
+    client: &RayClient,
+    machine: &Machine,
+) -> Result<SshPeer> {
+    let peer = SshPeer::from_machine(machine, DEFAULT_SSH_PORT);
+    let cfg = {
+        let paths = paths.clone();
+        tokio::task::spawn_blocking(move || SshConfig::load(&paths))
+            .await
+            .map_err(|e| NestError::Io(std::io::Error::other(e)))??
+    };
+    let port = match cfg.port_for(&peer) {
+        Some(p) => p,
+        None => mesh_ssh_port(client).await?,
+    };
+    Ok(peer.with_port(port))
+}
+
+/// This machine's mesh SSH port from Rayfish (`FirewallSshShow`, an open
+/// read: rf:src/daemon/ipc_dispatch.rs:25; reply built in
+/// rf:src/daemon/mesh/firewall.rs:849-889). Port 0 → [`DEFAULT_SSH_PORT`].
+///
+/// Rayfish reports only this node's configured port (`ssh_port` in its
+/// config, default 22); it does not publish peers' ports, and a peer's NAT
+/// rewrites only its *own* configured port (rf:src/forward.rs:194-198).
+/// Nestwork uses the local port for a peer unless `[ssh.ports]` names one
+/// ([`peer_for_machine`]). A wrong port shows as "offline or unreachable"
+/// (the hint names `[ssh.ports]`); if that port is open on the peer it may
+/// reach another SSH server there, whose key TOFU would then pin.
+pub async fn mesh_ssh_port(client: &RayClient) -> Result<u16> {
+    // One place sends `FirewallSshShow`: S2's `RayAdmin::ssh_status`.
+    let port = crate::ray::mutate::RayAdmin::new(client.clone())
+        .ssh_status()
+        .await?
+        .port;
+    Ok(if port == 0 { DEFAULT_SSH_PORT } else { port })
 }
 
 /// Longest label shown in messages.
@@ -99,6 +155,10 @@ pub(crate) fn sanitize_label(text: &str) -> String {
 /// # login user per peer; key = peer name or Rayfish endpoint id
 /// desktop = "alice"
 /// "3f2a…full-endpoint-id" = "admin"
+///
+/// [ssh.ports]
+/// # mesh SSH port per peer, when it differs from this machine's
+/// desktop = 2222
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +166,10 @@ pub struct SshConfig {
     /// Login user per peer (name or endpoint id). Default: the local user name.
     #[serde(default)]
     pub users: BTreeMap<String, String>,
+    /// Mesh SSH port per peer (name or endpoint id). Default: this machine's
+    /// own mesh SSH port from Rayfish ([`mesh_ssh_port`]).
+    #[serde(default)]
+    pub ports: BTreeMap<String, u16>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -146,6 +210,9 @@ impl SshConfig {
         for (peer, user) in &cfg.users {
             validate_user(user).map_err(|why| format!("[ssh.users] {peer:?}: {why}"))?;
         }
+        if let Some(peer) = cfg.ports.iter().find(|(_, p)| **p == 0).map(|(k, _)| k) {
+            return Err(format!("[ssh.ports] {peer:?}: port must be 1-65535"));
+        }
         Ok(cfg)
     }
 
@@ -153,15 +220,22 @@ impl SshConfig {
     /// exact name. No case folding: a peer that renames itself must not pick
     /// up another machine's login user by a case trick.
     pub fn user_for(&self, peer: &SshPeer) -> Option<&str> {
-        self.users
-            .get(&peer.endpoint_id)
-            .or_else(|| {
-                (!peer.name.is_empty())
-                    .then(|| self.users.get(&peer.name))
-                    .flatten()
-            })
-            .map(String::as_str)
+        per_peer(&self.users, peer).map(String::as_str)
     }
+
+    /// Configured mesh SSH port for `peer`; same matching as [`Self::user_for`].
+    pub fn port_for(&self, peer: &SshPeer) -> Option<u16> {
+        per_peer(&self.ports, peer).copied()
+    }
+}
+
+/// Entry for `peer`: by endpoint id first, then by the exact (non-empty) name.
+fn per_peer<'a, V>(map: &'a BTreeMap<String, V>, peer: &SshPeer) -> Option<&'a V> {
+    map.get(&peer.endpoint_id).or_else(|| {
+        (!peer.name.is_empty())
+            .then(|| map.get(&peer.name))
+            .flatten()
+    })
 }
 
 /// Login user rule (plan §11.4): explicit `user`, else the per-peer config
@@ -292,6 +366,22 @@ mod tests {
     }
 
     #[test]
+    fn port_override_by_id_then_exact_name() {
+        let cfg = SshConfig::parse(
+            "[ssh.ports]\nDesktop = 2222\nabc123 = 2200\ndesktop = 9\n[ssh.users]\nx = \"y\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.port_for(&peer()), Some(2200));
+        let by_name = SshConfig::parse("[ssh.ports]\nDesktop = 2222\n").unwrap();
+        assert_eq!(by_name.port_for(&peer()), Some(2222));
+        let other_case = SshConfig::parse("[ssh.ports]\ndesktop = 2222\n").unwrap();
+        assert_eq!(other_case.port_for(&peer()), None);
+        assert!(SshConfig::parse("[ssh.ports]\nd = 0\n").is_err());
+        assert!(SshConfig::parse("[ssh.ports]\nd = 70000\n").is_err());
+        assert!(SshConfig::parse("[ssh.ports]\nd = \"22\"\n").is_err());
+    }
+
+    #[test]
     fn bad_config_is_an_error() {
         assert!(SshConfig::parse("[ssh]\nusers = 3\n").is_err());
         assert!(SshConfig::parse("[ssh]\ntypo = 1\n").is_err());
@@ -309,6 +399,39 @@ mod tests {
         std::fs::write(paths.config_file(), "[ssh.users]\nx = \n").unwrap();
         let msg = SshConfig::load(&paths).unwrap_err().to_string();
         assert!(msg.contains("config.toml"), "{msg}");
+    }
+
+    #[test]
+    fn from_machine_takes_id_ipv6_name_and_port() {
+        use crate::ray::{MachineNetwork, Online};
+        let ip: Ipv6Addr = "fd00::7".parse().unwrap();
+        let mut m = Machine {
+            endpoint_id: "ab".repeat(32),
+            short_id: "ababababab".into(),
+            hostname: Some("desk".into()),
+            networks: vec![MachineNetwork {
+                name: "home".into(),
+                ipv6: ip,
+                is_coordinator: false,
+            }],
+            state: Online::Online,
+            conn: None,
+            rtt_ms: None,
+            is_coordinator: false,
+            own_device: false,
+            incompatible: false,
+            user_identity: None,
+        };
+        let p = SshPeer::from_machine(&m, 2222);
+        assert_eq!(p.endpoint_id, "ab".repeat(32));
+        assert_eq!(p.ipv6, Some(ip));
+        assert_eq!(p.ssh_port, 2222);
+        assert_eq!(p.name, "desk");
+        m.hostname = None;
+        m.networks.clear();
+        let p = SshPeer::from_machine(&m, 22);
+        assert_eq!(p.name, "ababababab");
+        assert_eq!(p.ipv6, None);
     }
 
     #[test]
