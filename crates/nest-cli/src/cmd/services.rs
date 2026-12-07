@@ -75,14 +75,8 @@ fn rule_scope(rule: &FirewallRule, overview: &Overview) -> String {
     let who = if rule.peer == "any" {
         "any peer".to_owned()
     } else {
-        match overview
-            .machines
-            .iter()
-            .find(|m| services::firewall_peer_id(m) == rule.peer.to_ascii_lowercase())
-        {
-            Some(m) => m.display_name(),
-            None => format!("peer {}", rule.peer),
-        }
+        services::machine_for_rule_peer(&overview.machines, &rule.peer)
+            .map_or_else(|| format!("peer {}", rule.peer), |m| m.display_name())
     };
     let net = if rule.network == "any" {
         "any network".to_owned()
@@ -155,7 +149,13 @@ pub fn render_local(services: &[Service], mesh: Option<(&Overview, &FirewallList
 
 /// A peer's list (text already cleaned by `services::from_wire`). Used once
 /// `services <peer>` is wired to the S8 engine-link dial.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired to `services <peer>` after the S8 dial lands"
+    )
+)]
 pub fn render_remote(label: &str, services: &[RemoteService]) -> String {
     if services.is_empty() {
         return format!("Nothing listens on TCP on {label:?} (that its user can see).\n");
@@ -189,6 +189,14 @@ mod tests {
         );
         assert_eq!(out, "PORT  BIND  PROCESS\n22    ?     sshd\n");
         assert!(render_remote("desk", &[]).contains("Nothing listens"));
+    }
+
+    #[test]
+    fn no_listeners_render_an_empty_list() {
+        assert_eq!(
+            render_local(&[], None),
+            "Nothing listens on TCP here (that this user can see).\n"
+        );
     }
 
     #[test]

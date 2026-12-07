@@ -7,15 +7,20 @@
 //!    machine is on several: usage error, exit 2) and the peer.
 //! 2. Scan local listeners: a port with only loopback listeners is refused
 //!    (Rayfish never bridges loopback; `nestwork forward` is the way).
-//! 3. Read the firewall: an identical rule already there → nothing sent.
+//! 3. Read the firewall: an identical rule already there → nothing sent. A
+//!    deny rule with the same selector would be replaced by Rayfish and
+//!    `unshare` could not bring it back: refused unless `--replace-deny`.
 //! 4. Print what will be opened, then send one `FirewallAdd`.
+//!
+//! A network literally named `any` is refused: `FirewallShow` writes the
+//! any-network scope the same way, so the rule could not be found again.
 
 use std::process::ExitCode;
 
 use nest_core::NestError;
 use nest_core::ray::model::clean_name;
-use nest_core::ray::mutate::{PortProtocol, RayAdmin};
-use nest_core::ray::{Machine, NetworkInfo, Overview};
+use nest_core::ray::mutate::{PortProtocol, RayAdmin, machine_on};
+use nest_core::ray::{NetworkInfo, Overview};
 use nest_core::services::{self, Bind};
 
 /// Open a local port to your networks (firewall allow rule)
@@ -39,6 +44,10 @@ pub struct Args {
     /// Network to open it on; required when this machine is on several
     #[arg(long)]
     pub network: Option<String>,
+    /// Replace a deny rule for exactly this port, network and peer.
+    /// `nestwork unshare` removes the share but does not bring the deny back
+    #[arg(long)]
+    pub replace_deny: bool,
 }
 
 /// Rayfish keys inbound peer rules on the user identity (rf:src/daemon/mesh/firewall.rs:44-58).
@@ -82,26 +91,23 @@ pub fn pick_network<'a>(
     }
 }
 
-/// `--peer` on `network`: a machine Rayfish lists there.
-fn pick_peer<'a>(overview: &'a Overview, name: &str, network: &str) -> anyhow::Result<&'a Machine> {
-    let m = overview.find(name)?;
-    if !m.networks.iter().any(|n| n.name == network) {
-        return Err(NestError::NoMatch(format!(
-            "{} is not on network {:?}",
-            m.label(),
-            clean_name(network)
-        ))
-        .into());
-    }
-    Ok(m)
-}
-
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let admin = RayAdmin::from_env();
     let overview = admin.client().overview().await?;
     let net = pick_network(&overview, args.network.as_deref())?;
+    if net.name == "any" {
+        // `FirewallShow` writes the any-network scope as `any` too, so a rule
+        // for this network could never be told apart (or unshared) later.
+        return Err(NestError::Usage(
+            "a network named \"any\" cannot be shared: Rayfish lists a rule for it \
+             exactly like a rule for every network, so Nestwork could not find it again to \
+             unshare it. Nothing was changed."
+                .into(),
+        )
+        .into());
+    }
     let peer = match &args.peer {
-        Some(name) => Some(pick_peer(&overview, name, &net.name)?),
+        Some(name) => Some(machine_on(&overview, &net.name, name)?),
         None => None,
     };
     let port = args.port;
@@ -157,6 +163,23 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    // `FirewallAdd` drops a same-selector rule before inserting
+    // (rf:src/daemon/mesh/firewall.rs:98-99): a deny rule would be gone for good.
+    let deny = services::same_selector(&firewall, port, &net.name, peer_id.as_deref())
+        .filter(|r| r.action == "deny");
+    if let Some(d) = deny
+        && !args.replace_deny
+    {
+        return Err(NestError::NoMatch(format!(
+            "a deny rule for TCP port {port} from {who} on {:?} (rule {}) blocks this port; \
+             sharing would replace it, and `nestwork unshare` cannot bring it back. \
+             Nothing was changed. To replace it anyway, add --replace-deny",
+            clean_name(&net.name),
+            d.index
+        ))
+        .into());
+    }
+
     let what = match service.and_then(|s| s.process_label()) {
         Some(p) => format!("TCP port {port} ({p})"),
         None => format!("TCP port {port}"),
@@ -166,10 +189,10 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         "  inbound allow TCP {port}, network {:?}, from {who}",
         clean_name(&net.name)
     );
-    if let Some(old) = services::replaced_by_share(&firewall, port, &net.name, peer_id.as_deref()) {
+    if deny.is_some() {
         println!(
-            "  (replaces the {} rule for the same port and peer)",
-            old.action
+            "  This replaces the deny rule for the same port and peer; `nestwork unshare` \
+             will not bring the deny back."
         );
     }
     if peer.is_some() {
@@ -194,12 +217,13 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     for n in notes {
         println!("{n}");
     }
-    match peer {
-        Some(m) => println!(
-            "Close it again with `nestwork unshare {port} --peer {}`.",
-            m.short_id
-        ),
-        None => println!("Close it again with `nestwork unshare {port}`."),
-    }
+    // Network names are not ours to put inside a command: a placeholder,
+    // with the real name quoted outside it.
+    let peer_flag = peer.map_or_else(String::new, |m| format!(" --peer {}", m.short_id));
+    println!(
+        "The rule stays, also across restarts, until you remove it with \
+         `nestwork unshare {port} --network <network>{peer_flag}` (network {:?}).",
+        clean_name(&net.name)
+    );
     Ok(ExitCode::SUCCESS)
 }

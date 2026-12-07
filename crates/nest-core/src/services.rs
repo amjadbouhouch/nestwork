@@ -306,14 +306,25 @@ pub fn reach(service: &Service, firewall: &FirewallList, mesh_ips: &[Ipv6Addr]) 
         Bind::SpecificIp if !service.on_mesh_address(mesh_ips) => return Reach::OtherAddress,
         _ => {}
     }
-    if firewall.disabled || firewall.default_inbound == "allow" {
+    let open = still_open(
+        firewall,
+        &UnshareFilter {
+            port: service.port,
+            ..UnshareFilter::default()
+        },
+    );
+    if open
+        .iter()
+        .any(|o| matches!(o, StillOpen::FirewallOff | StillOpen::DefaultAllow))
+    {
         return Reach::Open;
     }
-    let rules: Vec<FirewallRule> = firewall
-        .rules
-        .iter()
-        .filter(|r| allows_inbound_tcp(r, service.port))
-        .cloned()
+    let rules: Vec<FirewallRule> = open
+        .into_iter()
+        .filter_map(|o| match o {
+            StillOpen::Rule(r) => Some(r),
+            _ => None,
+        })
         .collect();
     if rules.is_empty() {
         Reach::NotShared
@@ -333,7 +344,14 @@ pub fn firewall_peer_id(machine: &Machine) -> String {
     id.chars().take(10).collect::<String>().to_ascii_lowercase()
 }
 
-/// Which rules `unshare` may consider.
+/// The machine an inbound rule's `peer` (a short user or device id, see
+/// [`firewall_peer_id`]) stands for, if it is one of `machines`.
+pub fn machine_for_rule_peer<'a>(machines: &'a [Machine], peer: &str) -> Option<&'a Machine> {
+    let peer = peer.to_ascii_lowercase();
+    machines.iter().find(|m| firewall_peer_id(m) == peer)
+}
+
+/// Which rules `unshare` considers, and which traffic it means to close.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnshareFilter<'a> {
     pub port: u16,
@@ -341,8 +359,6 @@ pub struct UnshareFilter<'a> {
     pub network: Option<&'a str>,
     /// Only rules for this peer (as [`firewall_peer_id`] gives it).
     pub peer: Option<&'a str>,
-    /// Also rules suggested by this network (or `ssh`), named by the user.
-    pub suggested_by: Option<&'a str>,
 }
 
 /// A rule of the shape `share` sends: inbound, allow, TCP, exactly `port`,
@@ -369,57 +385,105 @@ fn matches_filter(rule: &FirewallRule, f: &UnshareFilter<'_>) -> bool {
         && f.peer.is_none_or(|p| rule.peer.eq_ignore_ascii_case(p))
 }
 
-/// `rule` is one Nestwork could have made and the filter selects: share
-/// shape, added locally (no `suggested_by`).
-pub fn nestwork_rule(rule: &FirewallRule, f: &UnshareFilter<'_>) -> bool {
-    rule.suggested_by.is_none() && matches_filter(rule, f)
-}
-
 /// What `unshare` will do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnsharePlan {
-    /// To remove, highest index first (so earlier indices stay valid).
+    /// Local rules of the share shape: to remove, highest index first (so
+    /// earlier indices stay valid).
     pub remove: Vec<FirewallRule>,
-    /// Same shape but suggested by a network (or `ssh`) and not named: kept.
+    /// Same shape but suggested by a network: never removed. Rayfish puts
+    /// them back from the network's signed suggestions
+    /// (rf:src/daemon/mesh/reconverge.rs:72-118).
     pub kept_suggested: Vec<FirewallRule>,
 }
 
-/// Pick the rules to remove for `f`. A suggested rule is removed only when
-/// `f.suggested_by` names its origin exactly.
+/// Pick the rules to remove for `f`: local rules of the share shape only.
 pub fn unshare_plan(list: &FirewallList, f: &UnshareFilter<'_>) -> UnsharePlan {
     let mut plan = UnsharePlan::default();
     for rule in list.rules.iter().filter(|r| matches_filter(r, f)) {
-        match rule.suggested_by.as_deref() {
-            None => plan.remove.push(rule.clone()),
-            Some(by) if f.suggested_by == Some(by) => plan.remove.push(rule.clone()),
-            Some(_) => plan.kept_suggested.push(rule.clone()),
+        if rule.suggested_by.is_none() {
+            plan.remove.push(rule.clone());
+        } else {
+            plan.kept_suggested.push(rule.clone());
         }
     }
     plan.remove.sort_by_key(|r| std::cmp::Reverse(r.index));
     plan
 }
 
-/// An identical local rule already exists: `share` sends nothing.
+/// Why a port may still be reachable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StillOpen {
+    /// `ray firewall off`: every packet is allowed.
+    FirewallOff,
+    /// The inbound default policy is `allow` and no deny rule covers it.
+    DefaultAllow,
+    /// This allow rule (any origin, range, any protocol, …) lets it in.
+    Rule(FirewallRule),
+}
+
+/// `rule` applies to *some* traffic in `f`'s scope (network, peer).
+fn overlaps_scope(rule: &FirewallRule, f: &UnshareFilter<'_>) -> bool {
+    let net = rule.network == "any" || f.network.is_none_or(|n| rule.network == n);
+    let peer = rule.peer == "any"
+        || rule.peer.starts_with("any except")
+        || f.peer.is_none_or(|p| rule.peer.eq_ignore_ascii_case(p));
+    net && peer
+}
+
+/// `rule` applies to *all* traffic in `f`'s scope.
+fn covers_scope(rule: &FirewallRule, f: &UnshareFilter<'_>) -> bool {
+    let net = rule.network == "any" || f.network.is_some_and(|n| rule.network == n);
+    let peer = rule.peer == "any" || f.peer.is_some_and(|p| rule.peer.eq_ignore_ascii_case(p));
+    net && peer
+}
+
+fn denies_inbound_tcp(rule: &FirewallRule, port: u16) -> bool {
+    rule.direction == "in"
+        && rule.action == "deny"
+        && (rule.protocol == "tcp" || rule.protocol == "any")
+        && rule_port_covers(&rule.port, port)
+}
+
+/// What may still let inbound TCP to `f.port` in, for the traffic `f`
+/// describes (its network and peer, when given). Rules are first-match: a
+/// deny rule covering the whole scope ends the search. Conservative: an
+/// allow rule that overlaps the scope at all is listed.
+pub fn still_open(list: &FirewallList, f: &UnshareFilter<'_>) -> Vec<StillOpen> {
+    if list.disabled {
+        return vec![StillOpen::FirewallOff];
+    }
+    let mut out = Vec::new();
+    for rule in &list.rules {
+        if denies_inbound_tcp(rule, f.port) && covers_scope(rule, f) {
+            return out;
+        }
+        if allows_inbound_tcp(rule, f.port) && overlaps_scope(rule, f) {
+            out.push(StillOpen::Rule(rule.clone()));
+        }
+    }
+    if list.default_inbound == "allow" {
+        out.push(StillOpen::DefaultAllow);
+    }
+    out
+}
+
+/// An identical allow rule already exists: `share` sends nothing.
 pub fn existing_share<'a>(
     list: &'a FirewallList,
     port: u16,
     network: &str,
     peer: Option<&str>,
 ) -> Option<&'a FirewallRule> {
-    let peer = peer.unwrap_or("any");
-    list.rules.iter().find(|r| {
-        r.direction == "in"
-            && r.action == "allow"
-            && r.protocol == "tcp"
-            && r.port == port.to_string()
-            && r.network == network
-            && r.peer.eq_ignore_ascii_case(peer)
-    })
+    same_selector(list, port, network, peer).filter(|r| r.action == "allow")
 }
 
-/// A rule with the same selector (Rayfish's `same_selector`: everything
-/// but action and origin) that `share` would replace, e.g. a deny rule.
-pub fn replaced_by_share<'a>(
+/// The rule with the selector `share` would send (Rayfish's
+/// `same_selector`: everything but action and origin,
+/// rf:src/firewall.rs:206-212). `FirewallAdd` drops it before inserting
+/// (rf:src/daemon/mesh/firewall.rs:98-99): a deny rule here would be
+/// replaced, and `unshare` cannot bring it back.
+pub fn same_selector<'a>(
     list: &'a FirewallList,
     port: u16,
     network: &str,
@@ -689,28 +753,54 @@ mod tests {
             .is_empty()
         );
 
-        // A suggestion goes only when named exactly.
-        let named = unshare_plan(
-            &fw,
-            &UnshareFilter {
-                suggested_by: Some("home"),
-                ..f.clone()
-            },
-        );
-        assert_eq!(
-            named.remove.iter().map(|r| r.index).collect::<Vec<_>>(),
-            vec![3, 2, 0]
-        );
-        assert!(named.kept_suggested.is_empty());
         // The SSH passthrough is any-network: never the share shape.
-        let ssh_named = unshare_plan(
-            &fw,
-            &UnshareFilter {
-                suggested_by: Some("ssh"),
-                ..f
-            },
-        );
-        assert!(!ssh_named.remove.contains(&ssh));
+        assert!(!plan.kept_suggested.contains(&ssh));
+    }
+
+    #[test]
+    fn still_open_follows_first_match_and_scope() {
+        let f = UnshareFilter {
+            port: 3000,
+            ..Default::default()
+        };
+        let range = rule(1, "2000-4000", "any", "any");
+        let fw = list(vec![icmp(0), range.clone()]);
+        assert_eq!(still_open(&fw, &f), vec![StillOpen::Rule(range.clone())]);
+        // A deny covering everything before it shadows it.
+        let deny = FirewallRule {
+            action: "deny".into(),
+            ..rule(0, "3000", "any", "any")
+        };
+        let shadowed = list(vec![deny.clone(), range.clone()]);
+        assert!(still_open(&shadowed, &f).is_empty());
+        // A deny for one network does not cover a request for every network.
+        let deny_home = FirewallRule {
+            network: "home".into(),
+            ..deny.clone()
+        };
+        let partial = list(vec![deny_home.clone(), range.clone()]);
+        assert_eq!(still_open(&partial, &f).len(), 1);
+        let home = UnshareFilter {
+            network: Some("home"),
+            ..f.clone()
+        };
+        assert!(still_open(&partial, &home).is_empty());
+        // A rule for another peer does not reach a peer-scoped request.
+        let other = rule(0, "3000", "0a1b2c3d4e", "home");
+        let one_peer = UnshareFilter {
+            peer: Some("ffffffffff"),
+            ..f.clone()
+        };
+        assert!(still_open(&list(vec![other.clone()]), &one_peer).is_empty());
+        assert_eq!(still_open(&list(vec![other]), &f).len(), 1);
+        // Default allow and firewall off.
+        let mut allow = list(vec![]);
+        allow.default_inbound = "allow".into();
+        assert_eq!(still_open(&allow, &f), vec![StillOpen::DefaultAllow]);
+        allow.rules = vec![deny];
+        assert!(still_open(&allow, &f).is_empty());
+        allow.disabled = true;
+        assert_eq!(still_open(&allow, &f), vec![StillOpen::FirewallOff]);
     }
 
     #[test]
@@ -721,7 +811,7 @@ mod tests {
         };
         let fw = list(vec![deny.clone(), rule(1, "3000", "0a1b2c3d4e", "home")]);
         assert_eq!(existing_share(&fw, 3000, "home", None), None);
-        assert_eq!(replaced_by_share(&fw, 3000, "home", None), Some(&deny));
+        assert_eq!(same_selector(&fw, 3000, "home", None), Some(&deny));
         assert_eq!(
             existing_share(&fw, 3000, "home", Some("0a1b2c3d4e")).map(|r| r.index),
             Some(1)

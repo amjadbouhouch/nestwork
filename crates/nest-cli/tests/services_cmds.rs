@@ -12,8 +12,8 @@ use std::time::Duration;
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
 use nest_core::ray::mutate::TRUST_USER_SOCKET_ENV;
 use nest_testkit::fake_ray::{
-    FakeRay, FakeStatus, Kind, RayMessage, RayPeerState, RayRole, Reply, endpoint_hex, endpoint_id,
-    network, peer, short_hex,
+    Auth, FakeRay, FakeStatus, Kind, RayMessage, RayPeerState, RayRole, Reply, endpoint_hex,
+    endpoint_id, network, peer, short_hex,
 };
 use nest_testkit::homes::TempHome;
 use nest_testkit::ssh_server::TestSshServer;
@@ -148,9 +148,14 @@ fn share_sends_exact_add_and_does_not_duplicate() {
             Some("home".into())
         )
     );
-    // Shown before it was sent.
-    let opening = text.find("Opening").unwrap();
-    assert!(opening < text.find("Done").unwrap());
+    // Persistence and the way back; no network name inside the command.
+    assert!(
+        text.contains(&format!(
+            "also across restarts, until you remove it with `nestwork unshare {port} \
+             --network <network>` (network \"home\")"
+        )),
+        "{text}"
+    );
 
     // Again: already there, nothing sent.
     let again = run(&ray, &["share", &p]);
@@ -160,6 +165,110 @@ fn share_sends_exact_add_and_does_not_duplicate() {
         "{}",
         stdout(&again)
     );
+    assert!(changes(&ray).is_empty());
+}
+
+#[test]
+fn share_shows_the_rule_before_sending_it() {
+    let ray = daemon(home_roster());
+    // The daemon refuses the change (caller is not the operator): whatever
+    // reached stdout was printed before the request went out.
+    ray.set_auth(Auth::NotOperator);
+    let (_l, port) = wildcard_listener();
+    let out = run(&ray, &["share", &port.to_string()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!("inbound allow TCP {port}, network \"home\"")),
+        "{text}"
+    );
+    assert!(!text.contains("Done"), "{text}");
+    // In order: status, firewall read (duplicate and deny check), then the add.
+    let kinds = ray.request_kinds();
+    let at = |k: &str| {
+        kinds
+            .iter()
+            .position(|x| x == k)
+            .unwrap_or_else(|| panic!("{kinds:?}"))
+    };
+    assert!(at("Status") < at("FirewallShow"), "{kinds:?}");
+    assert!(at("FirewallShow") < at("FirewallAdd"), "{kinds:?}");
+    assert_eq!(kinds.iter().filter(|k| *k == "FirewallAdd").count(), 1);
+}
+
+#[test]
+fn share_refuses_to_replace_a_deny_rule_without_flag() {
+    let ray = daemon(home_roster());
+    let (_l, port) = wildcard_listener();
+    let p = port.to_string();
+    // Inbound default allow, and a deny rule that keeps this port closed.
+    ray.set_firewall_defaults(true, false);
+    ray.add_deny_rule(port, Some("home"));
+    let before = ray.firewall_rules();
+
+    let out = run(&ray, &["share", &p]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("deny rule")
+            && err.contains("--replace-deny")
+            && err.contains("cannot bring it back"),
+        "{err}"
+    );
+    assert!(changes(&ray).is_empty());
+    assert_eq!(ray.firewall_rules(), before);
+
+    // With the flag: replaced, and the output says unshare will not restore it.
+    let out = run(&ray, &["share", &p, "--replace-deny"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("will not bring the deny back"),
+        "{}",
+        stdout(&out)
+    );
+    let sent = changes(&ray);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(add_fields(&sent[0]).1, "allow");
+    assert!(
+        ray.firewall_rules()
+            .iter()
+            .all(|r| r.action.to_string() != "deny")
+    );
+
+    // Unsharing removes the allow, but the default policy now lets it in.
+    let out = run(&ray, &["unshare", &p]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("removed 1 rule(s)") && err.contains("inbound default policy is allow"),
+        "{err}"
+    );
+    assert!(!stdout(&out).contains("Done"));
+    assert_eq!(changes(&ray).len(), 1);
+}
+
+#[test]
+fn share_refuses_network_named_any() {
+    let ray = daemon(FakeStatus::new(1).network(network(
+        "any",
+        RayRole::Member,
+        vec![peer(2, Some("desktop"), RayPeerState::Active)],
+    )));
+    let (_l, port) = wildcard_listener();
+    for args in [vec!["share", "x"], vec!["share", "x", "--network", "any"]] {
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| a.replace('x', &port.to_string()))
+            .collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run(&ray, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            stderr(&out).contains("named \"any\" cannot be shared"),
+            "{}",
+            stderr(&out)
+        );
+    }
     assert!(changes(&ray).is_empty());
 }
 
@@ -176,7 +285,10 @@ fn share_with_peer_sends_endpoint_id() {
         "{text}"
     );
     assert!(
-        text.contains(&format!("nestwork unshare {port} --peer {}", short_hex(2))),
+        text.contains(&format!(
+            "nestwork unshare {port} --network <network> --peer {}",
+            short_hex(2)
+        )),
         "{text}"
     );
     let sent = changes(&ray);
@@ -287,6 +399,10 @@ fn unshare_removes_only_the_shared_rule() {
         text.contains(&format!("inbound allow TCP {port}, network \"home\"")),
         "{text}"
     );
+    assert!(
+        text.contains(&format!("Done. Nothing else lets TCP port {port} in.")),
+        "{text}"
+    );
     let sent = changes(&ray);
     assert!(
         matches!(sent.as_slice(), [RayMessage::FirewallRemove { index: 0 }]),
@@ -311,17 +427,21 @@ fn unshare_without_matching_rule_sends_nothing() {
     );
     assert!(changes(&ray).is_empty());
 
-    // A share for another peer / network does not match a narrower request.
+    // A share for any peer on "home" does not match a narrower request, and
+    // the message says it still lets the port in.
     assert_eq!(run(&ray, &["share", &p]).status.code(), Some(0));
     let _ = changes(&ray);
-    for args in [
-        vec!["unshare", &p, "--peer", "desktop"],
-        vec!["unshare", &p, "--network", "work"],
-    ] {
-        let out = run(&ray, &args);
-        assert_eq!(out.status.code(), Some(1), "{args:?}");
-        assert!(changes(&ray).is_empty(), "{args:?}");
-    }
+    let out = run(&ray, &["unshare", &p, "--peer", "desktop"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("still reachable") && stderr(&out).contains("from any machine"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(changes(&ray).is_empty());
+    let out = run(&ray, &["unshare", &p, "--network", "work"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(changes(&ray).is_empty());
 }
 
 #[test]
@@ -329,61 +449,70 @@ fn unshare_never_removes_a_default_or_suggested_rule() {
     let ray = daemon(home_roster());
     let (_l, port) = wildcard_listener();
     let p = port.to_string();
-    // A network suggestion and the mesh SSH passthrough for the same port.
+    // A network suggestion (appended) and the mesh SSH passthrough (first),
+    // as Rayfish places them: [ssh (0), icmp default (1), suggested (2)].
     ray.add_suggested_rule("home", port);
     ray.add_ssh_passthrough_rule(port);
     let before = ray.firewall_rules();
+    assert_eq!(before[0].suggested_by.as_deref(), Some("ssh"));
+    assert_eq!(before[1].protocol.to_string(), "icmp");
+    assert_eq!(before[2].suggested_by.as_deref(), Some("home"));
 
-    // Only those (plus the icmp default): nothing to remove.
+    // Only those: nothing to remove, and the message says what keeps it open.
     let out = run(&ray, &["unshare", &p]);
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
     assert!(
-        err.contains("Kept 1 rule(s)") && err.contains("\"home\""),
+        err.contains("rule 0:") && err.contains("mesh SSH passthrough"),
         "{err}"
     );
     assert!(
-        !err.contains("--suggested-by home"),
-        "no peer text in a command: {err}"
+        err.contains("rule 2:") && err.contains("suggested by network \"home\""),
+        "{err}"
+    );
+    assert!(err.contains("cannot remove them for good"), "{err}");
+    assert!(
+        err.contains("`ray firewall auto-accept <network> off`"),
+        "{err}"
+    );
+    assert!(err.contains("`ray ssh off`"), "{err}");
+    assert!(
+        !err.contains("`ray firewall auto-accept home"),
+        "no network name in a command: {err}"
     );
     assert!(changes(&ray).is_empty());
     assert_eq!(ray.firewall_rules(), before);
 
-    // With a share added: only the share goes.
+    // With a share added (first): only the share goes; the port stays open
+    // through the others, so no "Done." and exit 1.
     assert_eq!(
         run(&ray, &["share", &p, "--peer", "desktop"]).status.code(),
         Some(0)
     );
     let _ = changes(&ray);
     let out = run(&ray, &["unshare", &p]);
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert!(stdout(&out).contains("Kept 1 rule(s)"), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("Done"), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains(&format!(
+            "removed 1 rule(s), but TCP port {port} is still reachable"
+        )),
+        "{}",
+        stderr(&out)
+    );
     let sent = changes(&ray);
+    assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(
         matches!(sent.as_slice(), [RayMessage::FirewallRemove { index: 0 }]),
         "{sent:?}"
     );
     assert_eq!(ray.firewall_rules(), before);
 
-    // Named by the user: the suggestion goes, the default and SSH rules stay.
+    // There is no flag to remove suggested rules.
     let out = run(&ray, &["unshare", &p, "--suggested-by", "home"]);
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let after = ray.firewall_rules();
-    assert_eq!(after.len(), 2, "{after:?}");
-    assert_eq!(after[0].protocol.to_string(), "icmp");
-    assert_eq!(after[1].suggested_by.as_deref(), Some("ssh"));
-    let ssh = run(&ray, &["unshare", &p, "--suggested-by", "ssh"]);
-    assert_eq!(
-        ssh.status.code(),
-        Some(1),
-        "the SSH passthrough is never a share"
-    );
-    assert!(
-        changes(&ray)
-            .iter()
-            .all(|m| matches!(m, RayMessage::FirewallRemove { index: 1 }))
-    );
-    assert_eq!(ray.firewall_rules().len(), 2);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(changes(&ray).is_empty());
+    assert_eq!(ray.firewall_rules(), before);
 }
 
 // ---------------------------------------------------------------------------
@@ -533,14 +662,25 @@ async fn forward_cli_reaches_echo_server_and_stops_on_ctrl_c() {
         .and_then(|r| r.split(' ').next())
         .unwrap_or_else(|| panic!("{first}"));
     assert!(addr.starts_with("127.0.0.1:"), "{first}");
+    let port = addr.rsplit(':').next().unwrap();
+    // IPv6 loopback on the same port, so no other user can take it.
+    let v6 = format!("[::1]:{port}");
     assert!(
-        first.contains(&format!("port {echo} on desktop")),
+        first.contains(&format!("{addr} and {v6} to port {echo} on desktop")),
         "{first}"
     );
+    let warning = tokio::time::timeout(T, lines.next_line())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        warning.as_deref(),
+        Some("Other users of this machine can connect to it while it runs.")
+    );
 
-    // Two connections at once through the binary.
+    // Two connections at once through the binary, one per address.
     let mut a = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let mut b = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut b = tokio::net::TcpStream::connect(&v6).await.unwrap();
     a.write_all(b"ping-a").await.unwrap();
     b.write_all(b"ping-b").await.unwrap();
     let mut buf = [0u8; 6];
@@ -593,35 +733,41 @@ async fn forward_cli_local_port_busy_is_an_error() {
 #[tokio::test]
 async fn forward_cli_closed_remote_port_fails_that_connection_only() {
     let (_srv, ray, home) = ssh_env().await;
-    let closed = StdListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut child = forward_cmd(&ray, &home, &[&format!("desktop:{closed}"), "--local", "0"])
-        .spawn()
-        .unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut err = BufReader::new(child.stderr.take().unwrap()).lines();
-    let first = tokio::time::timeout(T, out.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let addr = first
-        .strip_prefix("Forwarding ")
-        .unwrap()
-        .split(' ')
-        .next()
-        .unwrap()
-        .to_owned();
-    for n in 1..=2 {
+    // A freed port can be taken by a parallel test before the peer dials it
+    // (see 7157b7f): try up to 5 fresh ones; one must be refused, fast.
+    for _ in 0..5 {
+        let closed = StdListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut child = forward_cmd(&ray, &home, &[&format!("desktop:{closed}"), "--local", "0"])
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut err = BufReader::new(child.stderr.take().unwrap()).lines();
+        let first = tokio::time::timeout(T, out.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let addr = first
+            .strip_prefix("Forwarding ")
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_owned();
         let mut c = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let started = std::time::Instant::now();
         let mut b = [0u8; 1];
-        assert!(matches!(
-            tokio::time::timeout(T, c.read(&mut b)).await.unwrap(),
-            Ok(0) | Err(_)
-        ));
+        let closed_fast = matches!(
+            tokio::time::timeout(Duration::from_secs(3), c.read(&mut b)).await,
+            Ok(Ok(0) | Err(_))
+        );
+        if !closed_fast {
+            continue; // the port was taken: the connection opened
+        }
         let line = loop {
             let l = tokio::time::timeout(T, err.next_line())
                 .await
@@ -633,14 +779,21 @@ async fn forward_cli_closed_remote_port_fails_that_connection_only() {
             }
         };
         assert!(
-            line.contains(&format!("connection {n} to port {closed} failed")),
+            line.contains(&format!("connection 1 to port {closed} failed"))
+                && line.contains("refused"),
             "{line}"
         );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // The listener still accepts after the failure.
+        let again = tokio::net::TcpStream::connect(&addr).await;
+        assert!(again.is_ok(), "listener stopped: {again:?}");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "forward must keep running"
+        );
+        return;
     }
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "forward must keep running"
-    );
+    panic!("a closed port must refuse the channel");
 }
 
 #[test]

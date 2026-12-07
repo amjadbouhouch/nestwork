@@ -4,24 +4,33 @@
 //! inbound, allow, TCP, exactly that port, scoped to a named network, any
 //! peer or one peer id, added locally. Narrowed by `--network` / `--peer`.
 //! Never a default rule, never a range or any-protocol rule, and never a
-//! rule a network (or mesh SSH) suggested unless `--suggested-by` names
-//! that origin. Each rule goes through `RayAdmin::firewall_remove`, which
-//! re-reads the list and refuses when it changed. Highest index first, so
-//! the indices still to remove stay valid.
+//! rule a network suggested: Rayfish installs those again from the
+//! network's signed suggestions (rf:src/daemon/mesh/reconverge.rs:72-118),
+//! so removing one would not last. Each rule goes through
+//! `RayAdmin::firewall_remove`, which re-reads the list and refuses when it
+//! changed; highest index first, so the indices still to remove stay valid.
+//!
+//! Afterwards the firewall is read again and everything that still lets the
+//! port in (for that network / peer) is listed: other rules (ranges, any
+//! network, any protocol, suggested, the mesh SSH passthrough), an inbound
+//! default of `allow`, or a disabled firewall. "Done." only when nothing
+//! does; otherwise exit 1.
 
+use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use nest_core::NestError;
 use nest_core::ray::Overview;
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{FirewallRule, RayAdmin};
-use nest_core::services::{self, UnshareFilter};
+use nest_core::services::{self, StillOpen, UnshareFilter};
 
 /// Remove a port share
 ///
-/// Removes the firewall rules `nestwork share <PORT>` made. Rules that one
-/// of your networks suggested are kept unless you name that network with
-/// --suggested-by. Needs operator rights on the Rayfish daemon.
+/// Removes the firewall rules `nestwork share <PORT>` made, then checks that
+/// nothing else still lets the port in. Rules one of your networks suggested
+/// are never removed (Rayfish would put them back); the output says how to
+/// stop them in Rayfish. Needs operator rights on the Rayfish daemon.
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// TCP port (1-65535)
@@ -34,10 +43,6 @@ pub struct Args {
     /// Only rules on this network
     #[arg(long)]
     pub network: Option<String>,
-    /// Also remove matching rules this network suggested (`ssh` = the mesh
-    /// SSH passthrough)
-    #[arg(long, value_name = "NETWORK")]
-    pub suggested_by: Option<String>,
 }
 
 /// `--peer` → the id an inbound rule carries: a known machine, else a hex
@@ -56,21 +61,89 @@ fn peer_rule_id(overview: &Overview, name: &str) -> anyhow::Result<String> {
     }
 }
 
+/// Who a rule lets in: "any machine", a known machine's label, or the id.
+pub fn rule_who(rule: &FirewallRule, overview: &Overview) -> String {
+    if rule.peer == "any" {
+        return "any machine".to_owned();
+    }
+    services::machine_for_rule_peer(&overview.machines, &rule.peer)
+        .map_or_else(|| format!("peer {}", rule.peer), |m| m.label())
+}
+
 fn describe(rule: &FirewallRule, overview: &Overview) -> String {
-    let who = if rule.peer == "any" {
-        "any machine".to_owned()
+    let net = if rule.network == "any" {
+        "any network".to_owned()
     } else {
-        overview
-            .machines
-            .iter()
-            .find(|m| services::firewall_peer_id(m) == rule.peer.to_ascii_lowercase())
-            .map_or_else(|| format!("peer {}", rule.peer), |m| m.label())
+        format!("network {:?}", clean_name(&rule.network))
+    };
+    let origin = match rule.suggested_by.as_deref() {
+        None => String::new(),
+        Some("ssh") => " (mesh SSH passthrough)".to_owned(),
+        Some(n) => format!(" (suggested by network {:?})", clean_name(n)),
     };
     format!(
-        "inbound allow TCP {}, network {:?}, from {who}",
+        "rule {}: inbound {} {} {}, {net}, from {}{origin}",
+        rule.index,
+        rule.action,
+        rule.protocol.to_ascii_uppercase(),
         rule.port,
-        clean_name(&rule.network)
+        rule_who(rule, overview)
     )
+}
+
+/// Every reason the port is still open, with how to close it. Rule indices
+/// are numbers and the commands carry placeholders, never a network name.
+fn still_open_text(port: u16, open: &[StillOpen], overview: &Overview) -> String {
+    let mut out = format!("TCP port {port} is still reachable because:\n");
+    let mut suggested = false;
+    let mut ssh = false;
+    for o in open {
+        let line = match o {
+            StillOpen::FirewallOff => {
+                "the Rayfish firewall is off on this machine (`ray firewall on` turns it back on)"
+                    .to_owned()
+            }
+            StillOpen::DefaultAllow => {
+                "the inbound default policy is allow (`ray firewall default deny` changes it)"
+                    .to_owned()
+            }
+            StillOpen::Rule(r) => {
+                match r.suggested_by.as_deref() {
+                    Some("ssh") => ssh = true,
+                    Some(_) => suggested = true,
+                    None => {}
+                }
+                describe(r, overview)
+            }
+        };
+        let _ = writeln!(out, "  - {line}");
+    }
+    if suggested {
+        out.push_str(
+            "Suggested rules come from that network's coordinator; Nestwork cannot remove \
+             them for good, because Rayfish installs them again from the network's \
+             suggestions. To stop taking them on this machine, run \
+             `ray firewall auto-accept <network> off`, then `ray firewall remove <rule>` \
+             for each; Rayfish then only queues them for review \
+             (`ray firewall pending <network>`).\n",
+        );
+    }
+    if ssh {
+        out.push_str(
+            "The mesh SSH passthrough exists while mesh SSH is on; `ray ssh off` removes it \
+             (and turns mesh SSH off).\n",
+        );
+    }
+    let other = open
+        .iter()
+        .any(|o| matches!(o, StillOpen::Rule(r) if r.suggested_by.is_none()));
+    if other {
+        out.push_str(
+            "Other rules were not made by `nestwork share`; remove them with \
+             `ray firewall remove <rule>` if you want the port closed.\n",
+        );
+    }
+    out
 }
 
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
@@ -84,38 +157,19 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         port: args.port,
         network: args.network.as_deref(),
         peer: peer.as_deref(),
-        suggested_by: args.suggested_by.as_deref(),
     };
     let firewall = admin.firewall_list(None).await?;
     let plan = services::unshare_plan(&firewall, &filter);
-
-    let kept_note = || {
-        let mut origins: Vec<String> = plan
-            .kept_suggested
-            .iter()
-            .filter_map(|r| r.suggested_by.as_deref())
-            .map(|n| format!("{:?}", clean_name(n)))
-            .collect();
-        origins.dedup();
-        (!origins.is_empty()).then(|| {
-            format!(
-                "Kept {} rule(s) for TCP port {} that {} suggested; Nestwork did not make \
-                 them. To remove them too, add --suggested-by with that network's name.",
-                plan.kept_suggested.len(),
-                args.port,
-                origins.join(", ")
-            )
-        })
-    };
 
     if plan.remove.is_empty() {
         let mut msg = format!(
             "no Nestwork share for TCP port {} matches; nothing was removed",
             args.port
         );
-        if let Some(note) = kept_note() {
-            msg.push_str(". ");
-            msg.push_str(&note);
+        let open = services::still_open(&firewall, &filter);
+        if !open.is_empty() {
+            msg.push_str(".\n");
+            msg.push_str(still_open_text(args.port, &open, &overview).trim_end());
         }
         return Err(NestError::NoMatch(msg).into());
     }
@@ -126,12 +180,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         args.port
     );
     for r in &plan.remove {
-        let origin = r
-            .suggested_by
-            .as_deref()
-            .map(|n| format!(" (suggested by {:?})", clean_name(n)))
-            .unwrap_or_default();
-        println!("  {}{origin}", describe(r, &overview));
+        println!("  {}", describe(r, &overview));
     }
     for (done, rule) in plan.remove.iter().enumerate() {
         if let Err(e) = admin.firewall_remove(rule).await {
@@ -141,9 +190,17 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             return Err(e.into());
         }
     }
-    println!("Done.");
-    if let Some(note) = kept_note() {
-        println!("{note}");
+
+    // Check the result on a fresh read, not on what we expect.
+    let after = admin.firewall_list(None).await?;
+    let open = services::still_open(&after, &filter);
+    if open.is_empty() {
+        println!("Done. Nothing else lets TCP port {} in.", args.port);
+        return Ok(ExitCode::SUCCESS);
     }
-    Ok(ExitCode::SUCCESS)
+    Err(anyhow::anyhow!(
+        "removed {} rule(s), but {}",
+        plan.remove.len(),
+        still_open_text(args.port, &open, &overview).trim_end()
+    ))
 }
