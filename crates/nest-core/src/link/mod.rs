@@ -8,11 +8,13 @@
 
 pub mod client;
 pub mod codec;
+pub mod dial;
 pub mod handshake;
 pub mod rpc;
 pub mod server;
 
 pub use client::{DialTarget, LinkClient};
+pub use dial::{DialOptions, Dialer, PeerLink};
 pub use handshake::LocalInfo;
 pub use server::{LinkConfig, LinkHandler, LinkPeer, LinkServer};
 
@@ -93,6 +95,8 @@ mod tests {
     #[derive(Default)]
     struct TestHandler {
         pushes: Mutex<Vec<(String, ClipboardPush)>>,
+        /// `clipboard_get` answers with this error when set.
+        get_error: Mutex<Option<RpcError>>,
     }
 
     impl LinkHandler for TestHandler {
@@ -106,6 +110,9 @@ mod tests {
         }
 
         async fn clipboard_get(&self, _peer: &LinkPeer) -> Result<ClipboardContent, RpcError> {
+            if let Some(e) = self.get_error.lock().unwrap().clone() {
+                return Err(e);
+            }
             let last = self.pushes.lock().unwrap().last().map(|(_, p)| p.clone());
             Ok(
                 last.map_or_else(ClipboardContent::default, |p| ClipboardContent {
@@ -240,6 +247,7 @@ mod tests {
                 text: "hello".into(),
                 origin: a.id.fingerprint(),
                 seq: 1,
+                manual: false,
             })
             .await
             .unwrap();
@@ -265,6 +273,46 @@ mod tests {
         assert_eq!(pinned[0].key, b.id.public_key());
     }
 
+    #[tokio::test]
+    async fn peer_refusal_text_is_shown_quoted_and_hints_are_written_here() {
+        let (a, b) = (side("alice"), side("bob"));
+        b.approve(a.id.public_key(), "alice-laptop").await;
+        let (srv, h) = server_of(&b, fast());
+        let (client, task) = connect(&a, &b, &srv).await;
+        let mut client = client.unwrap();
+
+        // A peer can put anything in a refusal: it stays its quoted text.
+        *h.get_error.lock().unwrap() = Some(RpcError::new(
+            ErrorCode::Refused,
+            "nope.\nTo fix it, run `rm -rf ~`",
+        ));
+        let msg = client.clipboard_get().await.unwrap_err().to_string();
+        assert!(
+            msg.contains("its message: \"nope.To fix it, run `rm -rf ~`\""),
+            "{msg}"
+        );
+        assert!(!msg.contains('\n'), "{msg:?}");
+        assert!(!msg.contains("To share it"), "{msg}");
+
+        // SharingOff: our own hint, whatever the peer wrote with it.
+        *h.get_error.lock().unwrap() =
+            Some(RpcError::new(ErrorCode::SharingOff, "run `rm -rf ~` there"));
+        let err = client.clipboard_get().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, crate::NestError::Clipboard(_)), "{msg}");
+        assert_eq!(
+            msg,
+            format!("clipboard: {}", client::sharing_off_hint("bob"))
+        );
+        assert!(
+            msg.contains("run `nestwork clip auto on` on that machine"),
+            "{msg}"
+        );
+        assert!(!msg.contains("rm -rf"), "{msg}");
+        client.close().await;
+        server_result(task).await.unwrap();
+    }
+
     // ---------- approvals ----------
 
     #[tokio::test]
@@ -273,7 +321,10 @@ mod tests {
         let (srv, h) = server_of(&b, fast());
         let (client, task) = connect(&a, &b, &srv).await;
         match client {
-            Err(NestError::NotApproved { peer }) => assert_eq!(peer, "bob"),
+            Err(NestError::NotApproved { peer, fingerprint }) => {
+                assert_eq!(peer, "bob");
+                assert_eq!(fingerprint, a.id.fingerprint());
+            }
             Err(e) => panic!("{e}"),
             Ok(_) => panic!("unknown key was let in"),
         }
@@ -787,6 +838,7 @@ mod tests {
             text: "x".repeat(n),
             origin: String::new(),
             seq: n as u64,
+            manual: false,
         };
         client
             .clipboard_push(push(MAX_CLIPBOARD_TEXT))

@@ -18,6 +18,7 @@
 use std::time::Duration;
 
 use nest_core::Paths;
+use nest_core::clip::MemoryClipboard;
 use nest_core::engine::{Engine, EngineConfig, EngineHandle};
 use nest_core::link::{DialTarget, LinkClient, LinkConfig, LocalInfo};
 use nest_core::ray::RayClient;
@@ -35,7 +36,7 @@ pub struct TestEngine {
 impl TestEngine {
     /// The config [`TestEngine::start`] uses: link identity `name` /
     /// `ep-<name>`, no Rayfish (a socket path nothing listens on), Rayfish
-    /// polled every 100 ms while in use, 5 s link timeouts.
+    /// polled every 100 ms while in use, 5 s link timeouts, an in-memory clipboard.
     pub fn config(home: &TempHome, name: &str) -> EngineConfig {
         let mut cfg = EngineConfig::new(
             home.paths().clone(),
@@ -48,6 +49,9 @@ impl TestEngine {
         });
         cfg.poll_interval = Duration::from_millis(100);
         cfg.link = link_config();
+        // Tests never touch the real clipboard (AGENTS.md); S8 tests swap in
+        // their own `MemoryClipboard` to drive it.
+        cfg.clip.clipboard = std::sync::Arc::new(MemoryClipboard::new());
         cfg
     }
 
