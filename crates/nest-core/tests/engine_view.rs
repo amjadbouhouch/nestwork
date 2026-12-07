@@ -359,8 +359,19 @@ async fn long_poll_holds_one_slot_and_does_not_starve_cli_requests() {
         engine.active_control_connections() == 31
     })
     .await;
+    // A reply comes before the engine sees the client close, so the slot
+    // is free again only a moment later: wait for it each time (Linux
+    // accepts the next connect before that).
+    let back_to_31 = || async {
+        until("the CLI call's slot freed", || {
+            engine.active_control_connections() == 31
+        })
+        .await
+    };
     c.status().await.unwrap();
+    back_to_31().await;
     c.pending().await.unwrap();
+    back_to_31().await;
 
     // Watch + 31 idle = 32: the cap holds as before.
     held.push(UnixStream::connect(&sock).await.unwrap());
