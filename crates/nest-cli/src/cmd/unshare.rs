@@ -17,7 +17,10 @@
 //! another network counts when a machine on the chosen network is on that
 //! one too: Rayfish matches a rule's network against every network the peer
 //! shares with us (rf:src/firewall.rs:577-583). "Done." only when nothing
-//! does, and it names the scope it checked; otherwise exit 1.
+//! does, and it names the scope it checked; otherwise exit 1. When this
+//! machine has a network literally named `any`, a deny rule shown on `any`
+//! does not count as closing the port elsewhere (it may be that network's
+//! only; rf:src/firewall.rs:1214), and the output says so.
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -118,6 +121,12 @@ fn still_open_text(port: u16, open: &[StillOpen], overview: &Overview) -> String
                 }
                 describe(r, overview)
             }
+            StillOpen::AmbiguousAnyDeny(r) => format!(
+                "rule {} denies it on \"any\", but this machine is on a network named \"any\": \
+                 Rayfish shows that network and the any-network scope the same way, so \
+                 Nestwork cannot prove the rule closes the port on your other networks",
+                r.index
+            ),
         };
         let _ = writeln!(out, "  - {line}");
     }
@@ -180,6 +189,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         network: args.network.as_deref(),
         peer: peer.as_deref(),
         reach_networks: reach.as_deref(),
+        any_is_a_network: services::has_network_named_any(&overview),
     };
     let firewall = admin.firewall_list(None).await?;
     let plan = services::unshare_plan(&firewall, &filter);

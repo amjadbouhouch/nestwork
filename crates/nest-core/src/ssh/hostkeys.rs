@@ -628,7 +628,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            msg.contains("symlink") && msg.contains("Replace it with the real"),
+            msg.contains("symlink") && msg.contains("or set NEST_HOME to the real path"),
             "{msg}"
         );
         assert_eq!(

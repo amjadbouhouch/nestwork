@@ -375,6 +375,14 @@ pub(crate) mod private_fs {
         ))
     }
 
+    fn dir_symlink_refused(dir: &Path) -> NestError {
+        NestError::Config(format!(
+            "{} is a symlink; Nestwork refuses a symlinked directory for its secrets. \
+             Replace it with a real directory (mode 700), or set NEST_HOME to the real path",
+            dir.display()
+        ))
+    }
+
     fn changed(path: &Path) -> NestError {
         NestError::Config(format!(
             "{} changed while it was being opened; try again",
@@ -443,7 +451,7 @@ pub(crate) mod private_fs {
             Err(e) => return Err(e.into()),
         };
         if meta.file_type().is_symlink() {
-            return Err(symlink_refused(dir));
+            return Err(dir_symlink_refused(dir));
         }
         if !meta.is_dir() {
             return Err(NestError::Config(format!(
@@ -542,18 +550,60 @@ pub(crate) mod private_fs {
         }
     }
 
+    /// A temp file of ours older than this is left over from a crash.
+    const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Most directory entries looked at when sweeping stale temp files.
+    const MAX_SWEEP_ENTRIES: usize = 4096;
+
+    /// Prefix of the temp files [`write_temp`] makes for `name`.
+    fn temp_prefix(name: &std::ffi::OsStr) -> String {
+        format!(".{}.tmp-", name.to_string_lossy())
+    }
+
+    /// Remove temp files a crashed writer of `name` left in `dir`: same
+    /// prefix, a regular file (not a symlink) owned by us, last changed more
+    /// than [`STALE_TEMP_AGE`] ago. A live writer finishes within seconds,
+    /// so its temp file is never that old. Best effort: errors are ignored.
+    fn sweep_stale_temps(dir: &Path, name: &std::ffi::OsStr) {
+        let prefix = temp_prefix(name);
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let uid = current_uid();
+        for entry in entries.take(MAX_SWEEP_ENTRIES).flatten() {
+            if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let old = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age > STALE_TEMP_AGE);
+            if meta.file_type().is_file() && meta.uid() == uid && old {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
     /// Write a new 0600 temp file next to `path` with `bytes`, fsynced.
     /// Returns its path and metadata (rename keeps dev, ino, len and mtime).
+    /// Removes stale temp files of `path` first ([`sweep_stale_temps`]).
     fn write_temp(path: &Path, bytes: &[u8]) -> Result<(PathBuf, Metadata)> {
         let dir = parent_of(path)?;
         let name = path
             .file_name()
             .ok_or_else(|| NestError::Config(format!("{} has no file name", path.display())))?;
+        sweep_stale_temps(dir, name);
         let mut rnd = [0u8; 8];
         os_random(&mut rnd)?;
         let tmp = dir.join(format!(
-            ".{}.tmp-{}-{}",
-            name.to_string_lossy(),
+            "{}{}-{}",
+            temp_prefix(name),
             std::process::id(),
             u64::from_le_bytes(rnd)
         ));
@@ -580,11 +630,16 @@ pub(crate) mod private_fs {
         }
     }
 
-    fn sync_dir(dir: &Path) {
-        // Best effort: makes the rename durable on crash.
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
-        }
+    /// fsync `dir`, so a rename or link in it survives a crash. An error is
+    /// returned (the new file may already be in place): the caller must not
+    /// report a secret as safely stored when that is unknown.
+    fn sync_dir(dir: &Path) -> Result<()> {
+        File::open(dir).and_then(|d| d.sync_all()).map_err(|e| {
+            NestError::Io(std::io::Error::new(
+                e.kind(),
+                format!("cannot sync {}: {e}", dir.display()),
+            ))
+        })
     }
 
     /// Atomically replace `path` with `bytes` (temp file + rename). The parent
@@ -602,7 +657,7 @@ pub(crate) mod private_fs {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
-        sync_dir(parent_of(path)?);
+        sync_dir(parent_of(path)?)?;
         Ok(meta)
     }
 
@@ -684,7 +739,7 @@ pub(crate) mod private_fs {
         let res = fs::hard_link(&tmp, path);
         let _ = fs::remove_file(&tmp);
         res?;
-        sync_dir(parent_of(path)?);
+        sync_dir(parent_of(path)?)?;
         Ok(())
     }
 }
@@ -755,6 +810,7 @@ mod tests {
         for res in [Identity::load(&paths), Identity::load_or_create(&paths)] {
             let msg = res.unwrap_err().to_string();
             assert!(msg.contains("symlink"), "{msg}");
+            assert!(msg.contains("or set NEST_HOME to the real path"), "{msg}");
         }
         // Nothing was written through the link.
         assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
@@ -969,6 +1025,56 @@ mod tests {
         let dir = paths.home().join("d.lock");
         std::fs::create_dir(&dir).unwrap();
         assert!(private_fs::open_lock_file(&dir).is_err());
+    }
+
+    /// A crash between writing the temp file and the rename leaves it
+    /// behind; the next write of the same file removes old ones of ours.
+    #[test]
+    fn stale_temp_files_are_swept_on_the_next_write() {
+        let (_t, paths) = home();
+        private_fs::ensure_private_dir(paths.home()).unwrap();
+        let target = paths.home().join("known_peers.toml");
+        let old_at = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let make = |name: &str, age: Option<std::time::SystemTime>| {
+            let p = paths.home().join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            if let Some(t) = age {
+                f.set_modified(t).unwrap();
+            }
+            p
+        };
+        let stale = make(".known_peers.toml.tmp-1-2", Some(old_at));
+        let fresh = make(".known_peers.toml.tmp-3-4", None);
+        let other = make(".approvals.toml.tmp-1-2", Some(old_at));
+        let unrelated = make("notes.txt", Some(old_at));
+        // An old symlink with the prefix is left alone (not a regular file).
+        let link = paths.home().join(".known_peers.toml.tmp-5-6");
+        std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+
+        private_fs::write_private_file_atomic(&target, b"x = 1\n").unwrap();
+        assert!(!stale.exists(), "stale temp file kept");
+        assert!(fresh.exists(), "a live writer's temp file was removed");
+        assert!(other.exists() && unrelated.exists());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert_eq!(std::fs::read(&target).unwrap(), b"x = 1\n");
+    }
+
+    /// The dir fsync after the rename is reported, not ignored. A dir we can
+    /// write but not read makes `open(dir)` fail (root reads it anyway).
+    #[test]
+    fn failed_dir_sync_after_rename_is_an_error() {
+        if private_fs::current_uid() == 0 {
+            eprintln!("skipped: root can open any dir");
+            return;
+        }
+        let (_t, paths) = home();
+        private_fs::ensure_private_dir(paths.home()).unwrap();
+        let target = paths.home().join("f");
+        std::fs::set_permissions(paths.home(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let res = private_fs::write_private_file_atomic(&target, b"x");
+        std::fs::set_permissions(paths.home(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("cannot sync"), "{msg}");
     }
 
     #[test]

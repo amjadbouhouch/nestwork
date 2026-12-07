@@ -605,6 +605,77 @@ fn unshare_never_removes_a_default_or_suggested_rule() {
     assert_eq!(ray.firewall_rules(), before);
 }
 
+/// Self on networks literally named "any", "home" and "work".
+fn any_roster() -> FakeStatus {
+    let net = |name: &str| {
+        network(
+            name,
+            RayRole::Member,
+            vec![peer(2, Some("desktop"), RayPeerState::Active)],
+        )
+    };
+    FakeStatus::new(1)
+        .network(net("any"))
+        .network(net("home"))
+        .network(net("work"))
+}
+
+/// `FirewallShow` writes a rule scoped to a network named "any" exactly as
+/// an any-network rule (rf:src/firewall.rs:1214). With such a network here,
+/// a deny on "any" may cover only that network, so it must not let unshare
+/// say "Done." while a rule on "work" still lets the port in.
+#[test]
+fn unshare_with_a_network_named_any_does_not_trust_a_deny_on_any() {
+    let ray = daemon(any_roster());
+    let (_l, port) = wildcard_listener();
+    let p = port.to_string();
+    ray.add_suggested_rule("work", port);
+    assert_eq!(
+        run(&ray, &["share", &p, "--network", "home"]).status.code(),
+        Some(0)
+    );
+    let _ = changes(&ray);
+    ray.add_deny_rule(port, Some("any"));
+    assert_eq!(ray.firewall_rules()[0].network, "any");
+
+    let out = run(&ray, &["unshare", &p]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{}\n{err}", stdout(&out));
+    assert!(!stdout(&out).contains("Done"), "{}", stdout(&out));
+    assert!(err.contains("still reachable"), "{err}");
+    assert!(err.contains("suggested by network \"work\""), "{err}");
+    assert!(
+        err.contains("this machine is on a network named \"any\"")
+            && err.contains("cannot prove the rule closes the port"),
+        "{err}"
+    );
+    // The share on "home" was removed.
+    let sent = changes(&ray);
+    assert!(
+        matches!(sent.as_slice(), [RayMessage::FirewallRemove { .. }]),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn services_with_a_network_named_any_does_not_say_not_shared() {
+    let ray = daemon(any_roster());
+    let (_l, port) = wildcard_listener();
+    ray.add_suggested_rule("work", port);
+    ray.add_deny_rule(port, Some("any"));
+    let out = run(&ray, &["services"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    let row = text
+        .lines()
+        .find(|l| l.starts_with(&format!("{port} ")))
+        .unwrap_or_else(|| panic!("no row for {port}:\n{text}"));
+    assert!(
+        row.ends_with("shared: any peer on \"work\""),
+        "{row}\n{text}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // services
 

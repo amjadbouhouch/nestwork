@@ -486,21 +486,26 @@ pub fn clean_text_max(s: &str, max_chars: usize) -> String {
 
 /// True for characters that must not reach a terminal or a label raw: C0/C1
 /// controls and DEL, and invisible format characters that can hide or
-/// reorder text: the Arabic letter mark (U+061C), zero-width space, joiners
-/// and LRM/RLM (U+200B–U+200F), line/paragraph separators and bidi
-/// embeddings/overrides (U+2028–U+202E), word joiner, invisible operators
-/// and bidi isolates (U+2060–U+2069), and the BOM / zero-width no-break
-/// space (U+FEFF). The one list every sanitizer uses ([`clean_text`],
+/// reorder text: the soft hyphen (U+00AD), the Arabic letter mark (U+061C),
+/// the Mongolian vowel separator (U+180E), zero-width space, joiners and
+/// LRM/RLM (U+200B–U+200F), line/paragraph separators and bidi
+/// embeddings/overrides (U+2028–U+202E), word joiner, invisible operators,
+/// bidi isolates and the deprecated shaping controls (U+2060–U+206F), the
+/// BOM / zero-width no-break space (U+FEFF), and tag characters
+/// (U+E0000–U+E007F). The one list every sanitizer uses ([`clean_text`],
 /// `files::escape_text`, `ssh::sanitize_label`, approvals names).
 pub fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{061C}'
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
                 | '\u{200B}'..='\u{200F}'
                 | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
+                | '\u{2060}'..='\u{206F}'
                 | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
@@ -516,6 +521,35 @@ mod tests {
             assert_eq!(clean_name(&format!("a{c}b")), "a?b", "U+{:04X}", c as u32);
         }
     }
+
+    #[test]
+    fn soft_hyphen_mongolian_separator_shaping_controls_and_tags_are_unsafe() {
+        for c in [
+            '\u{00AD}',
+            '\u{180E}',
+            '\u{206A}',
+            '\u{206F}',
+            '\u{E0000}',
+            '\u{E0001}',
+            '\u{E0078}',
+            '\u{E007F}',
+        ] {
+            assert!(is_unsafe_char(c), "U+{:04X}", c as u32);
+            assert_eq!(clean_name(&format!("a{c}b")), "a?b", "U+{:04X}", c as u32);
+        }
+        // Neighbours stay visible.
+        for c in [
+            '\u{00AC}',
+            '\u{00AE}',
+            '\u{1810}',
+            '\u{2070}',
+            '\u{E0080}',
+            'é',
+        ] {
+            assert!(!is_unsafe_char(c), "U+{:04X}", c as u32);
+        }
+    }
+
     #[test]
     fn idle_is_unknown_not_offline() {
         assert_eq!(Online::from(PeerState::Idle), Online::Unknown);
