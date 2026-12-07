@@ -1,0 +1,5 @@
+Mesh SSH: on, port 2222
+
+On "home":
+  desktop (8139770ea8, on home, work)  as alice, bob
+  ed4928c628 (ed4928c628, on home)     as any user, including root

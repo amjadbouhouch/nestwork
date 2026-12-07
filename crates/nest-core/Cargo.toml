@@ -38,4 +38,4 @@ rustix.workspace = true        # S6: getuid() for the control boundary and owner
 
 [dev-dependencies]
 tempfile.workspace = true
-nest-testkit.workspace = true  # S1: fake Rayfish daemon in tests/ray_client.rs
+nest-testkit.workspace = true  # S1/S3+: fake Rayfish daemon and test SSH server in tests/

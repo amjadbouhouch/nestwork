@@ -137,7 +137,7 @@ async fn daemon_permission_error_maps_to_ray_permission() {
     );
     let err = client(&ray).status().await.unwrap_err();
     assert!(
-        matches!(&err, NestError::RayPermission { hint } if hint.contains("not authorized")),
+        matches!(&err, NestError::RayPermission { hint } if hint.contains("sudo ray set-operator $USER")),
         "{err:?}"
     );
 }

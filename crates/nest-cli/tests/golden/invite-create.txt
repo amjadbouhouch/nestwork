@@ -1,0 +1,6 @@
+Invite a0000001 for "home" (single-use, expires in 7d):
+
+  BqdXuM3UMqonguYE9psAqeED2tHhXcyiLkT9m6B5LJrAPeeJp5NKyEYakhudFsoUSD2Acg9FrUsUZyHpCpvfvgo1XdowV5WGNvjtAjy4msRgX2fxzAe
+
+On the new machine, run `nestwork join` and paste the code.
+Anyone with the code can join until it expires or is revoked; it is shown only once.

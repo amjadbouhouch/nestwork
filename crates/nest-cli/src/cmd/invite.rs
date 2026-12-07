@@ -1,11 +1,163 @@
-//! `nestwork invite`. Slice S2.
+//! `nestwork invite create|list|revoke`. Slice S2.
+//!
+//! The code of a new invite is printed once, on its own line, and nowhere
+//! else (not in errors, not in logs).
 
+use std::fmt::Write as _;
 use std::process::ExitCode;
 
-/// Create, list or revoke invite codes
-#[derive(Debug, clap::Args)]
-pub struct Args {}
+use nest_core::ray::model::clean_name;
+use nest_core::ray::mutate::{
+    CreatedInvite, InviteEntry, InviteOptions, RayAdmin, RevokeOutcome, parse_expiry,
+};
 
-pub async fn run(_args: Args) -> anyhow::Result<ExitCode> {
-    super::not_implemented("invite")
+/// Create, list or revoke invite codes
+///
+/// Needs operator rights on the Rayfish daemon (`sudo ray set-operator $USER`
+/// once per machine) and must run on a coordinator of the network.
+#[derive(Debug, clap::Args)]
+pub struct Args {
+    #[command(subcommand)]
+    pub action: Action,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum Action {
+    /// Create an invite code and show it once
+    Create {
+        /// Network to invite into (as `nestwork status` names it)
+        network: String,
+        /// How long the code stays valid: 30m, 12h, 7d… (default 7d; 30d with --reusable)
+        #[arg(long, value_name = "DURATION")]
+        expires: Option<String>,
+        /// Hostname the new machine gets when it joins (single-use invites only)
+        #[arg(long, conflicts_with = "reusable")]
+        hostname: Option<String>,
+        /// Let the code admit several machines until it expires
+        #[arg(long)]
+        reusable: bool,
+    },
+    /// List the invites of a network
+    List {
+        /// Network (as `nestwork status` names it)
+        network: String,
+    },
+    /// Revoke an unused invite
+    Revoke {
+        /// Network (as `nestwork status` names it)
+        network: String,
+        /// Invite id from `nestwork invite list` (a unique prefix is enough)
+        id: String,
+    },
+}
+
+pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
+    let admin = RayAdmin::from_env();
+    match args.action {
+        Action::Create {
+            network,
+            expires,
+            hostname,
+            reusable,
+        } => {
+            let expires = expires.as_deref().map(parse_expiry).transpose()?;
+            let opts = InviteOptions {
+                expires,
+                hostname,
+                reusable,
+            };
+            let created = admin.invite_create(&network, opts).await?;
+            print!("{}", render_created(&network, &created));
+        }
+        Action::List { network } => {
+            let invites = admin.invite_list(&network).await?;
+            print!("{}", render_list(&network, &invites));
+        }
+        Action::Revoke { network, id } => {
+            let out = match admin.invite_revoke(&network, &id).await? {
+                RevokeOutcome::Revoked { id, .. } => {
+                    format!("Revoked invite {id} on {:?}.\n", clean_name(&network))
+                }
+                RevokeOutcome::AlreadyRevoked { id } => {
+                    format!("Invite {id} was already revoked; nothing to do.\n")
+                }
+            };
+            print!("{out}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// "7d", "12h", "30m" (largest whole unit, like `ray invite`).
+pub fn human_duration(secs: u64) -> String {
+    match secs {
+        s if s >= 86_400 && s % 86_400 == 0 => format!("{}d", s / 86_400),
+        s if s >= 3_600 && s % 3_600 == 0 => format!("{}h", s / 3_600),
+        s if s >= 60 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
+/// The one place an invite code is printed.
+pub fn render_created(network: &str, c: &CreatedInvite) -> String {
+    let mut out = String::new();
+    let kind = if c.reusable { "reusable" } else { "single-use" };
+    let _ = writeln!(
+        out,
+        "Invite {} for {:?} ({kind}, expires in {}):",
+        c.id,
+        clean_name(network),
+        human_duration(c.expires_secs)
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "  {}", c.code);
+    let _ = writeln!(out);
+    if let Some(h) = &c.hostname {
+        let _ = writeln!(
+            out,
+            "The machine that uses it joins as {:?}.",
+            clean_name(h)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "On the new machine, run `nestwork join` and paste the code."
+    );
+    let _ = writeln!(
+        out,
+        "Anyone with the code can join until it expires or is revoked; it is shown only once."
+    );
+    out
+}
+
+pub fn render_list(network: &str, invites: &[InviteEntry]) -> String {
+    if invites.is_empty() {
+        return format!("No invites on {:?}.\n", clean_name(network));
+    }
+    let rows: Vec<Vec<String>> = invites
+        .iter()
+        .map(|i| {
+            vec![
+                i.id.clone(),
+                i.status.clone(),
+                if i.reusable { "reusable" } else { "single-use" }.into(),
+                i.hostname.clone().unwrap_or_else(|| "-".into()),
+                i.redeemer.clone().unwrap_or_else(|| "-".into()),
+            ]
+        })
+        .collect();
+    super::table(&["ID", "STATUS", "KIND", "HOSTNAME", "USED BY"], &rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_use_the_largest_whole_unit() {
+        assert_eq!(human_duration(7 * 86_400), "7d");
+        assert_eq!(human_duration(36 * 3_600), "36h");
+        assert_eq!(human_duration(5_400), "90m");
+        assert_eq!(human_duration(59), "59s");
+    }
 }
