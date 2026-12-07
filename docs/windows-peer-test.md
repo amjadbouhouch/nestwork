@@ -69,6 +69,21 @@ Tick each. Write what differs in section C, with the exact output.
 
 ## C. Results
 
+Run 2026-12-07, win1 = WSL2 Ubuntu (Path B, kernel 5.15.167.4-microsoft-standard-WSL2), Mac on Rayfish 0.5.21 CLI daemon.
+
 | # | win1 | win2 | Notes / exact output when different |
 |---|---|---|---|
-| | | | |
+| 1 | pass | | PEERS 1, ONLINE 1 |
+| 2 | pass | | `online direct 179.2ms` (Rayfish showed packet loss) |
+| 3 | pass | | 3/3, rtt 70–356 ms |
+| 4–5 | | | interactive: user runs `nestwork shell win1` |
+| 6 | pass | | first connection printed `new host key SHA256:… (pinned)` |
+| 7 | pass | | `hello from win1` |
+| 8 | pass | | `win1:/home` (WSL) |
+| 9 | pass | | prints `<WINDOWS_USER>`; args `'a b'` and `'$HOME;*'` arrive literally; `exit 7` → 7; signal → 143 |
+| 10 | pass | | Mac mesh SSH off, no grants (correct for this Mac) |
+| 11 | pass | | before share: curl timeout; after: `shared-ok` |
+| 12 | pass | | `Done. Nothing else lets TCP port 8765 in…`; curl timeout again |
+| 13 | pass | | `forward win1:8799 --local 18799` → `forwarded-ok`; Ctrl-C exit 0 |
+| 14–15 | | | needs `ray ssh deny`/`allow` on win1 |
+| extra | pass | | `trust-reset win1` forgot the key; next `ls` re-pinned it; `ls win1:/no/such/dir` → `not found`, exit 1 |
