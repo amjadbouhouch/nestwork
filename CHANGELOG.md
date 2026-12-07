@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to Nestwork are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- `nestwork` command-line tool (macOS and Linux): show your Rayfish networks and peers, create and
+  accept invites, and manage who may log in over mesh SSH.
+- Remote access to your own machines: list folders and read files on a peer, run a command, or
+  open an interactive shell; SSH host keys are pinned on first use.
+- Clipboard between machines (on demand, optional automatic sync) and port sharing: list a
+  machine's services, open a local port to your networks, forward a peer's port to this machine.
+- Nestwork engine (`nestwork daemon`): connects to other engines, and only engines you approved
+  may use this machine's clipboard and services (`pending`, `approve`, `deny`, `revoke`).
+- macOS menu bar app: installs or starts Rayfish with one password prompt, creates or joins a
+  network, shows your devices, and keeps the engine running at login.

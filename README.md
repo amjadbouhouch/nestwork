@@ -1,0 +1,58 @@
+# Nestwork
+
+A private mesh network for your own machines, built on [Rayfish](https://github.com/rayfish/rayfish).
+No server of your own has to stay on: machines reach each other directly, and any of them can be
+off without cutting off the rest.
+
+On top of the network, Nestwork lets you:
+
+- copy text on one machine and paste it on another;
+- list folders, read files, run commands or open a shell on another machine;
+- share a local port with your networks, or forward a peer's port to this machine;
+- decide which machines may use this one: every other Nestwork engine needs your approval.
+
+## What is in this repo
+
+- `nestwork`: the command-line tool (`nestwork --help` lists every command).
+- The Nestwork engine, a background service (`nestwork daemon`, or started by the app at login)
+  that other machines' engines talk to.
+- `Nestwork.app`: a macOS menu bar app that sets up Rayfish, creates or joins a network and keeps
+  the engine running ([docs/app-install.md](docs/app-install.md)).
+
+Supported today: macOS and Linux (command line and engine), macOS (menu bar app). Windows and a
+Linux desktop app are planned.
+
+Nestwork talks to a running Rayfish daemon (v0.5.21) and never modifies it.
+
+## Install
+
+Release builds and install scripts: coming in v0.1.0.
+
+Until then, build from source with Rust (the version in `rust-toolchain.toml`):
+
+```sh
+cargo build --release -p nest-cli     # target/release/nestwork
+scripts/bundle-app.sh                 # macOS only: target/bundle/Nestwork.app
+```
+
+## Development
+
+```sh
+scripts/check.sh   # unsafe guard, fmt, clippy -D warnings, all tests
+```
+
+Contributor rules are in [AGENTS.md](AGENTS.md) and [REVIEW.md](REVIEW.md); changes are listed in
+[CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.

@@ -28,6 +28,10 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `crates/nest-app/build.rs` | `APP_COMMANDS`: which commands need a capability grant |
 | `crates/nest-app/tauri.conf.json` | CSP, local-only frontend |
 | `crates/nest-app/capabilities/**` | what each window may call |
+| `.github/workflows/**` | CI and release jobs: token permissions, what gets built and published |
+| `scripts/release.sh` | makes release tags; checks version, CHANGELOG and pins before a release |
+| `scripts/install.sh.in` | install script users run on macOS/Linux (optional sudo); pinned hashes |
+| `scripts/install.ps1.in` | install script users run on Windows; pinned hashes |
 
 ## What broken means here
 - A peer, local user or program gets access it was not granted: a shell, files, clipboard text, a port, or engine control without approval or the right uid.
