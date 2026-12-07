@@ -8,6 +8,7 @@ Plan: docs/headless-core-plan.md (§11 decisions are binding). Targets: macOS an
 scripts/check.sh   # unsafe guard; cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace
 Aliases: `cargo t` (test --workspace), `cargo lint` (clippy -D warnings). Cold build ~1-3 min (iroh via ray-proto), +~1-2 min on macOS for Tauri (first build only).
 `cargo run -p nest-app` needs a GUI session (menu bar icon); tests never do.
+scripts/bundle-app.sh   # macOS: release build → <target>/bundle/Nestwork.app, ad-hoc signed; installs nothing (docs/app-install.md)
 Tests must not need: a Rayfish daemon, a second machine, sudo, network, or the real clipboard. Use nest-testkit.
 Tests needing a real clipboard/terminal are #[ignore] with a reason string.
 Never change env vars in-process (`set_var` is unsafe in edition 2024): set them on a child process.
