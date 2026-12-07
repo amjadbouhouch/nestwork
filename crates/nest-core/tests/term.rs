@@ -480,9 +480,89 @@ async fn shell_tilde_dot_works_when_the_peer_grants_no_window() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         stdin.write_all(b"~.").await.unwrap();
     };
+    let started = Instant::now();
     let (outcome, ()) = bounded(async { tokio::join!(shell, driver) }).await;
     assert_eq!(outcome.unwrap(), Outcome::Disconnected);
     assert_eq!(t.log(), ["enter", "leave"]);
+    // The input queued before `~.` gets a short grace, not the op timeout.
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn shell_tilde_dot_sends_what_came_before_it_in_the_same_read() {
+    // `echo typed-before<Enter>~.` pasted at once: the line still reaches the
+    // peer, then the session disconnects.
+    let r = rig().await;
+    let (io, mut stdin, mut stdout, _stderr) = pipes();
+    let spec = pty();
+    let shell = term::open_shell(&r.session, Some(&spec), None, io, Controls::default());
+    let driver = async {
+        let mut seen = Vec::new();
+        read_until(&mut stdout, &mut seen, b"$ ").await;
+        stdin.write_all(b"echo typed-before\r~.").await.unwrap();
+    };
+    let (outcome, ()) = bounded(async { tokio::join!(shell, driver) }).await;
+    assert_eq!(outcome.unwrap(), Outcome::Disconnected);
+    let (rec, seen) = r
+        .srv
+        .wait_for(Duration::from_secs(5), |r| {
+            r.pty_input.ends_with(b"echo typed-before\r")
+        })
+        .await;
+    assert!(
+        seen,
+        "peer got {:?}",
+        String::from_utf8_lossy(&rec.pty_input)
+    );
+}
+
+/// A stdout that panics on its first write, after a delay (so the session has
+/// already seen the exit status by then).
+struct PanicLater(Option<std::pin::Pin<Box<tokio::time::Sleep>>>);
+
+impl tokio::io::AsyncWrite for PanicLater {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let sleep = self
+            .0
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(500))));
+        std::task::ready!(sleep.as_mut().poll(cx));
+        panic!("test stdout panics");
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn exec_output_writer_panic_is_an_error_not_success() {
+    let r = rig().await;
+    let (stdin, _stdin_w) = duplex(64);
+    let (stderr, _stderr_r) = duplex(64);
+    let io = SessionIo {
+        stdin,
+        stdout: PanicLater(None),
+        stderr,
+    };
+    let argv = ["echo", "hi"].map(String::from).to_vec();
+    let outcome = bounded(term::exec(&r.session, &argv, io, Controls::default())).await;
+    assert!(matches!(outcome, Err(NestError::Io(_))), "{outcome:?}");
 }
 
 /// An exec whose stdout reader never reads: output piles up locally.

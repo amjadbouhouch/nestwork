@@ -63,6 +63,11 @@ const MAX_QUEUED_INPUT: usize = 4 << 20;
 /// Output messages queued for the local stdout/stderr writer.
 const OUTPUT_QUEUE: usize = 32;
 
+/// On `~.`, how long input typed before it may take to reach the peer before
+/// we disconnect anyway (capped by the op timeout). Short: a user types `~.`
+/// mostly when the peer is stuck, and then nothing would be accepted.
+const ESCAPE_FLUSH: Duration = Duration::from_secs(1);
+
 // ---------------------------------------------------------------------------
 // Raw mode guard
 // ---------------------------------------------------------------------------
@@ -194,7 +199,8 @@ pub struct EscapeParser {
 pub struct Fed {
     /// Bytes to send to the peer (everything before a `~.`).
     pub send: Vec<u8>,
-    /// `~.` seen: disconnect after sending `send`; ignore the rest of the input.
+    /// `~.` seen: send `send` (if the peer takes it within a short grace),
+    /// then disconnect; ignore the rest of the input.
     pub disconnect: bool,
 }
 
@@ -261,16 +267,22 @@ fn state_after(b: u8) -> EscState {
 /// One string for the SSH `exec` request. Rayfish runs it as
 /// `<login shell from passwd> -c <string>` (rf:src/ssh/session_env.rs:100-103,
 /// rf:src/ssh/login.rs:33), so the quoting must hold in every common login
-/// shell, not only POSIX `sh`. Each argument is single-quoted; `'` and `\`
-/// are written *outside* the quotes as `\'` and `\\` (close quote, escaped
-/// character, reopen). Inside single quotes fish treats `\'` and `\\` as
-/// escapes, so a bare `\` there could end the quote early; outside quotes a
-/// backslash escapes the next character in sh, bash, zsh, fish, csh and tcsh
-/// alike. The remote program gets exactly these arguments, nothing expanded.
+/// shell, not only POSIX `sh`. Each argument is single-quoted; `'`, `\` and
+/// `!` are written *outside* the quotes as `\'`, `\\` and `\!` (close quote,
+/// escaped character, reopen):
+/// - fish treats `\'` and `\\` as escapes inside single quotes, so a bare `\`
+///   there could end the quote early;
+/// - csh/tcsh expand `!` history (`!#` is "the line so far") even inside
+///   single quotes, which can flip the quoting.
 ///
-/// csh/tcsh limits (they fail, never run something else): an argument with a
-/// newline is an "Unmatched '" error, and `!` may trigger history
-/// substitution ("Event not found").
+/// Outside quotes a backslash makes the next character literal in sh, dash,
+/// bash, zsh, mksh, fish, csh and tcsh alike. The remote program gets exactly
+/// these arguments, nothing expanded.
+///
+/// An argument with a newline or carriage return is refused (usage error,
+/// before anything is dialed): csh/tcsh run `-c` text line by line and go on
+/// after an "Unmatched '" error, so a later line could run as a command, and
+/// no quoting keeps a newline inside one argument there.
 pub fn quote_command(argv: &[String]) -> Result<String> {
     if argv.is_empty() {
         return Err(NestError::Usage(
@@ -280,6 +292,14 @@ pub fn quote_command(argv: &[String]) -> Result<String> {
     if argv.iter().any(|a| a.contains('\0')) {
         return Err(NestError::Usage(
             "a command argument contains a NUL byte".into(),
+        ));
+    }
+    if argv.iter().any(|a| a.contains(['\n', '\r'])) {
+        return Err(NestError::Usage(
+            "a command argument contains a newline, which cannot be passed safely to every \
+             login shell (csh/tcsh would run the next line as a command); put the commands \
+             in a script on the remote machine and run that, or join them with `;`"
+                .into(),
         ));
     }
     Ok(argv
@@ -294,7 +314,7 @@ pub fn quote_arg(arg: &str) -> String {
     let mut q = String::with_capacity(arg.len() + 2);
     q.push('\'');
     for c in arg.chars() {
-        if c == '\'' || c == '\\' {
+        if matches!(c, '\'' | '\\' | '!') {
             q.push('\'');
             q.push('\\');
             q.push(c);
@@ -595,7 +615,13 @@ where
     let tx = Arc::new(tx);
     let (escape_tx, escape_rx) = mpsc::channel::<()>(1);
     let mut escape_rx = Some(escape_rx);
-    let input = tokio::spawn(forward_input(stdin, tx.clone(), escape, escape_tx));
+    let input = tokio::spawn(forward_input(
+        stdin,
+        tx.clone(),
+        escape,
+        escape_tx,
+        ESCAPE_FLUSH.min(op_timeout),
+    ));
     let (out_tx, out_rx) = mpsc::channel::<ChannelMsg>(OUTPUT_QUEUE);
     let mut writer = tokio::spawn(write_output(out_rx, stdout, stderr));
     let resizer = controls
@@ -677,7 +703,9 @@ where
                 w = &mut writer => match w {
                     Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => Ok(Outcome::OutputClosed),
                     Ok(Err(e)) => Err(NestError::Io(e)),
-                    _ => Ok(done),
+                    Ok(Ok(())) => Ok(done),
+                    // The writer panicked: output may be lost, never report success.
+                    Err(e) => Err(NestError::Io(io::Error::other(format!("output writer failed: {e}")))),
                 },
                 Some(sig) = recv_opt(&mut controls.stop) => Ok(Outcome::Interrupted(sig)),
                 () = sleep_opt(deadline.map(|d| d.0)) => {
@@ -775,11 +803,14 @@ type Sending = Pin<Box<dyn Future<Output = std::result::Result<(), russh::Error>
 /// stdin → channel, with the `~.` escape when `escape`; EOF on stdin → EOF
 /// on the channel. Reading never waits for the peer: while a send waits for
 /// window, input keeps being read (and checked for `~.`) into a bounded queue.
+/// On `~.`, input read before it is sent if the peer takes it within
+/// `escape_flush`, then the session is told to disconnect.
 async fn forward_input<I: AsyncRead + Unpin>(
     mut stdin: I,
     tx: Arc<ChannelWriteHalf<Msg>>,
     escape: bool,
     disconnect: mpsc::Sender<()>,
+    escape_flush: Duration,
 ) {
     let mut parser = escape.then(EscapeParser::new);
     let mut buf = vec![0u8; INPUT_CHUNK];
@@ -812,6 +843,19 @@ async fn forward_input<I: AsyncRead + Unpin>(
                         queued.extend_from_slice(&fed.send);
                     }
                     if fed.disconnect {
+                        // Input before the `~.` (e.g. `ls\r~.` pasted at once)
+                        // still goes out, unless the peer takes none of it.
+                        let flush = async {
+                            if let Some(pending) = sending.take()
+                                && pending.await.is_err()
+                            {
+                                return;
+                            }
+                            if !queued.is_empty() {
+                                let _ = tx.data_bytes(std::mem::take(&mut queued)).await;
+                            }
+                        };
+                        let _ = tokio::time::timeout(escape_flush, flush).await;
                         let _ = disconnect.send(()).await;
                         return;
                     }
@@ -1002,8 +1046,21 @@ mod tests {
             quote_command(&["echo".into(), r"a\".into(), "; rm -rf ~ #".into()]).unwrap(),
             r"'echo' 'a'\\'' '; rm -rf ~ #'"
         );
-        // No backslash is ever left inside a quoted run.
-        for a in [r"a\", r"\'; touch pwned #", r"x'y\z", r"\\", "plain"] {
+        // `!` too (csh/tcsh history works inside single quotes).
+        assert_eq!(quote_arg("!"), r"''\!''");
+        assert_eq!(quote_arg("!#"), r"''\!'#'");
+        assert_eq!(quote_arg("a!!b"), r"'a'\!''\!'b'");
+        // No backslash or `!` is ever left inside a quoted run.
+        for a in [
+            r"a\",
+            r"\'; touch pwned #",
+            r"x'y\z",
+            r"\\",
+            "plain",
+            "!#",
+            "x!",
+            r"\!'",
+        ] {
             let q = quote_arg(a);
             let mut inside = false;
             let mut prev_backslash = false;
@@ -1015,6 +1072,7 @@ mod tests {
                         prev_backslash = true;
                         continue;
                     }
+                    '!' => assert!(!inside && prev_backslash, "bare ! in {q}"),
                     _ => {}
                 }
                 prev_backslash = false;
@@ -1026,6 +1084,20 @@ mod tests {
             quote_command(&["a\0b".into()]),
             Err(NestError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn quoting_refuses_newlines() {
+        for bad in ["x\n; touch pwned; echo ", "\ny", "a\rb", "\r\n"] {
+            let argv = vec!["printf".to_string(), bad.to_string()];
+            match quote_command(&argv) {
+                Err(NestError::Usage(msg)) => {
+                    assert!(msg.contains("newline"), "{msg}");
+                    assert!(msg.contains("script"), "{msg}");
+                }
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
     }
 
     #[test]
