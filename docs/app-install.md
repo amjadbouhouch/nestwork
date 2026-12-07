@@ -28,6 +28,10 @@ set, under that directory), signs it ad hoc and prints the path. Running it agai
 bundle. It needs no sudo, no tauri-cli and no npm, and it installs nothing. On Linux it prints a
 line and exits 2.
 
+Options (the release workflow uses both): `--target x86_64-apple-darwin` (or
+`aarch64-apple-darwin`) builds for that Mac instead of this one (`rustup target add <triple>`
+first); `--out <dir>` puts `Nestwork.app` in `<dir>` instead of `<target dir>/bundle`.
+
 Check the result (optional):
 
 ```sh
