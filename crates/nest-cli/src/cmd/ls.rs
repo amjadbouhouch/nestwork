@@ -23,7 +23,8 @@ use super::remote;
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// `<peer>:<path>`, e.g. `desktop:~/Projects`
-    pub target: String,
+    #[arg(value_parser = remote::parse_target)]
+    pub target: remote::Target,
     /// Print JSON (exact names, escaped) instead of text
     #[arg(long)]
     pub json: bool,

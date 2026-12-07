@@ -28,7 +28,8 @@ const MAX_MAX: u64 = 256 << 20;
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// `<peer>:<path>`, e.g. `desktop:notes.md`
-    pub target: String,
+    #[arg(value_parser = remote::parse_target)]
+    pub target: remote::Target,
     /// Print at most this many bytes (up to 256 MiB)
     #[arg(long, default_value_t = files::DEFAULT_MAX_BYTES,
           value_parser = clap::value_parser!(u64).range(0..=MAX_MAX))]

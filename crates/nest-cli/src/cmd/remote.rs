@@ -3,17 +3,31 @@
 //! Shared by every command that reaches a peer over mesh SSH: `ls` and `cat`
 //! (S4), `shell`/`exec` (S7), `forward` (S9). Keep the lookup here only.
 //!
-//! - [`parse_spec`]: split `desktop:~/x` (or `[fd00::1]:x` for a mesh IPv6).
+//! - [`Target`] / [`parse_target`]: a clap `value_parser` for `desktop:~/x`
+//!   (or `[fd00::1]:x` for a mesh IPv6); a malformed target is a usage
+//!   error (exit 2) before anything runs.
 //! - [`resolve_peer`]: name → `Overview::find` (S1 errors: unknown /
-//!   ambiguous) → [`SshPeer`] on the mesh SSH port from `FirewallSshShow`.
-//! - [`resolve`]: both, for a `<peer>:<path>` argument.
+//!   ambiguous) → [`SshPeer`] via `ssh::peer_for_machine` (port from
+//!   `[ssh.ports]`, else `FirewallSshShow`). A missing mesh IPv6 is reported
+//!   by `ssh::connect` (S3), in one place.
+//! - [`resolve`]: [`resolve_peer`] for a parsed [`Target`].
 //! - [`connect`]: S3 connect with the default login user rules; prints the
 //!   "new host key" notice to stderr.
+//!
+//! Use in a command: `#[arg(value_parser = remote::parse_target)] target: remote::Target`.
 
-use anyhow::Context;
+use nest_core::Paths;
 use nest_core::ray::{Machine, RayClient};
 use nest_core::ssh::{self, SshPeer, SshSession};
-use nest_core::{NestError, Paths};
+
+/// A parsed `<peer>:<path>` argument (no lookup yet).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// Machine name, short id, endpoint id or mesh IPv6, as typed.
+    pub peer: String,
+    /// The path part as typed (`""` = remote home).
+    pub path: String,
+}
 
 /// A resolved `<peer>:<path>` argument.
 #[derive(Debug, Clone)]
@@ -23,54 +37,50 @@ pub struct Remote {
     pub path: String,
 }
 
-/// Split `<peer>:<path>` at the first `:`. A mesh IPv6 peer goes in
-/// brackets: `[fd00::1]:notes.md`. The path may be empty (remote home).
-pub fn parse_spec(spec: &str) -> anyhow::Result<(&str, &str)> {
+const TARGET_FORM: &str = "write <peer>:<path>, e.g. desktop:~/notes.md";
+
+/// clap `value_parser`: split `<peer>:<path>` at the first `:`. A mesh IPv6
+/// peer goes in brackets: `[fd00::1]:notes.md`. The path may be empty
+/// (remote home). Errors become clap usage errors (exit 2).
+pub fn parse_target(spec: &str) -> Result<Target, String> {
     let (peer, path) = if let Some(rest) = spec.strip_prefix('[') {
         let (ip, after) = rest
             .split_once(']')
-            .with_context(|| format!("{spec:?}: missing `]` after the IPv6 address"))?;
+            .ok_or_else(|| format!("missing `]` after the IPv6 address; {TARGET_FORM}"))?;
         let path = after
             .strip_prefix(':')
-            .with_context(|| format!("{spec:?}: expected `:` after `]`"))?;
+            .ok_or_else(|| format!("expected `:` after `]`; {TARGET_FORM}"))?;
         (ip, path)
     } else {
-        spec.split_once(':').with_context(|| {
-            format!("{spec:?} names no machine; write <peer>:<path>, e.g. desktop:~/notes.md")
-        })?
+        spec.split_once(':')
+            .ok_or_else(|| format!("names no machine; {TARGET_FORM}"))?
     };
-    anyhow::ensure!(
-        !peer.is_empty(),
-        "{spec:?} names no machine; write <peer>:<path>, e.g. desktop:~/notes.md"
-    );
-    Ok((peer, path))
+    if peer.is_empty() {
+        return Err(format!("names no machine; {TARGET_FORM}"));
+    }
+    Ok(Target {
+        peer: peer.to_owned(),
+        path: path.to_owned(),
+    })
 }
 
 /// Find `name` in Rayfish status and build its SSH target. Errors:
-/// Rayfish down (exit 3), unknown or ambiguous name (S1), no mesh IPv6.
+/// Rayfish down (exit 3), unknown or ambiguous name (S1), bad config.toml.
 pub async fn resolve_peer(name: &str) -> anyhow::Result<(Machine, SshPeer)> {
     let client = RayClient::from_env();
     let overview = client.overview().await?;
     let machine = overview.find(name)?.clone();
-    if machine.ipv6().is_none() {
-        return Err(NestError::Protocol(format!(
-            "Rayfish reports no mesh IPv6 address for {}; cannot reach it over mesh SSH",
-            machine.label()
-        ))
-        .into());
-    }
-    let port = ssh::mesh_ssh_port(&client).await?;
-    let peer = SshPeer::from_machine(&machine, port);
+    let paths = Paths::from_env()?;
+    let peer = ssh::peer_for_machine(&paths, &client, &machine).await?;
     Ok((machine, peer))
 }
 
-/// [`parse_spec`] + [`resolve_peer`].
-pub async fn resolve(spec: &str) -> anyhow::Result<Remote> {
-    let (name, path) = parse_spec(spec)?;
-    let (_machine, peer) = resolve_peer(name).await?;
+/// [`resolve_peer`] for a parsed target.
+pub async fn resolve(target: &Target) -> anyhow::Result<Remote> {
+    let (_machine, peer) = resolve_peer(&target.peer).await?;
     Ok(Remote {
         peer,
-        path: path.to_owned(),
+        path: target.path.clone(),
     })
 }
 
@@ -88,26 +98,35 @@ pub async fn connect(peer: &SshPeer, user: Option<&str>) -> anyhow::Result<SshSe
 mod tests {
     use super::*;
 
+    fn t(spec: &str) -> (String, String) {
+        let t = parse_target(spec).unwrap();
+        (t.peer, t.path)
+    }
+
+    fn pair(a: &str, b: &str) -> (String, String) {
+        (a.to_owned(), b.to_owned())
+    }
+
     #[test]
     fn splits_at_first_colon() {
-        assert_eq!(parse_spec("desktop:~/x").unwrap(), ("desktop", "~/x"));
-        assert_eq!(parse_spec("desktop:").unwrap(), ("desktop", ""));
-        assert_eq!(parse_spec("d:a:b").unwrap(), ("d", "a:b"));
-        assert_eq!(parse_spec("d:/etc/hosts").unwrap(), ("d", "/etc/hosts"));
+        assert_eq!(t("desktop:~/x"), pair("desktop", "~/x"));
+        assert_eq!(t("desktop:"), pair("desktop", ""));
+        assert_eq!(t("d:a:b"), pair("d", "a:b"));
+        assert_eq!(t("d:/etc/hosts"), pair("d", "/etc/hosts"));
     }
 
     #[test]
     fn bracketed_ipv6() {
-        assert_eq!(parse_spec("[fd00::1]:n.md").unwrap(), ("fd00::1", "n.md"));
-        assert_eq!(parse_spec("[fd00::1]:").unwrap(), ("fd00::1", ""));
-        assert!(parse_spec("[fd00::1]n.md").is_err());
-        assert!(parse_spec("[fd00::1").is_err());
+        assert_eq!(t("[fd00::1]:n.md"), pair("fd00::1", "n.md"));
+        assert_eq!(t("[fd00::1]:"), pair("fd00::1", ""));
+        assert!(parse_target("[fd00::1]n.md").is_err());
+        assert!(parse_target("[fd00::1").is_err());
     }
 
     #[test]
     fn needs_a_peer() {
-        assert!(parse_spec("notes.md").is_err());
-        assert!(parse_spec(":notes.md").is_err());
-        assert!(parse_spec("[]:x").is_err());
+        assert!(parse_target("notes.md").is_err());
+        assert!(parse_target(":notes.md").is_err());
+        assert!(parse_target("[]:x").is_err());
     }
 }

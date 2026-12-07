@@ -9,8 +9,8 @@ use std::process::{Output, Stdio};
 
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
 use nest_testkit::fake_ray::{
-    FakeRay, FakeStatus, Kind, RayMessage, RayPeerState, RayRole, Reply, network, peer,
-    stale_socket,
+    FakeRay, FakeStatus, Kind, RayMessage, RayPeerState, RayRole, Reply, endpoint_hex, network,
+    peer, stale_socket,
 };
 use nest_testkit::homes::TempHome;
 use nest_testkit::ssh_server::{TestSshServer, sftp_server_path};
@@ -299,6 +299,7 @@ async fn peer_offline_is_s3_error() {
     let err = text(&out.stderr);
     assert!(err.contains("offline or unreachable"), "{err}");
     assert!(err.contains(&format!("mesh SSH port {port}")), "{err}");
+    assert!(err.contains("[ssh.ports] in config.toml"), "{err}");
 }
 
 #[tokio::test]
@@ -313,7 +314,61 @@ async fn rayfish_down_exits_3() {
 async fn target_without_peer_is_an_error() {
     let nest = TempHome::new().unwrap();
     let sock = stale_socket(nest.root());
-    let out = nestwork_at(&sock, &nest, &["ls", "notes.md"]).await;
+    // Usage error (exit 2), before Rayfish or the network is touched.
+    for bad in ["notes.md", ":x", "[fd00::1]x"] {
+        let out = nestwork_at(&sock, &nest, &["ls", bad]).await;
+        assert_eq!(out.status.code(), Some(2), "{bad}: {}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("<peer>:<path>"), "{bad}");
+    }
+    let out = nestwork_at(&sock, &nest, &["cat", "notes.md"]).await;
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[tokio::test]
+async fn ssh_ports_override_wins_over_local_port() {
+    need_sftp_server!();
+    let e = env().await;
+    fs::write(e.path("hi.txt"), b"hi").unwrap();
+    // Rayfish reports a local port nothing listens on; config.toml points
+    // this peer at the test server.
+    let closed = {
+        let l = std::net::TcpListener::bind("[::1]:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let ray = daemon(roster(Ipv6Addr::LOCALHOST), closed);
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(e.nest.paths().home())
+            .unwrap();
+    }
+    for key in ["desktop".to_owned(), format!("\"{}\"", endpoint_hex(2))] {
+        fs::write(
+            e.nest.paths().config_file(),
+            format!("[ssh.ports]\n{key} = {}\n", e.srv.port()),
+        )
+        .unwrap();
+        let out = nestwork_at(
+            ray.socket(),
+            &e.nest,
+            &["cat", "desktop:hi.txt", "--user", USER],
+        )
+        .await;
+        assert_eq!(out.status.code(), Some(0), "{key}: {}", text(&out.stderr));
+        assert_eq!(out.stdout, b"hi");
+    }
+    // The override is used without asking Rayfish for the local port.
+    let kinds = ray.request_kinds();
+    assert!(!kinds.iter().any(|k| k == "FirewallSshShow"), "{kinds:?}");
+    // Without the override the local (closed) port is used: offline.
+    fs::write(e.nest.paths().config_file(), "").unwrap();
+    let out = nestwork_at(
+        ray.socket(),
+        &e.nest,
+        &["cat", "desktop:hi.txt", "--user", USER],
+    )
+    .await;
     assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out.stderr).contains("<peer>:<path>"));
+    assert!(text(&out.stderr).contains(&format!("mesh SSH port {closed}")));
 }
