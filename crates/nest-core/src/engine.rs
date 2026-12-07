@@ -310,11 +310,20 @@ impl EngineConfig {
 // ---------------------------------------------------------------------------
 
 /// The engine's link handler. Ping is answered by [`LinkServer`] itself;
-/// clipboard (S8) and services (S9) answer `Unsupported` until those slices.
+/// clipboard (S8) answers `Unsupported` until that slice.
 #[derive(Debug, Default)]
 pub struct EngineLinkHandler;
 
-impl LinkHandler for EngineLinkHandler {}
+impl LinkHandler for EngineLinkHandler {
+    /// S9: this machine's listening TCP ports. The link server calls it for
+    /// approved engines only.
+    async fn list_services(
+        &self,
+        _peer: &crate::link::LinkPeer,
+    ) -> std::result::Result<crate::link::rpc::ServiceList, crate::link::rpc::RpcError> {
+        crate::services::list_for_link().await
+    }
+}
 
 struct Fetched {
     at: Instant,

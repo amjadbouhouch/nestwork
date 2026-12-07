@@ -515,7 +515,7 @@ pub struct FirewallList {
 
 /// Resolve `name` to a machine on `network`. The roster entry (its id) is
 /// what goes to Rayfish.
-fn machine_on<'a>(overview: &'a Overview, network: &str, name: &str) -> Result<&'a Machine> {
+pub fn machine_on<'a>(overview: &'a Overview, network: &str, name: &str) -> Result<&'a Machine> {
     let m = overview.find(name)?;
     if !m.networks.iter().any(|n| n.name == network) {
         return Err(NestError::NoMatch(format!(
