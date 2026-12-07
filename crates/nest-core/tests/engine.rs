@@ -152,7 +152,20 @@ async fn run_dir_symlink_refuses_start() {
         .await
         .expect_err("start must be refused");
     assert!(err.to_string().contains("symlink"), "{err}");
+    // NEST_HOME does not move run/, so its hint would not help (NW-17e).
+    assert!(!err.to_string().contains("NEST_HOME"), "{err}");
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    // A client is refused the same way.
+    let err = ControlClient::new(&p)
+        .status()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("symlink") && err.contains("Remove the link"),
+        "{err}"
+    );
+    assert!(!err.contains("NEST_HOME"), "{err}");
 }
 
 #[tokio::test]

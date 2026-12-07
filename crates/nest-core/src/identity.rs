@@ -382,10 +382,28 @@ pub(crate) mod private_fs {
         ))
     }
 
-    fn dir_symlink_refused(dir: &Path) -> NestError {
+    /// Which directory a check is about, for the fix hint.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DirKind {
+        /// The Nestwork home (`NEST_HOME` can point at the real path).
+        Home,
+        /// A dir Nestwork makes inside the home (`run/`): `NEST_HOME` does
+        /// not move it, and Nestwork creates it again once the link is gone.
+        Sub,
+    }
+
+    fn dir_symlink_refused(dir: &Path, kind: DirKind) -> NestError {
+        let fix = match kind {
+            DirKind::Home => {
+                "Replace it with a real directory (mode 700), or set NEST_HOME to the real path"
+            }
+            DirKind::Sub => {
+                "Remove the link (its target is not touched); Nestwork creates a private \
+                 directory there again"
+            }
+        };
         NestError::Config(format!(
-            "{} is a symlink; Nestwork refuses a symlinked directory for its secrets. \
-             Replace it with a real directory (mode 700), or set NEST_HOME to the real path",
+            "{} is a symlink; Nestwork refuses a symlinked directory for its secrets. {fix}",
             dir.display()
         ))
     }
@@ -422,6 +440,16 @@ pub(crate) mod private_fs {
 
     /// [`ensure_private_dir`] with the owner uid given (tests simulate another uid).
     pub(crate) fn ensure_private_dir_owned(dir: &Path, uid: u32) -> Result<()> {
+        ensure_dir(dir, uid, DirKind::Home)
+    }
+
+    /// [`ensure_private_dir_owned`] for a dir inside the home (`run/`): the
+    /// same checks, with a fix hint that fits it.
+    pub(crate) fn ensure_private_subdir_owned(dir: &Path, uid: u32) -> Result<()> {
+        ensure_dir(dir, uid, DirKind::Sub)
+    }
+
+    fn ensure_dir(dir: &Path, uid: u32, kind: DirKind) -> Result<()> {
         match fs::symlink_metadata(dir) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -437,7 +465,7 @@ pub(crate) mod private_fs {
             }
             Err(e) => return Err(e.into()),
         }
-        check_private_dir_owned(dir, uid).map(|_| ())
+        check_dir(dir, uid, kind).map(|_| ())
     }
 
     /// `dir` must be a real directory (not a symlink) owned by us with no
@@ -448,6 +476,15 @@ pub(crate) mod private_fs {
 
     /// [`check_private_dir`] with the owner uid given (tests simulate another uid).
     pub(crate) fn check_private_dir_owned(dir: &Path, uid: u32) -> Result<FileId> {
+        check_dir(dir, uid, DirKind::Home)
+    }
+
+    /// [`check_private_dir`] for a dir inside the home (`run/`).
+    pub(crate) fn check_private_subdir(dir: &Path) -> Result<FileId> {
+        check_dir(dir, current_uid(), DirKind::Sub)
+    }
+
+    fn check_dir(dir: &Path, uid: u32, kind: DirKind) -> Result<FileId> {
         let meta = match fs::symlink_metadata(dir) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -458,7 +495,7 @@ pub(crate) mod private_fs {
             Err(e) => return Err(e.into()),
         };
         if meta.file_type().is_symlink() {
-            return Err(dir_symlink_refused(dir));
+            return Err(dir_symlink_refused(dir, kind));
         }
         if !meta.is_dir() {
             return Err(NestError::Config(format!(

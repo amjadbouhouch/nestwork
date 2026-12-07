@@ -156,7 +156,7 @@ pub struct ServerStats {
 /// Create `run/` 0700 if missing; refuse it if it is a symlink, not a dir,
 /// open to group/other, or not owned by `owner_uid`. Blocking.
 pub fn prepare_run_dir(dir: &Path, owner_uid: u32) -> Result<()> {
-    private_fs::ensure_private_dir_owned(dir, owner_uid)
+    private_fs::ensure_private_subdir_owned(dir, owner_uid)
 }
 
 /// The single-instance lock of one home. Released when dropped (or when the
@@ -535,6 +535,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(msg.contains("symlink"), "{msg}");
+        // NEST_HOME does not move run/; removing the link fixes it (NW-17e).
+        assert!(!msg.contains("NEST_HOME"), "{msg}");
+        assert!(msg.contains("Remove the link"), "{msg}");
     }
 
     /// Tests cannot chown to another uid, so the expected owner is changed
