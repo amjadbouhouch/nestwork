@@ -502,7 +502,7 @@ impl SshSession {
 }
 
 /// RFC 4254 signal name (without `SIG`). Custom names come from the peer: sanitized.
-fn signal_name_of(sig: &Sig) -> String {
+pub(crate) fn signal_name_of(sig: &Sig) -> String {
     let name = match sig {
         Sig::ABRT => "ABRT",
         Sig::ALRM => "ALRM",

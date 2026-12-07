@@ -89,7 +89,9 @@ pub async fn connect(peer: &SshPeer, user: Option<&str>) -> anyhow::Result<SshSe
     let paths = Paths::from_env()?;
     let session = ssh::connect(&paths, peer, user).await?;
     if let Some(notice) = session.new_host_key_notice() {
-        eprintln!("nestwork: {notice}");
+        // Not `eprintln!`: it panics when stderr is closed (EPIPE/EIO).
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "nestwork: {notice}");
     }
     Ok(session)
 }

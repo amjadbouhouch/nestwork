@@ -12,6 +12,7 @@
 //!     .host_key_seed([7; 32])       // fixed key; default is random
 //!     .home_dir("/tmp/some/dir")    // cwd + HOME of exec/shell/sftp children
 //!     // fault knobs: .never_confirm_channel_opens() .never_answer_requests() .never_finish_exec()
+//!     //   .never_close_after_exit() .never_grant_window() .never_answer_close()
 //!     .start()
 //!     .await?;
 //! let _addr = server.addr();        // [::1]:<port>
@@ -22,8 +23,11 @@
 //! ```
 //!
 //! Handlers:
-//! - `exec`: `/bin/sh -c <command>`; stdin/stdout/stderr piped; `exit-status`,
-//!   or `exit-signal` when the child is killed by a signal (as Rayfish does).
+//! - `exec`: `/bin/sh -c <command>` (or `.login_shell(path)`); stdin/stdout/stderr
+//!   piped; `exit-status`, or `exit-signal` when the child is killed by a
+//!   signal (as Rayfish does).
+//! - channel close from the client: SIGHUP to the process still running
+//!   under it, as Rayfish does (recorded in `hangups`).
 //! - `shell` without PTY: `/bin/sh` with pipes.
 //! - `shell` with PTY: an echo-PTY stub (no real pty): echoes typed bytes,
 //!   runs each line with `/bin/sh -c` and prints its output with CRLF,
@@ -122,6 +126,12 @@ pub struct Recorded {
     pub direct_tcpip: Vec<(String, u32)>,
     /// `direct-streamlocal` socket paths.
     pub direct_streamlocal: Vec<String>,
+    /// Session channels the client closed.
+    pub channel_closes: usize,
+    /// Pids sent SIGHUP because the client closed their channel.
+    pub hangups: Vec<u32>,
+    /// Bytes received on PTY shell channels, in order.
+    pub pty_input: Vec<u8>,
 }
 
 /// Builder for [`TestSshServer`]. Start with [`TestSshServer::builder`].
@@ -132,6 +142,7 @@ pub struct TestSshServerBuilder {
     host_key: Option<PrivateKey>,
     home_dir: Option<PathBuf>,
     sftp_server: Option<PathBuf>,
+    login_shell: Option<PathBuf>,
     stalls: Stalls,
 }
 
@@ -141,6 +152,9 @@ struct Stalls {
     channel_opens: bool,
     requests: bool,
     exec_output: bool,
+    close_after_exit: bool,
+    window: bool,
+    close: bool,
 }
 
 impl TestSshServerBuilder {
@@ -160,6 +174,35 @@ impl TestSshServerBuilder {
     /// Accept exec requests but run nothing: no output, no exit status, no close.
     pub fn never_finish_exec(mut self) -> Self {
         self.stalls.exec_output = true;
+        self
+    }
+
+    /// Send `exit-status`, then never send EOF or close the channel.
+    pub fn never_close_after_exit(mut self) -> Self {
+        self.stalls.close_after_exit = true;
+        self
+    }
+
+    /// Advertise a zero receive window on every channel and never grow it:
+    /// the client can open channels and send requests but no data.
+    pub fn never_grant_window(mut self) -> Self {
+        self.stalls.window = true;
+        self
+    }
+
+    /// A peer that hangs when the client closes a channel: the close is never
+    /// handled (no hangup, no CLOSE back) and the connection answers nothing
+    /// after it, keepalives included.
+    pub fn never_answer_close(mut self) -> Self {
+        self.stalls.close = true;
+        self
+    }
+
+    /// Run exec commands as `<shell> -c <command>`, like Rayfish runs the
+    /// login shell from passwd (rf:src/ssh/session_env.rs:100-103).
+    /// Default `/bin/sh`.
+    pub fn login_shell(mut self, shell: impl Into<PathBuf>) -> Self {
+        self.login_shell = Some(shell.into());
         self
     }
 
@@ -212,6 +255,11 @@ impl TestSshServerBuilder {
             auth_rejection_time_initial: Some(Duration::ZERO),
             inactivity_timeout: None,
             nodelay: true,
+            window_size: if self.stalls.window {
+                0
+            } else {
+                server::Config::default().window_size
+            },
             ..server::Config::default()
         });
         let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await?;
@@ -225,6 +273,7 @@ impl TestSshServerBuilder {
             },
             home_dir: self.home_dir,
             sftp_server: self.sftp_server.or_else(sftp_server_path),
+            login_shell: self.login_shell.unwrap_or_else(|| PathBuf::from("/bin/sh")),
             stalls: self.stalls,
             recorded: tx,
             tasks: Mutex::new(Vec::new()),
@@ -323,6 +372,7 @@ struct Shared {
     users: Option<Vec<String>>,
     home_dir: Option<PathBuf>,
     sftp_server: Option<PathBuf>,
+    login_shell: PathBuf,
     stalls: Stalls,
     recorded: watch::Sender<Recorded>,
     /// Connection and channel tasks, aborted by `drop_connections`.
@@ -367,6 +417,7 @@ async fn accept_loop(listener: TcpListener, config: Arc<server::Config>, shared:
             ptys: HashMap::new(),
             held_opens: Vec::new(),
             held_channels: Vec::new(),
+            children: HashMap::new(),
         };
         let config = config.clone();
         shared.spawn(async move {
@@ -387,9 +438,19 @@ struct ConnHandler {
     /// (dropping an open handle would refuse it).
     held_opens: Vec<ChannelOpenHandle>,
     held_channels: Vec<Channel<Msg>>,
+    /// Pid of the process running under each started session channel.
+    children: HashMap<ChannelId, ChildPid>,
 }
 
+/// Pid of a channel's running process (`None` once it exited).
+type ChildPid = Arc<Mutex<Option<u32>>>;
+
 impl ConnHandler {
+    /// A pid slot for `channel`, read by `channel_close`.
+    fn child_slot(&mut self, channel: ChannelId) -> ChildPid {
+        self.children.entry(channel).or_default().clone()
+    }
+
     /// With `never_confirm_channel_opens`, park the open (returns `None`);
     /// otherwise hand it back.
     fn stall_open(
@@ -451,8 +512,32 @@ impl server::Handler for ConnHandler {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // Like Rayfish (rf:src/ssh.rs:1225-1237): the client closed the
+        // channel, so hang up what still runs under it. Rayfish signals the
+        // process group of a PTY session; here every child is a single
+        // process in the test runner's group, so only that pid is signalled.
+        if self.shared.stalls.close {
+            std::future::pending::<()>().await;
+        }
         self.channels.remove(&channel);
         self.ptys.remove(&channel);
+        let pid = self
+            .children
+            .remove(&channel)
+            .and_then(|slot| *slot.lock().unwrap());
+        if let Some(pid) = pid {
+            let _ = Command::new("kill")
+                .args(["-HUP", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        self.shared.record(|r| {
+            r.channel_closes += 1;
+            r.hangups.extend(pid);
+        });
         Ok(())
     }
 
@@ -534,10 +619,12 @@ impl server::Handler for ConnHandler {
             self.held_channels.push(ch);
             return Ok(());
         }
-        let mut cmd = self.shared.command("/bin/sh");
+        let mut cmd = self.shared.command(&self.shared.login_shell);
         cmd.arg("-c").arg(&command);
+        let slot = self.child_slot(channel);
+        let stall = self.shared.stalls.close_after_exit;
         self.shared
-            .spawn(run_piped(ch, cmd, true, session.handle()));
+            .spawn(run_piped(ch, cmd, true, session.handle(), slot, stall));
         Ok(())
     }
 
@@ -555,12 +642,15 @@ impl server::Handler for ConnHandler {
             return Ok(());
         };
         session.channel_success(channel)?;
+        let slot = self.child_slot(channel);
         if self.ptys.contains_key(&channel) {
-            self.shared.spawn(run_pty_stub(ch, self.shared.clone()));
+            self.shared
+                .spawn(run_pty_stub(ch, self.shared.clone(), slot));
         } else {
             let cmd = self.shared.command("/bin/sh");
+            let stall = self.shared.stalls.close_after_exit;
             self.shared
-                .spawn(run_piped(ch, cmd, true, session.handle()));
+                .spawn(run_piped(ch, cmd, true, session.handle(), slot, stall));
         }
         Ok(())
     }
@@ -580,8 +670,14 @@ impl server::Handler for ConnHandler {
             ("sftp", Some(path), Some(ch)) => {
                 session.channel_success(channel)?;
                 let cmd = self.shared.command(path);
-                self.shared
-                    .spawn(run_piped(ch, cmd, false, session.handle()));
+                self.shared.spawn(run_piped(
+                    ch,
+                    cmd,
+                    false,
+                    session.handle(),
+                    ChildPid::default(),
+                    false,
+                ));
             }
             (_, _, ch) => {
                 if let Some(ch) = ch {
@@ -657,6 +753,39 @@ impl server::Handler for ConnHandler {
     }
 }
 
+/// One-letter state of `pid` as `ps` shows it (`R`, `S`, `T` stopped,
+/// `Z` zombie, …), or `None` if there is no such process. Reads `/proc` on
+/// Linux, `ps` elsewhere.
+pub fn process_state(pid: u32) -> Option<char> {
+    #[cfg(target_os = "linux")]
+    {
+        // /proc/<pid>/stat: "<pid> (<comm>) <state> ..."; comm may hold ')'.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.trim_start().chars().next()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).trim().chars().next()
+    }
+}
+
+/// Whether `pid` is still running: exists and is not a zombie. A process the
+/// server hung up stays a zombie until its `run_piped` task reaps it, which
+/// can be late when that task is still blocked on channel output, so
+/// `kill -0` alone would call it alive.
+pub fn process_running(pid: u32) -> bool {
+    process_state(pid).is_some_and(|state| state != 'Z' && state != 'X')
+}
+
 /// Run `cmd` with stdin/stdout(/stderr) wired to the channel, then end the
 /// channel like Rayfish does (`rf:src/ssh.rs:695-710`): `exit-status` for a
 /// normal exit, `exit-signal` (no status) for a child killed by a signal.
@@ -665,6 +794,8 @@ async fn run_piped(
     mut cmd: Command,
     with_stderr: bool,
     handle: server::Handle,
+    pid: ChildPid,
+    never_close: bool,
 ) {
     let id = channel.id();
     let (mut rx, tx) = channel.split();
@@ -685,6 +816,7 @@ async fn run_piped(
             return;
         }
     };
+    *pid.lock().unwrap() = child.id();
     let mut stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -708,6 +840,7 @@ async fn run_piped(
     let err = pump(stderr, tx.make_writer_ext(Some(1)));
     let _ = tokio::join!(out, err);
     let status = child.wait().await;
+    *pid.lock().unwrap() = None;
     input.abort();
     match status {
         Ok(s) => match (s.code(), {
@@ -736,12 +869,17 @@ async fn run_piped(
             let _ = tx.exit_status(255).await;
         }
     }
+    if never_close {
+        // Hold the channel open (no EOF, no close) until the server stops.
+        std::future::pending::<()>().await;
+    }
     let _ = tx.eof().await;
     let _ = tx.close().await;
 }
 
-/// Unix signal number → SSH signal name (numbers shared by macOS and Linux,
-/// plus USR1 which differs).
+/// Unix signal number → SSH signal name, as Rayfish maps it
+/// (rf:src/ssh/session.rs:60-77 table, :119-125): its 16 names, else the bare
+/// number (`Sig::Custom("31")`, no `SIG` prefix).
 fn sig_from_number(n: i32) -> Sig {
     match n {
         1 => Sig::HUP,
@@ -755,11 +893,24 @@ fn sig_from_number(n: i32) -> Sig {
         13 => Sig::PIPE,
         14 => Sig::ALRM,
         15 => Sig::TERM,
+        28 => Sig::Custom("WINCH".into()),
         #[cfg(target_os = "linux")]
         10 => Sig::USR1,
+        #[cfg(target_os = "linux")]
+        12 => Sig::Custom("USR2".into()),
+        #[cfg(target_os = "linux")]
+        18 => Sig::Custom("CONT".into()),
+        #[cfg(target_os = "linux")]
+        20 => Sig::Custom("TSTP".into()),
         #[cfg(target_os = "macos")]
         30 => Sig::USR1,
-        other => Sig::Custom(format!("SIG{other}")),
+        #[cfg(target_os = "macos")]
+        31 => Sig::Custom("USR2".into()),
+        #[cfg(target_os = "macos")]
+        19 => Sig::Custom("CONT".into()),
+        #[cfg(target_os = "macos")]
+        18 => Sig::Custom("TSTP".into()),
+        other => Sig::Custom(other.to_string()),
     }
 }
 
@@ -775,7 +926,7 @@ where
 }
 
 /// Echo-PTY stub: echo typed bytes, run each line with `/bin/sh -c`, CRLF output.
-async fn run_pty_stub(channel: Channel<Msg>, shared: Arc<Shared>) {
+async fn run_pty_stub(channel: Channel<Msg>, shared: Arc<Shared>, pid: ChildPid) {
     let (mut rx, tx) = channel.split();
     const PROMPT: &[u8] = b"$ ";
     let _ = tx.data_bytes(PROMPT.to_vec()).await;
@@ -783,7 +934,10 @@ async fn run_pty_stub(channel: Channel<Msg>, shared: Arc<Shared>) {
     let mut exit_code: Option<u32> = None;
     'outer: while let Some(msg) = rx.wait().await {
         let data = match msg {
-            ChannelMsg::Data { data } => data,
+            ChannelMsg::Data { data } => {
+                shared.record(|r| r.pty_input.extend_from_slice(&data));
+                data
+            }
             ChannelMsg::Eof => {
                 exit_code = Some(0);
                 break;
@@ -804,9 +958,22 @@ async fn run_pty_stub(channel: Channel<Msg>, shared: Arc<Shared>) {
                     }
                     if !text.is_empty() {
                         let mut cmd = shared.command("/bin/sh");
-                        cmd.arg("-c").arg(&text).stdin(Stdio::null());
-                        let output = match cmd.output().await {
-                            Ok(o) => [o.stdout, o.stderr].concat(),
+                        cmd.arg("-c")
+                            .arg(&text)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                        // The line's process is what `channel_close` hangs up.
+                        let output = match cmd.spawn() {
+                            Ok(child) => {
+                                *pid.lock().unwrap() = child.id();
+                                let out = child.wait_with_output().await;
+                                *pid.lock().unwrap() = None;
+                                match out {
+                                    Ok(o) => [o.stdout, o.stderr].concat(),
+                                    Err(e) => format!("sh: {e}\n").into_bytes(),
+                                }
+                            }
                             Err(e) => format!("sh: {e}\n").into_bytes(),
                         };
                         let _ = tx.data_bytes(crlf(&output)).await;

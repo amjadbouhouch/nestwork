@@ -1,11 +1,142 @@
 //! `nestwork exec`. Slice S7.
 
+use std::ffi::OsString;
 use std::process::ExitCode;
+use std::time::Duration;
+
+use nest_core::NestError;
+use nest_core::term::{self, Controls, LocalSignal, SessionIo};
+
+use super::{remote, session};
 
 /// Run a command on a peer and return its exit code
+///
+/// Everything after PEER (or after `--`) is the command and its arguments.
+/// Each argument reaches the remote program exactly as typed: nestwork
+/// quotes it for the remote login shell (sh, bash, zsh, fish, csh/tcsh), so
+/// `$x`, `*`, `;`, `!`, quotes and backslashes are not interpreted there.
+/// Arguments with a newline or carriage return are refused (exit 2): not
+/// every login shell can take one safely; put multi-line commands in a
+/// script on the peer, or join them with `;`. For a pipeline, run a shell
+/// yourself:
+/// `nestwork exec desktop -- sh -c 'ls | wc -l'`.
+///
+/// No terminal (PTY) is allocated; stdout and stderr stay separate; stdin is
+/// forwarded and its end is passed on. Ctrl-C (SIGINT), SIGTERM, SIGHUP and
+/// SIGQUIT end the command; a second one exits at once.
+///
+/// Exit status: the remote command's; 128+n if it was killed by signal n
+/// (the signal is named on stderr) or if a local signal n ended it; 255 for
+/// any nestwork failure after the arguments were read (Rayfish not running,
+/// unknown peer, connect, login refused, --timeout, connection lost); 2 for
+/// bad arguments.
 #[derive(Debug, clap::Args)]
-pub struct Args {}
+pub struct Args {
+    /// Machine name, short id, endpoint id or mesh IPv6
+    pub peer: String,
+    /// Login user on the peer (default: per-peer config, else your user name)
+    #[arg(short, long)]
+    pub user: Option<String>,
+    /// Stop the command and exit 255 after this many seconds (default: no limit)
+    #[arg(long, value_name = "SECS",
+          value_parser = clap::value_parser!(u64).range(1..=7 * 24 * 3600))]
+    pub timeout: Option<u64>,
+    /// The command and its arguments
+    #[arg(
+        required = true,
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "COMMAND"
+    )]
+    pub command: Vec<OsString>,
+}
 
-pub async fn run(_args: Args) -> anyhow::Result<ExitCode> {
-    super::not_implemented("exec")
+/// Local signals that end an exec session.
+const STOP: &[LocalSignal] = &[
+    LocalSignal::Int,
+    LocalSignal::Term,
+    LocalSignal::Hup,
+    LocalSignal::Quit,
+];
+
+pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
+    // Bad arguments: usage error, exit 2, nothing sent.
+    let argv = utf8_argv(args.command)?;
+    term::quote_command(&argv)?;
+    session::run(async {
+        let (_machine, peer) = remote::resolve_peer(&args.peer).await?;
+        let ssh = remote::connect(&peer, args.user.as_deref()).await?;
+        let controls = Controls {
+            resize: None,
+            stop: Some(session::stop_signals(STOP, None)?),
+            deadline: args.timeout.map(Duration::from_secs),
+        };
+        let io = SessionIo {
+            stdin: term::detached_stdin()?,
+            stdout: tokio::io::stdout(),
+            stderr: tokio::io::stderr(),
+        };
+        let result = term::exec(&ssh, &argv, io, controls).await;
+        session::finish(ssh, result).await
+    })
+    .await
+}
+
+/// The command line as UTF-8: Rayfish reads the exec string as UTF-8
+/// (rf:src/ssh.rs:1292, lossy), so other bytes would arrive changed.
+fn utf8_argv(command: Vec<OsString>) -> Result<Vec<String>, NestError> {
+    command
+        .into_iter()
+        .map(|a| {
+            a.into_string().map_err(|bad| {
+                NestError::Usage(format!(
+                    "command argument {:?} is not valid UTF-8",
+                    bad.to_string_lossy()
+                ))
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    fn parse(v: &[&str]) -> Result<Args, clap::Error> {
+        Cli::try_parse_from(std::iter::once("exec").chain(v.iter().copied())).map(|c| c.args)
+    }
+
+    #[test]
+    fn command_after_peer_keeps_its_flags() {
+        let a = parse(&["--user", "bob", "desk", "ls", "-la", "--user", "x"]).unwrap();
+        assert_eq!(a.peer, "desk");
+        assert_eq!(a.user.as_deref(), Some("bob"));
+        assert_eq!(a.command, ["ls", "-la", "--user", "x"]);
+        let a = parse(&["desk", "--", "echo", "--", "-n"]).unwrap();
+        assert_eq!(a.command, ["echo", "--", "-n"]);
+        let a = parse(&["desk", "-u", "bob", "--timeout", "5", "--", "true"]).unwrap();
+        assert_eq!((a.user.as_deref(), a.timeout), (Some("bob"), Some(5)));
+    }
+
+    #[test]
+    fn no_command_is_a_usage_error() {
+        for v in [&["desk"][..], &["desk", "--"][..]] {
+            let e = parse(v).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{v:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn non_utf8_argument_is_a_usage_error() {
+        use std::os::unix::ffi::OsStringExt;
+        let e = utf8_argv(vec![OsString::from_vec(vec![b'a', 0xff])]).unwrap_err();
+        assert!(matches!(e, NestError::Usage(_)), "{e}");
+    }
 }
