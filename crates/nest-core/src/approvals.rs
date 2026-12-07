@@ -347,33 +347,29 @@ impl Approvals {
         before != self.pinned.len()
     }
 
-    /// The pinned link key `peer` names, matched like SSH host keys in
-    /// `trust-reset`: exact endpoint id; else every pin whose name (ASCII
-    /// case-insensitive) or endpoint id prefix (8+ characters) matches. More
-    /// than one is an error listing their endpoint ids, so a peer named like
-    /// the start of another's id never wins silently.
+    /// Endpoint ids of the pinned link keys `peer` names, matched exactly
+    /// like SSH host keys in `trust-reset` (`ssh::hostkeys::matching_ids`).
+    pub fn matching_pinned_ids(&self, peer: &str) -> Vec<String> {
+        crate::ssh::hostkeys::matching_ids(
+            self.pinned
+                .iter()
+                .map(|p| (p.endpoint_id.as_str(), p.name.as_str())),
+            peer,
+        )
+    }
+
+    /// The pinned link key `peer` names ([`Approvals::matching_pinned_ids`]).
+    /// More than one is an error listing their endpoint ids, so a peer named
+    /// like the start of another's id never wins silently.
     pub fn find_pinned(&self, peer: &str) -> Result<Option<&PinnedServer>> {
-        if let Some(p) = self.pinned.iter().find(|p| p.endpoint_id == peer) {
-            return Ok(Some(p));
-        }
-        // A name and an endpoint-id prefix count alike: a peer that names
-        // itself like the start of another peer's id must not win silently.
-        let candidates: Vec<&PinnedServer> = self
-            .pinned
-            .iter()
-            .filter(|p| {
-                (!p.name.is_empty() && p.name.eq_ignore_ascii_case(peer))
-                    || (peer.len() >= 8 && p.endpoint_id.starts_with(peer))
-            })
-            .collect();
-        match candidates.as_slice() {
+        match self.matching_pinned_ids(peer).as_slice() {
             [] => Ok(None),
-            [one] => Ok(Some(*one)),
+            [one] => Ok(self.pinned.iter().find(|p| &p.endpoint_id == one)),
             many => Err(NestError::NoMatch(format!(
                 "{:?} matches several pinned engine keys ({}); pass the endpoint id",
                 clean(peer, MAX_NAME_LEN),
                 many.iter()
-                    .map(|p| hint_safe_id(&p.endpoint_id))
+                    .map(|id| hint_safe_id(id))
                     .collect::<Vec<_>>()
                     .join(", ")
             ))),
@@ -668,6 +664,12 @@ impl ApprovalStore {
     pub async fn unpin_peer(&self, peer: String) -> Result<Option<PinnedServer>> {
         self.unpin_where(move |d| d.find_pinned(&peer).map(|p| p.cloned()))
             .await
+    }
+
+    /// Endpoint ids of the pinned link keys `peer` names
+    /// ([`Approvals::matching_pinned_ids`]). Read-only.
+    pub async fn matching_pinned_ids(&self, peer: String) -> Result<Vec<String>> {
+        Ok(self.snapshot().await?.matching_pinned_ids(&peer))
     }
 
     /// Like [`ApprovalStore::unpin_peer`], for exactly this endpoint id (no
@@ -1169,6 +1171,26 @@ mod tests {
         // Now the name matches nothing and the prefix only the victim.
         let p = s.unpin_peer("1a2b3c4d".into()).await.unwrap().unwrap();
         assert_eq!(p.key, kv);
+    }
+
+    #[tokio::test]
+    async fn one_pin_matching_by_name_and_prefix_counts_once() {
+        let (_t, s, _) = store();
+        let k = key();
+        s.pin_server("abcdef0123456".into(), k, "ABCDEF01".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            s.matching_pinned_ids("abcdef01".into()).await.unwrap(),
+            ["abcdef0123456"]
+        );
+        // Id prefixes match in any ASCII case, like names.
+        assert_eq!(
+            s.matching_pinned_ids("ABCDEF0123".into()).await.unwrap(),
+            ["abcdef0123456"]
+        );
+        let p = s.unpin_peer("abcdef01".into()).await.unwrap().unwrap();
+        assert_eq!(p.key, k);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

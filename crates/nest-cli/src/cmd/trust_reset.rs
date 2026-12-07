@@ -5,7 +5,8 @@
 //! `approvals.toml`). The engine-key part goes to the file directly, whether
 //! or not `nestwork daemon` runs: the write holds the approvals file lock and
 //! a running engine re-reads the file when it changes, so no control request
-//! is needed. Only pins change; the approved list (keyed by engine key) does
+//! is needed. The query is resolved to one endpoint id across both files
+//! first; an ambiguous query resets nothing. Only pins change; the approved list (keyed by engine key) does
 //! not: a key already approved is trusted again at once, any other key stays
 //! pending until `nestwork approve`.
 
@@ -33,9 +34,44 @@ pub struct Args {
 
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let paths = Paths::from_env()?;
-    let store = KnownPeers::new(&paths);
+    let known = KnownPeers::new(&paths);
+    let approvals = ApprovalStore::new(&paths);
+
+    // Resolve the query to one machine across both stores before writing
+    // anything: a peer that names itself like the start of another's id must
+    // not win because the two sit in different files.
     let query = args.peer.clone();
-    let host = tokio::task::spawn_blocking(move || store.forget(&query))
+    let k = known.clone();
+    let mut ids = tokio::task::spawn_blocking(move || k.matching_ids(&query))
+        .await
+        .context("trust-reset task failed")??;
+    ids.extend(approvals.matching_pinned_ids(args.peer.clone()).await?);
+    ids.sort();
+    ids.dedup();
+    if ids.contains(&args.peer) {
+        // An exact endpoint id wins outright.
+        ids = vec![args.peer.clone()];
+    }
+    let endpoint_id = match ids.as_slice() {
+        [] => anyhow::bail!(
+            "no pinned host key or engine key for {:?} (in {} and {})",
+            clean_text(&args.peer),
+            paths.known_peers().display(),
+            paths.approvals().display()
+        ),
+        [one] => one.clone(),
+        many => anyhow::bail!(
+            "{:?} matches several machines ({}); nothing was reset. Pass the full endpoint id",
+            clean_text(&args.peer),
+            many.iter()
+                .map(|id| clean_text(id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+
+    let id = endpoint_id.clone();
+    let host = tokio::task::spawn_blocking(move || known.forget_endpoint(&id))
         .await
         .context("trust-reset task failed")??;
     // Shown before the engine step: if that fails, the host key is gone anyway.
@@ -48,14 +84,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             f.endpoint_id
         );
     }
-
-    // The machine the host key belonged to names the engine pin exactly;
-    // otherwise match the engine pins like host keys.
-    let approvals = ApprovalStore::new(&paths);
-    let engine = match &host {
-        Some(f) => approvals.unpin_endpoint(f.endpoint_id.clone()).await?,
-        None => approvals.unpin_peer(args.peer.clone()).await?,
-    };
+    let engine = approvals.unpin_endpoint(endpoint_id.clone()).await?;
     if let Some(p) = &engine {
         let label = SshPeer::new(p.endpoint_id.clone(), None, p.name.clone()).label();
         println!(
@@ -66,11 +95,10 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         );
     }
     if host.is_none() && engine.is_none() {
+        // Both pins went away between the lookup and the write.
         anyhow::bail!(
-            "no pinned host key or engine key for {:?} (in {} and {})",
-            clean_text(&args.peer),
-            paths.known_peers().display(),
-            paths.approvals().display()
+            "no pinned host key or engine key for {:?} any more",
+            clean_text(&args.peer)
         );
     }
     Ok(ExitCode::SUCCESS)

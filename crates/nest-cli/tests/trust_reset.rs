@@ -267,6 +267,122 @@ async fn a_name_that_is_another_peers_id_prefix_resets_nothing() {
 }
 
 #[tokio::test]
+async fn ambiguity_across_the_two_files_resets_nothing() {
+    let home = TempHome::new().unwrap();
+    // Attacker: host key only, named like the start of the victim's id.
+    let hosts = KnownPeers::new(home.paths());
+    hosts
+        .check_or_pin(
+            "ffff0000aaaa",
+            "1a2b3c4d",
+            host_key_from_seed([2; 32]).public_key(),
+        )
+        .unwrap();
+    // Victim: engine pin only (linked by clip/services, never SSH'd here).
+    let store = ApprovalStore::new(home.paths());
+    store
+        .pin_server(
+            "1a2b3c4d5e6f".into(),
+            Identity::generate().unwrap().public_key(),
+            "victim".into(),
+        )
+        .await
+        .unwrap();
+    let before = (
+        fs::read(home.paths().known_peers()).unwrap(),
+        fs::read(home.paths().approvals()).unwrap(),
+    );
+    for q in ["1a2b3c4d", "1A2B3C4D"] {
+        let out = trust_reset(&home, q);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{q}: {err}");
+        assert!(err.contains("matches several machines"), "{err}");
+        assert!(
+            err.contains("1a2b3c4d5e6f") && err.contains("ffff0000aaaa"),
+            "{err}"
+        );
+        assert!(!err.contains("victim"), "ids only: {err}");
+        assert!(text(&out.stdout).is_empty(), "{}", text(&out.stdout));
+    }
+    assert_eq!(
+        (
+            fs::read(home.paths().known_peers()).unwrap(),
+            fs::read(home.paths().approvals()).unwrap()
+        ),
+        before,
+        "nothing written"
+    );
+
+    // The victim's full id wins outright, even though the attacker's name
+    // is not involved: only the victim's engine pin goes.
+    let out = trust_reset(&home, "1a2b3c4d5e6f");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(store.load().await.unwrap().pinned.is_empty());
+    assert_eq!(hosts.list().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_exact_id_beats_a_peer_named_like_it() {
+    let home = TempHome::new().unwrap();
+    // The attacker named itself exactly the victim's endpoint id.
+    let hosts = KnownPeers::new(home.paths());
+    hosts
+        .check_or_pin(
+            "ffff0000aaaa",
+            "1a2b3c4d5e6f",
+            host_key_from_seed([2; 32]).public_key(),
+        )
+        .unwrap();
+    let store = ApprovalStore::new(home.paths());
+    store
+        .pin_server(
+            "1a2b3c4d5e6f".into(),
+            Identity::generate().unwrap().public_key(),
+            "victim".into(),
+        )
+        .await
+        .unwrap();
+    let out = trust_reset(&home, "1a2b3c4d5e6f");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let so = text(&out.stdout);
+    assert!(
+        so.contains("forgot engine key") && !so.contains("host key"),
+        "{so}"
+    );
+    assert_eq!(hosts.list().unwrap().len(), 1, "attacker's host key kept");
+}
+
+#[tokio::test]
+async fn the_same_machine_in_both_files_resolves_to_one() {
+    let home = TempHome::new().unwrap();
+    KnownPeers::new(home.paths())
+        .check_or_pin(
+            "abcdef0123456",
+            "desk",
+            host_key_from_seed([1; 32]).public_key(),
+        )
+        .unwrap();
+    let store = ApprovalStore::new(home.paths());
+    store
+        .pin_server(
+            "abcdef0123456".into(),
+            Identity::generate().unwrap().public_key(),
+            "desk".into(),
+        )
+        .await
+        .unwrap();
+    let out = trust_reset(&home, "ABCDEF01");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let so = text(&out.stdout);
+    assert!(
+        so.contains("forgot host key") && so.contains("forgot engine key"),
+        "{so}"
+    );
+    assert!(KnownPeers::new(home.paths()).list().unwrap().is_empty());
+    assert!(store.load().await.unwrap().pinned.is_empty());
+}
+
+#[tokio::test]
 async fn host_key_match_picks_the_engine_pin_by_exact_endpoint_id() {
     let home = TempHome::new().unwrap();
     KnownPeers::new(home.paths())
@@ -291,7 +407,9 @@ async fn host_key_match_picks_the_engine_pin_by_exact_endpoint_id() {
 }
 
 #[test]
-fn host_key_line_is_shown_even_when_the_engine_step_fails() {
+fn broken_approvals_file_resets_nothing() {
+    // The query is resolved in both files before anything is written, so a
+    // file that cannot be read stops it with the host key still pinned.
     let home = TempHome::new().unwrap();
     KnownPeers::new(home.paths())
         .check_or_pin("abcdef01", "desk", host_key_from_seed([1; 32]).public_key())
@@ -300,11 +418,10 @@ fn host_key_line_is_shown_even_when_the_engine_step_fails() {
     fs::set_permissions(home.paths().approvals(), fs::Permissions::from_mode(0o600)).unwrap();
     let out = trust_reset(&home, "desk");
     assert_eq!(out.status.code(), Some(1));
-    let so = text(&out.stdout);
-    assert!(so.starts_with("forgot host key"), "{so}");
+    assert!(text(&out.stdout).is_empty(), "{}", text(&out.stdout));
     let err = text(&out.stderr);
     assert!(err.contains("approvals.toml"), "{err}");
-    assert!(KnownPeers::new(home.paths()).list().unwrap().is_empty());
+    assert_eq!(KnownPeers::new(home.paths()).list().unwrap().len(), 1);
 }
 
 /// `nestwork <args>` as machine `node`'s user, async: engines on this

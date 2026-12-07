@@ -200,14 +200,39 @@ impl KnownPeers {
         Ok(self.read()?.map(|d| d.peers).unwrap_or_default())
     }
 
+    /// Endpoint ids `query` names here ([`matching_ids`]); read-only.
+    pub fn matching_ids(&self, query: &str) -> Result<Vec<String>> {
+        Ok(matching_ids(
+            self.list()?
+                .iter()
+                .map(|(id, p)| (id.as_str(), p.name.as_str())),
+            query,
+        ))
+    }
+
     /// Forget the pinned key of a peer, so the next connection pins again.
     ///
-    /// `peer` is matched as: exact endpoint id; else display name
-    /// (case-insensitive) or endpoint-id prefix of at least 8 chars, which
-    /// must together match exactly one peer.
-    /// Returns `Ok(None)` if nothing matches. An ambiguous name is an error
-    /// that lists the candidates. Writes nothing when nothing matches.
+    /// `peer` is matched as in [`matching_ids`], and must match exactly one
+    /// peer. Returns `Ok(None)` if nothing matches. An ambiguous name or
+    /// prefix is an error that lists the candidates' endpoint ids. Writes
+    /// nothing when nothing matches.
     pub fn forget(&self, peer: &str) -> Result<Option<Forgotten>> {
+        self.forget_where(|peers| find_peer(peers, peer))
+    }
+
+    /// Forget the pinned key of exactly this endpoint id (no name or prefix).
+    pub fn forget_endpoint(&self, endpoint_id: &str) -> Result<Option<Forgotten>> {
+        self.forget_where(|peers| {
+            Ok(peers
+                .contains_key(endpoint_id)
+                .then(|| endpoint_id.to_owned()))
+        })
+    }
+
+    fn forget_where(
+        &self,
+        pick: impl FnOnce(&BTreeMap<String, PinnedKey>) -> Result<Option<String>>,
+    ) -> Result<Option<Forgotten>> {
         if !exists_no_follow(&self.file)? {
             return Ok(None);
         }
@@ -215,7 +240,7 @@ impl KnownPeers {
         let Some(mut data) = self.read()? else {
             return Ok(None);
         };
-        let Some(endpoint_id) = find_peer(&data.peers, peer)? else {
+        let Some(endpoint_id) = pick(&data.peers)? else {
             return Ok(None);
         };
         let pinned = data
@@ -401,23 +426,43 @@ fn clean_name(name: &str) -> String {
     super::sanitize_label(name)
 }
 
-fn find_peer(peers: &BTreeMap<String, PinnedKey>, query: &str) -> Result<Option<String>> {
-    if peers.contains_key(query) {
-        return Ok(Some(query.to_owned()));
+/// The endpoint ids `query` names among `(endpoint id, name)` pairs, as
+/// `trust-reset` matches pins (SSH host keys and engine keys alike):
+/// `[query]` when it is one of the endpoint ids; else every entry whose name
+/// (ASCII case-insensitive) or endpoint-id prefix of at least 8 characters
+/// (ASCII case-insensitive) matches. A name and a prefix count alike, so a
+/// peer that names itself like the start of another peer's id never wins
+/// silently: callers refuse more than one.
+pub(crate) fn matching_ids<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    query: &str,
+) -> Vec<String> {
+    if entries.clone().any(|(id, _)| id == query) {
+        return vec![query.to_owned()];
     }
-    // A name and an endpoint-id prefix count alike: a peer that names itself
-    // like the start of another peer's id must not win silently.
-    let candidates: Vec<&String> = peers
-        .iter()
-        .filter(|(id, p)| {
-            (!p.name.is_empty() && p.name.eq_ignore_ascii_case(query))
-                || (query.len() >= 8 && id.starts_with(query))
+    let mut ids: Vec<String> = entries
+        .filter(|(id, name)| {
+            (!name.is_empty() && name.eq_ignore_ascii_case(query))
+                || (query.len() >= 8
+                    && id
+                        .get(..query.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(query)))
         })
-        .map(|(id, _)| id)
+        .map(|(id, _)| id.to_owned())
         .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn find_peer(peers: &BTreeMap<String, PinnedKey>, query: &str) -> Result<Option<String>> {
+    let candidates = matching_ids(
+        peers.iter().map(|(id, p)| (id.as_str(), p.name.as_str())),
+        query,
+    );
     match candidates.as_slice() {
         [] => Ok(None),
-        [one] => Ok(Some((*one).clone())),
+        [one] => Ok(Some(one.clone())),
         many => Err(NestError::Config(format!(
             "{query:?} matches several pinned peers ({}); pass the endpoint id",
             many.iter()
@@ -822,6 +867,21 @@ mod tests {
             store.forget("abcdef01").unwrap().unwrap().endpoint_id,
             "abcdef0123456"
         );
+    }
+
+    #[test]
+    fn id_prefix_matches_any_ascii_case_and_forget_endpoint_is_exact() {
+        let h = home();
+        let store = KnownPeers::new(&h.paths);
+        store
+            .check_or_pin("1a2b3c4d5e6f", "victim", &key(1))
+            .unwrap();
+        assert_eq!(store.matching_ids("1A2B3C4D").unwrap(), ["1a2b3c4d5e6f"]);
+        assert_eq!(store.forget_endpoint("1a2b3c4d").unwrap(), None);
+        assert_eq!(store.forget_endpoint("victim").unwrap(), None);
+        assert_eq!(store.list().unwrap().len(), 1);
+        let f = store.forget("1A2B3C4D").unwrap().unwrap();
+        assert_eq!(f.endpoint_id, "1a2b3c4d5e6f");
     }
 
     #[test]
