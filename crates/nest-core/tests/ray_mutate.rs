@@ -466,6 +466,53 @@ async fn reusable_with_hostname_is_local_error() {
     assert_eq!(ray.connections(), 0);
 }
 
+/// Rayfish takes only lowercase labels (rf:src/hostname.rs:116-125): at
+/// admission for an invite's hostname (rf:src/hostname.rs:144-146, via
+/// rf:src/daemon/mesh/accept.rs:1283), so an invite for "Laptop" would mint
+/// but never admit anyone; at join (rf:src/daemon/mesh/create_join.rs:686-691).
+#[tokio::test]
+async fn invalid_hostname_is_refused_before_rayfish() {
+    let ray = fake();
+    for bad in ["Laptop", "-a", "a.b", "a b", ""] {
+        let err = admin(&ray)
+            .invite_create(
+                "home",
+                InviteOptions {
+                    hostname: Some(bad.into()),
+                    ..InviteOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NestError::Usage(_)), "{bad:?}: {err:?}");
+        let code = InviteCode::parse(&invite_code(200, 7, 9)).unwrap();
+        let err = admin(&ray)
+            .join(
+                &code,
+                JoinOptions {
+                    name: None,
+                    hostname: Some(bad.into()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NestError::Usage(_)), "{bad:?}: {err:?}");
+    }
+    let msg = admin(&ray)
+        .invite_create(
+            "home",
+            InviteOptions {
+                hostname: Some("Laptop".into()),
+                ..InviteOptions::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains("lowercase"), "{msg}");
+    assert_eq!(ray.connections(), 0, "nothing may reach the daemon");
+}
+
 #[tokio::test]
 async fn unknown_network_is_clear_error() {
     let ray = fake();

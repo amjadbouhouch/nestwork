@@ -437,23 +437,6 @@ fn check_expiry(d: Duration) -> Result<()> {
     Ok(())
 }
 
-/// A hostname we pass to Rayfish: one DNS label.
-fn check_hostname(h: &str) -> Result<()> {
-    let ok = !h.is_empty()
-        && h.len() <= 63
-        && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && !h.starts_with('-')
-        && !h.ends_with('-');
-    if ok {
-        Ok(())
-    } else {
-        Err(NestError::Usage(format!(
-            "invalid hostname {:?}: use 1-63 letters, digits or '-'",
-            clean_name(h)
-        )))
-    }
-}
-
 /// A network name or hostname for `Create`, checked with Rayfish's own rule
 /// (`is_valid_hostname`, rf:src/hostname.rs:116-125; applied to both at
 /// rf:src/daemon/network_registry.rs:1371-1374, 1407-1410): 1-63 bytes of
@@ -849,7 +832,7 @@ impl RayAdmin {
             ));
         }
         if let Some(h) = &opts.hostname {
-            check_hostname(h)?;
+            check_ray_label("hostname", h)?;
         }
         let expires = opts.expires.unwrap_or(if opts.reusable {
             DEFAULT_REUSABLE_EXPIRY
@@ -997,7 +980,7 @@ impl RayAdmin {
     /// Timeout: [`JOIN_TIMEOUT`].
     pub async fn join(&self, code: &InviteCode, opts: JoinOptions) -> Result<JoinOutcome> {
         if let Some(h) = &opts.hostname {
-            check_hostname(h)?;
+            check_ray_label("hostname", h)?;
         }
         if let Some(n) = &opts.name {
             check_network_arg(n)?;
@@ -1520,10 +1503,10 @@ mod tests {
     }
 
     #[test]
-    fn hostnames_are_one_dns_label() {
-        assert!(check_hostname("build-01").is_ok());
-        for bad in ["", "-a", "a-", "a.b", "a b", &"x".repeat(64)] {
-            assert!(check_hostname(bad).is_err(), "{bad:?}");
+    fn hostnames_are_one_lowercase_dns_label() {
+        assert!(check_ray_label("hostname", "build-01").is_ok());
+        for bad in ["", "-a", "a-", "a.b", "a b", "Build-01", &"x".repeat(64)] {
+            assert!(check_ray_label("hostname", bad).is_err(), "{bad:?}");
         }
     }
 

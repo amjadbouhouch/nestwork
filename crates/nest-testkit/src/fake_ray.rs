@@ -1275,6 +1275,7 @@ impl FakeState {
                 network_key,
                 invite,
                 coordinator,
+                hostname,
                 ..
             } => {
                 let key_ok = parse_endpoint(network_key).is_some();
@@ -1286,7 +1287,15 @@ impl FakeState {
                         "fake ray: Join without a decoded invite (network key, secret, coordinator)",
                     );
                 }
-                None
+                // rf:src/daemon/mesh/create_join.rs:686-691 (Rayfish checks it
+                // after fetching the network; the join fails either way)
+                match hostname {
+                    Some(h) if !is_valid_hostname(h) => err(format!(
+                        "invalid hostname '{h}': use 1-63 lowercase ASCII letters, digits, or \
+                         hyphens (no leading/trailing hyphen)"
+                    )),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -2747,6 +2756,40 @@ mod tests {
             "network 'lab' already active"
         );
         assert_eq!(ray.created_networks(), ["lab"]);
+    }
+
+    fn join(hostname: Option<&str>) -> IpcMessage {
+        IpcMessage::Join {
+            network_key: endpoint_hex(200),
+            name: None,
+            hostname: hostname.map(str::to_owned),
+            transport: None,
+            invite: Some(vec![9; ray_proto::invite::SECRET_LEN]),
+            coordinator: Some(endpoint_id(7)),
+            auto_accept_firewall: false,
+            auto_accept_files: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn join_checks_hostname_like_rayfish() {
+        let ray = FakeRay::start();
+        ray.on(Kind::of(&join(None)), Reply::joined("office", ipv6(9, 1)));
+        for bad in ["Laptop", "-a", "a.b", ""] {
+            assert_eq!(
+                error_of(&ray, join(Some(bad))).await,
+                format!(
+                    "invalid hostname '{bad}': use 1-63 lowercase ASCII letters, digits, or \
+                     hyphens (no leading/trailing hyphen)"
+                )
+            );
+        }
+        for good in [None, Some("laptop-2")] {
+            assert!(matches!(
+                ask(&ray, join(good)).await.unwrap(),
+                IpcMessage::Joined { .. }
+            ));
+        }
     }
 
     #[tokio::test]
