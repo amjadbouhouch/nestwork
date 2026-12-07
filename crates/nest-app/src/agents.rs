@@ -507,7 +507,9 @@ D=gui/{uid}
 case "$1" in
 bootstrap)
   [ $# -eq 3 ] && [ "$2" = "$D" ] || exit 64
-  L=$(/usr/bin/plutil -extract Label raw -o - "$3" 2>/dev/null)
+  # Exit status, not output: some plutil versions print the parse error to
+  # stdout, which must not count as a label.
+  L=$(/usr/bin/plutil -extract Label raw -o - "$3" 2>/dev/null) || L=
   if [ -z "$L" ] || [ -e '{loaded}'/"$L" ]; then
     echo "Bootstrap failed: 5: Input/output error" >&2; exit 5
   fi
