@@ -190,6 +190,29 @@ async fn create_network_reply_is_cleaned_and_checked() {
     ));
 }
 
+#[tokio::test]
+async fn create_network_named_any_is_refused_locally() {
+    let ray = fake();
+    let err = admin(&ray).create_network("any", None).await.unwrap_err();
+    match &err {
+        NestError::Usage(m) => {
+            assert!(m.contains("reserved"), "{m}");
+            assert!(m.contains("every network"), "{m}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ray.connections(), 0, "nothing may reach the daemon");
+
+    // Only the exact name is reserved; a hostname `any` is fine.
+    admin(&ray)
+        .create_network("any2", Some("any"))
+        .await
+        .unwrap();
+    let reqs = ray.take_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_create(&reqs[0], "any2", Some("any"));
+}
+
 // ---------------------------------------------------------------------------
 // up / down
 

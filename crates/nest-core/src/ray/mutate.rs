@@ -51,6 +51,12 @@ pub const UP_DOWN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest network name or hostname Rayfish takes (rf:src/hostname.rs:116-118).
 pub const MAX_RAY_LABEL_LEN: usize = 63;
 
+/// A network name Nestwork never creates, though Rayfish allows it: Rayfish
+/// writes a firewall rule's any-network scope as `any`
+/// (rf:src/firewall.rs:1214), so a network of that name is ambiguous in every
+/// rule (see [`FirewallRule`]). Hostnames named `any` are not affected.
+pub const RESERVED_NETWORK_NAME: &str = "any";
+
 /// The packet tunnel's refusal of `Up`/`Down`/`Shutdown`
 /// (rf:src/daemon/mesh/bootstrap.rs:1585); matched by prefix.
 const APP_LIFECYCLE_REFUSAL: &str = "Use the Rayfish app to connect";
@@ -749,8 +755,9 @@ impl RayAdmin {
     /// rf:src/cli/network.rs:8-22): mode `Restricted` (closed: joiners need an
     /// invite or approval; rf:ray-proto/src/types.rs:28-32), no transport
     /// preference. `hostname` = this machine's name on it; `None` lets Rayfish
-    /// pick its default. Both are checked with [`check_ray_label`] first; a
-    /// failure sends nothing. A name already in use comes back as Rayfish's
+    /// pick its default. Both are checked with [`check_ray_label`] first, and
+    /// the name must not be [`RESERVED_NETWORK_NAME`]; a failure sends
+    /// nothing. A name already in use comes back as Rayfish's
     /// error ([`NestError::Ray`]). Timeout: [`CREATE_TIMEOUT`].
     pub async fn create_network(
         &self,
@@ -758,6 +765,13 @@ impl RayAdmin {
         hostname: Option<&str>,
     ) -> Result<CreatedNetwork> {
         check_ray_label("network name", name)?;
+        if name == RESERVED_NETWORK_NAME {
+            return Err(NestError::Usage(
+                "the network name \"any\" is reserved: in firewall rules it means every \
+                 network, so a network with that name would be ambiguous; choose another name"
+                    .into(),
+            ));
+        }
         if let Some(h) = hostname {
             check_ray_label("hostname", h)?;
         }
