@@ -546,8 +546,15 @@ impl Approvals {
             }
             // The request changed between our check and RayAdmin's (a
             // newcomer claimed this id as its name): say so plainly.
+            // On approve, that other device is now a member: say so loudly
+            // and how to remove it (ids only in the hint, never names).
+            Ok(d) if approve => Outcome::failed(format!(
+                "Rayfish approved request {other} instead of {id}. If you do not know device \
+                 {other}, remove it now with `ray kick <network> {other}`; then check the list.",
+                other = d.request.short_id
+            )),
             Ok(d) => Outcome::failed(format!(
-                "Rayfish acted on request {} instead of {id}; check the list.",
+                "Rayfish denied request {} instead of {id}; check the list.",
                 d.request.short_id
             )),
             Err(e) => match self.admin.requests(network).await {
