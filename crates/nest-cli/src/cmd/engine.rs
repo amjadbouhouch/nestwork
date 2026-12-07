@@ -112,67 +112,53 @@ impl ApprovalsBackend {
         })
     }
 
-    fn fall_back<T>(&self, r: &nest_core::Result<T>) -> bool {
-        if matches!(r, Err(NestError::EngineUnavailable { .. })) {
-            if !self.noted.swap(true, Ordering::Relaxed) {
-                eprintln!("(engine not running; using the approvals file directly)");
+    /// Ask the engine; if none runs, do the same on the file.
+    async fn either<T>(
+        &self,
+        engine: impl Future<Output = nest_core::Result<T>>,
+        offline: impl AsyncFnOnce(&ApprovalsApi) -> nest_core::Result<T>,
+    ) -> nest_core::Result<T> {
+        match engine.await {
+            Err(NestError::EngineUnavailable { .. }) => {
+                if !self.noted.swap(true, Ordering::Relaxed) {
+                    eprintln!("(engine not running; using the approvals file directly)");
+                }
+                offline(&self.offline).await
             }
-            true
-        } else {
-            false
+            r => r,
         }
     }
 
     pub async fn pending(&self) -> nest_core::Result<Vec<EngineEntry>> {
-        let r = self.client.pending().await;
-        if self.fall_back(&r) {
-            return self.offline.pending().await;
-        }
-        r
+        self.either(self.client.pending(), async |o| o.pending().await)
+            .await
     }
 
     pub async fn machines(&self) -> nest_core::Result<Vec<EngineEntry>> {
-        let r = self.client.machines().await;
-        if self.fall_back(&r) {
-            return self.offline.machines().await;
-        }
-        r
+        self.either(self.client.machines(), async |o| o.machines().await)
+            .await
     }
 
-    pub async fn lookup(&self, fingerprint: &str) -> nest_core::Result<EngineEntry> {
-        let r = self.client.lookup(fingerprint).await;
-        if self.fall_back(&r) {
-            return self.offline.lookup(fingerprint).await;
-        }
-        r
+    pub async fn lookup(&self, fp: &str) -> nest_core::Result<EngineEntry> {
+        self.either(self.client.lookup(fp), async |o| o.lookup(fp).await)
+            .await
     }
 
-    pub async fn approve(
-        &self,
-        fingerprint: &str,
-        name: Option<&str>,
-    ) -> nest_core::Result<EngineEntry> {
-        let r = self.client.approve(fingerprint, name).await;
-        if self.fall_back(&r) {
-            return self.offline.approve(fingerprint, name).await;
-        }
-        r
+    pub async fn approve(&self, fp: &str, name: Option<&str>) -> nest_core::Result<EngineEntry> {
+        self.either(self.client.approve(fp, name), async |o| {
+            o.approve(fp, name).await
+        })
+        .await
     }
 
-    pub async fn deny(&self, fingerprint: &str) -> nest_core::Result<EngineEntry> {
-        let r = self.client.deny(fingerprint).await;
-        if self.fall_back(&r) {
-            return self.offline.deny(fingerprint).await;
-        }
-        r
+    pub async fn deny(&self, fp: &str) -> nest_core::Result<EngineEntry> {
+        self.either(self.client.deny(fp), async |o| o.deny(fp).await)
+            .await
     }
 
-    pub async fn revoke(&self, fingerprint: &str) -> nest_core::Result<EngineEntry> {
-        let r = self.client.revoke(fingerprint).await;
-        if self.fall_back(&r) {
-            return self.offline.revoke(fingerprint).await;
-        }
-        r
+    pub async fn revoke(&self, fp: &str) -> nest_core::Result<EngineEntry> {
+        self.either(self.client.revoke(fp), async |o| o.revoke(fp).await)
+            .await
     }
 }
 

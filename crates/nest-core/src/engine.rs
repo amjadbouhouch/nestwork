@@ -773,8 +773,9 @@ impl Drop for EngineHandle {
     }
 }
 
-/// Current number of users (tests).
 impl Engine {
+    /// Current number of users: open control connections and link
+    /// sessions (tests, diagnostics).
     pub fn active_users(&self) -> usize {
         *self.inner.activity.borrow()
     }
