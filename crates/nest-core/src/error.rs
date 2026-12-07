@@ -172,9 +172,22 @@ pub enum NestError {
         candidates: Vec<String>,
     },
 
-    /// The other engine does not have this machine on its approved list.
-    #[error("not approved by {peer}; run `nestwork approve` on {peer}")]
-    NotApproved { peer: String },
+    /// An engine refused another one that is not on its approved list.
+    ///
+    /// `peer` is the engine that refused, as a quoted label only (it may be a
+    /// name the other machine chose). `fingerprint` is the engine that was
+    /// refused (when we dialed: this machine's own fingerprint); it is the
+    /// only value inside the command hint, so the hint is always safe to paste.
+    #[error(
+        "not approved by {peer:?}: that machine has not approved this engine yet. \
+         On {peer:?}, run `nestwork approve {fingerprint}`"
+    )]
+    NotApproved { peer: String, fingerprint: String },
+
+    /// The local clipboard has nothing that may be sent, or cannot be used
+    /// (S8). The text never contains clipboard content, only sizes and reasons.
+    #[error("clipboard: {0}")]
+    Clipboard(String),
 
     /// Mesh SSH refused the login user.
     #[error("{peer} refused SSH login as {user}. {hint}")]
@@ -229,8 +242,13 @@ mod tests {
 
         let e = NestError::NotApproved {
             peer: "desktop".into(),
+            fingerprint: "nest:AAAA-BBBB-CCCC-DDDD-EEEE".into(),
         };
-        assert!(e.to_string().contains("nestwork approve"));
+        assert!(
+            e.to_string()
+                .contains("run `nestwork approve nest:AAAA-BBBB-CCCC-DDDD-EEEE`"),
+            "{e}"
+        );
     }
 
     #[test]

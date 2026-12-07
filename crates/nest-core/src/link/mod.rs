@@ -8,11 +8,13 @@
 
 pub mod client;
 pub mod codec;
+pub mod dial;
 pub mod handshake;
 pub mod rpc;
 pub mod server;
 
 pub use client::{DialTarget, LinkClient};
+pub use dial::{DialOptions, Dialer, PeerLink};
 pub use handshake::LocalInfo;
 pub use server::{LinkConfig, LinkHandler, LinkPeer, LinkServer};
 
@@ -273,7 +275,10 @@ mod tests {
         let (srv, h) = server_of(&b, fast());
         let (client, task) = connect(&a, &b, &srv).await;
         match client {
-            Err(NestError::NotApproved { peer }) => assert_eq!(peer, "bob"),
+            Err(NestError::NotApproved { peer, fingerprint }) => {
+                assert_eq!(peer, "bob");
+                assert_eq!(fingerprint, a.id.fingerprint());
+            }
             Err(e) => panic!("{e}"),
             Ok(_) => panic!("unknown key was let in"),
         }

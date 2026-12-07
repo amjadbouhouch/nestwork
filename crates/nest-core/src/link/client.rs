@@ -42,7 +42,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> LinkClient<S> {
     /// Handshake over `stream`, bounded by `config.handshake_timeout`.
     ///
     /// Errors: `EngineKeyMismatch` (pinned key changed: nothing was signed),
-    /// `NotApproved` (run `nestwork approve` on the peer), `Timeout`, `Protocol`.
+    /// `NotApproved` (its hint: `nestwork approve <our fingerprint>` on the peer), `Timeout`, `Protocol`.
     pub async fn connect(
         stream: S,
         identity: &Identity,
@@ -75,6 +75,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> LinkClient<S> {
                 AuthResult::Accepted => Ok(pending.server),
                 AuthResult::NotApproved => Err(NestError::NotApproved {
                     peer: peer_label.clone(),
+                    fingerprint: identity.fingerprint(),
                 }),
                 AuthResult::Unknown => {
                     Err(NestError::Protocol("unexpected handshake reply".into()))
