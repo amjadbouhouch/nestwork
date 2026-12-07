@@ -219,43 +219,45 @@ impl ApprovalsApi {
 
     /// Approve a pending (or denied) engine. `name` replaces its claimed name.
     pub async fn approve(&self, fingerprint: &str, name: Option<&str>) -> Result<EngineEntry> {
-        let fp = fingerprint.to_owned();
         let name = name.map(str::to_owned);
-        self.store
-            .update(move |d, now| {
-                let key = d.resolve(&fp)?;
-                d.approve(&key, name.as_deref(), now)?;
-                Ok((EngineEntry::of(d, &key), true))
-            })
-            .await?
-            .ok_or_else(|| NestError::UnknownEngine {
-                fingerprint: fingerprint.to_owned(),
-            })
+        self.change(fingerprint, move |d, key, now| {
+            d.approve(key, name.as_deref(), now).map(|_| ())
+        })
+        .await
     }
 
     /// Refuse a pending engine.
     pub async fn deny(&self, fingerprint: &str) -> Result<EngineEntry> {
-        let fp = fingerprint.to_owned();
-        self.store
-            .update(move |d, now| {
-                let key = d.resolve(&fp)?;
-                d.deny(&key, now)?;
-                Ok((EngineEntry::of(d, &key), true))
-            })
-            .await?
-            .ok_or_else(|| NestError::UnknownEngine {
-                fingerprint: fingerprint.to_owned(),
-            })
+        self.change(fingerprint, |d, key, now| d.deny(key, now))
+            .await
     }
 
     /// Withdraw an approval; open link connections of that engine are cut
     /// at their next request.
     pub async fn revoke(&self, fingerprint: &str) -> Result<EngineEntry> {
+        self.change(fingerprint, |d, key, now| d.revoke(key, now))
+            .await
+    }
+
+    /// Resolve `fingerprint` and apply `op` to that key.
+    ///
+    /// First a dry run on the current snapshot, which touches nothing on
+    /// disk: an unknown fingerprint or a refused change (e.g. "already
+    /// denied") fails without creating the home or the lock file. Then the
+    /// real run under the store's locks, resolving again (the file may have
+    /// changed in between).
+    async fn change<F>(&self, fingerprint: &str, op: F) -> Result<EngineEntry>
+    where
+        F: Fn(&mut Approvals, &PublicKey, u64) -> Result<()> + Send + Sync + 'static,
+    {
+        let mut dry = (*self.store.snapshot().await?).clone();
+        let key = dry.resolve(fingerprint)?;
+        op(&mut dry, &key, 0)?;
         let fp = fingerprint.to_owned();
         self.store
             .update(move |d, now| {
                 let key = d.resolve(&fp)?;
-                d.revoke(&key, now)?;
+                op(d, &key, now)?;
                 Ok((EngineEntry::of(d, &key), true))
             })
             .await?

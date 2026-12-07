@@ -188,6 +188,41 @@ async fn approve_unknown_fingerprint_names_nestwork_pending() {
     let err = stderr(&out);
     assert!(err.contains("nestwork pending"), "{err}");
     assert!(err.contains("nest:AAAA-BBBB-CCCC-DDDD-EEEE"), "{err}");
+    // deny and revoke of an unknown engine fail the same way, and none of
+    // the three created the home or the lock file on this fresh machine.
+    for cmd in ["deny", "revoke"] {
+        let out = run(&home, &[cmd, "nest:AAAA-BBBB-CCCC-DDDD-EEEE"]).await;
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("nestwork pending"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    assert!(
+        !home.paths().home().exists(),
+        "a failed lookup wrote to disk"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_deny_or_revoke_writes_nothing() {
+    let home = TempHome::new().unwrap();
+    write_twins(home.paths().home());
+    let lock = home.paths().approvals_lock();
+    // Revoking a pending engine is refused before the lock file is created.
+    let out = run(&home, &["revoke", TWIN_FPS[0]]).await;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("use `nestwork deny`"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!lock.exists());
+    // A real change does create it.
+    let out = run(&home, &["deny", TWIN_FPS[0]]).await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(lock.exists());
 }
 
 /// Two real keys whose fingerprints share their first 8 characters
