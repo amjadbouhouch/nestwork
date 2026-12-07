@@ -12,6 +12,9 @@ const APP_COMMANDS: &[&str] = &[
     "invite_qr",
     "invite_copy",
     "invite_revoke",
+    "approvals_load",
+    "approvals_decide_request",
+    "approvals_decide_engine",
 ];
 
 fn main() {

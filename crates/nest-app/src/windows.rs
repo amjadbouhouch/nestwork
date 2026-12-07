@@ -12,9 +12,9 @@ use tauri::{AppHandle, Runtime};
 pub fn open<R: Runtime>(app: &AppHandle<R>, kind: OpenKind) {
     match kind {
         OpenKind::AddDevice => crate::commands::invite::open_window(app),
+        OpenKind::Approvals => crate::commands::approvals::open_window(app),
         // Not built yet (other slices).
-        OpenKind::Approvals
-        | OpenKind::JoinNetwork
+        OpenKind::JoinNetwork
         | OpenKind::SetupRayfish
         | OpenKind::StartRayfish
         | OpenKind::UpdateRayfish

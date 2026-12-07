@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "approvals",
+  "description": "Approvals window (S-M8): list join requests and pending engines, approve or deny one by id. Our own commands only; no core or plugin permissions.",
+  "local": true,
+  "windows": ["approvals"],
+  "permissions": [
+    "allow-approvals-load",
+    "allow-approvals-decide-request",
+    "allow-approvals-decide-engine"
+  ]
+}
