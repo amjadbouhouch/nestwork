@@ -498,6 +498,86 @@ impl FakeRay {
         self
     }
 
+    /// Add the rule a network's firewall suggestion `tcp:<port>` for any peer
+    /// becomes (rf:src/firewall.rs:1164-1173): inbound allow TCP `port`,
+    /// scoped to `network`, origin `Network(network)`. Appended last, as
+    /// `replace_network_rules` extends the list (rf:src/firewall.rs:330-334).
+    pub fn add_suggested_rule(&self, network: &str, port: u16) -> &Self {
+        let rule = FakeFwRule {
+            direction: Direction::In,
+            action: FwAction::Allow,
+            protocol: Protocol::Tcp,
+            port: Some((port, port)),
+            peer: None,
+            network: Some(network.to_owned()),
+            origin: Some(network.to_owned()),
+        };
+        self.edit_rules(|rules| rules.push(rule))
+    }
+
+    /// Install the mesh SSH passthrough rule as `ray firewall ssh on` does
+    /// (`set_ssh_passthrough`, rf:src/firewall.rs:873-891): any earlier `Ssh`
+    /// rule is dropped and inbound allow TCP `port`, any peer, any network,
+    /// origin `Ssh` goes **first** (rf:src/firewall.rs:884-888,
+    /// `ssh_passthrough_rule` rf:src/firewall.rs:186-199).
+    pub fn add_ssh_passthrough_rule(&self, port: u16) -> &Self {
+        let rule = FakeFwRule {
+            direction: Direction::In,
+            action: FwAction::Allow,
+            protocol: Protocol::Tcp,
+            port: Some((port, port)),
+            peer: None,
+            network: None,
+            origin: Some("ssh".to_owned()),
+        };
+        self.edit_rules(|rules| {
+            rules.retain(|r| r.origin.as_deref() != Some("ssh"));
+            rules.insert(0, rule);
+        })
+    }
+
+    /// Add a locally made `deny in tcp <port>` (any peer) rule the way
+    /// `FirewallAdd` installs one: same-selector rule dropped, new rule first
+    /// (rf:src/daemon/mesh/firewall.rs:83-100).
+    pub fn add_deny_rule(&self, port: u16, network: Option<&str>) -> &Self {
+        let rule = FakeFwRule {
+            direction: Direction::In,
+            action: FwAction::Deny,
+            protocol: Protocol::Tcp,
+            port: Some((port, port)),
+            peer: None,
+            network: network.map(str::to_owned),
+            origin: None,
+        };
+        self.edit_rules(|rules| {
+            rules.retain(|r| !r.same_selector(&rule));
+            rules.insert(0, rule);
+        })
+    }
+
+    /// `ray firewall default allow|deny` and `ray firewall off|on`: Rayfish
+    /// sets these through its config, not an IPC firewall message
+    /// (rf:src/cli/firewall.rs:372-387); `FirewallShow` reports them
+    /// (rf:src/daemon/mesh/firewall.rs:131-140).
+    pub fn set_firewall_defaults(&self, inbound_allow: bool, disabled: bool) -> &Self {
+        let mut script = self.shared.script.lock().unwrap();
+        script.state.firewall.default_inbound = if inbound_allow {
+            FwAction::Allow
+        } else {
+            FwAction::Deny
+        };
+        script.state.firewall.disabled = disabled;
+        drop(script);
+        self
+    }
+
+    fn edit_rules(&self, edit: impl FnOnce(&mut Vec<FakeFwRule>)) -> &Self {
+        let mut script = self.shared.script.lock().unwrap();
+        edit(&mut script.state.firewall.rules);
+        drop(script);
+        self
+    }
+
     /// The firewall rules now, as `FirewallShow` lists them.
     pub fn firewall_rules(&self) -> Vec<FirewallRuleView> {
         let script = self.shared.script.lock().unwrap();
@@ -762,6 +842,8 @@ impl Default for FakeSsh {
 
 /// One firewall rule, like Rayfish's `FirewallRule` (rf:src/firewall.rs):
 /// `port` None = any port; `peer` None = any peer, else a full id hex.
+/// `origin` is `RuleOrigin` as `rule_view` shows it: None = `Local`,
+/// `Some("ssh")` = `Ssh`, `Some(net)` = `Network(net)` (rf:src/firewall.rs:163-174).
 #[derive(Debug, Clone, PartialEq)]
 struct FakeFwRule {
     direction: Direction,
@@ -770,10 +852,11 @@ struct FakeFwRule {
     port: Option<(u16, u16)>,
     peer: Option<String>,
     network: Option<String>,
+    origin: Option<String>,
 }
 
 impl FakeFwRule {
-    /// `same_selector`: everything but the action (rf:src/firewall.rs:206-212).
+    /// `same_selector`: everything but the action and origin (rf:src/firewall.rs:206-212).
     fn same_selector(&self, other: &Self) -> bool {
         self.direction == other.direction
             && self.protocol == other.protocol
@@ -799,16 +882,18 @@ impl FakeFwRule {
                 .as_deref()
                 .map_or_else(|| "any".into(), |p| p[..10].to_owned()),
             network: self.network.clone().unwrap_or_else(|| "any".into()),
-            suggested_by: None,
+            suggested_by: self.origin.clone(),
         }
     }
 }
 
 /// A fresh Rayfish firewall: inbound deny, outbound allow, and the seeded
-/// "allow in icmp" rule (rf:src/firewall.rs:282-317).
+/// "allow in icmp" rule as the only rule (rf:src/firewall.rs:294-317).
 #[derive(Debug, Clone)]
 struct FakeFirewall {
     rules: Vec<FakeFwRule>,
+    default_inbound: FwAction,
+    disabled: bool,
 }
 
 impl Default for FakeFirewall {
@@ -821,7 +906,10 @@ impl Default for FakeFirewall {
                 port: None,
                 peer: None,
                 network: None,
+                origin: None,
             }],
+            default_inbound: FwAction::Deny,
+            disabled: false,
         }
     }
 }
@@ -1371,6 +1459,7 @@ impl FakeState {
                         port: *port,
                         peer: peer.clone(),
                         network: network.clone(),
+                        origin: None,
                     };
                     self.firewall.rules.retain(|r| !r.same_selector(&rule));
                     self.firewall.rules.insert(0, rule);
@@ -1399,11 +1488,13 @@ impl FakeState {
             IpcMessage::FirewallShow => {
                 let rules: Vec<FirewallRuleView> =
                     self.firewall.rules.iter().map(FakeFwRule::view).collect();
+                let (default_inbound, disabled) =
+                    (self.firewall.default_inbound, self.firewall.disabled);
                 Some(Reply::with(move || IpcMessage::FirewallState {
-                    default_inbound: FwAction::Deny,
+                    default_inbound,
                     default_outbound: FwAction::Allow,
                     reject: false,
-                    disabled: false,
+                    disabled,
                     rules: rules.clone(),
                 }))
             }

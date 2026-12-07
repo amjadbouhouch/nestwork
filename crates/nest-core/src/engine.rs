@@ -329,6 +329,15 @@ impl EngineLinkHandler {
 }
 
 impl LinkHandler for EngineLinkHandler {
+    /// S9: this machine's listening TCP ports. The link server calls it for
+    /// approved engines only.
+    async fn list_services(
+        &self,
+        _peer: &crate::link::LinkPeer,
+    ) -> std::result::Result<crate::link::rpc::ServiceList, crate::link::rpc::RpcError> {
+        crate::services::list_for_link().await
+    }
+
     fn clipboard_push(
         &self,
         peer: &LinkPeer,
