@@ -12,7 +12,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
-use nest_core::control::ControlResponse;
+use nest_core::control::{ControlError, ControlErrorCode, ControlResponse};
 use nest_core::link::codec;
 use nest_core::link::rpc::ServiceInfo;
 use nest_core::ray::mutate::TRUST_USER_SOCKET_ENV;
@@ -824,6 +824,30 @@ async fn fake_engine(home: &TempHome, reply: ControlResponse) -> tokio::task::Jo
             let _ = s.write_all(&body).await;
         }
     })
+}
+
+#[tokio::test]
+async fn services_peer_with_an_older_engine_says_so() {
+    let home = TempHome::new().unwrap();
+    // What an engine from before `services <peer>` answers: the request
+    // decodes as `Unknown` there (engine.rs `Engine::handle`).
+    let task = fake_engine(
+        &home,
+        ControlResponse::Error(ControlError::new(
+            ControlErrorCode::Unsupported,
+            "this engine does not know that request; is it older than the CLI?",
+        )),
+    )
+    .await;
+    let out = run_home(&home, &["services", "b"]).await;
+    task.abort();
+    let se = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{se}");
+    assert!(
+        se.contains("engine: this engine does not know that request; is it older than the CLI?"),
+        "{se}"
+    );
+    assert!(text(&out.stdout).is_empty(), "{}", text(&out.stdout));
 }
 
 #[tokio::test]

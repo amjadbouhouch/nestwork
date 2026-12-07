@@ -250,6 +250,13 @@ pub struct ClipSync {
     /// generation is never sent, so nothing queued before auto mode went
     /// off goes out after it comes back on.
     generation: AtomicU64,
+    /// Held for a whole [`ClipSync::set_auto`]: concurrent calls run one
+    /// after the other, so memory, `clip.toml` and each reply agree.
+    auto_change: tokio::sync::Mutex<()>,
+    /// Held by [`ClipSync::receive`] from its ordering check to its
+    /// sequence update, across the clipboard write: a push checked while
+    /// a newer one is still being written waits for it, then is refused.
+    receiving: tokio::sync::Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -316,6 +323,8 @@ impl ClipSync {
             opts,
             auto: watch::channel(auto).0,
             generation: AtomicU64::new(0),
+            auto_change: tokio::sync::Mutex::new(()),
+            receiving: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::default()),
         })
     }
@@ -353,8 +362,10 @@ impl ClipSync {
 
     /// Turn auto mode on or off and save it (`clip.toml`). The setting
     /// changes only if the file was written. Turning it on takes the
-    /// baseline first ([`ClipSync::take_baseline`]).
+    /// baseline first ([`ClipSync::take_baseline`]). Calls run one at a
+    /// time; each reply shows the state that call left.
     pub async fn set_auto(&self, on: bool) -> Result<ClipStatus> {
+        let _one = self.auto_change.lock().await;
         // First: copies queued until now are dropped, whatever happens next.
         self.generation.fetch_add(1, Ordering::SeqCst);
         let paths = self.paths.clone();
@@ -367,6 +378,13 @@ impl ClipSync {
         self.auto.send_replace(on);
         tracing::info!(auto = on, "clipboard auto mode changed");
         Ok(self.status())
+    }
+
+    /// The current auto-mode generation. The watcher loads it before it
+    /// reads the clipboard and stamps what it read with it
+    /// ([`ClipSync::outgoing`]).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     /// Whether auto mode is on and `out` was copied in its current
@@ -619,6 +637,8 @@ impl ClipSync {
         let bytes = text.len();
         // Keyed by the verified key, never by the claimed endpoint id.
         let key = peer.key.to_bytes();
+        // One receive at a time, from the check to the sequence update.
+        let _one = self.receiving.lock().await;
         if seq != 0 && !manual {
             let last = self.lock().last_in.get(&key).copied();
             if last.is_some_and(|l| seq <= l) {
@@ -682,14 +702,16 @@ impl ClipSync {
 
     /// Prepare a new copy for auto mode, with its sequence number; `None`
     /// (and a log line, no text) when it must not leave: concealed, empty
-    /// or too large.
-    pub fn outgoing(&self, snap: &Snapshot) -> Option<Outgoing> {
+    /// or too large. `generation` is [`ClipSync::generation`] as loaded
+    /// before `snap` was read, so a copy read before a
+    /// [`ClipSync::set_auto`] is never current after it.
+    pub fn outgoing(&self, snap: &Snapshot, generation: u64) -> Option<Outgoing> {
         match snap.sendable() {
             Ok(text) => Some(Outgoing {
                 text: Arc::from(text),
                 hash: self.hash(text),
                 seq: self.next_seq(),
-                generation: self.generation.load(Ordering::SeqCst),
+                generation,
             }),
             Err(Unsendable::NoText) => None,
             Err(why) => {
@@ -902,6 +924,86 @@ mod tests {
         assert_eq!(f.clip.writes(), vec!["auto", "manual", "m2", "a"]);
     }
 
+    /// Releases blocked clipboard writes when dropped, so a failing test
+    /// does not leave a blocking thread (and the runtime) waiting forever.
+    struct ReleaseWrites(MemoryClipboard);
+
+    impl Drop for ReleaseWrites {
+        fn drop(&mut self) {
+            self.0.block_writes(false);
+        }
+    }
+
+    async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pushes_handled_concurrently_still_let_the_newest_win() {
+        let f = fx();
+        let _release = ReleaseWrites(f.clip.clone());
+        f.clip.block_writes(true);
+        let receive = |text: &'static str, seq: u64| {
+            let (sync, peer) = (f.sync.clone(), f.peer.clone());
+            tokio::spawn(async move { sync.receive(&peer, auto_push(text, seq)).await })
+        };
+        // 11 is being written (the clipboard is slow) when 10 arrives on
+        // another connection.
+        let newer = receive("eleven", 11);
+        wait_until("the first write", || f.clip.blocked_writes() == 1).await;
+        let older = receive("ten", 10);
+        // Without one receive at a time, 10 passes its check (11 is not
+        // recorded yet) and reaches the clipboard: give it the chance.
+        let until = std::time::Instant::now() + Duration::from_millis(300);
+        while f.clip.blocked_writes() < 2 && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        f.clip.block_writes(false);
+        newer.await.unwrap().unwrap();
+        let e = older.await.unwrap().unwrap_err();
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (ErrorCode::Refused, STALE_MSG)
+        );
+        assert_eq!(f.clip.writes(), vec!["eleven"]);
+        assert_eq!(f.clip.text().as_deref(), Some("eleven"));
+        assert_eq!(f.sync.status().received, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_set_auto_leaves_memory_file_and_replies_agreeing() {
+        let f = fx();
+        for round in 0..10 {
+            let calls: Vec<_> = (0..16)
+                .map(|i| {
+                    let sync = f.sync.clone();
+                    let on = (i + round) % 2 == 0;
+                    tokio::spawn(async move { (on, sync.set_auto(on).await.unwrap().auto) })
+                })
+                .collect();
+            for c in calls {
+                let (on, replied) = c.await.unwrap();
+                assert_eq!(
+                    replied, on,
+                    "round {round}: a reply shows another call's state"
+                );
+            }
+            let saved = ClipSettings::load(&f.sync.paths).unwrap().auto;
+            assert_eq!(
+                f.sync.auto(),
+                saved,
+                "round {round}: memory and clip.toml differ"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn failed_write_does_not_make_the_retry_stale() {
         let f = fx();
@@ -926,14 +1028,14 @@ mod tests {
             content: super::super::Content::Text("queued".into()),
             concealed: false,
         };
-        let out = f.sync.outgoing(&snap).unwrap();
+        let out = f.sync.outgoing(&snap, f.sync.generation()).unwrap();
         assert!(f.sync.is_current(&out));
         f.sync.set_auto(false).await.unwrap();
         assert!(!f.sync.is_current(&out));
         f.sync.set_auto(true).await.unwrap();
         assert!(!f.sync.is_current(&out), "off then on: still retired");
         // Even `on` while already on retires it.
-        let out = f.sync.outgoing(&snap).unwrap();
+        let out = f.sync.outgoing(&snap, f.sync.generation()).unwrap();
         f.sync.set_auto(true).await.unwrap();
         assert!(!f.sync.is_current(&out));
         // Dropped before any dial (no Rayfish here: a dial would fail and
@@ -1080,15 +1182,15 @@ mod tests {
             content: super::super::Content::Text(t.into()),
             concealed: false,
         };
-        let a = f.sync.outgoing(&snap("hunter2")).unwrap();
-        let b = f.sync.outgoing(&snap("next")).unwrap();
+        let a = f.sync.outgoing(&snap("hunter2"), 0).unwrap();
+        let b = f.sync.outgoing(&snap("next"), 0).unwrap();
         assert!(b.seq > a.seq);
         assert!(!format!("{a:?}").contains("hunter2"));
         let concealed = Snapshot {
             concealed: true,
             ..snap("pw")
         };
-        assert!(f.sync.outgoing(&concealed).is_none());
+        assert!(f.sync.outgoing(&concealed, 0).is_none());
     }
 
     #[test]

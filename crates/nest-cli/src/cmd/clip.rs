@@ -23,8 +23,9 @@ use super::pending::{unix_now, when};
 const REPLY_MARGIN: Duration = Duration::from_secs(5);
 
 /// Reply deadline for push/pull: the engine's bound on one transfer
-/// (Rayfish lookup, dial, request, reply, close) plus a margin, so the
-/// engine's own error arrives before we give up.
+/// (Rayfish lookup, dial, request, reply; the close runs in the
+/// background) plus a margin, so the engine's own error arrives before we
+/// give up.
 fn reply_timeout() -> Duration {
     transfer_timeout(&DialOptions::default()) + REPLY_MARGIN
 }

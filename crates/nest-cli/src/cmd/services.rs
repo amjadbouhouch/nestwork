@@ -189,12 +189,19 @@ mod tests {
 
     #[test]
     fn reply_waits_longer_than_the_engine_may_take() {
+        // Every step the engine may wait on, counted here rather than taken
+        // from `call_timeout`: two Rayfish calls (peer lookup, our own
+        // identity), the dial, the request write and the reply read.
         let d = DialOptions::default();
-        assert!(reply_timeout() > d.call_timeout());
-        // Lookup + dial + request write + reply read.
+        let steps = nest_core::ray::client::DEFAULT_TIMEOUT * 2
+            + d.deadline
+            + d.link.write_timeout
+            + d.link.read_timeout;
+        // ...plus room for the engine's own error to arrive first.
         assert!(
+            reply_timeout() >= steps + Duration::from_secs(1),
+            "{:?} vs {steps:?}",
             reply_timeout()
-                > Duration::from_secs(5) + d.deadline + d.link.read_timeout + d.link.write_timeout
         );
     }
 

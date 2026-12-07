@@ -143,6 +143,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> LinkClient<S> {
     pub async fn clipboard_get(&mut self) -> Result<ClipboardContent> {
         match self.call(Request::ClipboardGet).await? {
             Response::Clipboard(c) => Ok(c),
+            // Our hint, from the code only. Here alone: the code is about
+            // serving the clipboard; on any other call it is a plain refusal.
+            Response::Error(e) if e.code == ErrorCode::SharingOff => {
+                Err(NestError::Clipboard(sharing_off_hint(&self.peer_label)))
+            }
             other => Err(self.unexpected(other)),
         }
     }
@@ -161,12 +166,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> LinkClient<S> {
 
     /// An error reply as our error. The peer's message is its own text: it
     /// is shown cleaned and quoted, never as a hint of ours. Hints with a
-    /// command in them are written here, from the error code only.
+    /// command in them are written by the call they belong to, from the
+    /// error code only ([`LinkClient::clipboard_get`]).
     fn unexpected(&self, r: Response) -> NestError {
         match r {
-            Response::Error(e) if e.code == ErrorCode::SharingOff => {
-                NestError::Clipboard(sharing_off_hint(&self.peer_label))
-            }
             Response::Error(e) => NestError::Protocol(format!(
                 "{:?} refused the request ({:?}); its message: {:?}",
                 self.peer_label,

@@ -345,6 +345,51 @@ mod tests {
     }
 
     #[test]
+    fn unknown_error_code_decodes_as_unknown() {
+        #[derive(Serialize)]
+        struct Future {
+            code: &'static str,
+            message: &'static str,
+        }
+        let e: RpcError = decode(
+            &encode(&Future {
+                code: "QuotaExceeded",
+                message: "m",
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(e, RpcError::new(ErrorCode::Unknown, "m"));
+        // Inside a whole reply too.
+        #[derive(Serialize)]
+        struct ErrorReply {
+            #[serde(rename = "type")]
+            ty: &'static str,
+            code: &'static str,
+        }
+        #[derive(Serialize)]
+        struct Frame {
+            id: u64,
+            result: ErrorReply,
+        }
+        let f: ResponseFrame = decode(
+            &encode(&Frame {
+                id: 2,
+                result: ErrorReply {
+                    ty: "Error",
+                    code: "QuotaExceeded",
+                },
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            f.result,
+            Response::Error(RpcError::new(ErrorCode::Unknown, ""))
+        );
+    }
+
+    #[test]
     fn hello_rejects_oversized_binary() {
         let h = ClientHello {
             protocol: PROTOCOL.into(),
