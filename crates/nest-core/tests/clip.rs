@@ -11,20 +11,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nest_core::NestError;
-use nest_core::approvals::PeerClaim;
 use nest_core::clip::{ClipOptions, ClipSettings, MAX_TEXT, MemoryClipboard};
 use nest_core::engine::Engine;
-use nest_core::files::FilesOptions;
 use nest_core::identity::{Identity, PublicKey};
-use nest_core::link::{DialOptions, Dialer, LinkConfig, LocalInfo};
+use nest_core::link::{DialOptions, Dialer, LocalInfo};
 use nest_core::ray::{Machine, MachineNetwork, Online, RayClient};
-use nest_core::ssh::ConnectOptions;
-use nest_testkit::fake_ray::{
-    FakeRay, FakeStatus, Kind, RayPeerState, RayRole, Reply, endpoint_hex, network, peer,
-};
+use nest_testkit::fake_ray::endpoint_hex;
 use nest_testkit::homes::TempHome;
 use nest_testkit::ssh_server::{TestSshServer, sftp_server_path};
-use nest_testkit::two_engines::TestEngine;
+use nest_testkit::two_engines::{MESH_USER, MeshNode, MeshSpec, TestEngine, mesh_dial_options};
 use tokio::net::{TcpListener, UnixListener};
 
 /// Missing `sftp-server` fails the test (it must not pass silently).
@@ -38,41 +33,15 @@ macro_rules! need_sftp_server {
     };
 }
 
-const USER: &str = "alice";
+const USER: &str = MESH_USER;
 /// Watcher timing in tests: fast, but a copy must still sit for a few polls.
 const POLL: Duration = Duration::from_millis(40);
 const DEBOUNCE: Duration = Duration::from_millis(150);
 /// Generous wait for something that should happen (loaded machines).
 const WAIT: Duration = Duration::from_secs(20);
 
-fn dial_options(deadline: Duration) -> DialOptions {
-    DialOptions {
-        ssh: ConnectOptions {
-            user: Some(USER.into()),
-            connect_timeout: Duration::from_secs(4),
-            op_timeout: Duration::from_secs(4),
-            ..ConnectOptions::default()
-        },
-        files: FilesOptions {
-            request_timeout: Duration::from_secs(4),
-            deadline: Duration::from_secs(5),
-        },
-        link: LinkConfig {
-            handshake_timeout: Duration::from_secs(4),
-            read_timeout: Duration::from_secs(5),
-            write_timeout: Duration::from_secs(5),
-            ..LinkConfig::default()
-        },
-        deadline,
-    }
-}
-
 /// A machine in the roster: Rayfish seed and name.
-#[derive(Clone, Copy)]
-struct Spec {
-    seed: u8,
-    name: &'static str,
-}
+type Spec = MeshSpec;
 
 const A: Spec = Spec { seed: 1, name: "a" };
 const B: Spec = Spec { seed: 2, name: "b" };
@@ -83,15 +52,10 @@ const DEAD: Spec = Spec {
     name: "dead",
 };
 
-/// One engine reachable over mesh SSH.
+/// One engine reachable over mesh SSH, with the clipboard it uses.
 struct Node {
-    eng: Option<TestEngine>,
-    spec: Spec,
-    opts: NodeOpts,
+    mesh: MeshNode,
     clip: MemoryClipboard,
-    ssh: TestSshServer,
-    _ssh_root: tempfile::TempDir,
-    ray: FakeRay,
 }
 
 /// How a node's engine runs.
@@ -114,58 +78,26 @@ impl NodeOpts {
 
 impl Node {
     fn engine(&self) -> &Engine {
-        self.eng.as_ref().expect("engine running").engine()
+        self.mesh.engine()
     }
 
     fn fingerprint(&self) -> String {
-        self.eng.as_ref().expect("engine running").fingerprint()
+        self.mesh.fingerprint()
     }
 
     fn key(&self) -> PublicKey {
-        self.engine().identity().public_key()
+        self.mesh.key()
+    }
+
+    fn ssh(&self) -> &TestSshServer {
+        self.mesh.ssh()
     }
 
     /// Stop the engine, run `between` on its home, start it again (same
     /// home, clipboard, Rayfish and SSH server).
     async fn restart(&mut self, between: impl FnOnce(&TempHome)) {
-        let home = self.eng.take().expect("engine running").stop().await;
-        between(&home);
-        self.eng = Some(start_engine(home, self.spec, &self.ray, &self.opts).await);
+        self.mesh.restart(between).await;
     }
-}
-
-/// Rayfish as `me` sees it: every other spec online at `::1`.
-fn roster(me: Spec, all: &[Spec]) -> FakeStatus {
-    let peers = all
-        .iter()
-        .filter(|s| s.seed != me.seed)
-        .map(|s| {
-            let mut p = peer(s.seed, Some(s.name), RayPeerState::Active);
-            p.ipv6 = Ipv6Addr::LOCALHOST;
-            p
-        })
-        .collect();
-    FakeStatus::new(me.seed).network(network("home", RayRole::Member, peers))
-}
-
-async fn start_engine(home: TempHome, me: Spec, ray: &FakeRay, opts: &NodeOpts) -> TestEngine {
-    let ray_socket = ray.socket().to_owned();
-    let opts = opts.clone();
-    TestEngine::start_with(home, me.name, move |cfg| {
-        cfg.ray = RayClient::new(ray_socket).with_timeout(Duration::from_secs(3));
-        cfg.local = Some(LocalInfo {
-            name: me.name.to_owned(),
-            endpoint_id: endpoint_hex(me.seed),
-        });
-        cfg.clip = ClipOptions {
-            clipboard: Arc::new(opts.clip),
-            poll_interval: POLL,
-            debounce: opts.debounce,
-            dial: dial_options(opts.deadline),
-        };
-    })
-    .await
-    .unwrap()
 }
 
 async fn start_node(me: Spec, all: &[Spec], deadline: Duration) -> Node {
@@ -173,56 +105,27 @@ async fn start_node(me: Spec, all: &[Spec], deadline: Duration) -> Node {
 }
 
 async fn start_node_with(me: Spec, all: &[Spec], opts: NodeOpts) -> Node {
-    let ray = FakeRay::start();
-    ray.on(Kind::status(), Reply::status(roster(me, all)));
-    let eng = start_engine(TempHome::new().unwrap(), me, &ray, &opts).await;
-    // The SSH login's home: `.nestwork` there is this engine's home, as on a
-    // real machine where the engine runs with the default `~/.nestwork`.
-    let ssh_root = tempfile::Builder::new().prefix("ssh").tempdir().unwrap();
-    std::os::unix::fs::symlink(eng.paths().home(), ssh_root.path().join(".nestwork")).unwrap();
-    let ssh = TestSshServer::builder()
-        .allow_user(USER)
-        .home_dir(ssh_root.path())
-        .start()
-        .await
-        .unwrap();
-    Node {
-        eng: Some(eng),
-        spec: me,
-        clip: opts.clip.clone(),
-        opts,
-        ssh,
-        _ssh_root: ssh_root,
-        ray,
-    }
+    let clip = opts.clip.clone();
+    let mesh = MeshNode::start(me, all, move |cfg| {
+        cfg.clip = ClipOptions {
+            clipboard: Arc::new(opts.clip.clone()),
+            poll_interval: POLL,
+            debounce: opts.debounce,
+            dial: mesh_dial_options(opts.deadline),
+        };
+    })
+    .await;
+    Node { mesh, clip }
 }
 
 /// `[ssh.ports]` in `node`'s config.toml: how it reaches each peer.
 fn write_ports(node: &Node, ports: &[(Spec, u16)]) {
-    let mut text = String::from("[ssh.ports]\n");
-    for (s, port) in ports {
-        text.push_str(&format!("{:?} = {port}\n", endpoint_hex(s.seed)));
-    }
-    std::fs::write(node.engine().paths().config_file(), text).unwrap();
+    node.mesh.write_ports(ports);
 }
 
 /// Approve `key` (claimed endpoint id of `spec`) on `on`, as `nestwork approve` would.
 async fn approve_key(on: &Node, key: PublicKey, spec: Spec) {
-    let claim = PeerClaim {
-        key,
-        name: spec.name.to_owned(),
-        endpoint_id: endpoint_hex(spec.seed),
-    };
-    on.engine()
-        .approvals()
-        .store()
-        .update(move |d, now| {
-            d.admit(&claim, now);
-            d.approve(&claim.key, None, now)?;
-            Ok(((), true))
-        })
-        .await
-        .unwrap();
+    on.mesh.approve(key, spec).await;
 }
 
 struct Mesh {
@@ -240,8 +143,8 @@ async fn mesh_with(a: NodeOpts, b: NodeOpts) -> Mesh {
     let all = [A, B];
     let a = start_node_with(A, &all, a).await;
     let b = start_node_with(B, &all, b).await;
-    write_ports(&a, &[(B, b.ssh.port())]);
-    write_ports(&b, &[(A, a.ssh.port())]);
+    write_ports(&a, &[(B, b.ssh().port())]);
+    write_ports(&b, &[(A, a.ssh().port())]);
     Mesh { a, b }
 }
 
@@ -293,7 +196,7 @@ async fn push_moves_text_a_to_b_and_pull_moves_it_b_to_a() {
     assert_eq!(m.a.clip.text().as_deref(), Some("from b"));
 
     // The link really ran over mesh SSH streamlocal to b's link.sock.
-    let rec = m.b.ssh.recorded();
+    let rec = m.b.ssh().recorded();
     assert_eq!(rec.direct_streamlocal.len(), 2, "{rec:?}");
     assert!(
         rec.direct_streamlocal[0].ends_with("/.nestwork/run/link.sock"),
@@ -304,7 +207,7 @@ async fn push_moves_text_a_to_b_and_pull_moves_it_b_to_a() {
     settle(4).await;
     assert_eq!(m.a.clip.writes(), vec!["from b".to_owned()]);
     assert_eq!(m.b.clip.writes(), vec!["from a".to_owned()]);
-    assert_eq!(m.a.ssh.recorded().connections, 0);
+    assert_eq!(m.a.ssh().recorded().connections, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -324,7 +227,7 @@ async fn empty_clipboard_sends_nothing() {
         assert!(err.to_string().contains("empty or holds no text"), "{err}");
     }
     // Nothing was even dialed.
-    assert_eq!(m.b.ssh.recorded().connections, 0);
+    assert_eq!(m.b.ssh().recorded().connections, 0);
     assert!(m.b.clip.writes().is_empty());
 }
 
@@ -476,7 +379,7 @@ async fn auto_mode_checks_the_key_not_the_endpoint_id() {
     assert!(err.contains("not approved here"), "{err}");
     assert!(err.contains(&m.b.fingerprint()), "{err}");
     assert!(
-        m.b.ssh.recorded().connections >= 1,
+        m.b.ssh().recorded().connections >= 1,
         "the endpoint-id filter passed b"
     );
     settle(4).await;
@@ -589,7 +492,7 @@ async fn echo_a_to_b_to_a_does_not_bounce() {
     assert_eq!(m.b.engine().clip_status().sent, 0);
     assert_eq!(m.a.engine().clip_status().received, 0);
     assert!(m.a.clip.writes().is_empty());
-    assert_eq!(m.a.ssh.recorded().connections, 0);
+    assert_eq!(m.a.ssh().recorded().connections, 0);
     // b's own next copy does go to a: the guard only stops echoes.
     m.b.clip.copy("pong");
     assert!(eventually(WAIT, || m.a.clip.text().as_deref() == Some("pong")).await);
@@ -693,7 +596,7 @@ async fn auto_off_watcher_sends_nothing() {
     m.a.clip.copy("stays here");
     settle(8).await;
     assert!(m.b.clip.writes().is_empty());
-    assert_eq!(m.b.ssh.recorded().connections, 0);
+    assert_eq!(m.b.ssh().recorded().connections, 0);
     // With auto off, the clipboard is not even read.
     assert_eq!(m.a.clip.reads(), 0);
 
@@ -739,7 +642,7 @@ async fn engine_start_with_auto_saved_on_does_not_send_what_is_already_copied() 
     settle(8).await;
     assert!(m.a.clip.reads() > reads, "the watcher is running");
     assert!(m.b.clip.writes().is_empty());
-    assert_eq!(m.b.ssh.recorded().connections, 0);
+    assert_eq!(m.b.ssh().recorded().connections, 0);
     // A copy made after the start is sent.
     m.a.clip.copy("copied after");
     assert!(eventually(WAIT, || m.b.clip.text().as_deref() == Some("copied after")).await);
@@ -813,8 +716,8 @@ async fn offline_peer_times_out_and_others_still_get_it() {
     let a = start_node(A, &all, deadline).await;
     let b = start_node(B, &all, deadline).await;
     let (dead_port, _hung) = hung_tcp().await;
-    write_ports(&a, &[(B, b.ssh.port()), (DEAD, dead_port)]);
-    write_ports(&b, &[(A, a.ssh.port())]);
+    write_ports(&a, &[(B, b.ssh().port()), (DEAD, dead_port)]);
+    write_ports(&b, &[(A, a.ssh().port())]);
     approve_key(&a, b.key(), B).await;
     approve_key(&b, a.key(), A).await;
     // "dead" was approved earlier (its engine key is not reachable now).
@@ -930,9 +833,9 @@ async fn dial_learns_the_remote_home_once_per_peer() {
     need_sftp_server!();
     // A real engine behind the SSH server, approved for the dialer.
     let m = mesh().await;
-    let side = dial_side(dial_options(Duration::from_secs(10)));
+    let side = dial_side(mesh_dial_options(Duration::from_secs(10)));
     let ep = endpoint_hex(B.seed);
-    set_port(&side, &ep, m.b.ssh.port());
+    set_port(&side, &ep, m.b.ssh().port());
     let claim_key = Identity::load(side.home.paths()).unwrap().public_key();
     approve_key(&m.b, claim_key, A).await;
     let target = machine(&ep, "b");
@@ -942,7 +845,7 @@ async fn dial_learns_the_remote_home_once_per_peer() {
         link.ping().await.unwrap();
         link.close().await;
     }
-    let rec = m.b.ssh.recorded();
+    let rec = m.b.ssh().recorded();
     assert_eq!(rec.subsystems, vec!["sftp".to_owned()], "{rec:?}");
     assert_eq!(rec.direct_streamlocal.len(), 3);
     let home = side.dialer.cached_home(&ep, USER).unwrap();
@@ -962,7 +865,7 @@ async fn dial_without_an_engine_says_so_and_forgets_the_home() {
         .start()
         .await
         .unwrap();
-    let side = dial_side(dial_options(Duration::from_secs(20)));
+    let side = dial_side(mesh_dial_options(Duration::from_secs(20)));
     set_port(&side, "ep-none", srv.port());
     let err = side
         .dialer
@@ -1001,7 +904,7 @@ async fn dial_streamlocal_open_has_a_deadline() {
         .start()
         .await
         .unwrap();
-    let mut opts = dial_options(Duration::from_secs(20));
+    let mut opts = mesh_dial_options(Duration::from_secs(20));
     opts.ssh.op_timeout = Duration::from_secs(1);
     opts.link.handshake_timeout = Duration::from_millis(300);
     let side = dial_side(opts);
@@ -1055,7 +958,7 @@ async fn dial_to_a_hung_engine_times_out() {
         .start()
         .await
         .unwrap();
-    let mut opts = dial_options(Duration::from_secs(20));
+    let mut opts = mesh_dial_options(Duration::from_secs(20));
     opts.link.handshake_timeout = Duration::from_millis(800);
     let side = dial_side(opts);
     set_port(&side, "ep-hung", srv.port());
@@ -1076,7 +979,7 @@ async fn dial_to_a_hung_engine_times_out() {
     assert!(took < Duration::from_secs(8), "{took:?}");
 
     // The outer deadline holds even when every step has a longer one.
-    let mut opts = dial_options(Duration::from_millis(600));
+    let mut opts = mesh_dial_options(Duration::from_millis(600));
     opts.link.handshake_timeout = Duration::from_secs(30);
     let side = dial_side(opts);
     set_port(&side, "ep-hung", srv.port());
