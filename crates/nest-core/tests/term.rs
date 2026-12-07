@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use nest_core::NestError;
 use nest_core::ssh::{self, ConnectOptions, PtySpec, SshPeer, SshSession};
-use nest_core::term::{self, Controls, LocalSignal, Outcome, RawMode, SessionIo, TermSize};
+use nest_core::term::{
+    self, Controls, LocalSignal, Outcome, RawMode, RemoteShell, SessionIo, TermSize,
+};
 use nest_testkit::fake_term::FakeTerm;
 use nest_testkit::homes::TempHome;
 use nest_testkit::ssh_server::{TestSshServer, TestSshServerBuilder, process_running};
@@ -299,7 +301,13 @@ async fn exec_fast_output_does_not_block_input() {
     ]
     .map(String::from)
     .to_vec();
-    let exec = term::exec(&r.session, &argv, io, Controls::default());
+    let exec = term::exec(
+        &r.session,
+        RemoteShell::Posix,
+        &argv,
+        io,
+        Controls::default(),
+    );
     let driver = async {
         let mut total = 0usize;
         let mut buf = vec![0u8; 64 * 1024];
@@ -339,9 +347,15 @@ async fn exec_exit_signal_reports_name_and_128_plus_n() {
         // `exec`: the remote shell becomes the process that dies (dash, the
         // Linux /bin/sh, does not exec the last command on its own).
         let argv = ["exec", "sh", "-c", cmd].map(String::from).to_vec();
-        let outcome = bounded(term::exec(&r.session, &argv, io, Controls::default()))
-            .await
-            .unwrap();
+        let outcome = bounded(term::exec(
+            &r.session,
+            RemoteShell::Posix,
+            &argv,
+            io,
+            Controls::default(),
+        ))
+        .await
+        .unwrap();
         assert_eq!(
             outcome,
             Outcome::Signaled {
@@ -402,7 +416,7 @@ async fn exec_local_stop_signal_closes_session_and_remote_process() {
     };
     let argv = sleeper();
     let started = Instant::now();
-    let exec = term::exec(&r.session, &argv, io, controls);
+    let exec = term::exec(&r.session, RemoteShell::Posix, &argv, io, controls);
     let driver = async {
         let pid = remote_pid(&r.dir).await;
         stop_tx.send(LocalSignal::Term).await.unwrap();
@@ -454,7 +468,7 @@ async fn exec_deadline_hangs_up_the_remote_process() {
         ..Controls::default()
     };
     let argv = sleeper();
-    let exec = term::exec(&r.session, &argv, io, controls);
+    let exec = term::exec(&r.session, RemoteShell::Posix, &argv, io, controls);
     let (outcome, pid) = bounded(async { tokio::join!(exec, remote_pid(&r.dir)) }).await;
     assert!(
         matches!(outcome, Err(NestError::Timeout { .. })),
@@ -561,7 +575,14 @@ async fn exec_output_writer_panic_is_an_error_not_success() {
         stderr,
     };
     let argv = ["echo", "hi"].map(String::from).to_vec();
-    let outcome = bounded(term::exec(&r.session, &argv, io, Controls::default())).await;
+    let outcome = bounded(term::exec(
+        &r.session,
+        RemoteShell::Posix,
+        &argv,
+        io,
+        Controls::default(),
+    ))
+    .await;
     assert!(matches!(outcome, Err(NestError::Io(_))), "{outcome:?}");
 }
 
@@ -601,7 +622,7 @@ async fn blocked_stdout_still_honors_the_deadline() {
     };
     let started = Instant::now();
     let argv = flood_argv();
-    let exec = term::exec(&r.session, &argv, io, controls);
+    let exec = term::exec(&r.session, RemoteShell::Posix, &argv, io, controls);
     let (outcome, pid) = bounded(async { tokio::join!(exec, remote_pid(&r.dir)) }).await;
     assert!(
         matches!(outcome, Err(NestError::Timeout { .. })),
@@ -621,7 +642,7 @@ async fn blocked_stdout_still_honors_a_stop_signal() {
         ..Controls::default()
     };
     let argv = flood_argv();
-    let exec = term::exec(&r.session, &argv, io, controls);
+    let exec = term::exec(&r.session, RemoteShell::Posix, &argv, io, controls);
     let driver = async {
         let pid = remote_pid(&r.dir).await;
         // Let the local output queue fill up first.
@@ -644,7 +665,14 @@ async fn exit_status_without_close_ends_after_the_op_timeout() {
     let (io, ..) = pipes();
     let argv = ["sh", "-c", "exit 5"].map(String::from).to_vec();
     let started = Instant::now();
-    let outcome = bounded(term::exec(&r.session, &argv, io, Controls::default())).await;
+    let outcome = bounded(term::exec(
+        &r.session,
+        RemoteShell::Posix,
+        &argv,
+        io,
+        Controls::default(),
+    ))
+    .await;
     assert_eq!(outcome.unwrap(), Outcome::Exited(5));
     let took = started.elapsed();
     // Waited for the close (300 ms op timeout), not much longer.
@@ -741,7 +769,14 @@ async fn hung_server_channel_open_times_out_for_shell_and_exec() {
     );
     let (io, ..) = pipes();
     assert_timeout(
-        term::exec(&r.session, &["true".into()], io, Controls::default()).await,
+        term::exec(
+            &r.session,
+            RemoteShell::Posix,
+            &["true".into()],
+            io,
+            Controls::default(),
+        )
+        .await,
         "session channel",
     );
     assert!(started.elapsed() < Duration::from_secs(10));
@@ -761,7 +796,14 @@ async fn hung_server_unanswered_requests_time_out() {
     );
     let (io, ..) = pipes();
     assert_timeout(
-        term::exec(&r.session, &["true".into()], io, Controls::default()).await,
+        term::exec(
+            &r.session,
+            RemoteShell::Posix,
+            &["true".into()],
+            io,
+            Controls::default(),
+        )
+        .await,
         "starting a command",
     );
     assert!(t.log().is_empty());
@@ -776,7 +818,15 @@ async fn hung_server_exec_that_never_finishes_hits_the_deadline() {
         ..Controls::default()
     };
     let started = Instant::now();
-    match term::exec(&r.session, &["true".into()], io, controls).await {
+    match term::exec(
+        &r.session,
+        RemoteShell::Posix,
+        &["true".into()],
+        io,
+        controls,
+    )
+    .await
+    {
         Err(NestError::Timeout { op, after }) => {
             assert!(op.contains("command on \"termpeer\""), "{op}");
             assert_eq!(after, Duration::from_millis(300));
@@ -784,4 +834,136 @@ async fn hung_server_exec_that_never_finishes_hits_the_deadline() {
         other => panic!("want Timeout, got {other:?}"),
     }
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+// ---------------------------------------------------------------------------
+// Windows peers (X-P): shell detection from the SFTP home, PowerShell exec
+// ---------------------------------------------------------------------------
+
+/// The home Windows OpenSSH's sftp-server reports (`/x:/users/test1` form).
+const WINDOWS_HOME: &str = "/C:/Users/alice";
+
+#[tokio::test]
+async fn detect_shell_windows_shaped_home_is_powershell_with_one_sftp_call() {
+    let r = rig_with(
+        TestSshServer::builder().windows_peer(WINDOWS_HOME),
+        as_alice(),
+    )
+    .await;
+    assert_eq!(
+        bounded(term::detect_shell(&r.session)).await,
+        Some(RemoteShell::PowerShell)
+    );
+    assert_eq!(r.srv.recorded().subsystems, ["sftp"]);
+}
+
+#[tokio::test]
+async fn detect_shell_unix_home_is_posix() {
+    if nest_testkit::ssh_server::sftp_server_path().is_none() {
+        eprintln!("skip: no OpenSSH sftp-server on this machine");
+        return;
+    }
+    let r = rig().await;
+    assert_eq!(
+        bounded(term::detect_shell(&r.session)).await,
+        Some(RemoteShell::Posix)
+    );
+}
+
+#[tokio::test]
+async fn detect_shell_without_sftp_is_unknown() {
+    let r = rig_with(TestSshServer::builder().no_sftp(), as_alice()).await;
+    assert_eq!(bounded(term::detect_shell(&r.session)).await, None);
+    assert_eq!(r.srv.recorded().subsystems, ["sftp"]);
+}
+
+#[tokio::test]
+async fn detect_shell_gives_up_within_the_op_timeout() {
+    for builder in [
+        TestSshServer::builder().never_answer_requests(),
+        TestSshServer::builder().never_confirm_channel_opens(),
+    ] {
+        let r = rig_with(builder, fast_ops()).await;
+        let started = Instant::now();
+        assert_eq!(bounded(term::detect_shell(&r.session)).await, None);
+        // One 300 ms op timeout bounds the whole probe; wide margin for CI.
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+}
+
+/// An executable `sh` stub that ignores `-c <text>` and exits `code`.
+fn exit_stub(dir: &Path, code: u8) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(format!("exit{code}.sh"));
+    fs::write(&path, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn exec_on_a_windows_peer_sends_powershell_text_and_passes_the_status() {
+    let stubs = tempfile::tempdir().unwrap();
+    let r = rig_with(
+        TestSshServer::builder()
+            .windows_peer(WINDOWS_HOME)
+            .login_shell(exit_stub(stubs.path(), 7)),
+        as_alice(),
+    )
+    .await;
+    let shell = bounded(term::detect_shell(&r.session)).await.unwrap();
+    let argv: Vec<String> = ["cmd", "/c", "exit", "7", "it's $x"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let (io, ..) = pipes();
+    let outcome = bounded(term::exec(
+        &r.session,
+        shell,
+        &argv,
+        io,
+        Controls::default(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::Exited(7));
+    assert_eq!(outcome.exit_code(), 7);
+    assert_eq!(
+        r.srv.recorded().exec_commands,
+        [
+            "$LASTEXITCODE = $null; & 'cmd' '/c' 'exit' '7' 'it''s $x'; $nestworkOk = $?; \
+          if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; if ($nestworkOk) { exit 0 }; \
+          exit 1"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn exec_on_a_windows_peer_refuses_quotes_and_empty_args_before_sending() {
+    let r = rig_with(
+        TestSshServer::builder().windows_peer(WINDOWS_HOME),
+        as_alice(),
+    )
+    .await;
+    for argv in [vec!["echo", ""], vec!["echo", "say \"hi\""]] {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let (io, ..) = pipes();
+        let got = term::exec(
+            &r.session,
+            RemoteShell::PowerShell,
+            &argv,
+            io,
+            Controls::default(),
+        );
+        match bounded(got).await {
+            Err(NestError::Usage(msg)) => assert!(msg.contains("Windows PowerShell"), "{msg}"),
+            other => panic!("{argv:?}: {other:?}"),
+        }
+    }
+    let rec = r.srv.recorded();
+    assert!(rec.exec_commands.is_empty(), "{:?}", rec.exec_commands);
+    assert_eq!(rec.channel_opens, 0, "no channel opened");
 }

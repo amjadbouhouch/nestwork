@@ -785,3 +785,150 @@ async fn shell_without_a_terminal_stops_on_sigtstp() {
     }
     child.kill().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Windows peers (X-P). The testkit server answers SFTP like Windows OpenSSH's
+// sftp-server (home `/C:/Users/alice`); there is no PowerShell here, so the
+// exec text is checked as recorded and a stub login shell supplies the status.
+// ---------------------------------------------------------------------------
+
+const WINDOWS_HOME: &str = "/C:/Users/alice";
+
+/// stderr without the first-connection "new host key … (pinned)" notice.
+fn stderr_after_pinning(out: &Output) -> String {
+    text(&out.stderr)
+        .lines()
+        .filter(|l| !l.starts_with("nestwork: new host key "))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// An executable `sh` stub that ignores `-c <text>` and exits `code`.
+fn exit_stub(dir: &Path, code: u8) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(format!("exit{code}.sh"));
+    fs::write(&path, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn exec_windows_peer_gets_powershell_and_its_exit_status() {
+    let stubs = TempHome::new().unwrap();
+    let e = env_with(
+        TestSshServer::builder()
+            .windows_peer(WINDOWS_HOME)
+            .login_shell(exit_stub(stubs.root(), 7)),
+    )
+    .await;
+    let out = e.run(&["exec", "desktop", "--", "hostname"]).await;
+    let err = stderr_after_pinning(&out);
+    assert_eq!(out.status.code(), Some(7), "{err}");
+    assert_eq!(err, "", "no note when the peer type is known");
+    let rec = e.srv.recorded();
+    assert_eq!(
+        rec.exec_commands,
+        ["$LASTEXITCODE = $null; & 'hostname'; $nestworkOk = $?; \
+          if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; if ($nestworkOk) { exit 0 }; \
+          exit 1"]
+    );
+    // Detection: one SFTP session for the run, before the exec.
+    assert_eq!(rec.subsystems, ["sftp"]);
+}
+
+#[tokio::test]
+async fn exec_windows_peer_hostile_arguments_are_powershell_literals() {
+    let stubs = TempHome::new().unwrap();
+    let e = env_with(
+        TestSshServer::builder()
+            .windows_peer(WINDOWS_HOME)
+            .login_shell(exit_stub(stubs.root(), 0)),
+    )
+    .await;
+    let out = e
+        .run(&[
+            "exec",
+            "desktop",
+            "--",
+            "prog",
+            "$env:X",
+            "`$(calc)",
+            "a;b|c&d",
+            "(x){y}@z#w",
+            "it's",
+            "x\u{2019}; calc; \u{2018}",
+            "-Recurse",
+            "日本 🦀",
+        ])
+        .await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        e.srv.recorded().exec_commands,
+        [
+            "$LASTEXITCODE = $null; & 'prog' '$env:X' '`$(calc)' 'a;b|c&d' '(x){y}@z#w' \
+          'it''s' 'x\u{2019}\u{2019}; calc; \u{2018}\u{2018}' '-Recurse' '日本 🦀'; \
+          $nestworkOk = $?; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; \
+          if ($nestworkOk) { exit 0 }; exit 1"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn exec_windows_peer_refuses_double_quote_and_empty_args_with_255() {
+    let e = env_with(TestSshServer::builder().windows_peer(WINDOWS_HOME)).await;
+    for (args, want) in [
+        (
+            &["exec", "desktop", "--", "echo", "say \"hi\""][..],
+            "double quote",
+        ),
+        (&["exec", "desktop", "--", "echo", ""][..], "is empty"),
+        (
+            &["exec", "desktop", "--", "dir", "C:\\My Files\\"][..],
+            "backslash",
+        ),
+    ] {
+        let out = e.run(args).await;
+        let err = stderr_after_pinning(&out);
+        assert_eq!(out.status.code(), Some(255), "{args:?}: {err}");
+        assert!(err.starts_with("nestwork: word "), "{err}");
+        assert!(
+            err.contains(want) && err.contains("PowerShell 5.1"),
+            "{err}"
+        );
+        assert_eq!(err.lines().count(), 1, "{err}");
+    }
+    assert!(e.srv.recorded().exec_commands.is_empty(), "nothing ran");
+}
+
+#[tokio::test]
+async fn exec_unix_peer_still_passes_double_quotes_and_empty_args() {
+    let e = env().await;
+    assert_args_arrive(&e, &["", "say \"hi\"", "C:\\My Files\\"]).await;
+}
+
+#[tokio::test]
+async fn exec_unknown_peer_type_quotes_for_unix_with_a_note() {
+    let e = env_with(TestSshServer::builder().no_sftp()).await;
+    let out = e
+        .run(&["exec", "desktop", "--", "printf", "%s", "a b", "$x"])
+        .await;
+    let err = stderr_after_pinning(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(text(&out.stdout), "a b$x");
+    assert_eq!(
+        err,
+        "nestwork: could not tell whether \"desktop\" runs Windows (no SFTP answer); \
+         quoting the command for a Unix shell\n"
+    );
+    assert_eq!(e.srv.recorded().exec_commands, ["'printf' '%s' 'a b' '$x'"]);
+    // The note names a hostile peer by its sanitized label only.
+    let id = endpoint_hex(3);
+    let out = e.run(&["exec", &id, "--", "true"]).await;
+    let err = stderr_after_pinning(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("\"desk?]0;pwn"), "{err}");
+    assert!(
+        !err.contains('\x1b') && !err.contains('\x07') && !err.contains('\u{202E}'),
+        "{err:?}"
+    );
+}

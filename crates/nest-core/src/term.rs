@@ -10,7 +10,9 @@
 //! - [`open_shell`]: login shell on the peer; the **remote** allocates the PTY
 //!   (`pty-req` with `TERM` and the size); the caller supplies raw mode.
 //! - [`exec`]: one command, no PTY; each argv element is quoted for the remote
-//!   login shell ([`quote_command`]), so nothing is expanded there.
+//!   shell, so nothing is expanded there: the Unix login shell
+//!   ([`quote_command`]) or, on a Windows peer, Windows PowerShell
+//!   ([`quote_powershell`]). [`detect_shell`] tells them apart.
 //! - Input, output and resizes each run in their own task. The session loop
 //!   only routes: a stalled peer (no window) or a stalled local stdout never
 //!   stops `~.`, a stop signal or the deadline from being seen. The session
@@ -41,6 +43,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::error::{NestError, Result};
+use crate::files::{FilesOptions, Sftp};
 use crate::ssh::{PtySpec, SshSession};
 
 /// Exit code when the connection was lost or closed with `~.` (as OpenSSH).
@@ -330,6 +333,204 @@ fn quote_arg(arg: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// exec on Windows peers (PowerShell)
+// ---------------------------------------------------------------------------
+
+/// How the peer runs the string of an SSH `exec` request; it decides the quoting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteShell {
+    /// A Unix login shell, `<shell> -c <string>` ([`quote_command`]).
+    Posix,
+    /// Windows PowerShell 5.1 ([`quote_powershell`]).
+    PowerShell,
+}
+
+impl RemoteShell {
+    /// The shell of a peer whose SFTP home (`realpath(".")`) is `home`.
+    ///
+    /// Rayfish on Windows serves SFTP with Windows' own OpenSSH
+    /// `sftp-server.exe` (rf:src/ssh_windows.rs:703-716,
+    /// rf:src/ssh_windows/login.rs:706-709), started in the user's profile
+    /// folder (rf:src/ssh_windows/process.rs:523,631). Its `realpath` answers
+    /// in the `/x:/users/test1` form (PowerShell/openssh-portable@588d479
+    /// contrib/win32/win32compat/misc.c:1080), so a home of `/<letter>:/…`
+    /// (or exactly `/<letter>:`) is a Windows peer. A Unix home in that form
+    /// would get PowerShell text, which sh, bash, zsh and dash refuse to
+    /// parse (csh/tcsh would still start the command). The peer chooses its
+    /// own answer, so this only decides how the peer's own shell reads the
+    /// command; nothing here runs on this machine.
+    pub fn from_home(home: &str) -> Self {
+        let b = home.as_bytes();
+        let windows = b.len() >= 3
+            && b[0] == b'/'
+            && b[1].is_ascii_alphabetic()
+            && b[2] == b':'
+            && (b.len() == 3 || b[3] == b'/');
+        if windows {
+            RemoteShell::PowerShell
+        } else {
+            RemoteShell::Posix
+        }
+    }
+
+    /// The `exec` string for `argv` in this shell.
+    pub fn quote(self, argv: &[String]) -> Result<String> {
+        match self {
+            RemoteShell::Posix => quote_command(argv),
+            RemoteShell::PowerShell => quote_powershell(argv),
+        }
+    }
+}
+
+/// Find out which shell runs `exec` on the session's peer: one SFTP
+/// `realpath(".")` ([`RemoteShell::from_home`]). `None` when SFTP fails or
+/// does not answer (no `sftp-server` on the peer, refused, timed out); the
+/// caller then falls back to [`RemoteShell::Posix`] and says so. The whole
+/// probe is bounded by the session's op timeout.
+pub async fn detect_shell(session: &SshSession) -> Option<RemoteShell> {
+    let bound = session.op_timeout();
+    let opts = FilesOptions {
+        request_timeout: bound,
+        deadline: bound,
+    };
+    let probe = async {
+        let sftp = Sftp::start_with(session, opts).await?;
+        sftp.home().await
+    };
+    match tokio::time::timeout(bound, probe).await {
+        Ok(Ok(home)) => Some(RemoteShell::from_home(&home)),
+        Ok(Err(e)) => {
+            tracing::debug!(error = %e, "no SFTP home; remote shell unknown");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("SFTP home timed out; remote shell unknown");
+            None
+        }
+    }
+}
+
+/// Most UTF-16 units in a PowerShell `exec` string. Rayfish puts its own
+/// 545-unit prologue in front, sends the script as UTF-16 base64 after
+/// `-EncodedCommand` and refuses a command line over 32 767 units
+/// (rf:src/ssh_windows/process.rs:760-797): with the usual system folder
+/// that leaves 11 686 units. 10 000 keeps room for a longer system folder,
+/// and keeps the UTF-8 string (≤ 3 bytes per unit) under Rayfish's
+/// 32 000-byte cap on exec requests (rf:src/ssh_windows.rs:534-536).
+pub const MAX_POWERSHELL_COMMAND: usize = 10_000;
+
+/// After the call: pass a program's exit code through, else 0/1 from `$?`.
+/// `$LASTEXITCODE` is cleared before the call, so it is set only if a
+/// program or script ran (a cmdlet leaves it `$null`). Without this,
+/// PowerShell would exit 1 for any failing program, whatever its code.
+const POWERSHELL_EXIT: &str = "$nestworkOk = $?; \
+    if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; \
+    if ($nestworkOk) { exit 0 }; exit 1";
+
+/// How to run PowerShell code with quotes or empty strings in it, for the
+/// refusal messages.
+const POWERSHELL_WORKAROUND: &str = "to run text with such characters, put it in a \
+    script on the Windows machine and run that, use `nestwork shell <peer>`, or pass \
+    PowerShell code as `powershell -NoProfile -EncodedCommand <base64>` (base64 of the \
+    UTF-16LE text, e.g. `printf %s '<code>' | iconv -t UTF-16LE | base64`)";
+
+/// One string for the SSH `exec` request of a Windows peer. Rayfish runs it
+/// with Windows PowerShell 5.1, `powershell.exe -NoLogo -NoProfile
+/// -NonInteractive -EncodedCommand` (rf:src/ssh_windows/login.rs:693-704,
+/// rf:src/ssh_windows/process.rs:760-797), so the text is PowerShell:
+///
+/// `$LASTEXITCODE = $null; & 'prog' 'arg 1' …; <exit wrapper>`
+///
+/// Each word is a single-quoted string, in which PowerShell expands nothing:
+/// `$`, `` ` ``, `;`, `|`, `&`, `(`, `{`, `@`, `#`, newlines and a leading
+/// `-` are plain text. The only special characters inside are the five
+/// single quotes PowerShell knows, `'` and the typographic `‘ ’ ‚ ‛`
+/// (PowerShell/PowerShell@a9cd045 src/System.Management.Automation/engine/parser/CharTraits.cs:265-272);
+/// each is doubled, which PowerShell reads as that one character. `&` runs
+/// the first word as a command (program, script, cmdlet or alias); the
+/// rest are its arguments, never parameter names.
+///
+/// Windows PowerShell 5.1 builds a program's command line itself, without
+/// escaping (PowerShell@a9cd045 NativeCommandParameterBinder.cs:259-329,
+/// "Legacy" style): it drops empty arguments, wraps an argument with
+/// whitespace in `"…"` without escaping a `"` inside, and does not double
+/// trailing backslashes there. So these are refused (usage error): an empty
+/// word, a word with `"`, and a word with whitespace that ends with `\`.
+/// NUL is refused as for Unix. The program's exit code becomes the SSH exit
+/// status ([`POWERSHELL_EXIT`]). The whole string is capped at
+/// [`MAX_POWERSHELL_COMMAND`] UTF-16 units.
+pub fn quote_powershell(argv: &[String]) -> Result<String> {
+    if argv.is_empty() {
+        return Err(NestError::Usage(
+            "no command given; put it after `--`, e.g. `nestwork exec <peer> -- hostname`".into(),
+        ));
+    }
+    for (i, a) in argv.iter().enumerate() {
+        let n = i + 1;
+        if a.contains('\0') {
+            return Err(NestError::Usage(
+                "a command argument contains a NUL byte".into(),
+            ));
+        }
+        if a.is_empty() {
+            return Err(NestError::Usage(format!(
+                "word {n} of the command is empty; Windows PowerShell 5.1 drops empty \
+                 arguments when it starts a program, so it would not arrive; \
+                 {POWERSHELL_WORKAROUND}"
+            )));
+        }
+        if a.contains('"') {
+            return Err(NestError::Usage(format!(
+                "word {n} of the command contains a double quote (\"); Windows PowerShell 5.1 \
+                 does not pass it unchanged to a program; {POWERSHELL_WORKAROUND}"
+            )));
+        }
+        if a.ends_with('\\') && a.chars().any(char::is_whitespace) {
+            return Err(NestError::Usage(format!(
+                "word {n} of the command has a space and ends with a backslash; Windows \
+                 PowerShell 5.1 would pass it with the backslash escaping its closing quote; \
+                 leave off the trailing backslash (`C:\\My Files` instead of `C:\\My Files\\`)"
+            )));
+        }
+    }
+    let call = argv
+        .iter()
+        .map(|a| quote_ps_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let command = format!("$LASTEXITCODE = $null; & {call}; {POWERSHELL_EXIT}");
+    let units = command.encode_utf16().count();
+    if units > MAX_POWERSHELL_COMMAND {
+        return Err(NestError::Usage(format!(
+            "the command is too long for a Windows peer ({units} UTF-16 units quoted, at \
+             most {MAX_POWERSHELL_COMMAND}); put it in a script on the Windows machine and \
+             run that"
+        )));
+    }
+    Ok(command)
+}
+
+/// PowerShell's single-quote characters (see [`quote_powershell`]).
+fn is_ps_single_quote(c: char) -> bool {
+    matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+}
+
+/// `arg` as a PowerShell single-quoted string. Private: it does not refuse
+/// anything; only `quote_powershell` may build a command.
+fn quote_ps_arg(arg: &str) -> String {
+    let mut q = String::with_capacity(arg.len() + 2);
+    q.push('\'');
+    for c in arg.chars() {
+        if is_ps_single_quote(c) {
+            q.push(c);
+        }
+        q.push(c);
+    }
+    q.push('\'');
+    q
+}
+
+// ---------------------------------------------------------------------------
 // PTY parameters
 // ---------------------------------------------------------------------------
 
@@ -561,9 +762,11 @@ where
 }
 
 /// Run `argv` on the peer without a PTY: stdout and stderr kept apart, stdin
-/// forwarded and EOF sent when it ends. See [`quote_command`].
+/// forwarded and EOF sent when it ends. `shell` picks the quoting
+/// ([`RemoteShell::quote`]; see [`detect_shell`]).
 pub async fn exec<I, O, E>(
     session: &SshSession,
+    shell: RemoteShell,
     argv: &[String],
     io: SessionIo<I, O, E>,
     controls: Controls,
@@ -573,7 +776,7 @@ where
     O: AsyncWrite + Unpin + Send + 'static,
     E: AsyncWrite + Unpin + Send + 'static,
 {
-    let command = quote_command(argv)?;
+    let command = shell.quote(argv)?;
     let channel = session.start_exec(&command).await?;
     pump(session, channel, io, controls, false).await
 }
@@ -1100,6 +1303,218 @@ mod tests {
                 other => panic!("{bad:?}: {other:?}"),
             }
         }
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The text after the call, fixed.
+    const PS_TAIL: &str = "; $nestworkOk = $?; if ($null -ne $LASTEXITCODE) \
+        { exit $LASTEXITCODE }; if ($nestworkOk) { exit 0 }; exit 1";
+
+    /// Read back the words of `& 'a' 'b' …;` with PowerShell's rules for
+    /// single-quoted strings (any of the five quote characters opens/closes;
+    /// two in a row inside are one literal, the second one). Panics on
+    /// anything else outside quotes, so a quote that ended early shows up.
+    fn ps_words(command: &str) -> Vec<String> {
+        let rest = command
+            .strip_prefix("$LASTEXITCODE = $null; & ")
+            .expect("prefix");
+        let call = rest.strip_suffix(PS_TAIL).expect("exit wrapper");
+        let mut words = Vec::new();
+        let mut chars = call.chars().peekable();
+        loop {
+            match chars.next() {
+                Some(c) if is_ps_single_quote(c) => {}
+                other => panic!("expected a quote, got {other:?} in {command}"),
+            }
+            let mut w = String::new();
+            loop {
+                let c = chars.next().expect("unterminated string");
+                if is_ps_single_quote(c) {
+                    if chars.peek().is_some_and(|n| is_ps_single_quote(*n)) {
+                        w.push(chars.next().unwrap());
+                        continue;
+                    }
+                    break;
+                }
+                w.push(c);
+            }
+            words.push(w);
+            match chars.next() {
+                None => return words,
+                Some(' ') => {}
+                Some(c) => panic!("{c:?} outside quotes in {command}"),
+            }
+        }
+    }
+
+    #[test]
+    fn windows_home_shape_selects_powershell() {
+        for home in ["/C:/Users/alice", "/c:/users/a b", "/D:/", "/C:"] {
+            assert_eq!(
+                RemoteShell::from_home(home),
+                RemoteShell::PowerShell,
+                "{home}"
+            );
+        }
+        for home in [
+            "/home/alice",
+            "/Users/alice",
+            "/",
+            "/C",
+            "/C:x",
+            "C:/Users/a",
+            "//C:/x",
+            "/1:/x",
+            "/home/C:/x",
+            "",
+        ] {
+            assert_eq!(RemoteShell::from_home(home), RemoteShell::Posix, "{home}");
+        }
+    }
+
+    #[test]
+    fn powershell_golden_text() {
+        assert_eq!(
+            quote_powershell(&strings(&["hostname"])).unwrap(),
+            "$LASTEXITCODE = $null; & 'hostname'; $nestworkOk = $?; \
+             if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; \
+             if ($nestworkOk) { exit 0 }; exit 1"
+        );
+        assert_eq!(
+            quote_powershell(&strings(&["cmd", "/c", "exit", "7"])).unwrap(),
+            format!("$LASTEXITCODE = $null; & 'cmd' '/c' 'exit' '7'{PS_TAIL}")
+        );
+        assert_eq!(
+            RemoteShell::PowerShell
+                .quote(&strings(&["ls", "a b"]))
+                .unwrap(),
+            format!("$LASTEXITCODE = $null; & 'ls' 'a b'{PS_TAIL}")
+        );
+        assert_eq!(
+            RemoteShell::Posix.quote(&strings(&["ls", "a b"])).unwrap(),
+            "'ls' 'a b'"
+        );
+    }
+
+    #[test]
+    fn powershell_doubles_every_single_quote_kind() {
+        assert_eq!(quote_ps_arg("it's"), "'it''s'");
+        assert_eq!(quote_ps_arg("'"), "''''");
+        assert_eq!(quote_ps_arg("''"), "''''''");
+        assert_eq!(quote_ps_arg("a\u{2019}b"), "'a\u{2019}\u{2019}b'");
+        for q in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            assert_eq!(quote_ps_arg(&q.to_string()), format!("'{q}{q}'"));
+        }
+        // Double quotes (also the typographic ones) are plain inside '…'.
+        assert_eq!(quote_ps_arg("\u{201C}x\u{201D}"), "'\u{201C}x\u{201D}'");
+    }
+
+    #[test]
+    fn powershell_special_characters_arrive_literally() {
+        let hostile = [
+            "$env:USERPROFILE",
+            "$(Remove-Item x)",
+            "`n`$x",
+            "a;b",
+            "a|b",
+            "a & b",
+            "(1+1)",
+            "{ x }",
+            "@(1,2)",
+            "@'",
+            "# comment",
+            "line1\nline2",
+            "cr\rlf",
+            "-Recurse",
+            "--%",
+            "\u{2013}x",
+            "\u{2014}Force",
+            "é ü 日本 🦀",
+            "x'; Remove-Item C:\\ -Recurse; '",
+            "x\u{2019}; calc; \u{2018}",
+            "\u{2018}\u{2019}\u{201A}\u{201B}'",
+            "'''",
+            "C:\\My Files\\a.txt",
+            "trailing\\",
+            "\\\\server\\share",
+            "tab\there",
+            "<in >out 2>&1",
+            "%PATH% !x! ^",
+            "*?[a]",
+            "~",
+        ];
+        let mut argv = vec!["prog".to_string()];
+        argv.extend(hostile.iter().map(|s| s.to_string()));
+        let cmd = quote_powershell(&argv).unwrap();
+        assert_eq!(ps_words(&cmd), argv);
+        // One word at a time too, as the program name.
+        for h in hostile {
+            let cmd = quote_powershell(&[h.to_string()]).unwrap();
+            assert_eq!(ps_words(&cmd), [h], "{cmd}");
+        }
+    }
+
+    #[test]
+    fn powershell_refuses_what_5_1_mangles() {
+        let refused = [
+            (vec!["echo", ""], "word 2 of the command is empty"),
+            (vec!["", "x"], "word 1 of the command is empty"),
+            (
+                vec!["echo", "say \"hi\""],
+                "word 2 of the command contains a double quote",
+            ),
+            (vec!["echo", "\""], "double quote"),
+            (vec!["dir", "C:\\My Files\\"], "ends with a backslash"),
+            (vec!["dir", "a\tb\\\\"], "ends with a backslash"),
+        ];
+        for (argv, want) in refused {
+            match quote_powershell(&strings(&argv)) {
+                Err(NestError::Usage(msg)) => {
+                    assert!(msg.contains(want), "{argv:?}: {msg}");
+                    assert!(!msg.contains('\n'), "{msg}");
+                    if !want.contains("backslash") {
+                        assert!(msg.contains("-EncodedCommand"), "workaround: {msg}");
+                    }
+                }
+                other => panic!("{argv:?}: {other:?}"),
+            }
+        }
+        assert!(matches!(quote_powershell(&[]), Err(NestError::Usage(_))));
+        assert!(matches!(
+            quote_powershell(&strings(&["a\0b"])),
+            Err(NestError::Usage(_))
+        ));
+        // Unix peers keep taking them.
+        assert_eq!(
+            quote_command(&strings(&["echo", "", "say \"hi\"", "a b\\"])).unwrap(),
+            r#"'echo' '' 'say "hi"' 'a b'\\''"#
+        );
+        // A trailing backslash alone, or whitespace alone, is fine.
+        assert!(quote_powershell(&strings(&["dir", "C:\\Users\\"])).is_ok());
+        assert!(quote_powershell(&strings(&["dir", "C:\\My Files"])).is_ok());
+    }
+
+    #[test]
+    fn powershell_length_is_capped_in_utf16_units() {
+        let overhead = quote_powershell(&strings(&["x"])).unwrap().len() - 1;
+        let fits = "a".repeat(MAX_POWERSHELL_COMMAND - overhead);
+        let cmd = quote_powershell(std::slice::from_ref(&fits)).unwrap();
+        assert_eq!(cmd.encode_utf16().count(), MAX_POWERSHELL_COMMAND);
+        let over = format!("{fits}a");
+        match quote_powershell(&[over]) {
+            Err(NestError::Usage(msg)) => assert!(msg.contains("too long"), "{msg}"),
+            other => panic!("{other:?}"),
+        }
+        // Counted in UTF-16 units: an astral character is two.
+        let crabs = "🦀".repeat((MAX_POWERSHELL_COMMAND - overhead) / 2 + 1);
+        assert!(quote_powershell(&[crabs]).is_err());
+        // The cap keeps the UTF-8 string under Rayfish's 32 000 bytes.
+        let wide = "日".repeat(MAX_POWERSHELL_COMMAND - overhead);
+        let cmd = quote_powershell(&[wide]).unwrap();
+        assert!(cmd.len() <= 32_000, "{}", cmd.len());
     }
 
     #[test]
