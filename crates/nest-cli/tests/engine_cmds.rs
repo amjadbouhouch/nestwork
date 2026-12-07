@@ -242,16 +242,43 @@ async fn approve_ambiguous_prefix_lists_candidates_by_full_fingerprint() {
         );
     };
     // Engine down: answered from the file.
-    check(run(&home, &["approve", "--yes", "nest:IT7E-Z4DD"]).await);
+    check(run(&home, &["approve", "nest:IT7E-Z4DD"]).await);
     // Engine up: the same answer over the control socket.
     let child = start_daemon(&home).await;
-    check(run(&home, &["approve", "--yes", "it7ez4dd"]).await);
-    // A longer prefix picks one.
-    let out = run(&home, &["approve", "--yes", "nest:IT7E-Z4DD-F"]).await;
+    check(run(&home, &["approve", "it7ez4dd"]).await);
+    // A longer prefix picks one; it is shown and confirmed before approval.
+    let out = run_with_input(&home, &["approve", "nest:IT7E-Z4DD-F"], "y\n").await;
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert!(stdout(&out).contains(TWIN_FPS[1]), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains(&format!("fingerprint:  {}", TWIN_FPS[1])),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&out).contains(&format!("Approved {}", TWIN_FPS[1])));
     signal(&child, "-INT");
     assert_eq!(wait_exit(child).await.status.code(), Some(0));
+}
+
+#[tokio::test]
+async fn approve_yes_with_a_prefix_is_a_usage_error() {
+    let home = TempHome::new().unwrap();
+    write_twins(home.paths().home());
+    let before = std::fs::read(home.paths().approvals()).unwrap();
+    for prefix in ["nest:IT7E-Z4DD-6UO2", "it7ez4dd6uo2ssak6he"] {
+        let out = run(&home, &["approve", "--yes", prefix]).await;
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(
+            stderr(&out).contains("full fingerprint"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    assert_eq!(std::fs::read(home.paths().approvals()).unwrap(), before);
+    // The full fingerprint, any case and without dashes, is accepted.
+    let full = TWIN_FPS[0].to_lowercase().replace('-', "");
+    let out = run(&home, &["approve", "--yes", &full]).await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains(&format!("Approved {}", TWIN_FPS[0])));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -310,7 +337,7 @@ async fn approve_while_engine_down_then_running_engine_accepts() {
         stderr(&out)
     );
     let prefix = &a_fp[..14];
-    let out = run(&b_home, &["approve", "--yes", prefix]).await;
+    let out = run_with_input(&b_home, &["approve", prefix], "y\n").await;
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(
         stdout(&out).contains(&format!("Approved {a_fp}")),
@@ -354,6 +381,19 @@ async fn pending_approve_machines_revoke_deny_through_running_engine() {
     a.dial(b).await.unwrap().ping().await.unwrap();
     let out = run(home, &["machines"]).await;
     assert!(stdout(&out).contains("\"laptop\""), "{}", stdout(&out));
+    // Approving again with another name does not rename, and says so.
+    let out = run(
+        home,
+        &["approve", "--yes", "--name", "desk", &a.fingerprint()],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("name was not changed"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&run(home, &["machines"]).await).contains("\"laptop\""));
 
     let out = run(home, &["deny", &c.fingerprint()]).await;
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));

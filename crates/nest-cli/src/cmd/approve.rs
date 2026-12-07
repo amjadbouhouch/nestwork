@@ -3,13 +3,17 @@
 //! An 8-character prefix is only 40 bits, so before acting this shows what
 //! the prefix matched: the full fingerprint, the name the other machine
 //! *claimed* (a label, never used to decide anything) and when it first
-//! asked. Then it asks y/N, unless `--yes`. The approval itself names the
-//! full fingerprint, so it applies to exactly the engine shown.
+//! asked. Then it asks y/N. `--yes` skips the question, so it requires the
+//! full fingerprint: someone who grinds a key matching the first 8
+//! characters (~2^40 work) and asks first must not be approved by a script.
+//! The approval itself names the full fingerprint, so it applies to exactly
+//! the engine shown.
 
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
 
 use nest_core::engine::{EngineEntry, EntryState};
+use nest_core::identity::{FINGERPRINT_CHARS, normalize_fingerprint_prefix};
 
 use super::engine::{ApprovalsBackend, clean};
 use super::pending::{claimed, unix_now, when};
@@ -22,15 +26,30 @@ pub struct Args {
     /// Name to show for this machine (default: the name it claimed)
     #[arg(long)]
     name: Option<String>,
-    /// Approve without asking
+    /// Approve without asking (needs the full fingerprint, not a prefix)
     #[arg(long, short = 'y')]
     yes: bool,
 }
 
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
+    if args.yes && !is_full_fingerprint(&args.fingerprint) {
+        eprintln!(
+            "nestwork: --yes needs the full fingerprint (nest:XXXX-XXXX-XXXX-XXXX-XXXX); \
+             with a prefix, run without --yes and check what it matches"
+        );
+        return Ok(ExitCode::from(super::exit::USAGE));
+    }
     let backend = ApprovalsBackend::from_env()?;
     let entry = backend.lookup(&args.fingerprint).await?;
     if entry.state == EntryState::Approved {
+        if args.name.is_some() {
+            println!(
+                "{} is already approved as {:?}; its name was not changed.",
+                entry.fingerprint,
+                clean(&entry.name)
+            );
+            return Ok(ExitCode::from(super::exit::FAILURE));
+        }
         println!(
             "{} ({:?}) is already approved.",
             entry.fingerprint,
@@ -48,6 +67,11 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         .await?;
     println!("Approved {} as {:?}.", done.fingerprint, clean(&done.name));
     Ok(ExitCode::SUCCESS)
+}
+
+/// All 20 fingerprint characters (`nest:` and dashes optional, any case).
+fn is_full_fingerprint(input: &str) -> bool {
+    normalize_fingerprint_prefix(input).is_ok_and(|c| c.len() == FINGERPRINT_CHARS)
 }
 
 /// What the user is about to approve.
@@ -96,6 +120,16 @@ async fn confirm() -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yes_needs_the_full_fingerprint() {
+        assert!(is_full_fingerprint("nest:IT7E-Z4DD-6UO2-SSAK-6HE7"));
+        assert!(is_full_fingerprint("nest:it7e-z4dd-6uo2-ssak-6he7"));
+        assert!(is_full_fingerprint("IT7EZ4DD6UO2SSAK6HE7"));
+        assert!(!is_full_fingerprint("nest:IT7E-Z4DD"));
+        assert!(!is_full_fingerprint("nest:IT7E-Z4DD-6UO2-SSAK-6HE"));
+        assert!(!is_full_fingerprint("laptop"));
+    }
 
     #[test]
     fn description_shows_full_fingerprint_claimed_name_and_first_seen() {
