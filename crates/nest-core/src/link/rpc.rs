@@ -220,6 +220,10 @@ pub enum ErrorCode {
     /// Refused by policy (size cap, concealed, …).
     Refused,
     Internal,
+    /// `ClipboardGet` refused: that machine cannot tell password-manager
+    /// copies apart and its auto mode is off (S8). The dialing side writes
+    /// its own hint for it; the message is not shown as one.
+    SharingOff,
     #[serde(other)]
     Unknown,
 }

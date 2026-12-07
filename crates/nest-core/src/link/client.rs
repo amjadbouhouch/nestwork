@@ -16,8 +16,8 @@ use crate::identity::Identity;
 use crate::link::codec::FrameIo;
 use crate::link::handshake::{self, LocalInfo};
 use crate::link::rpc::{
-    AuthResult, ClipboardContent, ClipboardPush, Request, RequestFrame, Response, ResponseFrame,
-    ServiceList,
+    AuthResult, ClipboardContent, ClipboardPush, ErrorCode, Request, RequestFrame, Response,
+    ResponseFrame, ServiceList,
 };
 use crate::link::server::LinkConfig;
 
@@ -36,6 +36,16 @@ pub struct LinkClient<S> {
     server: PeerClaim,
     peer_label: String,
     next_id: u64,
+}
+
+/// Our text for [`ErrorCode::SharingOff`]. `peer` is quoted, outside the
+/// command.
+pub fn sharing_off_hint(peer: &str) -> String {
+    format!(
+        "clipboard sharing is off on {peer:?}: that machine cannot tell password-manager \
+         copies apart, so it shares its clipboard only while automatic sync is on there. \
+         To share it, run `nestwork clip auto on` on that machine"
+    )
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> LinkClient<S> {
@@ -149,15 +159,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> LinkClient<S> {
         self.io.close().await;
     }
 
+    /// An error reply as our error. The peer's message is its own text: it
+    /// is shown cleaned and quoted, never as a hint of ours. Hints with a
+    /// command in them are written here, from the error code only.
     fn unexpected(&self, r: Response) -> NestError {
         match r {
+            Response::Error(e) if e.code == ErrorCode::SharingOff => {
+                NestError::Clipboard(sharing_off_hint(&self.peer_label))
+            }
             Response::Error(e) => NestError::Protocol(format!(
-                "{} refused the request: {:?}: {}",
+                "{:?} refused the request ({:?}); its message: {:?}",
                 self.peer_label,
                 e.code,
                 crate::approvals::clean(&e.message, 200)
             )),
-            _ => NestError::Protocol(format!("{}: unexpected reply", self.peer_label)),
+            _ => NestError::Protocol(format!("{:?}: unexpected reply", self.peer_label)),
         }
     }
 
