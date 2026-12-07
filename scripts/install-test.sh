@@ -158,8 +158,12 @@ case $1 in
 esac'
     # The fake app is a real process ($NWT/app_pid) so the installer's kill works.
     stub pgrep '[ "$1 $2 $3" = "-U $(cat "$NWT/uid") -f" ] && [ "$4" = "/Nestwork\.app/Contents/MacOS/Nestwork\$" ] || exit 2
-[ -f "$NWT/app_pid" ] && kill -0 "$(cat "$NWT/app_pid")" 2>/dev/null && cat "$NWT/app_pid" && exit 0
-exit 1'
+# A killed stand-in can stay a zombie where nobody reaps orphans (a CI
+# container'"'"'s pid 1): kill -0 still succeeds, so read its /proc state.
+p=$(cat "$NWT/app_pid" 2>/dev/null) || exit 1
+kill -0 "$p" 2>/dev/null || exit 1
+if [ -r "/proc/$p/stat" ] && [ "$(cut -d" " -f3 "/proc/$p/stat")" = Z ]; then exit 1; fi
+echo "$p"'
     stub open 'exit 0'
     stub sudo 'n=$(($(cat "$NWT/sudo_count" 2>/dev/null || echo 0) + 1)); echo "$n" >"$NWT/sudo_count"
 printf "%s\0" "$@" >"$NWT/sudo.$n"
@@ -225,6 +229,11 @@ start_app() {
         echo $! >"$NWT/app_pid"
         echo $! >>"$tmp/pids"
     )
+}
+# A pid that is running (a zombie is not: see the pgrep stub).
+app_alive() {
+    kill -0 "$1" 2>/dev/null || return 1
+    [[ ! -r "/proc/$1/stat" || "$(cut -d" " -f3 "/proc/$1/stat")" != Z ]]
 }
 app_ver() { awk '/<string>[0-9]/ { gsub(/.*<string>|<\/string>.*/, ""); print }' "$1/Nestwork.app/Contents/Info.plist"; }
 engine_plist() {
@@ -476,7 +485,7 @@ suite() {
     run --
     expect_rc 0 "mac upgrade"
     [[ "$(app_ver "$A")" == "$V" ]] || fail "app not upgraded"
-    ! kill -0 "$app_pid" 2>/dev/null || fail "the running app was not quit"
+    ! app_alive "$app_pid" || fail "the running app was not quit"
     order=$(grep -oE '^launchctl \[(print|bootout|bootstrap)\]|^open ' "$NWT/calls" | tr '\n' ',')
     [[ "$order" == "launchctl [print],launchctl [bootout],launchctl [bootstrap],open ," ]] \
         || fail "engine not booted out and restarted in order: $order"
