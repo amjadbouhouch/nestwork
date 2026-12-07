@@ -27,7 +27,8 @@ Both machines:
 
 Rules:
 
-- `nestwork` never needs `sudo`. Only `ray set-operator`, `ray stop` and `ray start` do.
+- `nestwork` never needs `sudo`. These steps do: `ray set-operator`, `ray stop`, `ray start`,
+  the host-key swap in 7.2 and the `ip6tables` rule in 15.5.
 - Exit status: run `echo $?` right after a command.
 - Each check: **Do** = commands, **Expect** = what you must see.
 
@@ -126,16 +127,24 @@ use `ray`.
 - [ ] **5.3 A member can be kicked.**
   Do on a coordinator: `ray kick home mac2`.
   Expect: `mac2` leaves `nestwork peers` on every machine.
+  Then bring it back (11.6 and 13.4 need it): on `mac`, `nestwork invite create home`; on `mac2`,
+  `nestwork join` and paste the code. If it says it waits for approval: on `mac`,
+  `nestwork requests list home`, then `nestwork requests accept home <id>`.
+  Expect: `mac2` is back in `nestwork peers`.
 - [ ] **5.4 A coordinator cannot be revoked.**
   Do on `mac`: `ray kick home linux`.
   Expect: Rayfish refuses or `linux` stays a key-holder (`ray admin home list`).
   Write down Rayfish's exact message in section 19.
-- [ ] **5.5 Recovery = re-create.**
-  Do (only on a throwaway network): `ray create --name spare`, invite the machines you trust
-  (`nestwork invite create spare`, `nestwork join` on each), then `ray nuke home --force`
-  on each old coordinator.
-  Expect: the trusted machines are on `spare`; `home` is gone. Grants (section 6) and shares
-  (section 13) must be made again on the new network.
+- [ ] **5.5 Recovery = re-create.** Practise it on throwaway networks; `home` stays for the
+  rest of this file.
+  Setup: on `mac`, `ray create --name spare`, `nestwork invite create spare`; on `linux`,
+  `nestwork join` (paste); on `mac`, `ray admin spare add linux`. `spare` now plays a network
+  whose coordinator was lost.
+  Do: on `mac`, `ray create --name fresh`, `nestwork invite create fresh`; on `linux`,
+  `nestwork join` (paste). Then `ray nuke spare --force` on `linux` and on `mac`.
+  Expect: `nestwork status` on both lists `fresh` (and `home`), not `spare`. On a real
+  recovery, grants (section 6) and shares (section 13) must be made again on the new network.
+  Remove `fresh` in section 18.
 
 ## 6. Mesh SSH setup
 
@@ -182,14 +191,33 @@ Setup on `linux` (the machine you log in to): `ray ssh on`.
   Expect: stderr shows `new host key SHA256:… for "linux" (<endpoint id>) (pinned)` once.
   The next run shows nothing.
 - [ ] **7.2 Mismatch.**
-  Do: change `linux`'s host key (e.g. regenerate `/etc/ssh/ssh_host_ed25519_key` with
-  `sudo ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key`, then restart Rayfish), then
-  `nestwork ls linux:`.
+  Rayfish's mesh SSH reuses the system sshd ed25519 key, so this changes `linux`'s sshd key too.
+  Back it up first, and restore it in 7.4.
+  Do on `linux`:
+  ```sh
+  sudo cp -p /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key.nwbak
+  sudo cp -p /etc/ssh/ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ed25519_key.pub.nwbak
+  sudo rm /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key.pub
+  sudo ssh-keygen -q -N '' -t ed25519 -f /etc/ssh/ssh_host_ed25519_key
+  sudo ray stop; sudo ray start
+  ```
+  Then on `mac`: `nestwork ls linux:`.
   Expect: refused: `host key for "linux" (<endpoint id>) changed: pinned SHA256:…, offered SHA256:….
   If this is expected, run `nestwork trust-reset <endpoint id>``. No files listed. Exit 1.
 - [ ] **7.3 Reset.**
   Do: run the `nestwork trust-reset <endpoint id>` the message gave, then `nestwork ls linux:`.
   Expect: works and shows a new-host-key notice.
+- [ ] **7.4 Restore the old key.**
+  Do on `linux`:
+  ```sh
+  sudo mv /etc/ssh/ssh_host_ed25519_key.nwbak /etc/ssh/ssh_host_ed25519_key
+  sudo mv /etc/ssh/ssh_host_ed25519_key.pub.nwbak /etc/ssh/ssh_host_ed25519_key.pub
+  sudo ray stop; sudo ray start
+  ```
+  If `linux` runs sshd, restart it too (`sudo systemctl restart ssh` or `sshd`).
+  On `mac`: `nestwork trust-reset linux`, then `nestwork ls linux:`.
+  Expect: works; the pinned key is the original one again (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
+  on `linux` shows the same SHA256 as the notice).
 
 ## 8. Files (real `sftp-server`)
 
@@ -330,8 +358,18 @@ Setup: on both machines, a terminal running `nestwork daemon`.
   Do on `linux`: stop the daemon, `mv ~/.nestwork/identity.key /tmp/`, start the daemon (new key).
   On `mac`: `nestwork clip push linux`.
   Expect: `engine key for "linux" changed: pinned …, offered …. If Nestwork was reinstalled there,
-  run `nestwork trust-reset <endpoint id>``. After that trust-reset and a new approval both ways,
-  push works. (Put the old key back afterwards if you want.)
+  run `nestwork trust-reset <endpoint id>``. Nothing sent.
+  Do on `mac`: the `nestwork trust-reset <endpoint id>` from the message, with `nestwork daemon` running.
+  Expect: `forgot host key …` and `forgot engine key … which is not approved until you run
+  `nestwork approve` for it`.
+  Do on `mac`: `nestwork clip push linux`.
+  Expect: works (`linux` kept its approvals file, so it still approves `mac`).
+  Do on `mac`: `nestwork services linux`, then `nestwork pending`.
+  Expect: refused, `not approved here`; `pending` lists `linux`'s new fingerprint (compare with
+  `nestwork engine status` on `linux`). After `nestwork approve --yes <that fingerprint>`,
+  `nestwork services linux` works.
+  Repeat with `nestwork daemon` stopped on `mac` while you run trust-reset: same result after you start it.
+  (Put the old key back afterwards if you want, then trust-reset and approve again.)
 - [ ] **11.9 Files are private.**
   Do: `ls -l ~/.nestwork/identity.key ~/.nestwork/approvals.toml ~/.nestwork/known_peers.toml`
   Expect: all `-rw-------`.
@@ -350,9 +388,15 @@ Setup: both engines running and approved on each other (11.5 both ways).
 - [ ] **12.3 Push Linux → Mac and pull Linux ← Mac.**
   Expect: same as 12.1/12.2 the other way (pull from `mac` works with auto off on `mac`).
 - [ ] **12.4 Auto mode.**
-  Do on `mac`: `nestwork clip auto on`; copy three texts quickly, wait 2 s.
-  Expect: `linux` gets the last one only; it does not bounce back (`nestwork clip status` on `mac`:
-  sent counts up, nothing received from `linux`).
+  A copy is sent once it has sat unchanged for 500 ms, so copies by hand usually all go out.
+  Script them.
+  Do on `mac`: `nestwork clip auto on`, then
+  `for t in one two three; do printf %s "$t" | pbcopy; sleep 0.1; done`; wait 2 s.
+  Expect: `linux`'s clipboard holds `three`, and `one`/`two` never arrived (`nestwork clip status`
+  on `linux`: received went up by 1). It does not bounce back (`nestwork clip status` on `mac`:
+  sent up by 1, nothing received from `linux`).
+  Same from `linux` (auto on there): `for t in one two three; do printf %s "$t" | xclip -selection clipboard; sleep 0.1; done`
+  (Wayland: `wl-copy` instead of `xclip -selection clipboard`).
 - [ ] **12.5 Password managers skipped on macOS.**
   Setup: auto on, on `mac`.
   Do: copy a password from 1Password, then Bitwarden (desktop app), then KeePassXC.
@@ -398,7 +442,9 @@ Setup: both engines running and approved on each other (11.5 both ways).
   Expect: `already open …; nothing changed.` `ray firewall show` has one rule for 3000.
 - [ ] **13.4 Share one peer.**
   Do: `nestwork unshare 3000`, then `nestwork share 3000 --peer mac`.
-  Expect: works from `mac`, not from `mac2`. The output notes the rule applies to every device of that Rayfish user.
+  Expect: works from `mac`, not from `mac2`. The output notes the rule applies to every device of that Rayfish user:
+  if `mac2` is paired with `mac` (same Rayfish user, `your device` in `nestwork peers`), `mac2` gets in too.
+  For this check, use a `mac2` that is not one of your paired devices.
 - [ ] **13.5 Loopback refused.**
   Do: `nestwork share 3001; echo $?`
   Expect: refused (loopback only), suggests `nestwork forward`, nothing sent.
@@ -475,15 +521,25 @@ or any service bound to 127.0.0.1).
 - [ ] **15.4 Rayfish stopped mid-use.**
   Do: `sudo ray stop` on `mac` while `nestwork daemon` runs; `nestwork clip push linux; echo $?`; `sudo ray start`.
   Expect: `Rayfish is not running`, exit 3; after start, push works without restarting the engine.
-- [ ] **15.5 Hung host.**
-  Do: on `linux`, `sudo iptables -I INPUT -p tcp --dport 22 -j DROP` (mesh SSH port), then on `mac` `time nestwork exec linux -- true`. Remove the rule afterwards (`sudo iptables -D INPUT -p tcp --dport 22 -j DROP`).
+- [ ] **15.5 Hung host (Linux only).**
+  The mesh is IPv6 on Rayfish's TUN device, and Rayfish rewrites the mesh SSH port in user space
+  before the kernel sees the packet, so `iptables` (IPv4) or a rule on port 22 blocks nothing.
+  Drop all mesh TCP on the TUN device instead.
+  Do on `linux`: find the device: `ip -6 -br addr | grep rayfish` (named `rayfish0`, `rayfish1`, …;
+  it carries the ADDRESS `nestwork status` shows). Then
+  `sudo ip6tables -I INPUT -i rayfish0 -p tcp -j DROP` (your device name).
+  On `mac`: `time nestwork exec linux -- true; echo $?`.
   Expect: times out in about 10 s with a message naming the timeout; exit 255.
+  Undo on `linux`: `sudo ip6tables -D INPUT -i rayfish0 -p tcp -j DROP`. Then `nestwork exec linux -- true` works again.
+  Skip this check on macOS.
 
 ## 16. Trust reset
 
 - [ ] **16.1** Do: `nestwork trust-reset linux`; `nestwork trust-reset nosuch; echo $?`.
-  Expect: first prints `forgot host key SHA256:… of "linux" (<endpoint id>); the next connection pins the key it offers`;
-  second prints `no pinned host key for "nosuch" in …/known_peers.toml`, exit 1.
+  Expect: first prints `forgot host key SHA256:… of "linux" (<endpoint id>); the next connection pins the key it offers`
+  and, if `mac` has linked to `linux`'s engine, `forgot engine key nest:… of "linux" (<endpoint id>); …`;
+  second prints `no pinned host key or engine key for "nosuch" (in …/known_peers.toml and …/approvals.toml)`, exit 1.
+  After the first, `nestwork clip pull linux` or `services linux` lists `linux` as pending on `mac` until you approve it again.
 
 ## 17. Known limits (check they are still true, and documented)
 
@@ -498,7 +554,7 @@ or any service bound to 127.0.0.1).
 ## 18. Clean up
 
 - [ ] Stop the engines (Ctrl-C), `nestwork unshare` any test ports, `ray ssh deny home mac` if you
-  do not want the grant, remove test networks (`ray nuke spare --force`, `ray nuke any --force`),
+  do not want the grant, remove test networks (`ray nuke fresh --force`, `ray nuke any --force`),
   remove `[ssh.users]` / `[ssh.ports]` test entries, `rm -r ~/nw-test` on `linux`.
 
 ## 19. Results
