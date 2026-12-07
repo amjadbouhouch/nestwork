@@ -1,11 +1,13 @@
 # Nestwork
-Private mesh network app. This repo: headless engine (Rust) + `nestwork` CLI. No UI yet.
+Private mesh network app. This repo: headless engine (Rust) + `nestwork` CLI.
+UI: macOS menu bar app (`crates/nest-app`, Tauri v2); logic in `crates/nest-ui`. The engine runs as a LaunchAgent; the app is a control-socket client (docs/headless-core-plan.md §2).
 Network base: Rayfish (pinned git tag in Cargo.toml). Never modify Rayfish; talk to it via ray-proto only.
 Plan: docs/headless-core-plan.md (§11 decisions are binding). Targets: macOS and Linux; Windows is out of scope, but code must compile on Linux (cfg-gate macOS-only parts).
 
 ## Build & test
 scripts/check.sh   # unsafe guard; cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace
-Aliases: `cargo t` (test --workspace), `cargo lint` (clippy -D warnings). Cold build ~1-3 min (iroh via ray-proto).
+Aliases: `cargo t` (test --workspace), `cargo lint` (clippy -D warnings). Cold build ~1-3 min (iroh via ray-proto), +~1-2 min on macOS for Tauri (first build only).
+`cargo run -p nest-app` needs a GUI session (menu bar icon); tests never do.
 Tests must not need: a Rayfish daemon, a second machine, sudo, network, or the real clipboard. Use nest-testkit.
 Tests needing a real clipboard/terminal are #[ignore] with a reason string.
 Never change env vars in-process (`set_var` is unsafe in edition 2024): set them on a child process.
@@ -14,6 +16,8 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 - crates/nest-core: the engine. One module per area; `lib.rs` declares them all.
 - crates/nest-cli: binary `nestwork`. `main.rs` holds the subcommand enum; each subcommand lives in `src/cmd/<name>.rs` with its own `Args` (clap) and `async fn run(args) -> anyhow::Result<ExitCode>`.
 - crates/nest-testkit: test-only helpers: fake_ray.rs, ssh_server.rs, homes.rs (TempHome), two_engines.rs.
+- crates/nest-ui: menu bar app logic, pure Rust, no Tauri; built and tested on macOS and Linux (view, setup, install, agents, qr).
+- crates/nest-app: binary `nestwork-app` (`Nestwork` in the .app bundle; never name a bin `Nestwork`: on case-insensitive APFS it overwrites `nestwork`), Tauri glue only. Every Tauri dep under `cfg(target_os = "macos")`; other OSes build a stub (exit 2). `src/main.rs`: `--engine` runs the engine as the LaunchAgent (S-M4); else the tray app (one instance: `Paths::app_lock`). Commands in `src/commands/<window>.rs`; pages in `ui/`.
 - Home dir: `~/.nestwork`, or `$NEST_HOME` (absolute). All paths come from `nest_core::Paths`; never build them by hand.
 - Exit codes: 0 ok, 1 error, 2 usage or not yet implemented, 3 Rayfish daemon or engine not running. Mapping in `cmd/mod.rs`. Exception: `exec` and `shell` exit 255 for every failure after argument parsing (like OpenSSH; usage stays 2), so a remote `exit 1` stays distinguishable; remote exit status and 128+n for signals pass through.
 
@@ -26,7 +30,11 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 - Files with secrets (identity.key, approvals.toml, known_peers.toml) are created 0600 in a 0700 dir; refuse symlinks.
 - Every socket/frame reader has a max frame size and a read timeout.
 - New wire structs: msgpack named maps (rmp_serde::to_vec_named); add fields with #[serde(default)].
-- lib.rs module list and main.rs subcommand list are fixed by S0; add files inside your module or cmd file only.
+- lib.rs module list and main.rs subcommand list are fixed by S0; nest-ui `lib.rs` module list is fixed by S-M0; add files inside your module or cmd file only.
+- UI logic goes in nest-ui with tests; nest-app holds only Tauri glue.
+- Webview: local files only, CSP `default-src 'self'`, no npm, no remote URLs, no Tauri plugins; peer text via `textContent` only. A new command goes in `commands::handler`, `APP_COMMANDS` in build.rs, and only the capability of the window that needs it.
+- Root runs only the fixed script in nest-ui/src/install.rs via nest-app/src/privileged.rs; nothing user-controlled reaches it except the numeric uid.
+- Pinned Rayfish binary hashes (nest-ui/src/install.rs) live next to the ray-proto tag pin in spirit: bump together.
 - Errors: `nest_core::NestError` (thiserror) in the engine; `anyhow` only in nest-cli.
 - Dependencies: versions are pinned once in root `[workspace.dependencies]`; members use `x.workspace = true`. Ask before adding a crate not in the plan.
 - No startup work: no file writes or network calls before a command actually needs them (`--help` touches nothing).
@@ -36,4 +44,4 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 - Conventional commits. Remote: `origin` (private GitHub). Only the orchestrator pushes, and only `main` after a proven merge; worker branches stay local.
 
 ## Security-critical paths (High review)
-ray/mutate.rs, ssh/, term.rs, forward.rs, identity.rs, approvals.rs, link/, control/, clip/concealed.rs, clip/sync.rs, nest-cli cmd/shell.rs, Cargo.toml pins. See REVIEW.md.
+ray/mutate.rs, ssh/, term.rs, forward.rs, identity.rs, approvals.rs, link/, control/, clip/concealed.rs, clip/sync.rs, nest-cli cmd/shell.rs, Cargo.toml pins, nest-ui/src/install.rs, nest-app/src/privileged.rs, nest-app/src/commands/, nest-app/tauri.conf.json, nest-app/capabilities/, nest-app/build.rs (APP_COMMANDS). See REVIEW.md.

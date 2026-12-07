@@ -45,8 +45,17 @@ objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
 
+# Menu bar app (NW-18, docs: plan-menubar §5/§10). macOS only; nest-app takes them under
+# cfg(target_os = "macos"), so Linux builds no webview/GTK. 2.12.7 keeps rust-version 1.91
+# (2.13 needs 1.92). Only the features the tray + windows need; no plugins.
+tauri = { version = "=2.12.7", default-features = false, features = ["wry", "tray-icon", "image-png"] }
+tauri-build = { version = "=2.7.6", default-features = false, features = ["config-json"] }
+# Invite code → SVG QR (nest-ui::qr). No `image` deps.
+qrcode = { version = "=0.15.0", default-features = false, features = ["svg"] }
+
 nest-core = { path = "crates/nest-core" }
 nest-testkit = { path = "crates/nest-testkit" }
+nest-ui = { path = "crates/nest-ui" }
 
 [workspace.lints.rust]
 # `deny`, not `forbid`: `forbid` cannot be lifted by `#[allow]`, and the plan needs one

@@ -1,0 +1,17 @@
+//! Webview → Rust boundary (High review): typed Tauri commands only, string
+//! lengths capped, no generic "run" or path arguments.
+//!
+//! Adding a command: write it in its slice's file, add it to
+//! [`handler`], to `APP_COMMANDS` in `build.rs` (so it gets an `allow-<name>`
+//! permission), and to the one window's capability in `capabilities/` that
+//! needs it. A command not granted there is refused for every window.
+
+pub mod approvals;
+pub mod invite;
+pub mod setup;
+
+/// The invoke handler with every app command. None yet (S-M0).
+pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static
+{
+    tauri::generate_handler![]
+}

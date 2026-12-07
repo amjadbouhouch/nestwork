@@ -124,6 +124,11 @@ impl Paths {
         self.run_dir().join("engine.lock")
     }
 
+    /// Single-instance lock of the menu bar app (`Nestwork.app`). Holds no data. 0600.
+    pub fn app_lock(&self) -> PathBuf {
+        self.run_dir().join("app.lock")
+    }
+
     /// Every path above, for checks that must cover all of them.
     pub fn all(&self) -> Vec<PathBuf> {
         vec![
@@ -137,6 +142,7 @@ impl Paths {
             self.control_socket(),
             self.link_socket(),
             self.engine_lock(),
+            self.app_lock(),
         ]
     }
 }
