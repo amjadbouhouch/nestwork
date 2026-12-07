@@ -1,12 +1,12 @@
 <!doctype html>
 <html lang="en">
-<!-- DEV ONLY: browser preview of invite.html with a mock window.__TAURI__ (ui/dev/mock-invite.js). Not referenced by any shipped page. Keep in sync with ../invite.html. -->
+<!-- DEV ONLY: browser preview of invite.html with a mock window.__TAURI__ (ui-dev/mock-invite.js). Outside frontendDist (ui/), so never bundled. Keep in sync with ../ui/invite.html. -->
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Add a device (dev mock)</title>
-  <link rel="stylesheet" href="../invite.css">
+  <link rel="stylesheet" href="../ui/invite.css">
 </head>
 <body>
   <main>
@@ -60,6 +60,6 @@
     </section>
   </main>
   <script src="mock-invite.js"></script>
-  <script src="../invite.js"></script>
+  <script src="../ui/invite.js"></script>
 </body>
 </html>

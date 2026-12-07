@@ -1,5 +1,5 @@
 // DEV ONLY: a fake window.__TAURI__ for previewing ui/invite.html in a browser
-// (ui/dev/invite.html). Never loaded by the app's own pages.
+// (ui-dev/invite.html). Never loaded by the app's own pages.
 // Pick a state with ?s=coord (default) | member | none | error | used.
 'use strict';
 
