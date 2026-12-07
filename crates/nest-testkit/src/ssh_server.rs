@@ -740,8 +740,9 @@ async fn run_piped(
     let _ = tx.close().await;
 }
 
-/// Unix signal number → SSH signal name (numbers shared by macOS and Linux,
-/// plus USR1 which differs).
+/// Unix signal number → SSH signal name, as Rayfish maps it
+/// (rf:src/ssh/session.rs:60-77 table, :119-125): its 16 names, else the bare
+/// number (`Sig::Custom("31")`, no `SIG` prefix).
 fn sig_from_number(n: i32) -> Sig {
     match n {
         1 => Sig::HUP,
@@ -755,11 +756,24 @@ fn sig_from_number(n: i32) -> Sig {
         13 => Sig::PIPE,
         14 => Sig::ALRM,
         15 => Sig::TERM,
+        28 => Sig::Custom("WINCH".into()),
         #[cfg(target_os = "linux")]
         10 => Sig::USR1,
+        #[cfg(target_os = "linux")]
+        12 => Sig::Custom("USR2".into()),
+        #[cfg(target_os = "linux")]
+        18 => Sig::Custom("CONT".into()),
+        #[cfg(target_os = "linux")]
+        20 => Sig::Custom("TSTP".into()),
         #[cfg(target_os = "macos")]
         30 => Sig::USR1,
-        other => Sig::Custom(format!("SIG{other}")),
+        #[cfg(target_os = "macos")]
+        31 => Sig::Custom("USR2".into()),
+        #[cfg(target_os = "macos")]
+        19 => Sig::Custom("CONT".into()),
+        #[cfg(target_os = "macos")]
+        18 => Sig::Custom("TSTP".into()),
+        other => Sig::Custom(other.to_string()),
     }
 }
 
