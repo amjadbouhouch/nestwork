@@ -61,6 +61,32 @@ pub fn not_implemented(command: &'static str) -> anyhow::Result<ExitCode> {
     Err(NotImplemented(command).into())
 }
 
+/// Left-aligned text table: a header row, then `rows`, two spaces between
+/// columns, no trailing spaces. Cells must already be cleaned for display.
+pub fn table(header: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
+    for r in rows {
+        for (w, c) in widths.iter_mut().zip(r) {
+            *w = (*w).max(c.chars().count());
+        }
+    }
+    let mut out = String::new();
+    let mut line = |cells: &mut dyn Iterator<Item = &str>| {
+        let mut l = String::new();
+        for (c, w) in cells.zip(&widths) {
+            l.push_str(c);
+            l.extend(std::iter::repeat_n(' ', w - c.chars().count() + 2));
+        }
+        out.push_str(l.trim_end());
+        out.push('\n');
+    };
+    line(&mut header.iter().copied());
+    for r in rows {
+        line(&mut r.iter().map(String::as_str));
+    }
+    out
+}
+
 /// Exit code for an error returned by a command.
 pub fn exit_code(err: &anyhow::Error) -> ExitCode {
     let code = if err.is::<NotImplemented>() {
@@ -70,6 +96,8 @@ pub fn exit_code(err: &anyhow::Error) -> ExitCode {
             NestError::RayUnavailable { .. } | NestError::EngineUnavailable { .. } => {
                 exit::UNAVAILABLE
             }
+            // Bad arguments caught before anything was sent.
+            NestError::Usage(_) | NestError::InvalidInvite { .. } => exit::USAGE,
             _ => exit::FAILURE,
         }
     } else {
@@ -102,6 +130,25 @@ mod tests {
         ] {
             assert_eq!(exit_code(&e.into()), ExitCode::from(3));
         }
+    }
+
+    #[test]
+    fn usage_errors_exit_2_lookups_exit_1() {
+        let usage: anyhow::Error = NestError::Usage("bad flag".into()).into();
+        assert_eq!(exit_code(&usage), ExitCode::from(2));
+        let invite: anyhow::Error = NestError::InvalidInvite { reason: "empty" }.into();
+        assert_eq!(exit_code(&invite), ExitCode::from(2));
+        let missing: anyhow::Error = NestError::NoMatch("no invite".into()).into();
+        assert_eq!(exit_code(&missing), ExitCode::from(1));
+    }
+
+    #[test]
+    fn table_aligns_without_trailing_spaces() {
+        let t = table(
+            &["A", "LONG"],
+            &[vec!["xyz".into(), "1".into()], vec!["é".into(), "".into()]],
+        );
+        assert_eq!(t, "A    LONG\nxyz  1\né\n");
     }
 
     #[test]

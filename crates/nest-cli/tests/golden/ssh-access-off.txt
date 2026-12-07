@@ -1,0 +1,5 @@
+Mesh SSH: off (port 22 when on)
+Mesh SSH is off on this machine, so grants have no effect. Turn it on with `ray ssh on`.
+
+No machine may log in over mesh SSH.
+Grant one with `nestwork ssh-access grant <network> <machine>`.

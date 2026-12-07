@@ -1,0 +1,2 @@
+Joined "office". This machine's mesh address there is fd00::9:1.
+Run `nestwork peers` to see the other machines.

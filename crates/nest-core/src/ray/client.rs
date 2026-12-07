@@ -120,7 +120,20 @@ impl RayClient {
         msg: IpcMessage,
         timeout: Duration,
     ) -> Result<IpcMessage> {
-        let reply = match tokio::time::timeout(timeout, self.exchange(msg)).await {
+        self.request_verified(op, msg, timeout, |_| Ok(())).await
+    }
+
+    /// [`RayClient::request_with_timeout`], but `verify` sees the connected
+    /// stream before anything is sent (e.g. a peer-credential check). An
+    /// `Err` from `verify` closes the connection unsent.
+    pub(crate) async fn request_verified(
+        &self,
+        op: &str,
+        msg: IpcMessage,
+        timeout: Duration,
+        verify: impl FnOnce(&UnixStream) -> Result<()> + Send,
+    ) -> Result<IpcMessage> {
+        let reply = match tokio::time::timeout(timeout, self.exchange_with(msg, verify)).await {
             Ok(reply) => reply?,
             Err(_) => {
                 tracing::debug!(op, ?timeout, "rayfish request timed out");
@@ -136,10 +149,15 @@ impl RayClient {
         }
     }
 
-    async fn exchange(&self, msg: IpcMessage) -> Result<IpcMessage> {
+    async fn exchange_with(
+        &self,
+        msg: IpcMessage,
+        verify: impl FnOnce(&UnixStream) -> Result<()>,
+    ) -> Result<IpcMessage> {
         let stream = UnixStream::connect(&self.socket)
             .await
             .map_err(|e| self.connect_error(e))?;
+        verify(&stream)?;
         let mut framed = ipc::framed(stream);
         ipc::send(&mut framed, msg)
             .await
@@ -288,25 +306,51 @@ fn transport_error<'a>(
     NestError::Protocol(msg)
 }
 
-fn unexpected(op: &str) -> NestError {
+pub(crate) fn unexpected(op: &str) -> NestError {
     NestError::Protocol(format!("Rayfish sent an unexpected reply to {op}"))
 }
 
-/// Map a daemon `Error{message}`: permission problems get their own kind.
+/// Fix for Rayfish's standalone-daemon refusal (rf:src/daemon/ipc_dispatch.rs:126-131).
+pub const OPERATOR_FIX: &str = "This user is not a Rayfish operator. Run `sudo ray set-operator $USER` \
+     once on this machine, then try again.";
+
+/// Fix for the macOS app-mode refusal (rf:src/daemon/mesh/bootstrap.rs:990-992).
+pub const APP_MODE_FIX: &str = "The Rayfish app runs the network on this Mac and only takes \
+     changes from the macOS user who connected it. Connect the Rayfish app as this user, \
+     then try again.";
+
+/// Map a daemon `Error{message}`: permission problems get their own kind,
+/// with one fix per daemon mode (see [`permission_fix`]).
 fn daemon_error(message: &str) -> NestError {
     let message = clean_message(message);
     if message.to_ascii_lowercase().contains("permission denied") {
-        let rest = message
-            .split_once(':')
-            .map(|(_, r)| r.trim())
-            .filter(|r| !r.is_empty())
-            .unwrap_or(&message);
         NestError::RayPermission {
-            hint: rest.to_owned(),
+            hint: permission_fix(&message),
         }
     } else {
         NestError::Ray { message }
     }
+}
+
+/// The one fix to show for a Rayfish "permission denied" message. The daemon's
+/// wording tells which mode it runs in: a standalone daemon names
+/// `set-operator`, the macOS app's packet tunnel names "the macOS user who
+/// connected the Rayfish app". Anything else keeps the daemon's text after
+/// the first colon, on one line.
+pub fn permission_fix(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("not authorized to control rayfish") || lower.contains("set-operator") {
+        return OPERATOR_FIX.to_owned();
+    }
+    if lower.contains("connected the rayfish app") {
+        return APP_MODE_FIX.to_owned();
+    }
+    let rest = message
+        .split_once(':')
+        .map(|(_, r)| r.trim())
+        .filter(|r| !r.is_empty())
+        .unwrap_or(message);
+    rest.replace(['\n', '\r'], " ")
 }
 
 #[cfg(test)]
@@ -387,8 +431,21 @@ mod tests {
         );
         match e {
             NestError::RayPermission { hint } => {
-                assert!(hint.starts_with("this user is not authorized"), "{hint}");
-                assert!(!hint.contains('\n'));
+                assert_eq!(hint, OPERATOR_FIX);
+                assert!(hint.contains("sudo ray set-operator $USER"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // macOS app mode (rf:src/daemon/mesh/bootstrap.rs:991).
+        match daemon_error(
+            "permission denied: run ray as the macOS user who connected the Rayfish app",
+        ) {
+            NestError::RayPermission { hint } => assert_eq!(hint, APP_MODE_FIX),
+            other => panic!("{other:?}"),
+        }
+        match daemon_error("permission denied: this rootless instance\nbelongs to another user") {
+            NestError::RayPermission { hint } => {
+                assert_eq!(hint, "this rootless instance?belongs to another user")
             }
             other => panic!("{other:?}"),
         }
