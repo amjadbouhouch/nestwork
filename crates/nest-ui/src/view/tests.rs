@@ -102,6 +102,8 @@ fn input(engine: EngineState) -> MenuInput {
         toggle_busy: false,
         toggle_error: None,
         open_at_login: None,
+        login_busy: false,
+        login_error: None,
         app_version: "0.1.0".into(),
     }
 }
@@ -979,6 +981,36 @@ fn row_ids_are_unique() {
     ids.sort();
     ids.dedup();
     assert_eq!(ids.len(), n);
+}
+
+#[test]
+fn open_at_login_row() {
+    let login = |i: &MenuInput| MenuModel::build(i).find("login").unwrap().clone();
+    let mut i = reachable(home());
+    // Unknown: disabled.
+    assert!(!login(&i).enabled);
+    i.open_at_login = Some(false);
+    assert_eq!(login(&i).kind, RowKind::Check(false));
+    assert_eq!(
+        MenuModel::build(&i).action("login"),
+        Some(&Action::SetOpenAtLogin(true))
+    );
+    i.open_at_login = Some(true);
+    assert_eq!(
+        MenuModel::build(&i).action("login"),
+        Some(&Action::SetOpenAtLogin(false))
+    );
+    i.login_busy = true;
+    assert_eq!(MenuModel::build(&i).action("login"), None, "in flight");
+    i.login_busy = false;
+    i.login_error = Some("refusing /x: it is a symlink\n".into());
+    let m = MenuModel::build(&i);
+    let e = m.find("login-error").unwrap();
+    assert_eq!(
+        e.label,
+        "Could not change Open at login: refusing /x: it is a symlink?"
+    );
+    assert!(!e.enabled);
 }
 
 #[test]

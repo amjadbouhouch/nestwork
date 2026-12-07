@@ -159,8 +159,13 @@ pub struct MenuInput {
     pub toggle_busy: bool,
     /// The last `Up`/`Down` failed with this (already cleaned) message.
     pub toggle_error: Option<String>,
-    /// "Open at login" state; `None` = not available in this build.
+    /// "Open at login" state; `None` = unknown (not read yet, or the
+    /// LaunchAgents folder could not be read): the row is disabled.
     pub open_at_login: Option<bool>,
+    /// An "Open at login" change is in flight (row disabled meanwhile).
+    pub login_busy: bool,
+    /// The last "Open at login" change failed with this (cleaned) message.
+    pub login_error: Option<String>,
     /// This app's version (`CARGO_PKG_VERSION`).
     pub app_version: String,
 }
@@ -715,18 +720,26 @@ fn footer_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
     if let Some(o) = overview {
         let _ = write!(version, " · Rayfish {}", clean_name(&o.daemon_version));
     }
-    vec![
-        Row {
-            id: "login".into(),
-            kind: RowKind::Check(login == Some(true)),
-            label: "Open at login".into(),
-            enabled: login.is_some(),
-            action: Some(Action::SetOpenAtLogin(login != Some(true))),
-            children: Vec::new(),
-        },
-        Row::info("version", version),
-        Row::item("quit", "Quit Nestwork", Some(Action::Quit)),
-    ]
+    let mut rows = vec![Row {
+        id: "login".into(),
+        kind: RowKind::Check(login == Some(true)),
+        label: "Open at login".into(),
+        enabled: login.is_some() && !input.login_busy,
+        action: Some(Action::SetOpenAtLogin(login != Some(true))),
+        children: Vec::new(),
+    }];
+    if let Some(e) = &input.login_error {
+        rows.push(Row::info(
+            "login-error",
+            format!(
+                "Could not change Open at login: {}",
+                clean_capped(e, MAX_ERROR_CHARS)
+            ),
+        ));
+    }
+    rows.push(Row::info("version", version));
+    rows.push(Row::item("quit", "Quit Nestwork", Some(Action::Quit)));
+    rows
 }
 
 fn tooltip(input: &MenuInput) -> String {

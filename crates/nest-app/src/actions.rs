@@ -1,11 +1,14 @@
 //! What the menu's clicks do, apart from rendering (S-M5): the Connected
-//! toggle (`Up`/`Down` through `RayAdmin`, in-process, one at a time) and
-//! copying a name or address to the clipboard.
+//! toggle (`Up`/`Down` through `RayAdmin`, in-process, one at a time),
+//! "Open at login" (S-M4's app LaunchAgent) and copying a name or address
+//! to the clipboard.
 
 use nest_core::NestError;
 use nest_core::ray::model::clean_message;
 use nest_core::ray::mutate::RayAdmin;
 use nest_ui::view::{InFlight, InFlightGuard};
+
+use crate::agents::{Agents, current_exe};
 
 /// How a toggle ended, for the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +49,35 @@ pub async fn run_toggle(admin: &RayAdmin, slot: InFlightGuard, up: bool) -> Togg
     };
     drop(slot);
     ToggleOutcome::of(result)
+}
+
+/// "Open at login" now (S-M4's app LaunchAgent exists), or `None` when it
+/// cannot be read. File reads only; on a blocking thread.
+pub async fn read_open_at_login() -> Option<bool> {
+    tokio::task::spawn_blocking(|| {
+        Agents::for_user()
+            .and_then(|a| a.open_at_login())
+            .map_err(|e| eprintln!("Nestwork: cannot read Open at login: {e}"))
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Turn "Open at login" on or off (S-M4: writes or removes the app
+/// LaunchAgent for this executable; no `launchctl`). Errors as one clean
+/// line; on a blocking thread.
+pub async fn set_open_at_login(on: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let exe = current_exe().map_err(|e| format!("cannot find this app: {e}"))?;
+        Agents::for_user()
+            .and_then(|a| a.set_open_at_login(on, &exe))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "the change did not finish".to_owned())?
+    .map_err(|e| clean_message(&e))
 }
 
 /// Put exactly `text` on the clipboard as plain text (a mesh name or

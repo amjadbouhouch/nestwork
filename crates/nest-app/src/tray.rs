@@ -46,12 +46,15 @@ struct State {
     /// Rayfish refused `Up`/`Down` as managed by Rayfish.app.
     app_refused: bool,
     toggle_error: Option<String>,
+    open_at_login: Option<bool>,
+    login_error: Option<String>,
 }
 
 /// Tauri-managed state of the tray.
 pub struct Shared<R: Runtime> {
     state: Mutex<State>,
     toggle: InFlight,
+    login: InFlight,
     admin: RayAdmin,
     shown: Mutex<Shown<R>>,
 }
@@ -76,9 +79,12 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
         local: LocalFacts::default(),
         app_refused: false,
         toggle_error: None,
+        open_at_login: None,
+        login_error: None,
     };
     let toggle = InFlight::new();
-    let model = MenuModel::build(&input(&state, &toggle));
+    let login = InFlight::new();
+    let model = MenuModel::build(&input(&state, &toggle, &login));
     let (menu, items) = build_menu(app, &model.rows)?;
 
     TrayIconBuilder::with_id(TRAY_ID)
@@ -93,8 +99,18 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
     app.manage(Shared {
         state: Mutex::new(state),
         toggle,
+        login,
         admin: RayAdmin::from_env(),
         shown: Mutex::new(Shown { model, items }),
+    });
+
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let on = actions::read_open_at_login().await;
+        if let Some(shared) = handle.try_state::<Shared<R>>() {
+            lock(&shared.state).open_at_login = on;
+        }
+        refresh(&handle);
     });
 
     let handle = app.clone();
@@ -117,14 +133,15 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn input(state: &State, toggle: &InFlight) -> MenuInput {
+fn input(state: &State, toggle: &InFlight, login: &InFlight) -> MenuInput {
     MenuInput {
         setup: Setup::detect(state.engine.overview(), state.local, state.app_refused),
         engine: state.engine.clone(),
         toggle_busy: toggle.busy(),
         toggle_error: state.toggle_error.clone(),
-        // S-M4 (open-at-login LaunchAgent) is not merged yet: shown disabled.
-        open_at_login: None,
+        open_at_login: state.open_at_login,
+        login_busy: login.busy(),
+        login_error: state.login_error.clone(),
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
     }
 }
@@ -134,7 +151,7 @@ fn refresh<R: Runtime>(app: &AppHandle<R>) {
     let Some(shared) = app.try_state::<Shared<R>>() else {
         return;
     };
-    let model = MenuModel::build(&input(&lock(&shared.state), &shared.toggle));
+    let model = MenuModel::build(&input(&lock(&shared.state), &shared.toggle, &shared.login));
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Err(e) = show(&handle, model) {
@@ -290,8 +307,7 @@ fn on_click<R: Runtime>(app: &AppHandle<R>, id: &str) {
             });
         }
         Some(Action::Open(kind)) => windows::open(app, kind),
-        // The row is disabled until S-M4's LaunchAgent code is merged.
-        Some(Action::SetOpenAtLogin(_)) => {}
+        Some(Action::SetOpenAtLogin(on)) => open_at_login(app, &shared, on),
         // Quits the menu only; the engine LaunchAgent keeps running (plan §10 Q8).
         Some(Action::Quit) => app.exit(0),
         None => {}
@@ -317,6 +333,27 @@ fn toggle<R: Runtime>(app: &AppHandle<R>, shared: &Shared<R>, up: bool) {
                 ToggleOutcome::AppMode => s.app_refused = true,
                 ToggleOutcome::Failed(msg) => s.toggle_error = Some(msg),
             }
+        }
+        refresh(&handle);
+    });
+}
+
+fn open_at_login<R: Runtime>(app: &AppHandle<R>, shared: &Shared<R>, on: bool) {
+    let Some(slot) = shared.login.try_start() else {
+        return;
+    };
+    lock(&shared.state).login_error = None;
+    refresh(app);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = actions::set_open_at_login(on).await;
+        // Read back what is on disk, whatever happened.
+        let now = actions::read_open_at_login().await;
+        drop(slot);
+        if let Some(shared) = handle.try_state::<Shared<R>>() {
+            let mut s = lock(&shared.state);
+            s.open_at_login = now;
+            s.login_error = result.err();
         }
         refresh(&handle);
     });
