@@ -36,8 +36,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test shells and sftp-server
-        run: apt-get update -qq && apt-get install -y -qq openssh-sftp-server tcsh fish
+      - name: Test shells, sftp-server and shellcheck
+        run: apt-get update -qq && apt-get install -y -qq openssh-sftp-server tcsh fish shellcheck
+      - name: shellcheck scripts
+        run: shellcheck --version && shellcheck scripts/*.sh
       # Caches $CARGO_HOME (/usr/local/cargo in this image) and the
       # dependencies in target/, keyed by job id, rustc version and a hash of
       # Cargo.toml/Cargo.lock/rust-toolchain.toml. Saved from main only, so

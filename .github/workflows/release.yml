@@ -1,0 +1,345 @@
+# Release (plan-xplat §2.1, X2): a pushed tag vX.Y.Z (made by
+# scripts/release.sh) becomes a *draft* GitHub release; the user publishes it.
+#
+#   verify ─► notices ─► build-macos (arm64, x86_64) ─┐
+#                     └► build-linux (x86_64, aarch64) ┴► assemble ─► publish
+#
+# - verify: tag == v + workspace version, tag annotated and on main, CHANGELOG
+#   section, Rayfish pins == published sidecars, ci.yml green for the commit.
+#   Nothing builds before it passes.
+# - Builds are clean: no cache (a tag build must not restore what other refs
+#   wrote), --locked, CARGO_INCREMENTAL=0. Every job checks its own archive.
+# - Only `publish` can write (contents, attestations, id-token); every other job
+#   reads. A failed or cancelled job upstream skips `publish`: no draft.
+# - Re-running a tag replaces its draft release, never a published one.
+# - workflow_dispatch = dry run on any branch: verify (main check skipped off
+#   main, Unreleased notes if the version has no CHANGELOG section yet), all
+#   builds and `assemble`, never `publish`.
+# Every action is pinned to a full commit SHA; the comment names its release.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to check the version against (default: v + workspace version)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# One run per tag (or branch for dry runs); a second run waits, never cancels
+# a publish half-way.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    # Most of it is waiting for ci.yml on the same commit (macOS job ~30 min).
+    timeout-minutes: 100
+    permissions:
+      contents: read
+      actions: read # ci.yml runs of the commit
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      rayfish: ${{ steps.pins.outputs.rayfish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # tags and main, for the "on main" check
+      - name: Rust toolchain
+        run: rustup toolchain install && rustc -vV
+      - name: Tag matches the workspace version
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          PUSHED_TAG: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$EVENT" == push ]]; then
+            tag=$PUSHED_TAG
+          elif [[ -n "$INPUT_TAG" ]]; then
+            tag=$INPUT_TAG
+          else
+            tag="v$(scripts/release-steps.sh workspace-version)"
+          fi
+          version=$(scripts/release-steps.sh version "$tag")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Release $tag (version $version, event $EVENT)"
+      - name: Tag is annotated and on main
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if [[ "$EVENT" == push ]]; then
+            # actions/checkout may store the pushed tag lightweight; fetch it as is.
+            git fetch --no-tags --force origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/heads/main:refs/remotes/origin/main"
+            scripts/release-steps.sh on-main "$TAG" origin/main
+          elif [[ "$REF" == refs/heads/main ]]; then
+            git merge-base --is-ancestor HEAD origin/main
+            echo "dry run on main"
+          else
+            echo "::notice::dry run on $REF: main check skipped"
+          fi
+      - name: CHANGELOG section
+        env:
+          EVENT: ${{ github.event_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [[ "$EVENT" == push ]]; then
+            scripts/release-steps.sh changelog "$VERSION"
+          else
+            scripts/release-steps.sh changelog "$VERSION" --or-unreleased
+          fi
+      - name: Scripts lint (shellcheck)
+        run: |
+          command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
+          shellcheck --version
+          shellcheck scripts/*.sh
+      - name: Rayfish pins equal the published sidecars
+        id: pins
+        run: |
+          rayfish=$(cargo metadata --format-version 1 --locked | scripts/release-steps.sh rayfish-tag)
+          cargo run -q --locked -p nest-ui --example rayfish_pins > "$RUNNER_TEMP/pins.txt"
+          scripts/release-steps.sh pins "$RUNNER_TEMP/pins.txt" \
+            "https://github.com/rayfish/rayfish/releases/download/$rayfish"
+          echo "rayfish=$rayfish" >> "$GITHUB_OUTPUT"
+      - name: ci.yml passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-steps.sh ci-green "$(git rev-parse HEAD)"
+
+  # THIRD-PARTY-LICENSES.html per target (about.toml, about.hbs).
+  notices:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install && rustc -vV
+      - name: cargo-about 0.9.3
+        run: cargo install --locked --version 0.9.3 --features cli cargo-about --root "$RUNNER_TEMP/about"
+      - name: Generate
+        run: |
+          cargo fetch --locked
+          mkdir -p notices
+          for t in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            "$RUNNER_TEMP/about/bin/cargo-about" generate --locked --fail --workspace --target "$t" \
+              -c about.toml -o "notices/THIRD-PARTY-LICENSES-$t.html" about.hbs
+          done
+          ls -l notices
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notices
+          path: notices/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    needs: [verify, notices]
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: macos-arm64
+            target: aarch64-apple-darwin
+            arch: arm64
+          # Cross-built on the arm64 runner: checked with lipo/file, not run.
+          - platform: macos-x86_64
+            target: x86_64-apple-darwin
+            arch: x86_64
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install && rustup target add "$TARGET" && rustc -vV
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: notices
+      - name: Build nestwork
+        run: cargo build --release --locked -p nest-cli --target "$TARGET"
+      - name: Build Nestwork.app
+        run: scripts/bundle-app.sh --target "$TARGET" --out "$RUNNER_TEMP/bundle"
+      - name: Package
+        run: |
+          scripts/package-release.sh --platform "$PLATFORM" --version "$VERSION" \
+            --cli "target/$TARGET/release/nestwork" --app "$RUNNER_TEMP/bundle/Nestwork.app" \
+            --notices "notices/THIRD-PARTY-LICENSES-$TARGET.html" --out dist
+      - name: Check the archive
+        run: |
+          x=$(mktemp -d)
+          tar -xzf "dist/nestwork-v$VERSION-$PLATFORM.tar.gz" -C "$x"
+          file "$x/bin/nestwork" "$x/Nestwork.app/Contents/MacOS/Nestwork"
+          [[ "$(lipo -archs "$x/bin/nestwork")" == "$ARCH" ]]
+          [[ "$(lipo -archs "$x/Nestwork.app/Contents/MacOS/Nestwork")" == "$ARCH" ]]
+          codesign --verify --deep --strict "$x/Nestwork.app"
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$x/Nestwork.app/Contents/Info.plist")" == "$VERSION" ]]
+          if [[ "$ARCH" == "$(uname -m)" ]]; then
+            out=$("$x/bin/nestwork" --version)
+            echo "$out"
+            [[ "$out" == "nestwork $VERSION" ]]
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux:
+    needs: [verify, notices]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    # The CI linux image (ci.yml), pinned by digest for releases. The CLI is
+    # static musl, so the image's glibc does not matter.
+    container: rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: musl toolchain
+        run: |
+          apt-get update -qq && apt-get install -y -qq musl-tools file
+          rustup toolchain install && rustup target add "$TARGET" && rustc -vV
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: notices
+      - name: Build nestwork (static)
+        run: |
+          # C code (ring) for the musl target goes through musl-gcc.
+          export "CC_${TARGET//-/_}=musl-gcc"
+          cargo build --release --locked -p nest-cli --target "$TARGET"
+      - name: Package
+        run: |
+          scripts/package-release.sh --platform "$PLATFORM" --version "$VERSION" \
+            --cli "target/$TARGET/release/nestwork" \
+            --notices "notices/THIRD-PARTY-LICENSES-$TARGET.html" --out dist
+      - name: Check the archive
+        run: |
+          x=$(mktemp -d)
+          tar -xzf "dist/nestwork-v$VERSION-$PLATFORM.tar.gz" -C "$x"
+          info=$(file "$x/bin/nestwork")
+          echo "$info"
+          [[ "$info" =~ static(-pie)?\ linked ]]
+          out=$("$x/bin/nestwork" --version)
+          echo "$out"
+          [[ "$out" == "nestwork $VERSION" ]]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # SHA256SUMS and release notes, read-only; dry runs stop here.
+  assemble:
+    needs: [verify, build-macos, build-linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      EVENT: ${{ github.event_name }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      RAYFISH: ${{ needs.verify.outputs.rayfish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: release/files
+      - name: SHA256SUMS and notes
+        run: |
+          scripts/release-steps.sh archives release/files "$VERSION"
+          scripts/release-steps.sh sums release/files > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" release/files/SHA256SUMS
+          cat release/files/SHA256SUMS
+          if [[ "$EVENT" == push ]]; then
+            scripts/release-steps.sh notes "$VERSION" "$RAYFISH" "$GITHUB_REPOSITORY" > release/notes.md
+          else
+            scripts/release-steps.sh notes "$VERSION" "$RAYFISH" "$GITHUB_REPOSITORY" --or-unreleased > release/notes.md
+          fi
+          cat release/notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that writes. Tag pushes only.
+  publish:
+    needs: [verify, assemble]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # draft release
+      id-token: write # attestation signing
+      attestations: write # attestation upload
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Check SHA256SUMS
+        run: cd release/files && sha256sum -c SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/files/*
+      - name: Draft release
+        run: |
+          scripts/release-steps.sh prepare-publish "$TAG"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Nestwork $TAG" --notes-file release/notes.md release/files/*

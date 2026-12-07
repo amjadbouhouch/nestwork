@@ -8,6 +8,9 @@ echo "==> unsafe_code exception guard"
 scripts/unsafe-guard.sh
 scripts/unsafe-guard-test.sh
 
+echo "==> release scripts (scripts/release-test.sh)"
+scripts/release-test.sh
+
 echo "==> cargo fmt --check"
 cargo fmt --all -- --check
 

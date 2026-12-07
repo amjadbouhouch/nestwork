@@ -1,0 +1,24 @@
+# cargo-about config: THIRD-PARTY-LICENSES.html in every release archive
+# (.github/workflows/release.yml, job `notices`; plan-xplat §2.1). The tool is
+# not a crate dependency: the workflow installs cargo-about 0.9.3 with --locked.
+#
+# Licenses we accept for shipped dependencies, in the order cargo-about picks
+# one when a crate offers a choice. A dependency under any other license makes
+# the release fail (`cargo about generate --fail`) until it is reviewed here.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+]
+# Our own crates (publish = false) are covered by LICENSE-MIT/LICENSE-APACHE.
+private = { ignore = true }
+# Test-only crates are not shipped.
+ignore-dev-dependencies = true
