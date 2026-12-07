@@ -110,6 +110,12 @@ fn add_fields(m: &RayMessage) -> Add {
     )
 }
 
+/// The host has an IPv6 loopback address (checked once).
+fn has_ipv6_loopback() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| StdListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok())
+}
+
 fn wildcard_listener() -> (StdListener, u16) {
     let l = StdListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
     let p = l.local_addr().unwrap().port();
@@ -722,6 +728,12 @@ fn forward_cmd(ray: &FakeRay, home: &TempHome, args: &[&str]) -> tokio::process:
 
 #[tokio::test]
 async fn forward_cli_reaches_echo_server_and_stops_on_ctrl_c() {
+    if !has_ipv6_loopback() {
+        eprintln!(
+            "skipped: needs IPv6 loopback (::1); the test SSH server and the peer address are there"
+        );
+        return;
+    }
     let (srv, ray, home) = ssh_env().await;
     let echo = echo_server().await;
     let mut child = forward_cmd(&ray, &home, &[&format!("desktop:{echo}"), "--local", "0"])

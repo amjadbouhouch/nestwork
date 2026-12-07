@@ -220,12 +220,20 @@ fn listen_on(addr: SocketAddr) -> std::io::Result<TcpListener> {
     socket.listen(128)
 }
 
+/// `EAFNOSUPPORT` (no IPv6 sockets at all). The number differs per OS and
+/// means something else on the other one, so it is gated.
+#[cfg(target_os = "linux")]
+const EAFNOSUPPORT: i32 = 97;
+/// `EAFNOSUPPORT` on macOS and the BSDs (`sys/errno.h`).
+#[cfg(not(target_os = "linux"))]
+const EAFNOSUPPORT: i32 = 47;
+
 /// The host cannot use `::1` at all (no IPv6, or no loopback address).
 fn ipv6_unavailable(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
         ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
-    ) || matches!(e.raw_os_error(), Some(47 | 97)) // EAFNOSUPPORT (macOS, Linux)
+    ) || e.raw_os_error() == Some(EAFNOSUPPORT)
 }
 
 /// Bind the forward's local port on `127.0.0.1` and `[::1]` (0 = any free

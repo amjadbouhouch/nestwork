@@ -19,6 +19,14 @@ const USER: &str = "alice";
 /// Generous bound for anything that should be quick, on a loaded machine.
 const T: Duration = Duration::from_secs(10);
 
+/// The host has an IPv6 loopback address (checked once). Without it,
+/// `bind_local` binds `127.0.0.1` only, and the testkit SSH server, which
+/// listens on `[::1]`, cannot start.
+fn has_ipv6_loopback() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| StdListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok())
+}
+
 /// Echo server on `127.0.0.1:<ephemeral>`: every connection gets its bytes back.
 async fn echo_server() -> u16 {
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -322,6 +330,13 @@ async fn forward_local_port_busy_is_an_error() {
 async fn forward_ipv6_loopback_port_busy_is_an_error() {
     // Another program on [::1]:<port> would get the connections of clients
     // that try `localhost` as ::1 first: refuse like a busy port.
+    if !has_ipv6_loopback() {
+        // Nothing can hold [::1]:<port> here; the forward binds IPv4 only.
+        eprintln!("skipped the busy-::1 check: this host has no IPv6 loopback (::1)");
+        let only_v4 = forward::bind_local(0).await.unwrap();
+        assert!(!only_v4.has_ipv6());
+        return;
+    }
     let taken = StdListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
     let port = taken.local_addr().unwrap().port();
     let err = forward::bind_local(port).await.unwrap_err().to_string();
@@ -335,6 +350,10 @@ async fn forward_ipv6_loopback_port_busy_is_an_error() {
 
 #[tokio::test]
 async fn forward_listens_on_ipv4_and_ipv6_loopback_both_reach() {
+    if !has_ipv6_loopback() {
+        eprintln!("skipped: needs IPv6 loopback (::1); the test SSH server listens there");
+        return;
+    }
     let e = env().await;
     let port = echo_server().await;
     let f = e.forward(port, 8).await;
