@@ -6,7 +6,7 @@ real terminals and real networks. The automated end-to-end test
 (`crates/nest-cli/tests/e2e.rs`) covers the same flow against fakes.
 
 Run them after [§9 step 0](rayfish-test-guide.md) showed Rayfish v0.5.21 works on
-your machines. Tick each box. Write down anything that differs in section 19.
+your machines. Tick each box. Write down anything that differs in section 20.
 
 ## 0. Setup
 
@@ -134,7 +134,7 @@ use `ray`.
 - [ ] **5.4 A coordinator cannot be revoked.**
   Do on `mac`: `ray kick home linux`.
   Expect: Rayfish refuses or `linux` stays a key-holder (`ray admin home list`).
-  Write down Rayfish's exact message in section 19.
+  Write down Rayfish's exact message in section 20.
 - [ ] **5.5 Recovery = re-create.** Practise it on throwaway networks; `home` stays for the
   rest of this file.
   Setup: on `mac`, `ray create --name spare`, `nestwork invite create spare`; on `linux`,
@@ -566,7 +566,232 @@ or any service bound to 127.0.0.1).
   do not want the grant, remove test networks (`ray nuke fresh --force`, `ray nuke any --force`),
   remove `[ssh.users]` / `[ssh.ports]` test entries, `rm -r ~/nw-test` on `linux`.
 
-## 19. Results
+## 19. Menu bar app
+
+What only a person can check: the real menu, the macOS password dialog, open at login, the
+windows, the clipboard and Gatekeeper. Build and install by [app-install.md](app-install.md).
+Texts in backticks are exactly what the code shows (`…` stands for a value).
+
+Machines:
+
+| Name | What | Rayfish |
+|---|---|---|
+| `mac` | this Mac, your user | standalone v0.5.21, already set up (you are its operator) |
+| `fresh` | a Mac or macOS VM where Rayfish was never installed, any admin user | none |
+| `linux` | as in section 0, on `home` | v0.5.21 CLI daemon |
+| `appmac` (optional) | a Mac with `/Applications/Rayfish.app` | the Rayfish app, connected |
+
+Rayfish is one system daemon per Mac with **one** operator account (`operator_uid`,
+rf:src/config/schema.rs:743-749). A second user account on `mac` therefore is not a fresh
+machine: it sees `mac`'s networks, and **Grant access** there moves the operator to that account
+(your own account then needs **Grant access** again). Use `fresh` for 19.10-19.17; 19.18 covers the
+second account on purpose.
+
+Setup on `mac`: stop any terminal `nestwork daemon` (Ctrl-C) so the app's engine LaunchAgent is
+the engine. Open `/Applications/Nestwork.app`.
+
+### Menu on `mac`
+
+- [ ] **19.1 Icon, one copy.**
+  Do: open the app a second time (`open -n /Applications/Nestwork.app`).
+  Expect: one menu bar icon (three joined dots, dark/light follows the menu bar), no Dock icon,
+  no window. The second start exits; still one icon.
+- [ ] **19.2 Engine first start.**
+  Expect (no engine LaunchAgent yet): `Nestwork engine is not running` and **Restart engine**.
+  Do: click **Restart engine**.
+  Expect: `Restarting engine…` (greyed), then both rows go away within ~5 s.
+  `launchctl print gui/$(id -u)/app.nestwork.Nestwork.engine | grep state` shows `state = running`;
+  `ls -l ~/Library/LaunchAgents/app.nestwork.Nestwork.engine.plist` exists and names
+  `/Applications/Nestwork.app/Contents/MacOS/Nestwork`.
+- [ ] **19.3 Rows.**
+  Expect, top to bottom: `Connected` with a check mark; `This Mac: <host> — <ipv6>`; the devices
+  (with more than one network, under `Devices on <network>`); `Add a device…`; `Open at login`;
+  `Nestwork 0.1.0 · Rayfish 0.5.21`; `Quit Nestwork`. Hover the icon: tooltip `Nestwork — connected`.
+- [ ] **19.4 Device rows.**
+  Expect: `linux` as `● linux — direct` (or `— relay`); a device that is up but idle as
+  `◐ <name> — idle`; one that is off as `○ <name> — offline`. Stop `linux`'s Rayfish
+  (`sudo ray stop` there): the row turns `○ … — offline` without reopening the app (write down
+  how long it took); `sudo ray start` brings it back.
+  Two devices with the same name show `<name> (<short id>)`. With more than 25 devices:
+  `<n> more devices — run `nestwork peers``.
+- [ ] **19.5 Copy name / Copy IPv6 address.**
+  Do: `linux` row → **Copy name**, then in Terminal: `pbpaste; echo '|'`.
+  Expect: exactly `linux.home.ray|` (no space, no newline before `|`).
+  Do: **Copy IPv6 address**, `pbpaste; echo '|'`.
+  Expect: exactly `linux`'s address as `ray status` shows it, then `|`.
+  Same for the `This Mac: …` row (this Mac's name and address).
+- [ ] **19.6 Connected toggle.**
+  Do: click `Connected`.
+  Expect: `Disconnecting…` (greyed) at once, then `Connected` without a check mark and
+  `Standby: mesh traffic off; peers still see this Mac`; tooltip
+  `Nestwork — standby (mesh traffic off; peers still see this Mac)`. On `linux`: `ray status`
+  still lists `mac`; `ping6 -c2 <mac's mesh address>` gets no reply. No password dialog.
+  Do: click `Connected` again.
+  Expect: `Connecting…`, then `Connected` with a check mark; `ping6` from `linux` works again.
+- [ ] **19.7 Engine stopped.**
+  Do: `launchctl bootout gui/$(id -u)/app.nestwork.Nestwork.engine`
+  Expect within ~5 s: `Nestwork engine is not running` and **Restart engine**; the device rows stay
+  (the app reads Rayfish itself every 5 s); tooltip ends in `; engine not running`.
+  Do: **Restart engine**. Expect: as 19.2.
+- [ ] **19.8 Open at login.**
+  Do: click `Open at login`.
+  Expect: check mark; `~/Library/LaunchAgents/app.nestwork.Nestwork.app.plist` exists.
+  Do: log out and in. Expect: the icon is back without opening the app.
+  Do: click `Open at login` again, log out and in.
+  Expect: no check mark, the plist is gone, no icon after login; the engine still runs
+  (`launchctl print gui/$(id -u)/app.nestwork.Nestwork.engine | grep state`). Open the app again.
+- [ ] **19.9 Quit keeps the engine.**
+  Do: **Quit Nestwork**.
+  Expect: the icon goes. `launchctl print gui/$(id -u)/app.nestwork.Nestwork.engine | grep state`
+  still says `state = running`; from `linux`, `nestwork services mac` still answers. Open the app again.
+
+### Setup on `fresh`
+
+Install the app there by app-install.md (copy the bundle: section 6 of that file, Gatekeeper).
+
+- [ ] **19.10 Gatekeeper and translocation.**
+  Do: copy `Nestwork.app` to `fresh` through a browser download or AirDrop (quarantined) and open
+  it from Downloads.
+  Expect: macOS refuses it until right-click → Open (or System Settings → Open Anyway). Opened
+  from Downloads, the engine step (or **Restart engine**) fails with
+  `Move Nestwork to Applications first, then open it again from there.`
+  Move it to `/Applications` and continue from there.
+- [ ] **19.11 Before setup.**
+  Expect: menu `Rayfish is not installed`, **Set up Rayfish…**, `Connected` greyed; tooltip
+  `Nestwork — Rayfish not installed`.
+- [ ] **19.12 Cancel the password dialog.**
+  Do: **Set up Rayfish…**. Window `Set up Nestwork`, heading `Install Rayfish`, button
+  **Install Rayfish…**. Click it.
+  Expect: `Waiting for the administrator password…` and exactly **one** macOS dialog whose text is
+  `Nestwork wants to install Rayfish 0.5.21, the network service it uses, and let your account control it.`
+  Do: **Cancel**.
+  Expect: `Nothing was changed.` No `/usr/local/bin/ray`, no
+  `/Library/LaunchDaemons/com.rayfish.vpn.plist`, `/private/var/tmp/nestwork-ray.*` gone.
+- [ ] **19.13 Wrong password three times.**
+  Do: **Install Rayfish…** again, type a wrong password three times.
+  Expect: the dialog closes after the third try; `Nothing was changed.` (S-M3 maps -60005/-60006 to
+  this; confirm it here and write down what macOS did). Nothing installed (as 19.12).
+- [ ] **19.14 No network.**
+  Do: turn Wi-Fi off (and unplug Ethernet); **Install Rayfish…**, enter the password.
+  Expect: `Downloading Rayfish failed; nothing was installed. Check the network connection and try again.`
+  Optional, slow network (Network Link Conditioner, "Very Bad Network"): either the install finishes,
+  or after 6 minutes `Rayfish setup did not finish within 360 s; it may still be running. Check again in a moment.`
+  and **Check again** shows the real state. Turn the network back on.
+- [ ] **19.15 Install, create `home`.**
+  Do: **Install Rayfish…**, password.
+  Expect: one dialog; `Rayfish is installed.`; then the network step (`Create a network` /
+  `Join with a code`). `ray --version` → 0.5.21; `ls -l /usr/local/bin/ray` → `root wheel`,
+  `-rwxr-xr-x`; `ray status` works **without** sudo (operator set).
+  Do: `Create a network`, name `home` (prefilled), **Create network**.
+  Expect: `Creating the network…`, `Starting the Nestwork engine…`, then `All set` and
+  `Created the network “home”; this Mac (<ipv6>) coordinates it. Add devices with “Add a device…” in the menu.`
+  `~/Library/LaunchAgents/app.nestwork.Nestwork.engine.plist` exists, engine `state = running`;
+  the menu shows `This Mac: …` and `Add a device…`. Total password dialogs in 19.15: one.
+- [ ] **19.16 Join with a code.**
+  Setup: on `fresh`, leave `home` (`ray leave home`); menu shows `Not on a network yet` and
+  `Join a network…`. On `mac`: **Add a device…** → **Create invite** for `home`; copy the code.
+  Do on `fresh`: **Join a network…** (window `Join a network`), paste the code with a space in the
+  middle and a line break at the end, **Join**.
+  Expect: the field empties at once; `Joining… (this can take up to 30 seconds)`; then
+  `Joined “home”. This Mac's address there is <ipv6>.` The menu shows `mac`.
+- [ ] **19.17 Wrong code, used code, already joined.**
+  Do: paste a code with one character changed.
+  Expect: `invalid invite code: checksum mismatch (was it copied in full?)` (or another
+  `invalid invite code: …` reason), shown at once: the code is checked locally.
+  Do: paste the code used in 19.16 again (single use).
+  Expect: Rayfish's refusal as one error line; write it down.
+  Do: with the window open, join in Terminal first (`ray join <a fresh code>`), then paste the same
+  code in the window and **Join**.
+  Expect: an error line with Rayfish's `already in this network as '…'`
+  (rf:src/daemon/mesh/runtime.rs:313); nothing else changes.
+- [ ] **19.18 Second account on `mac`.**
+  Do: log in as another user on `mac`, open the app.
+  Expect: the menu shows `mac`'s networks (one Rayfish daemon per Mac). `Connected` → the error
+  `Could not change: …` (not authorized). The Setup window offers `Allow access` /
+  **Grant access…**; dialog `Nestwork wants to let your account control Rayfish, the network service it uses.`
+  Only if you accept that your main account loses operator access: grant, then back in your main
+  account use **Grant access…** once to take it back.
+
+### Invite window (`mac`, coordinator of `home`)
+
+- [ ] **19.19 Create.**
+  Do: **Add a device…** (window `Add a device`), network `home`, name empty, **Create invite**.
+  Expect: the code, and `Network “home” · single use · expires in 24 hours`. No QR yet.
+  With a name `box`: the line ends in `· joins as “box”`.
+- [ ] **19.20 QR.**
+  Do: **Show QR code**; scan it with a phone camera.
+  Expect: button `Hide QR code`; the phone shows exactly the code text from the window.
+- [ ] **19.21 Copy stays private.**
+  Setup: a clipboard history app (Maccy, Raycast clipboard history, Paste, …) running;
+  `nestwork clip auto on`; note `nestwork clip status` `Sent:`.
+  Do: **Copy**.
+  Expect: `Copied. Clipboard history apps are asked to skip it, and Nestwork does not share it.`
+  `pbpaste` gives the code. The history app does not list it. After 2 s, `nestwork clip status`
+  `Sent:` is unchanged and `linux`'s clipboard did not change. `nestwork clip auto off` afterwards.
+- [ ] **19.22 Closing drops the code.**
+  Do: close the window, then **Add a device…** again.
+  Expect: no code and no QR on screen; under `Invites on this network` the invite with
+  `Not used yet`, `expires in …` and a **Revoke** button (no `shown above` tag).
+  `grep -r <first 6 characters of the code> ~/Library/Logs/Nestwork` finds nothing.
+- [ ] **19.23 Revoke.**
+  Do: **Revoke** on that row.
+  Expect: `Invite revoked; its code no longer works.`; the row shows `Revoked`, no button. Joining
+  with that code (19.16 steps) fails. Revoke on the current invite (**Revoke** next to the code) works the same.
+- [ ] **19.24 Not a coordinator.**
+  Do on `fresh` (after 19.16 it is a member of `mac`'s `home`, not a coordinator): **Add a device…**.
+  Expect: `This Mac is not a coordinator of “home”, so it cannot create invites. Ask a coordinator of this network for an invite.`
+  and `Coordinators (device ids): …`. No **Create invite**.
+
+### Approvals window (`mac`)
+
+- [ ] **19.25 Join request without invite.**
+  Do on `linux`: `ray leave home`, then `ray join <home's network key>` (`ray status` on `mac`
+  prints it after `join`, rf:src/cli/status.rs:893-899).
+  Expect on `mac` within ~5 s: menu row `1 waiting for approval…`.
+  Do: click it.
+  Expect: window `Approvals — Nestwork`, heading `Waiting for approval`; under `Join requests`,
+  `Network “home”` with a row `claims to be “linux”` · `Rayfish id <id>` · `waiting …`.
+  The click alone approved nothing.
+- [ ] **19.26 Confirm step.**
+  Do: **Approve…**.
+  Expect: `Approve join request <id> on “home”? It claims to be “linux”; it joins the network.` with
+  **Cancel** and **Approve**. **Cancel** → nothing sent, the row stays.
+  Do: **Approve…** → **Approve**.
+  Expect: `Approved join request <id> on “home”.` (maybe with ` Rayfish: …`); the menu row goes;
+  `linux` is a member. Repeat with **Deny…** → **Deny**: `Denied join request <id> on “home”.`
+- [ ] **19.27 Already handled.**
+  Do: make a new request (19.25), open the window, then in Terminal
+  `nestwork requests accept home <id>`; now click **Approve…** → **Approve** in the window.
+  Expect: `Join request <id> on “home” was already handled; the list was refreshed.`
+- [ ] **19.28 Engine approvals.**
+  Setup: give `linux` an engine key `mac` has not approved: on `linux`, stop the daemon,
+  `mv ~/.nestwork/identity.key /tmp/identity.key.app`, start it (as in 11.8; move the key back afterwards).
+  On `mac`: `nestwork trust-reset <linux endpoint id>` so the new key is pinned, not refused.
+  Do on `linux`: `nestwork services mac`.
+  Expect on `mac`: menu `1 waiting for approval…`; window section `Nestwork engines` lists the full
+  fingerprint `nest:…`, `claims to be “linux”`, `claims Rayfish id …`, `first seen …`.
+  Do: **Approve…**. Expect: `Approve engine nest:…? It claims to be “linux”. Approved engines can use this Mac's clipboard sync and services.`
+  → **Approve** → `Approved engine nest:….`; `nestwork machines` lists it; `nestwork services mac` on `linux` works.
+  With nothing waiting: `No engines waiting.`
+
+### Rayfish app mode (`appmac`, optional)
+
+- [ ] **19.29 App mode.**
+  Expect: menu `The Rayfish app manages this connection`, **Open Rayfish**, `Connected` greyed;
+  tooltip `Nestwork — managed by the Rayfish app`. **Open Rayfish** opens Rayfish.app.
+  The Setup window shows `Rayfish app` with **Open Rayfish**; no install button, no password dialog.
+
+### Deferred from reviews
+
+- [ ] **19.30 Invite code dropped on window close.** Covered by 19.22; also close with ⌘W and with
+  the red button, and quit the app with the window open: reopening never shows the old code.
+- [ ] **19.31 Window focus from the menu.**
+  Do: open the Setup (or Invite, Approvals) window, click a Terminal window so it covers it, then
+  choose the same menu row again.
+  Expect: the existing window comes to the front with keyboard focus; no second window. Write down
+  any case where it stays behind other apps.
+
+## 20. Results
 
 | Date | Machines + modes | Section | Result | Notes / exact messages |
 |---|---|---|---|---|
