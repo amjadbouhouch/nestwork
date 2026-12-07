@@ -118,7 +118,8 @@ async fn server_down_is_peer_offline_fast() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, NestError::PeerOffline { peer } if peer.starts_with("\"down\" (mesh SSH port")),
+        matches!(&err, NestError::PeerOffline { peer }
+            if peer.starts_with("\"down (ep-down)\" (mesh SSH port") && peer.contains("`ray ssh on`")),
         "{err:?}"
     );
     assert!(
@@ -162,7 +163,7 @@ async fn black_hole_address_times_out() {
     match &err {
         NestError::Timeout { op, after } => {
             assert!(
-                op.contains("\"hole\"") && op.contains("`ray ssh on`"),
+                op.contains("\"hole (ep-hole)\"") && op.contains("`ray ssh on`"),
                 "{op}"
             );
             assert_eq!(*after, timeout);
@@ -192,7 +193,7 @@ async fn rejected_user_is_not_authorized_with_ray_ssh_allow_hint() {
     .unwrap_err();
     match &err {
         NestError::NotAuthorized { peer, user, hint } => {
-            assert_eq!(peer, "testpeer");
+            assert_eq!(peer, "testpeer (ep-test-pe)");
             assert_eq!(user, "mallory");
             assert!(hint.contains("--user mallory`"), "{hint}");
             assert!(!hint.contains("ray ssh on"), "{hint}");
@@ -318,7 +319,7 @@ async fn symlinked_home_dir_is_refused_with_fix_hint() {
         .unwrap_err()
         .to_string();
     assert!(
-        msg.contains("symlink") && msg.contains("real directory"),
+        msg.contains("symlink") && msg.contains("Replace it with the real"),
         "{msg}"
     );
     assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
@@ -561,7 +562,7 @@ async fn exec_that_never_finishes_hits_its_deadline() {
     let started = Instant::now();
     match s.exec("true", 16, deadline).await {
         Err(NestError::Timeout { op, after }) => {
-            assert!(op.contains("command on \"testpeer\""), "{op}");
+            assert!(op.contains("command on \"testpeer (ep-test-pe)\""), "{op}");
             assert_eq!(after, deadline);
         }
         other => panic!("want Timeout, got {other:?}"),

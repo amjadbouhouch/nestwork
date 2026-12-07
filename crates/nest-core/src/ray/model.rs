@@ -484,16 +484,38 @@ pub fn clean_text_max(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn is_unsafe_char(c: char) -> bool {
+/// True for characters that must not reach a terminal or a label raw: C0/C1
+/// controls and DEL, and invisible format characters that can hide or
+/// reorder text: the Arabic letter mark (U+061C), zero-width space, joiners
+/// and LRM/RLM (U+200B–U+200F), line/paragraph separators and bidi
+/// embeddings/overrides (U+2028–U+202E), word joiner, invisible operators
+/// and bidi isolates (U+2060–U+2069), and the BOM / zero-width no-break
+/// space (U+FEFF). The one list every sanitizer uses ([`clean_text`],
+/// `files::escape_text`, `ssh::sanitize_label`, approvals names).
+pub fn is_unsafe_char(c: char) -> bool {
     c.is_control()
-        // Bidi overrides/isolates and zero-width chars can disguise a name.
-        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn clean_text_hides_word_joiner_separators_and_arabic_mark() {
+        for c in [
+            '\u{2060}', '\u{2063}', '\u{2028}', '\u{2029}', '\u{061C}', '\u{200B}',
+        ] {
+            assert_eq!(clean_name(&format!("a{c}b")), "a?b", "U+{:04X}", c as u32);
+        }
+    }
     #[test]
     fn idle_is_unknown_not_offline() {
         assert_eq!(Online::from(PeerState::Idle), Online::Unknown);

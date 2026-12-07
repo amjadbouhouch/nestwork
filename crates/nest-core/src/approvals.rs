@@ -406,10 +406,12 @@ fn unknown(key: &PublicKey) -> NestError {
     }
 }
 
-/// Drop control characters and cut to `max` bytes on a char boundary.
+/// Drop control, zero-width and bidi characters (the shared list,
+/// [`crate::ray::model::is_unsafe_char`]) and cut to `max` bytes on a char
+/// boundary.
 pub(crate) fn clean(s: &str, max: usize) -> String {
     let mut out = String::new();
-    for c in s.chars().filter(|c| !c.is_control()) {
+    for c in s.chars().filter(|c| !crate::ray::model::is_unsafe_char(*c)) {
         if out.len() + c.len_utf8() > max {
             break;
         }
@@ -1278,6 +1280,7 @@ mod tests {
     fn clean_cuts_on_char_boundary() {
         assert_eq!(clean("ééé", 5), "éé");
         assert_eq!(clean("a\nb\tc", 10), "abc");
+        assert_eq!(clean("de\u{200B}s\u{202E}k\u{FEFF}\u{2066}", 64), "desk");
     }
 
     #[test]

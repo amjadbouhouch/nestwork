@@ -556,18 +556,9 @@ fn whole_secs(d: Duration) -> u64 {
 
 /// True for characters that must not reach a terminal raw: C0/C1 controls,
 /// DEL, bidi embeddings/overrides/isolates and marks, zero-width characters,
-/// line/paragraph separators and the BOM.
-pub fn is_unsafe_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-}
+/// line/paragraph separators and the BOM. The shared list:
+/// [`crate::ray::model::is_unsafe_char`].
+pub use crate::ray::model::is_unsafe_char;
 
 /// One-line, terminal-safe form of a remote name or path. Backslash becomes
 /// `\\`, `\n` `\r` `\t` stay readable, every other unsafe character becomes

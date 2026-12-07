@@ -434,6 +434,18 @@ pub fn networks_in_reach(machines: &[Machine], network: &str, peer: Option<&str>
 /// A rule of the shape `share` sends: inbound, allow, TCP, exactly `port`,
 /// scoped to one named network, any peer or one peer id. Ranges, `any`
 /// protocol and any-network rules are never Nestwork's.
+///
+/// Network `any`: `FirewallShow` writes the any-network scope and a network
+/// literally named `any` the same way (rf:src/firewall.rs:1214; Rayfish's
+/// CLI conflates them too, rf:src/cli/firewall.rs:493). Nestwork reads it as
+/// the any-network scope everywhere. Effects: `share` refuses a network
+/// named `any`, and `unshare` never removes an `any` rule (both safe). In
+/// [`still_open`] an `any` allow rule is listed for every network (more
+/// warnings, never fewer), but an `any` *deny* rule is taken to cover every
+/// network: on a node that really has a network named `any`, a deny rule
+/// scoped to it can hide a later allow rule or the default-allow policy for
+/// other networks. That needs a network named `any` plus a deny rule on it;
+/// Rayfish gives no way to tell.
 pub fn nestwork_shape(rule: &FirewallRule, port: u16) -> bool {
     rule.direction == "in"
         && rule.action == "allow"

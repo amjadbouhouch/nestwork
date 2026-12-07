@@ -91,7 +91,7 @@ pub async fn connect_with(
     let Some(ipv6) = peer.ipv6 else {
         return Err(NestError::Protocol(format!(
             "Rayfish reports no mesh IPv6 address for {:?}; cannot connect over mesh SSH",
-            peer.label()
+            peer.error_label()
         )));
     };
     let user = match &opts.user {
@@ -131,7 +131,7 @@ pub async fn connect_with(
 /// port, login user and fingerprints go inside backticks; the peer's name is
 /// a label outside them.
 fn connect_error(e: NestError, peer: &SshPeer, pinned_now: Option<&Trust>) -> NestError {
-    let label = peer.label();
+    let label = peer.error_label();
     let note = pinned_now
         .map(|t| {
             format!(
@@ -221,7 +221,10 @@ async fn handshake(
         .map_err(|_| NestError::Protocol("host key check state poisoned".into()))?
         .clone()
         .ok_or_else(|| {
-            NestError::Protocol(format!("{:?} skipped the host key check", peer.label()))
+            NestError::Protocol(format!(
+                "{:?} skipped the host key check",
+                peer.error_label()
+            ))
         })?;
 
     let auth = handle
@@ -233,7 +236,7 @@ async fn handshake(
             .disconnect(russh::Disconnect::ByApplication, "", "en")
             .await;
         return Err(NestError::NotAuthorized {
-            peer: peer.label(),
+            peer: peer.error_label(),
             user: user.to_owned(),
             hint: not_authorized_hint(user),
         });
@@ -456,7 +459,7 @@ impl SshSession {
         match tokio::time::timeout(deadline, run).await {
             Ok(r) => r,
             Err(_) => Err(NestError::Timeout {
-                op: format!("command on {:?}", self.peer.label()),
+                op: format!("command on {:?}", self.peer.error_label()),
                 after: deadline,
             }),
         }
@@ -474,8 +477,9 @@ impl SshSession {
     }
 
     /// The underlying russh handle. Crate-only: every public path goes
-    /// through the deadlines and error mapping above.
-    #[allow(dead_code)]
+    /// through the deadlines and error mapping above, and a crate caller
+    /// bounds what it awaits on it (`term` sends its close ping inside the
+    /// op timeout).
     pub(crate) fn handle(&self) -> &Handle<ClientHandler> {
         &self.handle
     }
@@ -484,7 +488,7 @@ impl SshSession {
         match tokio::time::timeout(self.op_timeout, fut).await {
             Ok(r) => r,
             Err(_) => Err(NestError::Timeout {
-                op: format!("{op} on {:?}", self.peer.label()),
+                op: format!("{op} on {:?}", self.peer.error_label()),
                 after: self.op_timeout,
             }),
         }
@@ -494,7 +498,7 @@ impl SshSession {
         match e {
             russh::Error::ChannelOpenFailure(reason) => NestError::Protocol(format!(
                 "{:?} refused the {kind} channel: {reason:?}",
-                self.peer.label()
+                self.peer.error_label()
             )),
             other => ClientError::Ssh(other).into_nest(&self.peer, self.op_timeout),
         }
@@ -542,7 +546,7 @@ async fn wait_success(channel: &mut Channel<Msg>, peer: &SshPeer, what: &str) ->
             Some(ChannelMsg::Failure) | None => {
                 return Err(NestError::Protocol(format!(
                     "{:?} refused the {what:?} request",
-                    peer.label()
+                    peer.error_label()
                 )));
             }
             Some(_) => {}
@@ -574,9 +578,11 @@ impl ClientError {
                 | russh::Error::KeepaliveTimeout
                 | russh::Error::SendError
                 | russh::Error::ConnectionTimeout,
-            ) => NestError::PeerOffline { peer: peer.label() },
+            ) => NestError::PeerOffline {
+                peer: peer.error_label(),
+            },
             ClientError::Ssh(e) => {
-                NestError::Protocol(format!("SSH with {:?} failed: {e}", peer.label()))
+                NestError::Protocol(format!("SSH with {:?} failed: {e}", peer.error_label()))
             }
         }
     }
@@ -588,10 +594,12 @@ fn map_io(peer: &SshPeer, e: std::io::Error, timeout: Duration) -> NestError {
     match e.kind() {
         ConnectionRefused | ConnectionReset | ConnectionAborted | HostUnreachable
         | NetworkUnreachable | NotConnected | UnexpectedEof | BrokenPipe | AddrNotAvailable => {
-            NestError::PeerOffline { peer: peer.label() }
+            NestError::PeerOffline {
+                peer: peer.error_label(),
+            }
         }
         TimedOut => NestError::Timeout {
-            op: format!("SSH to {:?}", peer.label()),
+            op: format!("SSH to {:?}", peer.error_label()),
             after: timeout,
         },
         _ => NestError::Io(e),
@@ -674,7 +682,7 @@ mod tests {
             std::io::ErrorKind::ConnectionRefused.into(),
             DEFAULT_CONNECT_TIMEOUT,
         );
-        assert!(matches!(e, NestError::PeerOffline { peer } if peer == "desk"));
+        assert!(matches!(e, NestError::PeerOffline { peer } if peer == "desk (id)"));
     }
 
     #[test]
