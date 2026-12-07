@@ -584,6 +584,21 @@ pub(crate) mod private_fs {
     /// that keeps changing still ends in an error.
     const OPEN_ATTEMPTS: usize = 8;
 
+    /// Windows: a file that a concurrent rename is replacing can answer
+    /// "Access is denied" (ERROR_ACCESS_DENIED) to a stat or an open for a
+    /// moment; [`read_private_file`] treats that as busy and looks again
+    /// after a short pause. Never on Unix, where it is a real permission error.
+    fn busy(e: &std::io::Error) -> bool {
+        cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied
+    }
+
+    /// Pause before attempt `attempt + 1` after a [`busy`] error: 1, 2, 4 ...
+    /// 64 ms (at most ~127 ms over all attempts). Callers run off the async
+    /// runtime (the module is blocking).
+    fn busy_pause(attempt: usize) {
+        std::thread::sleep(std::time::Duration::from_millis(1 << (attempt - 1).min(6)));
+    }
+
     /// Create `dir` 0700 if missing (missing parents too, also 0700), then check it.
     pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
         ensure_private_dir_owned(dir, current_owner())
@@ -767,6 +782,10 @@ pub(crate) mod private_fs {
                         path: path.display().to_string(),
                     });
                 }
+                Err(e) if busy(&e) && attempt < OPEN_ATTEMPTS => {
+                    busy_pause(attempt);
+                    continue;
+                }
                 Err(e) => return Err(e.into()),
             };
             // Refuse non-regular files before opening: opening a FIFO would block.
@@ -776,11 +795,17 @@ pub(crate) mod private_fs {
                     path.display()
                 )));
             }
-            match open_if_unchanged(path, &pre)? {
-                Some(file) => break file,
+            match open_if_unchanged(path, &pre) {
+                Ok(Some(file)) => break file,
                 // Replaced by rename (or removed) since the lstat: look again.
-                None if attempt < OPEN_ATTEMPTS => continue,
-                None => return Err(changed(path)),
+                Ok(None) if attempt < OPEN_ATTEMPTS => continue,
+                Ok(None) => return Err(changed(path)),
+                // After the last attempt the real error is returned.
+                Err(NestError::Io(e)) if busy(&e) && attempt < OPEN_ATTEMPTS => {
+                    busy_pause(attempt);
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
         };
         // Checks on the open handle, so they cover the file we actually read.
