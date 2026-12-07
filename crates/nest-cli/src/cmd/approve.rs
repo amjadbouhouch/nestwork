@@ -12,6 +12,7 @@
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
 
+use nest_core::NestError;
 use nest_core::engine::{EngineEntry, EntryState};
 use nest_core::identity::{FINGERPRINT_CHARS, normalize_fingerprint_prefix};
 
@@ -33,11 +34,12 @@ pub struct Args {
 
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     if args.yes && !is_full_fingerprint(&args.fingerprint) {
-        eprintln!(
-            "nestwork: --yes needs the full fingerprint (nest:XXXX-XXXX-XXXX-XXXX-XXXX); \
+        return Err(NestError::Usage(
+            "--yes needs the full fingerprint (nest:XXXX-XXXX-XXXX-XXXX-XXXX); \
              with a prefix, run without --yes and check what it matches"
-        );
-        return Ok(ExitCode::from(super::exit::USAGE));
+                .into(),
+        )
+        .into());
     }
     let backend = ApprovalsBackend::from_env()?;
     let entry = backend.lookup(&args.fingerprint).await?;
