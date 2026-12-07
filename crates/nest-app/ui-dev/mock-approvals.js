@@ -1,5 +1,6 @@
-// DEV ONLY (S-M8 page proof): a fake window.__TAURI__ for opening
-// ui/dev/approvals.html in a browser. Never referenced by ui/approvals.html.
+// DEV ONLY (S-M8 page proof): a fake window.__TAURI__ for previewing
+// ui/approvals.html in a browser (ui-dev/approvals.html, outside frontendDist,
+// so never bundled). Never referenced by ui/approvals.html.
 // Data mirrors what nest_ui::view::approvals sends (texts already cleaned:
 // hostile characters arrive as "?"). Scenario: ?s=normal | engine-down |
 // ray-down | many | empty.
