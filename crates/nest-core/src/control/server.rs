@@ -529,9 +529,12 @@ mod tests {
         let path = run.join("s.sock");
         let b = bind_socket(&path).await.unwrap();
         assert_eq!(mode(&path), 0o600);
-        // Replaced by someone else's socket: not ours, not removed.
+        // Replaced by someone else's socket: not ours, not removed. Ours is
+        // moved aside, not deleted, so its inode stays in use: after an
+        // unlink, Linux (ext4 on CI) may hand the same inode to the new
+        // socket, and then (dev, ino) cannot tell them apart.
         drop(b.listener);
-        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&path, run.join("old.sock")).unwrap();
         let other = std::os::unix::net::UnixListener::bind(&path).unwrap();
         b.file.remove();
         assert!(path.exists());
