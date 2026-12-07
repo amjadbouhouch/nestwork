@@ -1,0 +1,82 @@
+# The full gate (scripts/check.sh) on every OS Nestwork targets, so heavy
+# builds no longer run on the developer's Mac (plan-xplat §2.7).
+# - linux: the same image as the old local Docker proof
+#   (~/.crew/nestwork/linux-test.sh).
+# - macos: the GitHub macOS runner with the toolchain from rust-toolchain.toml.
+# Every action is pinned to a full commit SHA; the comment names its release.
+name: ci
+
+on:
+  # Every branch, so pushed worker branches get proof before a merge. Tag
+  # pushes do not match `branches` and do not run here.
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run per ref: a newer push cancels the run it supersedes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: rust:1.97.1-bookworm
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      # term_cmds tests: fish is installed below, so a missing fish is a failure.
+      NW_REQUIRE_FISH: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test shells and sftp-server
+        run: apt-get update -qq && apt-get install -y -qq openssh-sftp-server tcsh fish
+      # Caches $CARGO_HOME (/usr/local/cargo in this image) and the
+      # dependencies in target/, keyed by job id, rustc version and a hash of
+      # Cargo.toml/Cargo.lock/rust-toolchain.toml. Saved from main only, so
+      # branch runs restore main's cache and do not evict it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # HOME=/root: Actions sets HOME=/github/home, owned by the runner's uid,
+      # not root; the install-script tests need a temp parent whose whole
+      # chain is owned by root or the test user (nest-ui install/tests.rs
+      # safe_parent), as on a developer machine.
+      - name: scripts/check.sh
+        run: HOME=/root scripts/check.sh
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      # term_cmds tests: fish is installed below (/opt/homebrew/bin/fish),
+      # so a missing fish is a failure. tcsh (/bin/tcsh) and sftp-server
+      # (/usr/libexec/sftp-server) ship with macOS.
+      NW_REQUIRE_FISH: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test shells
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install fish
+      # The runner's rustup installs the channel and components named in
+      # rust-toolchain.toml (rustup >= 1.28: no argument = the toolchain file).
+      - name: Rust toolchain
+        run: rustup toolchain install && rustc -vV
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: scripts/check.sh
+        run: scripts/check.sh
