@@ -32,8 +32,10 @@ use crate::ray::Machine;
 use crate::ray::model::clean_name;
 use crate::ray::mutate::{FirewallList, FirewallRule};
 
-/// Most services kept from one remote answer (a frame is at most 1 MiB anyway).
-pub const MAX_REMOTE_SERVICES: usize = 4096;
+/// Most services kept from one remote answer. Chosen so the worst case
+/// re-encoded for the control socket (about 300 bytes per entry) stays under
+/// its 1 MiB response cap.
+pub const MAX_REMOTE_SERVICES: usize = 3000;
 
 /// How a port's listeners are bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -929,5 +931,29 @@ mod tests {
         assert_eq!(firewall_peer_id(&m), "ababababab");
         m.user_identity = Some("CD".repeat(32));
         assert_eq!(firewall_peer_id(&m), "cdcdcdcdcd");
+    }
+    #[test]
+    fn worst_case_remote_list_fits_one_control_response() {
+        let hostile = ServiceList {
+            services: (0..MAX_REMOTE_SERVICES + 100)
+                .map(|i| ServiceInfo {
+                    port: u16::try_from(i % 65_000 + 1).unwrap(),
+                    bind: "specific-ip".into(),
+                    process: Some("\u{1D11E}".repeat(500)),
+                })
+                .collect(),
+        };
+        let list = from_wire(hostile);
+        assert_eq!(list.len(), MAX_REMOTE_SERVICES);
+        let resp = crate::control::ControlResponse::Services(PeerServices::new(
+            "\u{1D11E}".repeat(500),
+            &list,
+        ));
+        let body = crate::link::codec::encode(&resp).unwrap();
+        assert!(
+            body.len() < crate::control::MAX_RESPONSE,
+            "{} bytes",
+            body.len()
+        );
     }
 }
