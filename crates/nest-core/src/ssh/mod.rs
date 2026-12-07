@@ -124,20 +124,12 @@ pub async fn peer_for_machine(
 /// (the hint names `[ssh.ports]`); if that port is open on the peer it may
 /// reach another SSH server there, whose key TOFU would then pin.
 pub async fn mesh_ssh_port(client: &RayClient) -> Result<u16> {
-    match client
-        .request(
-            "firewall ssh show",
-            ray_proto::ipc::IpcMessage::FirewallSshShow,
-        )
+    // One place sends `FirewallSshShow`: S2's `RayAdmin::ssh_status`.
+    let port = crate::ray::mutate::RayAdmin::new(client.clone())
+        .ssh_status()
         .await?
-    {
-        ray_proto::ipc::IpcMessage::FirewallSshState { port, .. } => {
-            Ok(if port == 0 { DEFAULT_SSH_PORT } else { port })
-        }
-        _ => Err(NestError::Protocol(
-            "Rayfish answered `firewall ssh show` with an unexpected message".into(),
-        )),
-    }
+        .port;
+    Ok(if port == 0 { DEFAULT_SSH_PORT } else { port })
 }
 
 /// Longest label shown in messages.
@@ -428,6 +420,7 @@ mod tests {
             is_coordinator: false,
             own_device: false,
             incompatible: false,
+            user_identity: None,
         };
         let p = SshPeer::from_machine(&m, 2222);
         assert_eq!(p.endpoint_id, "ab".repeat(32));
