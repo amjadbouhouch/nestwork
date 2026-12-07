@@ -33,7 +33,7 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 - Test doubles (fake_ray, test SSH server) must be as strict as Rayfish for every field you use; cite the Rayfish source line.
 - Never put peer-supplied text (hostnames, network names, claimed ids) inside a command hint the user may paste; use endpoint ids or fingerprints.
 - See REVIEW.md "Checked every time" before you commit.
-- Conventional commits. No pushing; no remote exists.
+- Conventional commits. Remote: `origin` (private GitHub). Only the orchestrator pushes, and only `main` after a proven merge; worker branches stay local.
 
 ## Security-critical paths (High review)
 ray/mutate.rs, ssh/, term.rs, forward.rs, identity.rs, approvals.rs, link/, control/, clip/concealed.rs, clip/sync.rs, nest-cli cmd/shell.rs, Cargo.toml pins. See REVIEW.md.
