@@ -35,6 +35,139 @@ fn pins_are_well_formed_and_match_the_version() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// RAYFISH_ASSETS (every OS)
+
+/// The asset name Rayfish publishes for (os, arch, libc): its
+/// `release_asset_name` (rf:src/update.rs:37-62). Windows: the x64 MSI only
+/// (`:38-43`); macOS/Linux: `ray-<os>-<arch>` (`:44-61`), `-musl` for the musl
+/// build (`:56-60`, the libc is the binary's, so Linux needs both pins).
+fn rayfish_name(os: &str, arch: &str, libc: &str) -> Option<String> {
+    match (os, arch, libc) {
+        ("windows", "x86_64", "") => Some("ray-windows-x86_64.msi".to_owned()),
+        ("macos", "x86_64" | "aarch64", "") => Some(format!("ray-macos-{arch}")),
+        ("linux", "x86_64" | "aarch64", "gnu") => Some(format!("ray-linux-{arch}")),
+        ("linux", "x86_64" | "aarch64", "musl") => Some(format!("ray-linux-{arch}-musl")),
+        _ => None,
+    }
+}
+
+/// A pin as `RAYFISH_ASSETS` needs it: exactly 64 lowercase hex digits.
+fn is_pin(sha: &str) -> bool {
+    sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[test]
+fn asset_names_follow_rayfish_naming() {
+    for a in RAYFISH_ASSETS {
+        assert_eq!(
+            rayfish_name(a.os, a.arch, a.libc).as_deref(),
+            Some(a.name),
+            "{a:?}"
+        );
+    }
+    // The model rejects what Rayfish does not publish.
+    assert_eq!(rayfish_name("windows", "aarch64", ""), None);
+    assert_eq!(rayfish_name("linux", "x86_64", ""), None);
+    assert_eq!(rayfish_name("macos", "aarch64", "musl"), None);
+    // The macOS script's URLs name the table's assets of this release.
+    let base = format!("https://github.com/rayfish/rayfish/releases/download/v{RAYFISH_VERSION}/");
+    assert_eq!(URL_AARCH64, format!("{base}{}", MACOS_AARCH64.name));
+    assert_eq!(URL_X86_64, format!("{base}{}", MACOS_X86_64.name));
+}
+
+#[test]
+fn asset_hashes_are_64_lowercase_hex() {
+    for a in RAYFISH_ASSETS {
+        assert!(is_pin(a.sha256), "{a:?}");
+    }
+    let good = RAYFISH_ASSETS[0].sha256;
+    assert!(is_pin(good));
+    for bad in [
+        good.to_ascii_uppercase(),
+        format!("{}A", &good[..63]),
+        good[..63].to_owned(),
+        format!("{good}0"),
+        format!("{}g", &good[..63]),
+        format!("{} ", &good[..63]),
+        String::new(),
+    ] {
+        assert!(!is_pin(&bad), "{bad:?}");
+    }
+    // The macOS script reads its two pins from the table.
+    assert_eq!(SHA256_AARCH64, MACOS_AARCH64.sha256);
+    assert_eq!(SHA256_X86_64, MACOS_X86_64.sha256);
+}
+
+#[test]
+fn one_asset_per_os_arch_libc_and_exactly_the_planned_ones() {
+    let keys: std::collections::BTreeSet<_> = RAYFISH_ASSETS
+        .iter()
+        .map(|a| (a.os, a.arch, a.libc))
+        .collect();
+    assert_eq!(
+        keys.len(),
+        RAYFISH_ASSETS.len(),
+        "duplicate (os, arch, libc)"
+    );
+    // Plan-xplat §1.1 assets; no Windows arm64 (§10 Q9).
+    let planned = std::collections::BTreeSet::from([
+        ("macos", "aarch64", ""),
+        ("macos", "x86_64", ""),
+        ("linux", "x86_64", "gnu"),
+        ("linux", "aarch64", "gnu"),
+        ("linux", "x86_64", "musl"),
+        ("linux", "aarch64", "musl"),
+        ("windows", "x86_64", ""),
+    ]);
+    assert_eq!(keys, planned);
+    let names: std::collections::BTreeSet<_> = RAYFISH_ASSETS.iter().map(|a| a.name).collect();
+    assert_eq!(names.len(), RAYFISH_ASSETS.len(), "duplicate name");
+    // Lookup is exact on all three keys.
+    for a in RAYFISH_ASSETS {
+        assert_eq!(rayfish_asset(a.os, a.arch, a.libc), Some(a));
+    }
+    for (os, arch, libc) in [
+        ("windows", "aarch64", ""),
+        ("linux", "x86_64", ""),
+        ("linux", "x86_64", "gnux"),
+        ("macos", "aarch64", "gnu"),
+        ("mac", "aarch64", ""),
+        ("macOS", "aarch64", ""),
+        ("macos", "arm64", ""),
+    ] {
+        assert_eq!(rayfish_asset(os, arch, libc), None, "{os} {arch} {libc}");
+    }
+}
+
+#[test]
+fn rayfish_version_is_the_ray_proto_tag() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let cargo = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = cargo
+        .lines()
+        .filter(|l| l.trim_start().starts_with("ray-proto "))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let tag = lines[0]
+        .split_once("tag = \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(tag, _)| tag)
+        .unwrap();
+    assert_eq!(tag, format!("v{RAYFISH_VERSION}"));
+}
+
+#[test]
+fn rayfish_pins_prints_name_sha256_lines() {
+    let text = rayfish_pins();
+    assert!(text.ends_with('\n'));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), RAYFISH_ASSETS.len());
+    for (line, a) in lines.iter().zip(RAYFISH_ASSETS) {
+        assert_eq!(*line, format!("{} {}", a.name, a.sha256));
+    }
+}
+
 #[test]
 fn production_script_has_production_constants() {
     let s = root_script();

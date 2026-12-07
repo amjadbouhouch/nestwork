@@ -38,7 +38,7 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 - UI logic goes in nest-ui with tests; nest-app holds only Tauri glue.
 - Webview: local files only, CSP `default-src 'self'`, no npm, no remote URLs, no Tauri plugins; peer text via `textContent` only. A new command goes in `commands::handler`, `APP_COMMANDS` in build.rs, and only the capability of the window that needs it.
 - Root runs only the fixed script in nest-ui/src/install.rs via nest-app/src/privileged.rs; nothing user-controlled reaches it except the numeric uid.
-- Pinned Rayfish binary hashes (nest-ui/src/install.rs) live next to the ray-proto tag pin in spirit: bump together.
+- Pinned Rayfish binary hashes (`RAYFISH_ASSETS` in nest-ui/src/install.rs, every OS/arch/libc; `cargo run -q -p nest-ui --example rayfish_pins` prints them) live next to the ray-proto tag pin in spirit: bump together.
 - Errors: `nest_core::NestError` (thiserror) in the engine; `anyhow` only in nest-cli.
 - Dependencies: versions are pinned once in root `[workspace.dependencies]`; members use `x.workspace = true`. Ask before adding a crate not in the plan.
 - No startup work: no file writes or network calls before a command actually needs them (`--help` touches nothing).

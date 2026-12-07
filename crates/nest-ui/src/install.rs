@@ -1,7 +1,7 @@
 //! Privileged Rayfish install (S-M3, High review): the fixed root script text,
 //! the `osascript` argv (numeric uid + fixed mode word only) and exit-code to
-//! error mapping. Pinned Rayfish binary SHA-256s live here, next to the
-//! ray-proto tag pin in spirit: bump together.
+//! error mapping. Pinned Rayfish binary SHA-256s for every OS live here
+//! ([`RAYFISH_ASSETS`]), next to the ray-proto tag pin in spirit: bump together.
 //!
 //! How it runs (plan-menubar §2.1): `nest-app::privileged` starts
 //! `/usr/bin/osascript -e <applescript(mode)> <uid> <mode>`. The AppleScript is
@@ -41,23 +41,148 @@ use std::time::Duration;
 use nest_core::ray::model::clean_text_max;
 
 /// The Rayfish release this Nestwork pins (same tag as `ray-proto` in the
-/// root Cargo.toml). Bump with the two hashes below.
+/// root Cargo.toml). Bump with every hash in [`RAYFISH_ASSETS`].
 pub const RAYFISH_VERSION: &str = "0.5.21";
 
-/// Release asset for Apple silicon.
+/// One Rayfish release binary of [`RAYFISH_VERSION`] and its pinned SHA-256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RayfishAsset {
+    /// `std::env::consts::OS` of the host it is for: `macos`, `linux`, `windows`.
+    pub os: &'static str,
+    /// `std::env::consts::ARCH` of the host it is for: `aarch64`, `x86_64`.
+    pub arch: &'static str,
+    /// Linux only, the C library it is built against: `gnu` or `musl`
+    /// (`cfg(target_env)` names). Empty on macOS and Windows.
+    pub libc: &'static str,
+    /// Release asset file name, fixed by Rayfish's `release_asset_name`
+    /// (rf:src/update.rs:37-62): `ray-<os>-<arch>`, `-musl` appended for the
+    /// musl build, and on Windows only `ray-windows-x86_64.msi`.
+    pub name: &'static str,
+    /// SHA-256 of the asset, 64 lowercase hex digits.
+    pub sha256: &'static str,
+}
+
+/// Every Rayfish asset Nestwork may install, one per (os, arch, libc). Values
+/// equal the release's `.sha256` sidecars (`<asset>.sha256` next to each asset,
+/// read 2026-12-07); Nestwork never trusts a sidecar at install time, only
+/// these pins. The two macOS binaries were also downloaded and hashed locally
+/// (aarch64 30 933 248 bytes, equal to `/usr/local/bin/ray` on a Mac whose
+/// `ray --version` is `0.5.21 (26b77034)`; x86_64 34 358 688 bytes). No
+/// Windows arm64 entry: Rayfish ships no MSI for it (plan-xplat §10 Q9).
+pub const RAYFISH_ASSETS: &[RayfishAsset] = &[
+    RayfishAsset {
+        os: "macos",
+        arch: "aarch64",
+        libc: "",
+        name: "ray-macos-aarch64",
+        sha256: "aaac175f41ab7bf7290508676cd6cf9f9b1dac4382f942d3cceab914818ba9fb",
+    },
+    RayfishAsset {
+        os: "macos",
+        arch: "x86_64",
+        libc: "",
+        name: "ray-macos-x86_64",
+        sha256: "d652f491dcef46dfb5857919464502182fe5ef698193ce9ded92ca5489459f88",
+    },
+    RayfishAsset {
+        os: "linux",
+        arch: "x86_64",
+        libc: "gnu",
+        name: "ray-linux-x86_64",
+        sha256: "b5655879080499b9b31ab9b65f2ebcd11676c023626b070679e7c8c09b58b3dd",
+    },
+    RayfishAsset {
+        os: "linux",
+        arch: "aarch64",
+        libc: "gnu",
+        name: "ray-linux-aarch64",
+        sha256: "bdf6205016acc4af3cc91f5f87c881d659b07bcca552484ad9581027db412c61",
+    },
+    RayfishAsset {
+        os: "linux",
+        arch: "x86_64",
+        libc: "musl",
+        name: "ray-linux-x86_64-musl",
+        sha256: "82a18d9d0cbf1b48417ec48c3c8a9487336429eb65d3c42535927cdafdccb4b4",
+    },
+    RayfishAsset {
+        os: "linux",
+        arch: "aarch64",
+        libc: "musl",
+        name: "ray-linux-aarch64-musl",
+        sha256: "49e0e1282918b1ddccb3f8afd86c146d22a1ac14fc4467f85772a174328e75b2",
+    },
+    RayfishAsset {
+        os: "windows",
+        arch: "x86_64",
+        libc: "",
+        name: "ray-windows-x86_64.msi",
+        sha256: "addfd26108a8e2bd9f8931e3a0956e50ed465d1727b967fddd26e32717a13d50",
+    },
+];
+
+/// The pinned asset for (os, arch, libc), if Rayfish ships one. `const` so the
+/// macOS pins below are resolved, and checked present, at compile time.
+pub const fn rayfish_asset(os: &str, arch: &str, libc: &str) -> Option<&'static RayfishAsset> {
+    let mut i = 0;
+    while i < RAYFISH_ASSETS.len() {
+        let a = &RAYFISH_ASSETS[i];
+        if same(a.os, os) && same(a.arch, arch) && same(a.libc, libc) {
+            return Some(a);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `a == b`, usable in `const fn` (`PartialEq` is not).
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `name sha256` per line, one line per [`RAYFISH_ASSETS`] entry, in table
+/// order (`examples/rayfish_pins.rs` prints it for the release job and the
+/// install scripts).
+pub fn rayfish_pins() -> String {
+    RAYFISH_ASSETS
+        .iter()
+        .map(|a| format!("{} {}\n", a.name, a.sha256))
+        .collect()
+}
+
+const fn pinned(os: &str, arch: &str, libc: &str) -> &'static RayfishAsset {
+    match rayfish_asset(os, arch, libc) {
+        Some(a) => a,
+        None => panic!("no pinned Rayfish asset"),
+    }
+}
+
+/// The two assets the macOS root script chooses between.
+const MACOS_AARCH64: &RayfishAsset = pinned("macos", "aarch64", "");
+const MACOS_X86_64: &RayfishAsset = pinned("macos", "x86_64", "");
+
+/// Release asset for Apple silicon (`MACOS_AARCH64.name`; a test checks).
 pub const URL_AARCH64: &str =
     "https://github.com/rayfish/rayfish/releases/download/v0.5.21/ray-macos-aarch64";
-/// Release asset for Intel Macs.
+/// Release asset for Intel Macs (`MACOS_X86_64.name`; a test checks).
 pub const URL_X86_64: &str =
     "https://github.com/rayfish/rayfish/releases/download/v0.5.21/ray-macos-x86_64";
 
-/// SHA-256 of [`URL_AARCH64`] (30 933 248 bytes). Checked 2026-12-07: downloaded
-/// from the URL and hashed locally, equal to the release's `.sha256` sidecar and
-/// to `/usr/local/bin/ray` on a Mac whose `ray --version` is `0.5.21 (26b77034)`.
-pub const SHA256_AARCH64: &str = "aaac175f41ab7bf7290508676cd6cf9f9b1dac4382f942d3cceab914818ba9fb";
-/// SHA-256 of [`URL_X86_64`] (34 358 688 bytes). Checked 2026-12-07: downloaded
-/// from the URL and hashed locally, equal to the release's `.sha256` sidecar.
-pub const SHA256_X86_64: &str = "d652f491dcef46dfb5857919464502182fe5ef698193ce9ded92ca5489459f88";
+/// Pinned SHA-256 of [`URL_AARCH64`], read from [`RAYFISH_ASSETS`].
+const SHA256_AARCH64: &str = MACOS_AARCH64.sha256;
+/// Pinned SHA-256 of [`URL_X86_64`], read from [`RAYFISH_ASSETS`].
+const SHA256_X86_64: &str = MACOS_X86_64.sha256;
 
 /// Where Rayfish goes when `/usr/local/bin` is not safe (owned by a user, or
 /// group/other-writable, e.g. Homebrew on Intel). Plan §10 Q5.
