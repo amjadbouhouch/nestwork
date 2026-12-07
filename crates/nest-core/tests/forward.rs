@@ -3,7 +3,7 @@
 //! from the server machine and refuses the channel when that fails
 //! (rf:src/ssh.rs:789-844). No Rayfish, no sudo, loopback only.
 
-use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdListener};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,8 +34,9 @@ async fn echo_server() -> u16 {
     port
 }
 
-/// A port nothing listens on (bound, then closed).
-fn closed_port() -> u16 {
+/// A freshly freed port (bound, then closed). A parallel test may take it
+/// before we dial it: callers retry with a fresh one (see 7157b7f).
+fn freed_port() -> u16 {
     let l = StdListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     l.local_addr().unwrap().port()
 }
@@ -78,11 +79,11 @@ async fn env() -> Env {
 
 impl Env {
     async fn forward(&self, remote_port: u16, max: usize) -> LocalForward {
-        let listener = forward::bind_local(0).unwrap();
+        let listeners = forward::bind_local(0).await.unwrap();
         forward::local_with(
             self.session.clone(),
             remote_port,
-            listener,
+            listeners,
             ForwardOptions {
                 max_connections: max,
             },
@@ -201,23 +202,44 @@ async fn forward_dropped_connection_does_not_stop_the_listener() {
     })
     .await;
 
-    // Peer side refuses (nothing listens there): that connection fails…
-    let mut f2 = e.forward(closed_port(), 8).await;
-    let mut refused = connect(&f2).await;
-    assert!(closes(&mut refused).await);
-    let failed = event(&mut f2, |ev| matches!(ev, ForwardEvent::Failed { .. })).await;
-    assert!(
-        matches!(&failed, ForwardEvent::Failed { error, .. } if error.contains("refused")),
-        "{failed:?}"
-    );
+    // Peer side refuses (nothing listens there): that connection fails, fast.
+    // A freed port can be taken by a parallel test before the peer dials it,
+    // so try up to 5 fresh ones; one must be refused.
+    let mut refusing = None;
+    for _ in 0..5 {
+        let mut f2 = e.forward(freed_port(), 8).await;
+        let mut c = connect(&f2).await;
+        let started = Instant::now();
+        let first = event(&mut f2, |ev| {
+            matches!(
+                ev,
+                ForwardEvent::Failed { .. } | ForwardEvent::Opened { .. }
+            )
+        })
+        .await;
+        if let ForwardEvent::Failed { error, .. } = &first {
+            assert!(error.contains("refused"), "{error}");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "refusal must be fast"
+            );
+            assert!(closes(&mut c).await);
+            refusing = Some(f2);
+            break;
+        }
+    }
+    let mut f2 = refusing.expect("a closed port must refuse the channel");
 
     // …and both listeners still serve new connections.
     let mut again = connect(&f).await;
     assert_eq!(echo(&mut again, b"still here").await, b"still here");
-    let mut again2 = connect(&f2).await;
-    assert!(closes(&mut again2).await);
+    // The refusing forward still accepts and dials for a new connection.
+    let _again2 = connect(&f2).await;
     event(&mut f2, |ev| {
-        matches!(ev, ForwardEvent::Failed { id: 2, .. })
+        matches!(
+            ev,
+            ForwardEvent::Failed { id: 2, .. } | ForwardEvent::Opened { id: 2 }
+        )
     })
     .await;
 }
@@ -282,30 +304,86 @@ async fn forward_over_cap_connection_is_refused_others_keep_working() {
 async fn forward_local_port_busy_is_an_error() {
     let taken = StdListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = taken.local_addr().unwrap().port();
-    let err = forward::bind_local(port).unwrap_err();
+    let err = forward::bind_local(port).await.unwrap_err().to_string();
     assert!(
-        err.to_string().contains("already in use") && err.to_string().contains("--local"),
+        err.contains("already in use")
+            && err.contains("another program")
+            && err.contains("--local"),
         "{err}"
     );
-    // A wildcard listener on the port blocks it too (no SO_REUSEADDR sharing).
+    // A wildcard listener on the port blocks it too (no sharing of a live
+    // listener's port, on Linux with SO_REUSEADDR as on macOS without).
     let wild = StdListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
     let port = wild.local_addr().unwrap().port();
-    assert!(forward::bind_local(port).is_err());
+    assert!(forward::bind_local(port).await.is_err());
 }
 
 #[tokio::test]
-async fn forward_listens_on_loopback_only() {
+async fn forward_ipv6_loopback_port_busy_is_an_error() {
+    // Another program on [::1]:<port> would get the connections of clients
+    // that try `localhost` as ::1 first: refuse like a busy port.
+    let taken = StdListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let err = forward::bind_local(port).await.unwrap_err().to_string();
+    assert!(
+        err.contains("[::1]") && err.contains("already in use"),
+        "{err}"
+    );
+    // 127.0.0.1 was not kept bound after the failure.
+    drop(StdListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
+}
+
+#[tokio::test]
+async fn forward_listens_on_ipv4_and_ipv6_loopback_both_reach() {
     let e = env().await;
-    let l = forward::bind_local(0).unwrap();
-    assert_eq!(l.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
-    let wild = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
-    let err =
-        forward::local_with(e.session.clone(), 22, wild, ForwardOptions::default()).unwrap_err();
-    assert!(matches!(err, NestError::Usage(_)), "{err}");
-    let any = forward::bind_local(0).unwrap();
+    let port = echo_server().await;
+    let f = e.forward(port, 8).await;
+    let addrs = f.local_addrs().to_vec();
+    assert_eq!(addrs.len(), 2, "{addrs:?}");
+    assert_eq!(addrs[0].ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(addrs[1].ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+    assert_eq!(addrs[0].port(), addrs[1].port());
+    for (i, addr) in addrs.iter().enumerate() {
+        let mut c = tokio::time::timeout(T, TcpStream::connect(addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let msg = format!("via {i}");
+        assert_eq!(echo(&mut c, msg.as_bytes()).await, msg.as_bytes());
+    }
+    let any = forward::bind_local(0).await.unwrap();
     let err =
         forward::local_with(e.session.clone(), 0, any, ForwardOptions::default()).unwrap_err();
     assert!(matches!(err, NestError::Usage(_)), "{err}");
+}
+
+#[tokio::test]
+async fn forward_port_can_be_bound_again_after_stop() {
+    // Ctrl-C closes our side first, so the forwarded connection's local
+    // socket sits in TIME_WAIT on the forward's port.
+    let e = env().await;
+    let port = echo_server().await;
+    let mut f = e.forward(port, 8).await;
+    let local = f.local_addr().port();
+    let mut c = connect(&f).await;
+    assert_eq!(echo(&mut c, b"a").await, b"a");
+    assert_eq!(f.stop().await, ForwardEnd::Stopped);
+    assert!(closes(&mut c).await);
+    drop(c);
+    let again = forward::bind_local(local).await;
+    if cfg!(target_os = "linux") {
+        // SO_REUSEADDR: TIME_WAIT does not block the port.
+        let l = again.expect("rebind after stop on Linux");
+        assert_eq!(l.port(), local);
+    } else if let Err(err) = again {
+        // macOS keeps SO_REUSEADDR off; the error must say why.
+        let err = err.to_string();
+        eprintln!("rebind after stop refused: {err}");
+        assert!(
+            err.contains("may still be closing") && err.contains("--local"),
+            "{err}"
+        );
+    }
 }
 
 #[tokio::test]

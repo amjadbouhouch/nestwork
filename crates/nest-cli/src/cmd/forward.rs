@@ -61,24 +61,34 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let remote_port = args.target.port;
     let local_port = args.local.unwrap_or(remote_port);
     // Bind first: a busy local port fails before any network work.
-    let listener = forward::bind_local(local_port)?;
+    let listeners = forward::bind_local(local_port).await?;
     let session = Arc::new(remote::connect(&peer, args.user.as_deref()).await?);
+    // Registered once, before we announce the forward, so a Ctrl-C right
+    // after the announcement is caught (macOS and Linux only, like the app).
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut fwd = forward::local_with(
         session.clone(),
         remote_port,
-        listener,
+        listeners,
         forward::ForwardOptions::default(),
     )?;
     let label = machine.label();
+    let addrs: Vec<String> = fwd.local_addrs().iter().map(ToString::to_string).collect();
     println!(
         "Forwarding {} to port {remote_port} on {label}. Press Ctrl-C to stop.",
-        fwd.local_addr()
+        addrs.join(" and ")
     );
+    if fwd.local_addrs().len() == 1 {
+        println!(
+            "IPv6 loopback (::1) is not available on this machine; listening on 127.0.0.1 only."
+        );
+    }
+    println!("Other users of this machine can connect to it while it runs.");
 
     // The event stream ends (None) once the forward has ended by itself.
     let end = loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break fwd.stop().await,
+            _ = interrupt.recv() => break fwd.stop().await,
             ev = fwd.next_event() => match ev {
                 Some(ev) => report(&ev, remote_port),
                 None => break fwd.ended().await,
