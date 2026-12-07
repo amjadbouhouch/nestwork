@@ -2,7 +2,8 @@
 //!
 //! - [`Clipboard`]: blocking backend calls ([`ArboardClipboard`] for the
 //!   system clipboard, [`MemoryClipboard`] for tests); async code goes through
-//!   [`read`] and [`write`], which run them in `spawn_blocking`.
+//!   [`read`] and [`write`] on a [`GatedClipboard`], which run them in
+//!   `spawn_blocking`, one at a time and with a deadline.
 //! - [`concealed`]: password-manager copies (macOS pasteboard markers) are
 //!   never sent, by push or by auto mode.
 //! - [`sync`]: push/pull to one peer, the receiving side of the link, and the
@@ -20,8 +21,12 @@ pub mod watcher;
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+
+use tokio::sync::Semaphore;
 
 use crate::error::{NestError, Result};
 
@@ -137,29 +142,107 @@ pub trait Clipboard: Send + Sync + 'static {
     }
 }
 
-/// [`Clipboard::change_marker`] on a blocking thread (`None` on failure).
-pub async fn change_marker(clip: &Arc<dyn Clipboard>) -> Option<i64> {
-    let clip = clip.clone();
-    tokio::task::spawn_blocking(move || clip.change_marker())
-        .await
-        .ok()
-        .flatten()
+/// Longest wait for one clipboard call ([`GatedClipboard`]). Reading or
+/// writing a working clipboard takes milliseconds.
+pub const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A backend whose blocking calls run on a blocking thread, one at a time,
+/// each bounded by a deadline. The system clipboard can hang (an X11 owner
+/// that never answers, a stuck pasteboard server); a call past the deadline
+/// returns an error. Its thread cannot be stopped, so it keeps the gate until
+/// the call really returns: a hung backend ties up one blocking thread, not
+/// one per watcher poll or per incoming push, and later calls fail at their
+/// own deadline instead of piling up. Cheap to clone; clones share the gate.
+#[derive(Clone)]
+pub struct GatedClipboard {
+    clip: Arc<dyn Clipboard>,
+    gate: Arc<Semaphore>,
+    timeout: Duration,
+    /// Calls waiting for the gate or running (tests).
+    calls: Arc<AtomicUsize>,
 }
 
-/// [`Clipboard::read`] on a blocking thread.
-pub async fn read(clip: &Arc<dyn Clipboard>) -> Result<Snapshot> {
-    let clip = clip.clone();
-    tokio::task::spawn_blocking(move || clip.read())
-        .await
-        .map_err(|e| NestError::Clipboard(format!("reading the clipboard failed: {e}")))?
+/// Counts a call in [`GatedClipboard::calls`] until dropped.
+struct CallCount(Arc<AtomicUsize>);
+
+impl Drop for CallCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
-/// [`Clipboard::write`] on a blocking thread.
-pub async fn write(clip: &Arc<dyn Clipboard>, text: String) -> Result<()> {
-    let clip = clip.clone();
-    tokio::task::spawn_blocking(move || clip.write(&text))
+impl GatedClipboard {
+    pub fn new(clip: Arc<dyn Clipboard>, timeout: Duration) -> Self {
+        Self {
+            clip,
+            gate: Arc::new(Semaphore::new(1)),
+            timeout,
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Calls waiting for the gate or running now, including one that timed
+    /// out but whose backend call has not returned (tests).
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// The backend, for its non-blocking methods (`name`, `detects_concealed`).
+    pub fn backend(&self) -> &Arc<dyn Clipboard> {
+        &self.clip
+    }
+
+    /// Run `f` on a blocking thread once the gate is free; both the wait for
+    /// the gate and the call share one deadline.
+    async fn run<T: Send + 'static>(
+        &self,
+        what: &str,
+        f: impl FnOnce(&dyn Clipboard) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let count = CallCount(self.calls.clone());
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let late = || {
+            NestError::Clipboard(format!(
+                "{what} did not finish within {} s; the clipboard is not answering",
+                self.timeout.as_secs_f32()
+            ))
+        };
+        let permit = tokio::time::timeout_at(deadline, self.gate.clone().acquire_owned())
+            .await
+            .map_err(|_| late())?
+            .map_err(|_| NestError::Clipboard(format!("{what}: clipboard closed")))?;
+        let clip = self.clip.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _held = (permit, count);
+            f(clip.as_ref())
+        });
+        tokio::time::timeout_at(deadline, task)
+            .await
+            .map_err(|_| late())?
+            .map_err(|e| NestError::Clipboard(format!("{what} failed: {e}")))?
+    }
+}
+
+/// [`Clipboard::change_marker`] through the gate (`None` on failure or timeout).
+pub async fn change_marker(clip: &GatedClipboard) -> Option<i64> {
+    clip.run("reading the clipboard's change count", |c| {
+        Ok(c.change_marker())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// [`Clipboard::read`] through the gate.
+pub async fn read(clip: &GatedClipboard) -> Result<Snapshot> {
+    clip.run("reading the clipboard", |c| c.read()).await
+}
+
+/// [`Clipboard::write`] through the gate.
+pub async fn write(clip: &GatedClipboard, text: String) -> Result<()> {
+    clip.run("setting the clipboard", move |c| c.write(&text))
         .await
-        .map_err(|e| NestError::Clipboard(format!("setting the clipboard failed: {e}")))?
 }
 
 /// Salted SHA-256 of a clipboard text: compares copies without keeping them,

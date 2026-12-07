@@ -32,7 +32,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::{ArboardClipboard, Clipboard, Hasher, MAX_TEXT, Snapshot, TextHash, Unsendable};
+use super::{
+    ArboardClipboard, CLIPBOARD_TIMEOUT, Clipboard, GatedClipboard, Hasher, MAX_TEXT, Snapshot,
+    TextHash, Unsendable,
+};
 use crate::approvals::{ApprovalStore, clean};
 use crate::config::Paths;
 use crate::error::{NestError, Result};
@@ -109,6 +112,8 @@ pub struct ClipOptions {
     pub debounce: Duration,
     /// Deadlines for reaching a peer's engine.
     pub dial: DialOptions,
+    /// Deadline of one clipboard read or write ([`GatedClipboard`]).
+    pub clipboard_timeout: Duration,
 }
 
 impl std::fmt::Debug for ClipOptions {
@@ -118,6 +123,7 @@ impl std::fmt::Debug for ClipOptions {
             .field("poll_interval", &self.poll_interval)
             .field("debounce", &self.debounce)
             .field("dial", &self.dial)
+            .field("clipboard_timeout", &self.clipboard_timeout)
             .finish()
     }
 }
@@ -129,6 +135,7 @@ impl Default for ClipOptions {
             poll_interval: POLL_INTERVAL,
             debounce: POLL_INTERVAL,
             dial: DialOptions::default(),
+            clipboard_timeout: CLIPBOARD_TIMEOUT,
         }
     }
 }
@@ -239,7 +246,7 @@ impl std::fmt::Debug for Outgoing {
 /// The engine's clipboard. Cheap to share (`Arc`).
 pub struct ClipSync {
     paths: Paths,
-    clipboard: Arc<dyn Clipboard>,
+    clipboard: GatedClipboard,
     identity: Arc<Identity>,
     approvals: ApprovalStore,
     dialer: Dialer,
@@ -315,7 +322,7 @@ impl ClipSync {
         );
         Ok(Self {
             paths,
-            clipboard: opts.clipboard.clone(),
+            clipboard: GatedClipboard::new(opts.clipboard.clone(), opts.clipboard_timeout),
             identity,
             approvals,
             dialer,
@@ -343,7 +350,7 @@ impl ClipSync {
         &self.dialer
     }
 
-    pub fn clipboard(&self) -> &Arc<dyn Clipboard> {
+    pub fn clipboard(&self) -> &GatedClipboard {
         &self.clipboard
     }
 
@@ -430,8 +437,8 @@ impl ClipSync {
         let s = self.lock();
         ClipStatus {
             auto: self.auto(),
-            backend: self.clipboard.name().to_owned(),
-            concealed_check: self.clipboard.detects_concealed(),
+            backend: self.clipboard.backend().name().to_owned(),
+            concealed_check: self.clipboard.backend().detects_concealed(),
             max_bytes: MAX_TEXT as u64,
             sent: s.sent,
             received: s.received,
@@ -673,7 +680,7 @@ impl ClipSync {
     /// password-manager copies apart, only while auto mode is on here.
     pub async fn serve_get(&self, peer: &LinkPeer) -> Result<ClipboardContent, RpcError> {
         let name = clean(&peer.name, 64);
-        if !self.clipboard.detects_concealed() && !self.auto() {
+        if !self.clipboard.backend().detects_concealed() && !self.auto() {
             tracing::info!(peer = %name, "clipboard get refused: sharing is off (no concealed check)");
             return Err(RpcError::new(ErrorCode::SharingOff, SHARING_OFF_MSG));
         }
@@ -793,10 +800,15 @@ mod tests {
     }
 
     fn fx_with(clip: MemoryClipboard) -> Fx {
+        fx_with_timeout(clip, CLIPBOARD_TIMEOUT)
+    }
+
+    fn fx_with_timeout(clip: MemoryClipboard, clipboard_timeout: Duration) -> Fx {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::at(tmp.path().join("home")).unwrap();
         let opts = ClipOptions {
             clipboard: Arc::new(clip.clone()),
+            clipboard_timeout,
             ..ClipOptions::default()
         };
         let sync = ClipSync::new(
@@ -975,6 +987,69 @@ mod tests {
         assert_eq!(f.clip.writes(), vec!["eleven"]);
         assert_eq!(f.clip.text().as_deref(), Some("eleven"));
         assert_eq!(f.sync.status().received, 1);
+    }
+
+    /// A clipboard that never answers: a push fails at the deadline instead
+    /// of hanging the link request, a later one fails at its own deadline
+    /// without starting a second stuck write, and once the clipboard
+    /// answers again pushes work (NW-17g).
+    #[tokio::test]
+    async fn receive_on_a_hung_clipboard_fails_at_the_deadline() {
+        let limit = Duration::from_millis(200);
+        let f = fx_with_timeout(MemoryClipboard::new(), limit);
+        let _release = ReleaseWrites(f.clip.clone());
+        f.clip.block_writes(true);
+        for (text, seq) in [("one", 1), ("two", 2)] {
+            let started = std::time::Instant::now();
+            let e = tokio::time::timeout(
+                Duration::from_secs(10),
+                f.sync.receive(&f.peer, auto_push(text, seq)),
+            )
+            .await
+            .expect("receive waited past its deadline")
+            .unwrap_err();
+            assert_eq!(e.code, ErrorCode::Internal, "{e:?}");
+            assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+        }
+        assert_eq!(
+            f.clip.blocked_writes(),
+            1,
+            "one stuck write, not one per push"
+        );
+        assert_eq!(f.sync.status().received, 0);
+        f.clip.block_writes(false);
+        wait_until("the stuck write", || f.sync.clipboard().calls() == 0).await;
+        // A failed write did not make the retry look stale.
+        f.sync.receive(&f.peer, auto_push("two", 2)).await.unwrap();
+        assert_eq!(f.clip.text().as_deref(), Some("two"));
+    }
+
+    /// The engine awaits the baseline at start (auto mode saved on): a hung
+    /// clipboard must not hold the start up. The watcher's first good read
+    /// becomes the baseline instead (NW-17g).
+    #[tokio::test]
+    async fn baseline_on_a_hung_clipboard_returns_at_the_deadline() {
+        let limit = Duration::from_millis(200);
+        let f = fx_with_timeout(MemoryClipboard::new(), limit);
+        let _release = ReleaseReads(f.clip.clone());
+        f.clip.copy("already there");
+        f.clip.block_reads(true);
+        tokio::time::timeout(Duration::from_secs(10), f.sync.take_baseline())
+            .await
+            .expect("take_baseline waited past its deadline");
+        assert_eq!(f.clip.blocked_reads(), 1);
+        // Still to be taken: the next successful read is the baseline.
+        assert!(f.sync.settle_baseline(None));
+        assert!(!f.sync.settle_baseline(None));
+    }
+
+    /// Releases blocked clipboard reads when dropped.
+    struct ReleaseReads(MemoryClipboard);
+
+    impl Drop for ReleaseReads {
+        fn drop(&mut self) {
+            self.0.block_reads(false);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

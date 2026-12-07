@@ -62,7 +62,7 @@ impl ControlClient {
         let run_dir = self.run_dir.clone();
         let socket = self.socket.clone();
         let checked = tokio::task::spawn_blocking(move || -> Result<bool> {
-            match private_fs::check_private_dir(&run_dir) {
+            match private_fs::check_private_subdir(&run_dir) {
                 Ok(_) => {}
                 Err(NestError::NotFound { .. }) => return Ok(false),
                 Err(e) => return Err(e),

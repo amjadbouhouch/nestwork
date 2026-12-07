@@ -58,7 +58,14 @@ impl Identity {
         let path = paths.identity_key();
         match Self::load_file(&path) {
             Err(NestError::NotFound { .. }) => {}
-            other => return other,
+            Ok(id) => {
+                // A crash during the first create can leave a temp copy of
+                // the key; creates sweep those, but with a key in place no
+                // create runs again. The home dir was checked by the load.
+                private_fs::sweep_stale_temps_of(&path);
+                return Ok(id);
+            }
+            Err(e) => return Err(e),
         }
         let id = Self::generate()?;
         let mut secret = id.signing.to_bytes();
@@ -375,10 +382,28 @@ pub(crate) mod private_fs {
         ))
     }
 
-    fn dir_symlink_refused(dir: &Path) -> NestError {
+    /// Which directory a check is about, for the fix hint.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DirKind {
+        /// The Nestwork home (`NEST_HOME` can point at the real path).
+        Home,
+        /// A dir Nestwork makes inside the home (`run/`): `NEST_HOME` does
+        /// not move it, and Nestwork creates it again once the link is gone.
+        Sub,
+    }
+
+    fn dir_symlink_refused(dir: &Path, kind: DirKind) -> NestError {
+        let fix = match kind {
+            DirKind::Home => {
+                "Replace it with a real directory (mode 700), or set NEST_HOME to the real path"
+            }
+            DirKind::Sub => {
+                "Remove the link (its target is not touched); Nestwork creates a private \
+                 directory there again"
+            }
+        };
         NestError::Config(format!(
-            "{} is a symlink; Nestwork refuses a symlinked directory for its secrets. \
-             Replace it with a real directory (mode 700), or set NEST_HOME to the real path",
+            "{} is a symlink; Nestwork refuses a symlinked directory for its secrets. {fix}",
             dir.display()
         ))
     }
@@ -415,6 +440,16 @@ pub(crate) mod private_fs {
 
     /// [`ensure_private_dir`] with the owner uid given (tests simulate another uid).
     pub(crate) fn ensure_private_dir_owned(dir: &Path, uid: u32) -> Result<()> {
+        ensure_dir(dir, uid, DirKind::Home)
+    }
+
+    /// [`ensure_private_dir_owned`] for a dir inside the home (`run/`): the
+    /// same checks, with a fix hint that fits it.
+    pub(crate) fn ensure_private_subdir_owned(dir: &Path, uid: u32) -> Result<()> {
+        ensure_dir(dir, uid, DirKind::Sub)
+    }
+
+    fn ensure_dir(dir: &Path, uid: u32, kind: DirKind) -> Result<()> {
         match fs::symlink_metadata(dir) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -430,7 +465,7 @@ pub(crate) mod private_fs {
             }
             Err(e) => return Err(e.into()),
         }
-        check_private_dir_owned(dir, uid).map(|_| ())
+        check_dir(dir, uid, kind).map(|_| ())
     }
 
     /// `dir` must be a real directory (not a symlink) owned by us with no
@@ -441,6 +476,15 @@ pub(crate) mod private_fs {
 
     /// [`check_private_dir`] with the owner uid given (tests simulate another uid).
     pub(crate) fn check_private_dir_owned(dir: &Path, uid: u32) -> Result<FileId> {
+        check_dir(dir, uid, DirKind::Home)
+    }
+
+    /// [`check_private_dir`] for a dir inside the home (`run/`).
+    pub(crate) fn check_private_subdir(dir: &Path) -> Result<FileId> {
+        check_dir(dir, current_uid(), DirKind::Sub)
+    }
+
+    fn check_dir(dir: &Path, uid: u32, kind: DirKind) -> Result<FileId> {
         let meta = match fs::symlink_metadata(dir) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -451,7 +495,7 @@ pub(crate) mod private_fs {
             Err(e) => return Err(e.into()),
         };
         if meta.file_type().is_symlink() {
-            return Err(dir_symlink_refused(dir));
+            return Err(dir_symlink_refused(dir, kind));
         }
         if !meta.is_dir() {
             return Err(NestError::Config(format!(
@@ -590,6 +634,13 @@ pub(crate) mod private_fs {
         }
     }
 
+    /// [`sweep_stale_temps`] for the temp files of `path`.
+    pub(crate) fn sweep_stale_temps_of(path: &Path) {
+        if let (Ok(dir), Some(name)) = (parent_of(path), path.file_name()) {
+            sweep_stale_temps(dir, name);
+        }
+    }
+
     /// Write a new 0600 temp file next to `path` with `bytes`, fsynced.
     /// Returns its path and metadata (rename keeps dev, ino, len and mtime).
     /// Removes stale temp files of `path` first ([`sweep_stale_temps`]).
@@ -637,7 +688,11 @@ pub(crate) mod private_fs {
         File::open(dir).and_then(|d| d.sync_all()).map_err(|e| {
             NestError::Io(std::io::Error::new(
                 e.kind(),
-                format!("cannot sync {}: {e}", dir.display()),
+                format!(
+                    "cannot sync {}: {e}. The change may already be saved, \
+                     but it may not survive a crash",
+                    dir.display()
+                ),
             ))
         })
     }
@@ -1027,6 +1082,57 @@ mod tests {
         assert!(private_fs::open_lock_file(&dir).is_err());
     }
 
+    /// A crash during the first create can leave a temp copy of the key next
+    /// to identity.key; loading the key removes old ones of ours (NW-17c),
+    /// with the same rules as a write: a fresh one, another file's, a
+    /// symlink and another dir are left alone.
+    #[test]
+    fn stale_identity_temp_files_are_swept_at_load() {
+        let (t, paths) = home();
+        let id = Identity::load_or_create(&paths).unwrap();
+        let old_at = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let make = |name: &str, age: Option<std::time::SystemTime>| {
+            let p = paths.home().join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            if let Some(t) = age {
+                f.set_modified(t).unwrap();
+            }
+            p
+        };
+        let stale = make(".identity.key.tmp-1-2", Some(old_at));
+        let fresh = make(".identity.key.tmp-3-4", None);
+        let other = make(".approvals.toml.tmp-1-2", Some(old_at));
+        let outside = t.path().join("outside");
+        std::fs::write(&outside, "x").unwrap();
+        let link = paths.home().join(".identity.key.tmp-5-6");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let again = Identity::load_or_create(&paths).unwrap();
+        assert_eq!(again.public_key(), id.public_key());
+        assert!(!stale.exists(), "stale temp copy of the key kept");
+        assert!(fresh.exists(), "a live writer's temp file was removed");
+        assert!(other.exists() && outside.exists());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert_eq!(mode(paths.home()), 0o700);
+        assert_eq!(mode(&paths.identity_key()), 0o600);
+    }
+
+    /// A refused home (symlink) is not swept: the load fails first.
+    #[test]
+    fn identity_temp_files_behind_a_symlinked_home_are_not_swept() {
+        let (t, paths) = home();
+        let real = t.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&real, paths.home()).unwrap();
+        let stale = real.join(".identity.key.tmp-1-2");
+        let f = std::fs::File::create(&stale).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(600))
+            .unwrap();
+        assert!(Identity::load_or_create(&paths).is_err());
+        assert!(stale.exists());
+    }
+
     /// A crash between writing the temp file and the rename leaves it
     /// behind; the next write of the same file removes old ones of ours.
     #[test]
@@ -1075,6 +1181,9 @@ mod tests {
         std::fs::set_permissions(paths.home(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let msg = res.unwrap_err().to_string();
         assert!(msg.contains("cannot sync"), "{msg}");
+        assert!(msg.contains("may already be saved"), "{msg}");
+        // It was: the rename happened before the failed sync.
+        assert_eq!(std::fs::read(&target).unwrap(), b"x");
     }
 
     #[test]

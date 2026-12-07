@@ -29,7 +29,7 @@ use nest_core::NestError;
 use nest_core::ray::Overview;
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{FirewallRule, RayAdmin};
-use nest_core::services::{self, StillOpen, UnshareFilter};
+use nest_core::services::{self, AnyNetwork, StillOpen, UnshareFilter};
 
 /// Remove a port share
 ///
@@ -122,10 +122,15 @@ fn still_open_text(port: u16, open: &[StillOpen], overview: &Overview) -> String
                 describe(r, overview)
             }
             StillOpen::AmbiguousAnyDeny(r) => format!(
-                "rule {} denies it on \"any\", but this machine is on a network named \"any\": \
+                "rule {} denies it on \"any\", but this machine {}: \
                  Rayfish shows that network and the any-network scope the same way, so \
                  Nestwork cannot prove the rule closes the port on your other networks",
-                r.index
+                r.index,
+                match services::network_named_any(overview) {
+                    Some(AnyNetwork::Pending) => "has a pending join to a network named \"any\"",
+                    Some(AnyNetwork::Saved) => "has a saved (not active) network named \"any\"",
+                    Some(AnyNetwork::Joined) | None => "is on a network named \"any\"",
+                }
             ),
         };
         let _ = writeln!(out, "  - {line}");

@@ -152,7 +152,20 @@ async fn run_dir_symlink_refuses_start() {
         .await
         .expect_err("start must be refused");
     assert!(err.to_string().contains("symlink"), "{err}");
+    // NEST_HOME does not move run/, so its hint would not help (NW-17e).
+    assert!(!err.to_string().contains("NEST_HOME"), "{err}");
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    // A client is refused the same way.
+    let err = ControlClient::new(&p)
+        .status()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("symlink") && err.contains("Remove the link"),
+        "{err}"
+    );
+    assert!(!err.contains("NEST_HOME"), "{err}");
 }
 
 #[tokio::test]
@@ -335,6 +348,21 @@ async fn engine_not_running_is_engine_unavailable() {
     assert!(!home.paths().link_socket().exists());
     let err = ControlClient::new(home.paths()).status().await.unwrap_err();
     assert!(matches!(err, NestError::EngineUnavailable { .. }), "{err}");
+}
+
+/// Dropping the handle (no `shutdown`) still removes both sockets: the accept
+/// tasks are cancelled, close their listeners and remove their own files.
+#[tokio::test]
+async fn dropped_engine_handle_removes_its_sockets() {
+    let home = TempHome::new().unwrap();
+    let p = home.paths().clone();
+    let handle = Engine::start(TestEngine::config(&home, "a")).await.unwrap();
+    assert!(p.control_socket().exists() && p.link_socket().exists());
+    drop(handle);
+    until("sockets removed", || {
+        !p.control_socket().exists() && !p.link_socket().exists()
+    })
+    .await;
 }
 
 #[tokio::test]

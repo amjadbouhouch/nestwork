@@ -344,7 +344,9 @@ mod tests {
             let sync = sync.clone();
             async move { sync.set_auto(true).await }
         });
-        wait_until("the baseline read", || clip.blocked_reads() == 2).await;
+        // One clipboard call at a time: the baseline read queues behind
+        // the poll's.
+        wait_until("the baseline read", || sync.clipboard().calls() == 2).await;
         clip.block_reads(false);
         on.await.unwrap().unwrap();
         // The poll hands "before" over, stamped with the generation it was
