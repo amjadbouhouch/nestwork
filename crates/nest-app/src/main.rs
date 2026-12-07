@@ -21,6 +21,7 @@ use std::process::ExitCode;
 
 /// Exit codes, same meaning as `nestwork` (AGENTS.md).
 mod exit {
+    #[cfg(target_os = "macos")]
     pub const FAILURE: u8 = 1;
     pub const USAGE: u8 = 2;
 }
