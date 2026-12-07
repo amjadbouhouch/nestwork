@@ -43,6 +43,12 @@
 //! the fake acts on its own state (invite ledger, pending requests, SSH
 //! grants, firewall rules) the way Rayfish does, e.g. a repeated `InviteRevoke` answers `Ok`
 //! again. Each rule cites its Rayfish source line.
+//!
+//! **`Create`, `Up`, `Down` (slice S-M1)** follow the same order: the
+//! Rayfish.app refusal of `Up`/`Down` ([`FakeRay::set_app_mode`]), name and
+//! hostname rules, name already in use (roster networks, inactive networks,
+//! networks created here); then the fake creates the network or flips its
+//! data plane ([`FakeRay::set_active`]) and answers with Rayfish's texts.
 
 use std::collections::{HashMap, VecDeque};
 use std::mem::Discriminant;
@@ -412,6 +418,40 @@ impl FakeRay {
         self
     }
 
+    /// S-M1: answer like the macOS Rayfish.app packet tunnel, which refuses
+    /// `Up`/`Down`/`Shutdown` after the caller check
+    /// (rf:src/daemon/mesh/bootstrap.rs:1576-1586). Combine with
+    /// [`Auth::AppOtherUser`] for a caller who is not the app's user.
+    pub fn set_app_mode(&self, on: bool) -> &Self {
+        self.shared.script.lock().unwrap().state.node.app_mode = on;
+        self
+    }
+
+    /// S-M1: whether the fake's data plane is up (`Up`/`Down` flip it;
+    /// default up, like [`FakeStatus::new`]). Independent of the `active`
+    /// field of scripted `Status` replies.
+    pub fn set_active(&self, active: bool) -> &Self {
+        self.shared.script.lock().unwrap().state.node.active = active;
+        self
+    }
+
+    /// S-M1: see [`FakeRay::set_active`].
+    pub fn is_active(&self) -> bool {
+        self.shared.script.lock().unwrap().state.node.active
+    }
+
+    /// S-M1: names of the networks `Create` made, in order.
+    pub fn created_networks(&self) -> Vec<String> {
+        self.shared
+            .script
+            .lock()
+            .unwrap()
+            .state
+            .node
+            .created
+            .clone()
+    }
+
     /// Put an invite in `network`'s ledger (what `InviteList` reports and
     /// `InviteRevoke` acts on).
     pub fn add_invite(&self, network: &str, invite: FakeInvite) -> &Self {
@@ -697,6 +737,7 @@ async fn handle(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
         script
             .state
             .reject_caller(&request)
+            .or_else(|| script.state.reject_node(script.roster.as_ref(), &request))
             .or_else(|| {
                 script
                     .state
@@ -704,6 +745,7 @@ async fn handle(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
             })
             .or_else(|| script.reject_peer(&request))
             .or_else(|| script.next(&std::mem::discriminant(&request)))
+            .or_else(|| script.state.answer_node(script.roster.as_ref(), &request))
             .or_else(|| script.state.answer(script.roster.as_ref(), &request))
     };
     let kind = kind_name(&request);
@@ -1008,6 +1050,8 @@ struct FakeState {
     ssh: FakeSsh,
     firewall: FakeFirewall,
     minted: u32,
+    /// S-M1: data plane on/off, app mode, created networks.
+    node: FakeNode,
 }
 
 /// Rayfish's open reads (rf:src/daemon/ipc_dispatch.rs:15-42).
@@ -1598,6 +1642,138 @@ impl Reply {
             name: name.clone(),
             my_ipv6,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// S-M1: Create, Up, Down. Texts copied from Rayfish v0.5.21, line cited next
+// to each.
+
+/// The packet tunnel's refusal of `Up`/`Down`/`Shutdown`
+/// (rf:src/daemon/mesh/bootstrap.rs:1585).
+pub const APP_LIFECYCLE_MESSAGE: &str =
+    "Use the Rayfish app to connect, disconnect, or quit this packet tunnel";
+
+/// Node-level state behind `Create`/`Up`/`Down`.
+#[derive(Debug)]
+struct FakeNode {
+    /// Data plane up (`NodeStatus.active`).
+    active: bool,
+    /// Rayfish.app packet tunnel instead of the standalone daemon.
+    app_mode: bool,
+    /// Networks made by `Create` (live from then on).
+    created: Vec<String>,
+}
+
+impl Default for FakeNode {
+    fn default() -> Self {
+        Self {
+            active: true,
+            app_mode: false,
+            created: Vec::new(),
+        }
+    }
+}
+
+impl FakeState {
+    /// Rayfish's checks for `Create`/`Up`/`Down`, after the caller check and
+    /// before the handler acts. `None` = Rayfish would go on.
+    fn reject_node(&self, roster: Option<&FakeStatus>, req: &IpcMessage) -> Option<Reply> {
+        match req {
+            // rf:src/daemon/mesh/bootstrap.rs:1580-1586 (only after
+            // check_authorized passed, :1579)
+            IpcMessage::Up { .. } | IpcMessage::Down | IpcMessage::Shutdown
+                if self.node.app_mode =>
+            {
+                err(APP_LIFECYCLE_MESSAGE)
+            }
+            // rf:src/daemon/mesh/runtime.rs:1256-1260 (before the
+            // already-active short-circuit)
+            IpcMessage::Up { hostname: Some(h) } if !is_valid_hostname(h) => err(format!(
+                "invalid hostname '{h}': use 1-63 lowercase ASCII letters, digits, or hyphens \
+                 (no leading/trailing hyphen)"
+            )),
+            IpcMessage::Create {
+                name,
+                hostname,
+                transport,
+                ..
+            } => {
+                // rf:src/daemon/ipc_dispatch.rs:512-514,
+                // rf:src/daemon/mesh/create_join.rs:332-336 (release builds
+                // have no `tor` feature, rf:Cargo.toml:49-50)
+                if transport.as_ref().is_some_and(|t| t.is_tor()) {
+                    return err("Tor support requires a build with --features tor");
+                }
+                // Nestwork always names the network; Rayfish would generate
+                // one otherwise. The fake refuses so a missing name fails.
+                let Some(n) = name else {
+                    return err("fake ray: Create without a name");
+                };
+                // rf:src/daemon/network_registry.rs:1371-1383 (a saved, not
+                // active network = `Status.inactive_networks`)
+                if !is_valid_hostname(n) {
+                    return err(format!(
+                        "invalid network name '{n}': use 1-63 lowercase ASCII letters, digits, \
+                         or hyphens (no leading/trailing hyphen)"
+                    ));
+                }
+                let live = roster.is_some_and(|r| r.networks.iter().any(|x| &x.name == n))
+                    || self.node.created.contains(n);
+                if live {
+                    return err(format!("network '{n}' already active"));
+                }
+                if roster.is_some_and(|r| r.inactive_networks.iter().any(|(x, _)| x == n)) {
+                    return err(format!(
+                        "network name '{n}' belongs to a saved network that is not active \
+                         (see `ray status`); choose another name"
+                    ));
+                }
+                // rf:src/daemon/network_registry.rs:1405-1411
+                match hostname {
+                    Some(h) if !is_valid_hostname(h) => err(format!(
+                        "invalid hostname '{h}': use 1-63 lowercase ASCII letters, digits, or \
+                         hyphens (no leading/trailing hyphen)"
+                    )),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Answer `Create`/`Up`/`Down` from the node state, like Rayfish.
+    fn answer_node(&mut self, roster: Option<&FakeStatus>, req: &IpcMessage) -> Option<Reply> {
+        match req {
+            // rf:src/daemon/op.rs:64-72; the address is the node's own
+            // identity address, one per node (rf:src/daemon/network_registry.rs:1403)
+            IpcMessage::Create { name: Some(n), .. } => {
+                self.node.created.push(n.clone());
+                let name = n.clone();
+                let key_seed = 100u8.wrapping_add(self.node.created.len() as u8);
+                let my_ipv6 = ipv6(1, roster.map_or(1, |r| r.seed));
+                Some(Reply::with(move || IpcMessage::Created {
+                    name: name.clone(),
+                    network_key: endpoint_id(key_seed),
+                    my_ipv6,
+                }))
+            }
+            // rf:src/daemon/mesh/runtime.rs:1271-1278, 1490-1493
+            IpcMessage::Up { .. } => {
+                let was = std::mem::replace(&mut self.node.active, true);
+                Some(Reply::ok(if was { "already up" } else { "VPN up" }))
+            }
+            // rf:src/daemon/mesh/runtime.rs:2168-2172, 2264-2267
+            IpcMessage::Down => {
+                let was = std::mem::replace(&mut self.node.active, false);
+                Some(Reply::ok(if was {
+                    "VPN on standby (still connected to peers)"
+                } else {
+                    "already on standby"
+                }))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -2504,5 +2680,107 @@ mod tests {
             error_of(&ray, IpcMessage::FirewallRemove { index: 0 }).await,
             NOT_OPERATOR_MESSAGE
         );
+    }
+
+    // -- S-M1 --------------------------------------------------------------
+
+    fn create(name: Option<&str>, hostname: Option<&str>) -> IpcMessage {
+        IpcMessage::Create {
+            mode: GroupMode::Restricted,
+            name: name.map(str::to_owned),
+            hostname: hostname.map(str::to_owned),
+            transport: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_checks_names_like_rayfish() {
+        let ray = FakeRay::start();
+        let mut roster = FakeStatus::new(1).network(network("home", NetworkRole::Member, vec![]));
+        roster.inactive_networks = vec![("old".into(), None)];
+        ray.set_roster(roster);
+
+        for bad in ["Home", "-a", "a b", ""] {
+            assert_eq!(
+                error_of(&ray, create(Some(bad), None)).await,
+                format!(
+                    "invalid network name '{bad}': use 1-63 lowercase ASCII letters, digits, \
+                     or hyphens (no leading/trailing hyphen)"
+                )
+            );
+        }
+        assert_eq!(
+            error_of(&ray, create(Some("home"), None)).await,
+            "network 'home' already active"
+        );
+        assert!(
+            error_of(&ray, create(Some("old"), None))
+                .await
+                .starts_with("network name 'old' belongs to a saved network that is not active")
+        );
+        assert!(
+            error_of(&ray, create(Some("lab"), Some("Mbp")))
+                .await
+                .starts_with("invalid hostname 'Mbp'")
+        );
+        let tor = IpcMessage::Create {
+            mode: GroupMode::Restricted,
+            name: Some("lab".into()),
+            hostname: None,
+            transport: Some(ray_proto::TransportMode::Tor),
+        };
+        assert_eq!(
+            error_of(&ray, tor).await,
+            "Tor support requires a build with --features tor"
+        );
+
+        match ask(&ray, create(Some("lab"), Some("mbp"))).await.unwrap() {
+            IpcMessage::Created { name, my_ipv6, .. } => {
+                assert_eq!(name, "lab");
+                assert_eq!(my_ipv6, ipv6(1, 1));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Live from then on.
+        assert_eq!(
+            error_of(&ray, create(Some("lab"), None)).await,
+            "network 'lab' already active"
+        );
+        assert_eq!(ray.created_networks(), ["lab"]);
+    }
+
+    #[tokio::test]
+    async fn up_down_answer_like_rayfish_and_app_mode_refuses() {
+        let ray = FakeRay::start();
+        let up = || IpcMessage::Up { hostname: None };
+        assert_eq!(ok_of(ask(&ray, up()).await.unwrap()), "already up");
+        assert_eq!(
+            ok_of(ask(&ray, IpcMessage::Down).await.unwrap()),
+            "VPN on standby (still connected to peers)"
+        );
+        assert!(!ray.is_active());
+        assert_eq!(
+            ok_of(ask(&ray, IpcMessage::Down).await.unwrap()),
+            "already on standby"
+        );
+        assert_eq!(ok_of(ask(&ray, up()).await.unwrap()), "VPN up");
+        assert!(ray.is_active());
+
+        ray.set_app_mode(true);
+        assert_eq!(error_of(&ray, up()).await, APP_LIFECYCLE_MESSAGE);
+        assert_eq!(
+            error_of(&ray, IpcMessage::Down).await,
+            APP_LIFECYCLE_MESSAGE
+        );
+        assert!(ray.is_active(), "refused requests change nothing");
+        // The caller check comes first (rf:src/daemon/mesh/bootstrap.rs:1579).
+        ray.set_auth(Auth::AppOtherUser);
+        assert_eq!(error_of(&ray, IpcMessage::Down).await, APP_MODE_MESSAGE);
+        // Create is not a lifecycle request: the app takes it.
+        ray.set_auth(Auth::Operator);
+        assert!(matches!(
+            ask(&ray, create(Some("lab"), None)).await.unwrap(),
+            IpcMessage::Created { .. }
+        ));
     }
 }

@@ -87,8 +87,8 @@ Peers, names, online state (`rf:ray-proto/src/ipc.rs:1419-1730`):
 
 ## 2. Approach and why
 
-**Shape:** one Cargo workspace, three crates:
-- `nest-core` (library, the "app engine"): one module per area. Pure async (`tokio`). A UI (Tauri later) links it in-process.
+**Shape:** one Cargo workspace, three crates (plus the menu bar app crates `nest-ui` and `nest-app`, NW-18):
+- `nest-core` (library, the "app engine"): one module per area. Pure async (`tokio`). A UI links it for Rayfish calls (see the macOS app paragraph below).
 - `nest-cli` (binary **`nest`**): thin clap front-end over `nest-core`.
 - `nest-testkit` (dev-only library): fake Rayfish daemon, local russh test server, temp homes, two-engine harness.
 
@@ -110,6 +110,8 @@ Peers, names, online state (`rf:ray-proto/src/ipc.rs:1419-1730`):
 - frame cap, read timeout, max concurrent connections.
 - Limit (stated honestly): other programs **of the same user** can still connect; the OS gives no cheaper way to tell them apart. Open question Q6.
 Commands that need no long-lived state (`status`, `ls`, `cat`, `shell`, `forward`, `invite`) run in-process in the CLI; the control socket carries engine state (clipboard on/off/push, approvals, pending list, engine status) and every request that dials a peer engine over nest-link (`clip push`/`pull <peer>`, `services <peer>`), so `identity.key` stays in the engine process. The control protocol is the serialized `Engine` API, so a UI can call the same functions in-process.
+
+**macOS menu bar app (NW-18, `crates/nest-app` + `crates/nest-ui`; plan-menubar §2.2, §10):** the UI does not host the engine in its own process. The engine runs as a per-user LaunchAgent (`<app exe> --engine`, label `app.nestwork.Nestwork.engine`); the app talks to it over the same control socket as the CLI, so `nestwork daemon` and the app never fight for the engine lock and `identity.key` stays in the engine process. The app still links `nest-core` and makes Rayfish reads and mutations in-process through `ray::RayClient`/`RayAdmin`, exactly as the CLI does. Quitting the menu leaves the engine running. This replaces the earlier "a UI calls the Engine methods in-process".
 
 **Clipboard:** trait `Clipboard { get_text, set_text, is_concealed }`; backends `ArboardClipboard` and `MemoryClipboard`. Watcher polls every 500 ms, hashes text, ignores its own last write (echo loop guard), skips concealed copies (macOS marker; Linux `x-kde-passwordManagerHint` later), caps size at 256 KiB. **v1 default: on demand** (`nest clip push <peer>`, `nest clip pull <peer>`); `nest clip auto on` turns on automatic push to approved, reachable peers. (§3.3 is still open; this default is the safe one.)
 

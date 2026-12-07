@@ -1,5 +1,6 @@
 //! Changes to the Rayfish network with operator rights: invites, join, join
-//! requests, mesh SSH grants, firewall port rules, kick. Slice S2. **High review.**
+//! requests, mesh SSH grants, firewall port rules, kick (slice S2); create a
+//! network, up, down (slice S-M1). **High review.**
 //!
 //! Every change goes through [`RayAdmin`], which, before it sends anything:
 //! 1. checks arguments locally (invite code decode and length, `reusable` with
@@ -35,6 +36,30 @@ use crate::error::{NestError, Result};
 /// Client-side timeout for `Join`: the daemon dials the coordinator and runs
 /// the admission handshake before it answers (plan §2).
 pub const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Client-side timeout for `Create`: the daemon seals and publishes the new
+/// network's signed record before it answers
+/// (rf:src/daemon/network_registry.rs:1361-1505), which can take seconds.
+/// Rayfish's own CLI waits without a limit (rf:src/cli/mod.rs:66-70).
+pub const CREATE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Client-side timeout for `Up` / `Down`: the daemon brings the TUN link,
+/// routes and DNS up or down before it answers
+/// (rf:src/daemon/mesh/runtime.rs:1249-1510, 2167-2268).
+pub const UP_DOWN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Longest network name or hostname Rayfish takes (rf:src/hostname.rs:116-118).
+pub const MAX_RAY_LABEL_LEN: usize = 63;
+
+/// A network name Nestwork never creates, though Rayfish allows it: Rayfish
+/// writes a firewall rule's any-network scope as `any`
+/// (rf:src/firewall.rs:1214), so a network of that name is ambiguous in every
+/// rule (see [`FirewallRule`]). Hostnames named `any` are not affected.
+pub const RESERVED_NETWORK_NAME: &str = "any";
+
+/// The packet tunnel's refusal of `Up`/`Down`/`Shutdown`
+/// (rf:src/daemon/mesh/bootstrap.rs:1585); matched by prefix.
+const APP_LIFECYCLE_REFUSAL: &str = "Use the Rayfish app to connect";
 
 /// Default lifetime of a single-use invite (Rayfish's own default,
 /// rf:src/cli/invite.rs:123-129).
@@ -208,6 +233,17 @@ pub enum JoinOutcome {
     Joined { network: String, my_ipv6: String },
     /// Queued for the coordinator's approval; the daemon's message.
     Queued { message: String },
+}
+
+/// A network this machine just created and coordinates. The network key
+/// Rayfish also returns is not kept (nothing in Nestwork needs it; `Status`
+/// shows it to key holders).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreatedNetwork {
+    /// The local name Rayfish registered (cleaned).
+    pub name: String,
+    /// This machine's mesh address on it.
+    pub my_ipv6: String,
 }
 
 /// One pending join request on a network.
@@ -418,6 +454,40 @@ fn check_hostname(h: &str) -> Result<()> {
     }
 }
 
+/// A network name or hostname for `Create`, checked with Rayfish's own rule
+/// (`is_valid_hostname`, rf:src/hostname.rs:116-125; applied to both at
+/// rf:src/daemon/network_registry.rs:1371-1374, 1407-1410): 1-63 bytes of
+/// `a-z`, `0-9` and `-`, not starting or ending with `-`. `what` names the
+/// field in the message; the value is shown only through [`clean_name`].
+pub fn check_ray_label(what: &str, s: &str) -> Result<()> {
+    if s.is_empty() {
+        return Err(NestError::Usage(format!("give a {what}")));
+    }
+    if s.chars().any(super::model::is_unsafe_char) {
+        return Err(NestError::Usage(format!(
+            "invalid {what} {:?}: it contains control or invisible characters",
+            clean_name(s)
+        )));
+    }
+    let allowed = s
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !allowed || s.starts_with('-') || s.ends_with('-') {
+        return Err(NestError::Usage(format!(
+            "invalid {what} {:?}: use lowercase letters a-z, digits and '-' \
+             (not at the start or end)",
+            clean_name(s)
+        )));
+    }
+    if s.len() > MAX_RAY_LABEL_LEN {
+        return Err(NestError::Usage(format!(
+            "{what} is too long ({} characters; at most {MAX_RAY_LABEL_LEN})",
+            s.len()
+        )));
+    }
+    Ok(())
+}
+
 /// A local network name: what the user typed, cleaned for messages.
 fn check_network_arg(n: &str) -> Result<()> {
     if n.trim().is_empty() || n == "*" {
@@ -570,6 +640,8 @@ pub struct RayAdmin {
     client: RayClient,
     owner: SocketOwner,
     join_timeout: Duration,
+    create_timeout: Duration,
+    up_down_timeout: Duration,
 }
 
 impl RayAdmin {
@@ -579,6 +651,8 @@ impl RayAdmin {
             client,
             owner: SocketOwner::Root,
             join_timeout: JOIN_TIMEOUT,
+            create_timeout: CREATE_TIMEOUT,
+            up_down_timeout: UP_DOWN_TIMEOUT,
         }
     }
 
@@ -611,12 +685,34 @@ impl RayAdmin {
         self
     }
 
+    /// Test hook: a shorter `Create` timeout than [`CREATE_TIMEOUT`].
+    #[doc(hidden)]
+    pub fn with_create_timeout(mut self, timeout: Duration) -> Self {
+        self.create_timeout = timeout;
+        self
+    }
+
+    /// Test hook: a shorter `Up`/`Down` timeout than [`UP_DOWN_TIMEOUT`].
+    #[doc(hidden)]
+    pub fn with_up_down_timeout(mut self, timeout: Duration) -> Self {
+        self.up_down_timeout = timeout;
+        self
+    }
+
     pub fn client(&self) -> &RayClient {
         &self.client
     }
 
     pub fn join_timeout(&self) -> Duration {
         self.join_timeout
+    }
+
+    pub fn create_timeout(&self) -> Duration {
+        self.create_timeout
+    }
+
+    pub fn up_down_timeout(&self) -> Duration {
+        self.up_down_timeout
     }
 
     pub fn socket_owner(&self) -> SocketOwner {
@@ -650,6 +746,93 @@ impl RayAdmin {
             });
         }
         Ok(status)
+    }
+
+    // -- network lifecycle -------------------------------------------------
+
+    /// Create a closed network named `name` and become its coordinator
+    /// (`Create`, as `ray create --name <name>` sends it,
+    /// rf:src/cli/network.rs:8-22): mode `Restricted` (closed: joiners need an
+    /// invite or approval; rf:ray-proto/src/types.rs:28-32), no transport
+    /// preference. `hostname` = this machine's name on it; `None` lets Rayfish
+    /// pick its default. Both are checked with [`check_ray_label`] first, and
+    /// the name must not be [`RESERVED_NETWORK_NAME`]; a failure sends
+    /// nothing. A name already in use comes back as Rayfish's
+    /// error ([`NestError::Ray`]). Timeout: [`CREATE_TIMEOUT`].
+    pub async fn create_network(
+        &self,
+        name: &str,
+        hostname: Option<&str>,
+    ) -> Result<CreatedNetwork> {
+        check_ray_label("network name", name)?;
+        if name == RESERVED_NETWORK_NAME {
+            return Err(NestError::Usage(
+                "the network name \"any\" is reserved: in firewall rules it means every \
+                 network, so a network with that name would be ambiguous; choose another name"
+                    .into(),
+            ));
+        }
+        if let Some(h) = hostname {
+            check_ray_label("hostname", h)?;
+        }
+        let msg = IpcMessage::Create {
+            mode: ray_proto::GroupMode::Restricted,
+            name: Some(name.to_owned()),
+            hostname: hostname.map(str::to_owned),
+            transport: None,
+        };
+        match self
+            .mutate("create network", msg, self.create_timeout)
+            .await?
+        {
+            // `network_key` is dropped here: not kept, never logged.
+            IpcMessage::Created { name, my_ipv6, .. } => {
+                tracing::debug!("rayfish network created");
+                Ok(CreatedNetwork {
+                    name: clean_name(&name),
+                    my_ipv6: my_ipv6.to_string(),
+                })
+            }
+            _ => Err(unexpected("create network")),
+        }
+    }
+
+    /// Bring this node's data plane up (`Up`, no hostname change): TUN link,
+    /// routes, Magic DNS. Returns Rayfish's message, cleaned: `VPN up`
+    /// (possibly with warnings), or `already up` when it was active
+    /// (rf:src/daemon/mesh/runtime.rs:1271-1278, 1490-1508).
+    ///
+    /// When the Rayfish.app packet tunnel runs the network, Rayfish refuses
+    /// and this returns [`NestError::RayManagedByApp`]. Timeout:
+    /// [`UP_DOWN_TIMEOUT`].
+    pub async fn up(&self) -> Result<String> {
+        self.up_down("up", IpcMessage::Up { hostname: None }).await
+    }
+
+    /// Put this node on **standby** (`Down`). Standby is not offline: Rayfish
+    /// takes the data plane down (system DNS reverted, TUN link down, no
+    /// forwarding) but keeps the control plane connected, so the node stays
+    /// online to peers and keeps receiving roster updates
+    /// (rf:src/daemon/mesh/runtime.rs:2162-2172). Fully offline needs
+    /// `ray stop` (root). Returns Rayfish's message, cleaned: `VPN on standby
+    /// (still connected to peers)`, or `already on standby`
+    /// (rf:src/daemon/mesh/runtime.rs:2170-2172, 2264-2267).
+    ///
+    /// Rayfish.app mode and timeout: as [`RayAdmin::up`].
+    pub async fn down(&self) -> Result<String> {
+        self.up_down("down", IpcMessage::Down).await
+    }
+
+    async fn up_down(&self, op: &str, msg: IpcMessage) -> Result<String> {
+        match self.mutate(op, msg, self.up_down_timeout).await {
+            Ok(IpcMessage::Ok { message }) => Ok(clean_message(&message)),
+            Ok(_) => Err(unexpected(op)),
+            // rf:src/daemon/mesh/bootstrap.rs:1576-1586
+            Err(NestError::Ray { message }) if message.starts_with(APP_LIFECYCLE_REFUSAL) => {
+                Err(NestError::RayManagedByApp)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     // -- invites -----------------------------------------------------------
@@ -1242,6 +1425,48 @@ mod tests {
         let admin = RayAdmin::new(RayClient::new("/nonexistent.sock"));
         assert_eq!(admin.join_timeout(), Duration::from_secs(30));
         assert_eq!(admin.socket_owner(), SocketOwner::Root);
+    }
+
+    #[test]
+    fn create_and_up_down_timeouts_default() {
+        let admin = RayAdmin::new(RayClient::new("/nonexistent.sock"));
+        assert_eq!(admin.create_timeout(), Duration::from_secs(30));
+        assert_eq!(admin.up_down_timeout(), Duration::from_secs(15));
+    }
+
+    /// Mirrors Rayfish's `is_valid_hostname` (rf:src/hostname.rs:116-125).
+    #[test]
+    fn ray_labels_follow_rayfish_rule() {
+        for good in ["home", "a", "my-net-2", "0", &"x".repeat(63)] {
+            assert!(check_ray_label("network name", good).is_ok(), "{good:?}");
+        }
+        let cases: &[(&str, &str)] = &[
+            ("", "give a network name"),
+            (&"x".repeat(64), "too long (64 characters; at most 63)"),
+            ("ho\nme", "control or invisible"),
+            ("ho\x1b[2Jme", "control or invisible"),
+            ("ho\u{202E}me", "control or invisible"),
+            ("ho\u{200B}me", "control or invisible"),
+            ("Home", "lowercase letters"),
+            ("my net", "lowercase letters"),
+            ("my.net", "lowercase letters"),
+            ("my_net", "lowercase letters"),
+            ("-home", "lowercase letters"),
+            ("home-", "lowercase letters"),
+            ("café", "lowercase letters"),
+            ("ｈome", "lowercase letters"),
+        ];
+        for (bad, want) in cases {
+            let err = check_ray_label("network name", bad).unwrap_err();
+            assert!(matches!(err, NestError::Usage(_)), "{bad:?}: {err:?}");
+            let text = err.to_string();
+            assert!(text.contains(want), "{bad:?}: {text}");
+            // The raw control/bidi character never reaches the message.
+            assert!(
+                !text.chars().any(super::super::model::is_unsafe_char),
+                "{bad:?}: {text:?}"
+            );
+        }
     }
 
     #[test]

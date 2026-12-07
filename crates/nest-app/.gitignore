@@ -1,0 +1,2 @@
+# tauri-build writes capability JSON schemas here on every build.
+/gen/

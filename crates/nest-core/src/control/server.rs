@@ -182,6 +182,29 @@ impl InstanceLock {
     }
 }
 
+/// The single-instance lock of the menu bar app ([`Paths::app_lock`]), same
+/// pattern as [`InstanceLock`]. Released when dropped or when the process dies.
+#[derive(Debug)]
+pub struct AppLock {
+    _file: File,
+}
+
+impl AppLock {
+    /// Create home and `run/` (0700, refused if a symlink, not private or
+    /// not ours), then take the lock without waiting. `Ok(None)`: another
+    /// app instance holds it. Blocking; call only when the app really starts.
+    pub fn try_acquire(paths: &Paths) -> Result<Option<Self>> {
+        private_fs::ensure_private_dir(paths.home())?;
+        prepare_run_dir(&paths.run_dir(), private_fs::current_uid())?;
+        let file = private_fs::open_lock_file(&paths.app_lock())?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+}
+
 /// A socket we bound, and the file identity of its path, so we only ever
 /// remove our own socket file.
 #[derive(Debug)]
@@ -586,5 +609,55 @@ mod tests {
         drop(first);
         InstanceLock::acquire(&paths).unwrap();
         assert_eq!(mode(&paths.engine_lock()), 0o600);
+    }
+
+    #[test]
+    fn second_app_instance_gets_none_until_the_first_drops() {
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let paths = Paths::at(t.path().join("home")).unwrap();
+        // Creates home and run/ itself (the app has no other startup step).
+        let first = AppLock::try_acquire(&paths).unwrap().expect("first lock");
+        assert!(AppLock::try_acquire(&paths).unwrap().is_none());
+        assert_eq!(mode(paths.home()), 0o700);
+        assert_eq!(mode(&paths.run_dir()), 0o700);
+        assert_eq!(mode(&paths.app_lock()), 0o600);
+        drop(first);
+        assert!(AppLock::try_acquire(&paths).unwrap().is_some());
+    }
+
+    #[test]
+    fn app_lock_and_engine_lock_are_independent() {
+        // The engine (LaunchAgent or `nestwork daemon`) runs next to the app.
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let paths = Paths::at(t.path().join("home")).unwrap();
+        let _app = AppLock::try_acquire(&paths).unwrap().expect("app lock");
+        let _engine = InstanceLock::acquire(&paths).unwrap();
+        assert_ne!(paths.app_lock(), paths.engine_lock());
+    }
+
+    #[test]
+    fn app_lock_refuses_a_symlink() {
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let paths = Paths::at(t.path().join("home")).unwrap();
+        private_fs::ensure_private_dir(paths.home()).unwrap();
+        prepare_run_dir(&paths.run_dir(), private_fs::current_uid()).unwrap();
+        let target = t.path().join("elsewhere");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, paths.app_lock()).unwrap();
+        let err = AppLock::try_acquire(&paths).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn app_lock_refuses_an_open_run_dir() {
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let paths = Paths::at(t.path().join("home")).unwrap();
+        private_fs::ensure_private_dir(paths.home()).unwrap();
+        std::fs::create_dir(paths.run_dir()).unwrap();
+        std::fs::set_permissions(paths.run_dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = AppLock::try_acquire(&paths).unwrap_err();
+        assert!(err.to_string().contains("private"), "{err}");
+        assert!(!paths.app_lock().exists());
     }
 }

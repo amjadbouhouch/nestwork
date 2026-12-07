@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Nestwork",
+  "identifier": "app.nestwork.Nestwork",
+  "mainBinaryName": "Nestwork",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'",
+      "freezePrototype": true
+    }
+  },
+  "bundle": {
+    "active": false,
+    "category": "Utility",
+    "icon": ["icons/icon.png", "icons/icon.icns"],
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    }
+  }
+}
