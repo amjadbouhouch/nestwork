@@ -44,4 +44,5 @@ Each line is a finding that repeated across tasks; reviewers check it on every d
 - **Every network wait has a deadline**, after connect too: channel opens, requests, reads, exec. (NW-6)
 - **No peer-supplied text inside a command the user may paste.** Hostnames, network names and claimed ids go in quoted labels; command hints use validated endpoint ids or fingerprints. (NW-6)
 - **Secret files are opened, not just checked:** `O_NOFOLLOW` plus a (dev, ino) re-check after open; never check-then-open by path. (NW-8)
+- **Nothing waits without a limit after a deadline fires:** after a timeout or kill, joins, pipe reads and slot/lock releases are bounded too (a leftover child can hold a pipe; a freed slot is released after EOF, not when the reply returns). (NW-21 slot race, NW-23 launchctl stderr join, NW-29)
 - **Timing and concurrency tests assert something that can fail**, with margin for a loaded machine. (NW-3, NW-8)
