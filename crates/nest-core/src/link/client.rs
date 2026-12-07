@@ -5,7 +5,7 @@
 //! 1. the server proves its key (signature over both nonces);
 //! 2. the server must claim the endpoint id we dialed;
 //! 3. its key is pinned per endpoint id on first use and must match after
-//!    that (like SSH `known_hosts`; `trust-reset` will clear it via `ApprovalStore::unpin`);
+//!    that (like SSH `known_hosts`; `trust-reset` clears it via `ApprovalStore::unpin_peer`);
 //! 4. only then do we sign, and the server tells us if we are approved.
 
 use tokio::io::{AsyncRead, AsyncWrite};

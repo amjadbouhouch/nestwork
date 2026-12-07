@@ -11,27 +11,22 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use nest_core::approvals::PeerClaim;
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
 use nest_core::control::ControlResponse;
-use nest_core::files::FilesOptions;
-use nest_core::identity::PublicKey;
+use nest_core::link::codec;
 use nest_core::link::rpc::ServiceInfo;
-use nest_core::link::{DialOptions, LinkConfig, LocalInfo, codec};
-use nest_core::ray::RayClient;
 use nest_core::ray::mutate::TRUST_USER_SOCKET_ENV;
 use nest_core::services::PeerServices;
-use nest_core::ssh::ConnectOptions;
 use nest_testkit::fake_ray::{
     Auth, FakeRay, FakeStatus, Kind, RayMessage, RayPeerState, RayRole, Reply, endpoint_hex,
     endpoint_id, network, peer, short_hex,
 };
 use nest_testkit::homes::TempHome;
 use nest_testkit::ssh_server::{TestSshServer, sftp_server_path};
-use nest_testkit::two_engines::TestEngine;
+use nest_testkit::two_engines::{MESH_USER, MeshNode, MeshSpec, TestEngine, mesh_pair};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-const USER: &str = "alice";
+const USER: &str = MESH_USER;
 const T: Duration = Duration::from_secs(15);
 
 fn run_at(socket: &Path, args: &[&str]) -> Output {
@@ -700,125 +695,12 @@ async fn run_home(home: &TempHome, args: &[&str]) -> Output {
         .expect("run nestwork")
 }
 
-/// A machine of the two-engine mesh: Rayfish seed and name.
-#[derive(Clone, Copy)]
-struct Spec {
-    seed: u8,
-    name: &'static str,
-}
-
-const A: Spec = Spec { seed: 1, name: "a" };
-const B: Spec = Spec { seed: 2, name: "b" };
-
-/// An engine reachable over mesh SSH: a testkit SSH server whose login home
-/// holds `.nestwork` (a symlink to the engine's home), so the dial finds
-/// `run/link.sock` as on a real peer; a fake Rayfish lists the other machine at `::1`.
-struct Node {
-    eng: TestEngine,
-    ssh: TestSshServer,
-    _ssh_home: TempHome,
-    _ray: FakeRay,
-}
-
-impl Node {
-    async fn start(me: Spec, other: Spec) -> Self {
-        let ray = FakeRay::start();
-        let mut p = peer(other.seed, Some(other.name), RayPeerState::Active);
-        p.ipv6 = Ipv6Addr::LOCALHOST;
-        ray.on(
-            Kind::status(),
-            Reply::status(FakeStatus::new(me.seed).network(network(
-                "home",
-                RayRole::Member,
-                vec![p],
-            ))),
-        );
-        let ray_socket = ray.socket().to_owned();
-        let eng = TestEngine::start_with(TempHome::new().unwrap(), me.name, move |cfg| {
-            cfg.ray = RayClient::new(ray_socket).with_timeout(Duration::from_secs(3));
-            cfg.local = Some(LocalInfo {
-                name: me.name.to_owned(),
-                endpoint_id: endpoint_hex(me.seed),
-            });
-            cfg.clip.dial = DialOptions {
-                ssh: ConnectOptions {
-                    user: Some(USER.into()),
-                    connect_timeout: Duration::from_secs(4),
-                    op_timeout: Duration::from_secs(4),
-                    ..ConnectOptions::default()
-                },
-                files: FilesOptions {
-                    request_timeout: Duration::from_secs(4),
-                    deadline: Duration::from_secs(5),
-                },
-                link: LinkConfig {
-                    handshake_timeout: Duration::from_secs(4),
-                    read_timeout: Duration::from_secs(5),
-                    write_timeout: Duration::from_secs(5),
-                    ..LinkConfig::default()
-                },
-                deadline: Duration::from_secs(10),
-            };
-        })
-        .await
-        .unwrap();
-        let ssh_home = TempHome::new().unwrap();
-        std::os::unix::fs::symlink(eng.paths().home(), ssh_home.root().join(".nestwork")).unwrap();
-        let ssh = TestSshServer::builder()
-            .allow_user(USER)
-            .home_dir(ssh_home.root())
-            .start()
-            .await
-            .unwrap();
-        Node {
-            eng,
-            ssh,
-            _ssh_home: ssh_home,
-            _ray: ray,
-        }
-    }
-
-    fn key(&self) -> PublicKey {
-        self.eng.engine().identity().public_key()
-    }
-
-    /// Approve `key` (claimed as `spec`) here, as `nestwork approve` would.
-    async fn approve(&self, key: PublicKey, spec: Spec) {
-        let claim = PeerClaim {
-            key,
-            name: spec.name.to_owned(),
-            endpoint_id: endpoint_hex(spec.seed),
-        };
-        self.eng
-            .engine()
-            .approvals()
-            .store()
-            .update(move |d, now| {
-                d.admit(&claim, now);
-                d.approve(&claim.key, None, now)?;
-                Ok(((), true))
-            })
-            .await
-            .unwrap();
-    }
-}
+const A: MeshSpec = MeshSpec { seed: 1, name: "a" };
+const B: MeshSpec = MeshSpec { seed: 2, name: "b" };
 
 /// a and b, each reaching the other's SSH server (`[ssh.ports]`); nobody approved.
-async fn mesh() -> (Node, Node) {
-    let a = Node::start(A, B).await;
-    let b = Node::start(B, A).await;
-    for (from, to, spec) in [(&a, &b, B), (&b, &a, A)] {
-        std::fs::write(
-            from.eng.paths().config_file(),
-            format!(
-                "[ssh.ports]\n{:?} = {}\n",
-                endpoint_hex(spec.seed),
-                to.ssh.port()
-            ),
-        )
-        .unwrap();
-    }
-    (a, b)
+async fn mesh() -> (MeshNode, MeshNode) {
+    mesh_pair(A, |_| {}, B, |_| {}).await
 }
 
 fn text(b: &[u8]) -> String {
@@ -835,7 +717,7 @@ async fn services_peer_shows_a_port_listening_on_the_peer() {
     let lo = StdListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = lo.local_addr().unwrap().port();
 
-    let out = run_home(a.eng.home(), &["services", "b"]).await;
+    let out = run_home(a.home(), &["services", "b"]).await;
     let (so, se) = (text(&out.stdout), text(&out.stderr));
     assert_eq!(out.status.code(), Some(0), "{se}");
     let header: Vec<&str> = so.lines().next().unwrap_or("").split_whitespace().collect();
@@ -846,7 +728,7 @@ async fn services_peer_shows_a_port_listening_on_the_peer() {
         .unwrap_or_else(|| panic!("no row for {port}:\n{so}"));
     assert!(row.contains("loopback"), "{row}");
     // It really went over mesh SSH to b's link socket.
-    let rec = b.ssh.recorded();
+    let rec = b.ssh().recorded();
     assert_eq!(rec.direct_streamlocal.len(), 1, "{rec:?}");
     assert!(
         rec.direct_streamlocal[0].ends_with("/.nestwork/run/link.sock"),
@@ -859,19 +741,19 @@ async fn services_peer_not_approving_us_names_our_fingerprint() {
     need_sftp_server!();
     let (a, b) = mesh().await;
     a.approve(b.key(), B).await;
-    let out = run_home(a.eng.home(), &["services", "b"]).await;
+    let out = run_home(a.home(), &["services", "b"]).await;
     let se = text(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{se}");
     assert!(se.contains("not approved by \"b\""), "{se}");
     assert!(
-        se.contains(&format!("run `nestwork approve {}`", a.eng.fingerprint())),
+        se.contains(&format!("run `nestwork approve {}`", a.fingerprint())),
         "{se}"
     );
     assert!(text(&out.stdout).is_empty(), "{}", text(&out.stdout));
     // b lists a as pending, so the hint works.
-    let pending = b.eng.engine().pending().await.unwrap();
+    let pending = b.engine().pending().await.unwrap();
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].fingerprint, a.eng.fingerprint());
+    assert_eq!(pending[0].fingerprint, a.fingerprint());
 }
 
 #[tokio::test]
@@ -880,19 +762,19 @@ async fn services_peer_not_approved_here_lists_nothing() {
     // b approved a (so b answers), but a never approved b.
     let (a, b) = mesh().await;
     b.approve(a.key(), A).await;
-    let out = run_home(a.eng.home(), &["services", "b"]).await;
+    let out = run_home(a.home(), &["services", "b"]).await;
     let se = text(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{se}");
     assert!(se.contains("not approved here; nothing was listed"), "{se}");
     assert!(
-        se.contains(&format!("run `nestwork approve {}`", b.eng.fingerprint())),
+        se.contains(&format!("run `nestwork approve {}`", b.fingerprint())),
         "{se}"
     );
     assert!(text(&out.stdout).is_empty(), "{}", text(&out.stdout));
     // b is now pending on a, so the hint works.
-    let pending = a.eng.engine().pending().await.unwrap();
+    let pending = a.engine().pending().await.unwrap();
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].fingerprint, b.eng.fingerprint());
+    assert_eq!(pending[0].fingerprint, b.fingerprint());
 }
 
 #[tokio::test]
