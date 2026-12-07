@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   network, shows your devices, and keeps the engine running at login.
 - `nestwork exec` to Windows peers: the command is quoted for Windows PowerShell, so arguments
   arrive unchanged and the program's exit code comes back; arguments PowerShell 5.1 cannot pass
-  (empty, with `"`) are refused ([docs/exec-windows.md](docs/exec-windows.md)).
+  (empty, with `"`) are refused ([docs/exec-windows.md](https://github.com/amjadbouhouch/nestwork/blob/v0.1.0/docs/exec-windows.md)).
 - Release archives for macOS (Apple silicon, Intel: `Nestwork.app` and `nestwork`) and Linux
   (x86_64, aarch64: static `nestwork`), with `SHA256SUMS`, GitHub build attestations and
   third-party license notices.
@@ -28,4 +28,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per user without sudo, checks every download against the SHA-256 built into it, upgrades and
   downgrades in place, uninstalls (`--uninstall`, `--purge`); `--with-rayfish` installs Rayfish on
   macOS with one sudo prompt and prints the pinned steps on Linux
-  ([docs/install.md](docs/install.md)).
+  ([docs/install.md](https://github.com/amjadbouhouch/nestwork/blob/v0.1.0/docs/install.md)).
