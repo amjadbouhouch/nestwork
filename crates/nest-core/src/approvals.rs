@@ -346,6 +346,41 @@ impl Approvals {
         self.pinned.retain(|p| p.endpoint_id != endpoint_id);
         before != self.pinned.len()
     }
+
+    /// The pinned link key `peer` names, matched like SSH host keys in
+    /// `trust-reset`: exact endpoint id; else the name it was pinned under
+    /// (ASCII case-insensitive); else a unique endpoint-id prefix of at least
+    /// 8 characters. Several matches are an error listing their endpoint ids.
+    pub fn find_pinned(&self, peer: &str) -> Result<Option<&PinnedServer>> {
+        if let Some(p) = self.pinned.iter().find(|p| p.endpoint_id == peer) {
+            return Ok(Some(p));
+        }
+        let by_name: Vec<&PinnedServer> = self
+            .pinned
+            .iter()
+            .filter(|p| !p.name.is_empty() && p.name.eq_ignore_ascii_case(peer))
+            .collect();
+        let candidates = if by_name.is_empty() && peer.len() >= 8 {
+            self.pinned
+                .iter()
+                .filter(|p| p.endpoint_id.starts_with(peer))
+                .collect()
+        } else {
+            by_name
+        };
+        match candidates.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(*one)),
+            many => Err(NestError::NoMatch(format!(
+                "{:?} matches several pinned engine keys ({}); pass the endpoint id",
+                clean(peer, MAX_NAME_LEN),
+                many.iter()
+                    .map(|p| hint_safe_id(&p.endpoint_id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    }
 }
 
 fn peer_label(name: &str, endpoint_id: &str) -> String {
@@ -614,11 +649,33 @@ impl ApprovalStore {
         .await
     }
 
-    /// Forget the pinned link key of `endpoint_id`. `trust-reset` calls this.
+    /// Forget the pinned link key of `endpoint_id`.
     pub async fn unpin(&self, endpoint_id: String) -> Result<bool> {
         self.update(move |d, _| {
             let removed = d.unpin(&endpoint_id);
             Ok((removed, removed))
+        })
+        .await
+    }
+
+    /// Forget the pinned link key `peer` names ([`Approvals::find_pinned`]);
+    /// `trust-reset` calls this. Returns the removed pin. Approves nothing:
+    /// the next link to that peer pins the key it offers, and that key is
+    /// still unknown to our approved list (pending, as for any new engine).
+    ///
+    /// Safe while an engine runs on this home: the write holds the file lock,
+    /// and the engine re-reads the file when its stamp changes (module docs).
+    /// Writes nothing (and creates no home) when nothing matches.
+    pub async fn unpin_peer(&self, peer: String) -> Result<Option<PinnedServer>> {
+        if self.snapshot().await?.find_pinned(&peer)?.is_none() {
+            return Ok(None);
+        }
+        self.update(move |d, _| {
+            let Some(p) = d.find_pinned(&peer)?.cloned() else {
+                return Ok((None, false));
+            };
+            d.unpin(&p.endpoint_id);
+            Ok((Some(p), true))
         })
         .await
     }
@@ -1009,6 +1066,52 @@ mod tests {
         }
         assert!(s.unpin("ep-1".into()).await.unwrap());
         s.pin_server("ep-1".into(), k2, "desk".into())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unpin_peer_matches_id_then_name_then_prefix_and_approves_nothing() {
+        let (t, s, _) = store();
+        // Nothing pinned: no match, and no home created.
+        assert_eq!(s.unpin_peer("desk".into()).await.unwrap(), None);
+        assert!(!t.path().join("nest home").exists());
+
+        let (k1, k2, k3) = (key(), key(), key());
+        s.pin_server("aaaa1111bbbb".into(), k1, "Desk".into())
+            .await
+            .unwrap();
+        s.pin_server("aaaa1111cccc".into(), k2, "desk".into())
+            .await
+            .unwrap();
+        s.pin_server("dddd2222eeee".into(), k3, "nas".into())
+            .await
+            .unwrap();
+        let writes = s.write_count();
+        // Ambiguous name and prefix: error, nothing removed.
+        let err = s.unpin_peer("DESK".into()).await.unwrap_err().to_string();
+        assert!(
+            err.contains("aaaa1111bbbb") && err.contains("aaaa1111cccc"),
+            "{err}"
+        );
+        assert!(s.unpin_peer("aaaa1111".into()).await.is_err());
+        // Too short a prefix matches nothing.
+        assert_eq!(s.unpin_peer("dddd".into()).await.unwrap(), None);
+        assert_eq!(s.write_count(), writes);
+
+        // Exact id, name (any case), unique prefix.
+        let p = s.unpin_peer("aaaa1111cccc".into()).await.unwrap().unwrap();
+        assert_eq!((p.endpoint_id.as_str(), p.key), ("aaaa1111cccc", k2));
+        let p = s.unpin_peer("DESK".into()).await.unwrap().unwrap();
+        assert_eq!(p.key, k1);
+        let p = s.unpin_peer("dddd2222".into()).await.unwrap().unwrap();
+        assert_eq!(p.key, k3);
+        let d = s.load().await.unwrap();
+        assert!(d.pinned.is_empty());
+        // Nothing was approved or admitted on the way.
+        assert!(d.approved.is_empty() && d.pending.is_empty());
+        // A new key for that endpoint now pins as on first use.
+        s.pin_server("aaaa1111bbbb".into(), key(), "desk".into())
             .await
             .unwrap();
     }
