@@ -1,21 +1,25 @@
 //! Push/pull clipboard text to approved peers over nest-link. Slice S8. High review.
 //!
 //! [`ClipSync`] is the engine's clipboard state:
-//! - **sending** ([`ClipSync::push`], auto mode via [`ClipSync::send_auto`]):
-//!   non-empty text only, at most [`MAX_TEXT`] bytes, never a concealed copy;
-//!   the peer is reached with the [`Dialer`] (mesh SSH → `link.sock`), and its
-//!   link server decides whether we are approved there;
+//! - **sending** ([`ClipSync::push_to`], auto mode via
+//!   [`ClipSync::send_auto_one`]): [`Snapshot::sendable`] text only (non-empty,
+//!   at most [`MAX_TEXT`] bytes, never a concealed copy); the peer is reached
+//!   with the [`Dialer`] (mesh SSH → `link.sock`), and its link server decides
+//!   whether we are approved there;
 //! - **receiving** ([`ClipSync::receive`], the `ClipboardPush` handler): the
 //!   link server has already checked that the sender's *key* is approved here
 //!   (at the handshake and again for this request) and that the text fits the
-//!   cap; we drop stale pushes (per-key sequence numbers), record the text's
-//!   hash so the watcher does not send it back (no A → B → A echo), and set
-//!   the clipboard with the exclude-from-history marker;
-//! - **serving** ([`ClipSync::serve_get`], `ClipboardGet`): same rules as sending;
+//!   cap; we refuse stale auto pushes (per-key sequence numbers; a manual
+//!   push always applies), record the text's hash so the watcher does not
+//!   send it back (no A → B → A echo), and set the clipboard with the
+//!   exclude-from-history marker;
+//! - **serving** ([`ClipSync::serve_get`], `ClipboardGet`): same rules as
+//!   sending; on an OS that cannot tell password-manager copies apart
+//!   (Linux for now), only while auto mode is on here;
 //! - **pulling** ([`ClipSync::pull`]): like receiving, from a peer we dialed.
 //!
-//! Auto mode sends only to engines whose key — verified in the handshake,
-//! never the endpoint id they claim — is on our approved list.
+//! Auto mode and pull deal only with engines whose key — verified in the
+//! handshake, never the endpoint id they claim — is on our approved list.
 //!
 //! Nothing here logs or returns clipboard text: sizes, salted hashes and
 //! peer names only.
@@ -26,10 +30,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
 
-use super::{ArboardClipboard, Clipboard, Hasher, MAX_TEXT, TextHash, concealed};
-use crate::approvals::{ApprovalStore, clean};
+use super::{ArboardClipboard, Clipboard, Hasher, MAX_TEXT, Snapshot, TextHash, Unsendable};
+use crate::approvals::{Admission, ApprovalStore, PeerClaim, clean};
 use crate::config::Paths;
 use crate::error::{NestError, Result};
 use crate::identity::{Identity, PUBLIC_KEY_LEN, private_fs};
@@ -191,12 +194,15 @@ struct State {
     /// The clipboard content the watcher has dealt with (sent, skipped, or
     /// written by us after a receive/pull). A copy with this hash is not new.
     last_seen: Option<TextHash>,
+    /// The baseline read failed (clipboard not readable yet): the watcher's
+    /// first successful read becomes the baseline instead.
+    baseline_pending: bool,
     /// Last sequence number we sent.
     seq: u64,
     /// Texts written here by a receive or pull that the watcher has not
     /// seen on the clipboard yet (newest last). The watcher never sends them.
     written: std::collections::VecDeque<TextHash>,
-    /// Per sender key: last sequence number applied (drops stale pushes).
+    /// Per sender key: highest sequence number applied (refuses stale auto pushes).
     last_in: HashMap<[u8; PUBLIC_KEY_LEN], u64>,
     sent: u64,
     received: u64,
@@ -205,16 +211,24 @@ struct State {
     last_error: Option<String>,
 }
 
-/// Text on its way out. `Debug` shows the size and hash only.
+/// A copy on its way out in auto mode: one sequence number for every peer.
+/// `Debug` shows the size and hash only.
 #[derive(Clone)]
 pub struct Outgoing {
     text: Arc<str>,
     hash: TextHash,
+    seq: u64,
 }
 
 impl std::fmt::Debug for Outgoing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Outgoing({} bytes, {})", self.text.len(), self.hash)
+        write!(
+            f,
+            "Outgoing({} bytes, {}, seq {})",
+            self.text.len(),
+            self.hash,
+            self.seq
+        )
     }
 }
 
@@ -251,16 +265,30 @@ fn refused(message: impl Into<String>) -> RpcError {
     RpcError::new(ErrorCode::Refused, message)
 }
 
-const CONCEALED_MSG: &str =
-    "the clipboard holds a concealed copy (from a password manager); it never leaves this machine";
-const NO_TEXT_MSG: &str = "the clipboard is empty or holds no text";
+/// Refusal of an auto push older than the last one applied from that engine.
+pub const STALE_MSG: &str = "older than the last copy received";
 
-fn too_large(len: usize) -> String {
-    format!("the clipboard text is {len} bytes, over the {MAX_TEXT} byte limit")
+/// Refusal of `ClipboardGet` on an OS without the concealed check, while
+/// auto mode is off there. Names no peer-supplied text; short enough for
+/// the 200-character cap the dialing side puts on a peer's message.
+pub const SHARING_OFF_MSG: &str = "clipboard sharing is off on that machine: it cannot spot \
+     password-manager copies, so it shares only in auto mode. To share it, run \
+     `nestwork clip auto on` there";
+
+/// Upper bound of one `clip push` / `clip pull` inside the engine: the
+/// Rayfish lookup, the whole dial, one request and its reply, and closing
+/// (one more write). The CLI waits a little longer than this for the
+/// engine's answer.
+pub fn transfer_timeout(dial: &DialOptions) -> Duration {
+    crate::ray::client::DEFAULT_TIMEOUT
+        + dial.deadline
+        + dial.link.write_timeout * 2
+        + dial.link.read_timeout
 }
 
 impl ClipSync {
-    /// `auto` is the persisted setting ([`ClipSettings::load`]).
+    /// `auto` is the persisted setting ([`ClipSettings::load`]). When it is
+    /// on, call [`ClipSync::take_baseline`] before the watcher starts.
     pub fn new(
         paths: Paths,
         ray: RayClient,
@@ -297,10 +325,6 @@ impl ClipSync {
         &self.opts
     }
 
-    pub fn dialer(&self) -> &Dialer {
-        &self.dialer
-    }
-
     pub fn clipboard(&self) -> &Arc<dyn Clipboard> {
         &self.clipboard
     }
@@ -319,24 +343,52 @@ impl ClipSync {
     }
 
     /// Turn auto mode on or off and save it (`clip.toml`). The setting
-    /// changes only if the file was written.
+    /// changes only if the file was written. Turning it on takes the
+    /// baseline first ([`ClipSync::take_baseline`]).
     pub async fn set_auto(&self, on: bool) -> Result<ClipStatus> {
         let paths = self.paths.clone();
         tokio::task::spawn_blocking(move || ClipSettings { auto: on }.save(&paths))
             .await
             .map_err(|e| NestError::Io(std::io::Error::other(format!("clip settings: {e}"))))??;
         if on && !self.auto() {
-            // Baseline: what is on the clipboard now is not a new copy; only
-            // copies made after this call returns are sent.
-            if let Ok(snap) = super::read(&self.clipboard).await
-                && let Some(t) = snap.text()
-            {
-                self.claim_new(self.hash(t));
-            }
+            self.take_baseline().await;
         }
         self.auto.send_replace(on);
         tracing::info!(auto = on, "clipboard auto mode changed");
         Ok(self.status())
+    }
+
+    /// Baseline: what is on the clipboard now is not a new copy, so auto
+    /// mode sends only copies made after this returns. Taken when auto mode
+    /// turns on and when the engine starts with it saved on. If the
+    /// clipboard cannot be read now, the watcher's first successful read
+    /// becomes the baseline.
+    pub async fn take_baseline(&self) {
+        match super::read(&self.clipboard).await {
+            Ok(snap) => {
+                self.lock().baseline_pending = false;
+                if let Some(t) = snap.text() {
+                    self.claim_new(self.hash(t));
+                }
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "clipboard: baseline read failed; next read is the baseline");
+                self.lock().baseline_pending = true;
+            }
+        }
+    }
+
+    /// The watcher read the clipboard successfully: if the baseline is
+    /// still to be taken, `h` is it (and not a new copy). Returns whether it was.
+    pub fn settle_baseline(&self, h: Option<TextHash>) -> bool {
+        let mut s = self.lock();
+        if !std::mem::take(&mut s.baseline_pending) {
+            return false;
+        }
+        if h.is_some() {
+            s.last_seen = h;
+        }
+        true
     }
 
     pub fn status(&self) -> ClipStatus {
@@ -344,7 +396,7 @@ impl ClipSync {
         ClipStatus {
             auto: self.auto(),
             backend: self.clipboard.name().to_owned(),
-            concealed_check: concealed::SUPPORTED,
+            concealed_check: self.clipboard.detects_concealed(),
             max_bytes: MAX_TEXT as u64,
             sent: s.sent,
             received: s.received,
@@ -357,10 +409,6 @@ impl ClipSync {
     /// The hash the watcher treats as "already handled".
     pub fn last_seen(&self) -> Option<TextHash> {
         self.lock().last_seen
-    }
-
-    pub fn set_last_seen(&self, h: Option<TextHash>) {
-        self.lock().last_seen = h;
     }
 
     /// We are about to write `h` to the clipboard (receive or pull): the
@@ -426,51 +474,92 @@ impl ClipSync {
         self.lock().last_error = Some(e);
     }
 
-    /// The local text to send: non-empty, not concealed, within the cap.
-    async fn sendable_text(&self) -> Result<String> {
-        let snap = super::read(&self.clipboard).await?;
-        if snap.concealed {
-            return Err(NestError::Clipboard(format!(
-                "{CONCEALED_MSG}; nothing was sent"
-            )));
+    /// The one `ClipboardPush` builder.
+    fn push_msg(&self, text: String, seq: u64, manual: bool) -> ClipboardPush {
+        ClipboardPush {
+            text,
+            origin: self.identity.fingerprint(),
+            seq,
+            manual,
         }
-        let Some(text) = snap.text() else {
-            return Err(NestError::Clipboard(format!(
-                "{NO_TEXT_MSG}; nothing was sent"
-            )));
-        };
-        if text.len() > MAX_TEXT {
-            return Err(NestError::Clipboard(format!(
-                "{}; nothing was sent",
-                too_large(text.len())
-            )));
-        }
-        Ok(text.to_owned())
     }
 
-    /// `nestwork clip push <peer>`: send this machine's clipboard text to
-    /// `machine`.
-    pub async fn push(&self, machine: &Machine, local: &LocalInfo) -> Result<ClipReport> {
-        self.push_to(async { Ok((machine.clone(), local.clone())) })
-            .await
+    /// The engine that answered on `link` proved its key in the handshake:
+    /// it must be on our approved list (its claimed endpoint id does not
+    /// count). If not, it is listed as pending and the error names its
+    /// fingerprint, for `nestwork approve`.
+    async fn ensure_approved(
+        &self,
+        link: &PeerLink,
+        machine: &Machine,
+        outcome: &str,
+    ) -> Result<()> {
+        let server = link.server();
+        if self.approvals.approved(&server.key).await?.is_some() {
+            return Ok(());
+        }
+        let fp = server.key.fingerprint();
+        let label = link.label();
+        let admission = self
+            .approvals
+            .admit(PeerClaim {
+                key: server.key,
+                name: label.to_owned(),
+                endpoint_id: machine.endpoint_id.clone(),
+            })
+            .await;
+        Err(NestError::Clipboard(match admission {
+            Ok(Admission::Denied) => {
+                format!("the engine answering on {label:?} ({fp}) is denied here; {outcome}")
+            }
+            _ => format!(
+                "the engine answering on {label:?} ({fp}) is not approved here; {outcome}. \
+                 To trust it, run `nestwork approve {fp}`"
+            ),
+        }))
     }
 
-    /// [`ClipSync::push`] that looks the peer up (`target`) only once there
-    /// is something to send: an empty or concealed clipboard costs no
-    /// Rayfish request and no dial.
+    /// Dial `machine`, push `msg`, close. With `require_approved`, the
+    /// answering engine must be approved here ([`ClipSync::ensure_approved`]).
+    /// Returns the peer's label.
+    async fn push_link(
+        &self,
+        machine: &Machine,
+        local: &LocalInfo,
+        msg: ClipboardPush,
+        require_approved: bool,
+    ) -> Result<String> {
+        let mut link = self.dialer.dial(machine, local).await?;
+        let res = async {
+            if require_approved {
+                self.ensure_approved(&link, machine, "not sent").await?;
+            }
+            link.clipboard_push(msg).await
+        }
+        .await;
+        let label = link.label().to_owned();
+        link.close().await;
+        res.map(|()| label)
+    }
+
+    /// `nestwork clip push <peer>`: send this machine's clipboard text to the
+    /// peer `target` resolves to. The peer is looked up only once there is
+    /// something to send: an empty or concealed clipboard costs no Rayfish
+    /// request and no dial. A manual push is applied whatever its sequence.
     pub async fn push_to(
         &self,
         target: impl std::future::Future<Output = Result<(Machine, LocalInfo)>>,
     ) -> Result<ClipReport> {
-        let text = self.sendable_text().await?;
+        let snap = super::read(&self.clipboard).await?;
+        let text = snap
+            .sendable()
+            .map_err(|why| NestError::Clipboard(format!("{why}; nothing was sent")))?
+            .to_owned();
         let hash = self.hash(&text);
         let bytes = text.len();
         let (machine, local) = target.await?;
-        let mut link = self.dialer.dial(&machine, &local).await?;
-        let label = link.label().to_owned();
-        let res = self.push_over(&mut link, text).await;
-        link.close().await;
-        res?;
+        let msg = self.push_msg(text, self.next_seq(), true);
+        let label = self.push_link(&machine, &local, msg, false).await?;
         self.record_sent(&label, bytes);
         tracing::info!(peer = %label, bytes, hash = %hash, "clipboard pushed");
         Ok(ClipReport {
@@ -479,27 +568,25 @@ impl ClipSync {
         })
     }
 
-    async fn push_over(&self, link: &mut PeerLink, text: String) -> Result<()> {
-        link.clipboard_push(ClipboardPush {
-            text,
-            origin: self.identity.fingerprint(),
-            seq: self.next_seq(),
-        })
-        .await
-    }
-
     /// `nestwork clip pull <peer>`: fetch `machine`'s clipboard text and set
-    /// it here. Recorded as seen, so auto mode does not send it back.
+    /// it here. Only from an engine approved here (by key). Recorded as seen,
+    /// so auto mode does not send it back.
     pub async fn pull(&self, machine: &Machine, local: &LocalInfo) -> Result<ClipReport> {
         let mut link = self.dialer.dial(machine, local).await?;
         let label = link.label().to_owned();
-        let res = link.clipboard_get().await;
+        let res = async {
+            self.ensure_approved(&link, machine, "nothing changed here")
+                .await?;
+            link.clipboard_get().await
+        }
+        .await;
         link.close().await;
         let text = match res?.text {
             Some(t) if !t.is_empty() => t,
             _ => {
                 return Err(NestError::Clipboard(format!(
-                    "{label:?}: {NO_TEXT_MSG}; nothing changed here"
+                    "{label:?}: {}; nothing changed here",
+                    Unsendable::NoText
                 )));
             }
         };
@@ -522,64 +609,72 @@ impl ClipSync {
     }
 
     /// `ClipboardPush` from an approved engine (the link server checked the
-    /// key and the size before calling this).
+    /// key and the size before calling this). An auto push not newer than
+    /// the last one applied from that key is refused, so the last copy wins.
     pub async fn receive(&self, peer: &LinkPeer, push: ClipboardPush) -> Result<(), RpcError> {
-        let ClipboardPush { text, seq, .. } = push;
+        let ClipboardPush {
+            text, seq, manual, ..
+        } = push;
+        let name = clean(&peer.name, 64);
         if text.is_empty() {
             return Err(refused("empty clipboard text"));
         }
         if text.len() > MAX_TEXT {
-            return Err(refused(too_large(text.len())));
+            return Err(refused(Unsendable::TooLarge(text.len()).to_string()));
         }
         let hash = self.hash(&text);
         let bytes = text.len();
-        {
+        if seq != 0 {
             let mut s = self.lock();
             // Keyed by the verified key, never by the claimed endpoint id.
             let key = peer.key.to_bytes();
-            if seq != 0 {
-                if s.last_in.get(&key).is_some_and(|last| seq <= *last) {
-                    tracing::debug!(peer = %peer.name, bytes, "clipboard push older than the last one; dropped");
-                    return Ok(());
-                }
-                if s.last_in.len() >= MAX_SENDERS && !s.last_in.contains_key(&key) {
-                    s.last_in.clear();
-                }
-                s.last_in.insert(key, seq);
+            let last = s.last_in.get(&key).copied();
+            if !manual && last.is_some_and(|l| seq <= l) {
+                tracing::info!(peer = %name, bytes, "clipboard push older than the last copy received; refused");
+                return Err(refused(STALE_MSG));
             }
+            if s.last_in.len() >= MAX_SENDERS && last.is_none() {
+                s.last_in.clear();
+            }
+            s.last_in.insert(key, last.map_or(seq, |l| l.max(seq)));
         }
         // Before the write: the watcher must never see it as a new copy.
         self.mark_written(hash);
         if let Err(e) = super::write(&self.clipboard, text).await {
-            tracing::warn!(peer = %peer.name, bytes, error = %e, "could not set the clipboard");
+            tracing::warn!(peer = %name, bytes, error = %e, "could not set the clipboard");
             return Err(RpcError::new(
                 ErrorCode::Internal,
                 "the clipboard could not be set on that machine",
             ));
         }
-        let name = clean(&peer.name, 64);
         self.record_received(&name, bytes);
-        tracing::info!(peer = %name, bytes, hash = %hash, "clipboard received");
+        tracing::info!(peer = %name, bytes, hash = %hash, manual, "clipboard received");
         Ok(())
     }
 
-    /// `ClipboardGet` from an approved engine.
+    /// `ClipboardGet` from an approved engine. Where the OS cannot tell
+    /// password-manager copies apart, only while auto mode is on here.
     pub async fn serve_get(&self, peer: &LinkPeer) -> Result<ClipboardContent, RpcError> {
+        let name = clean(&peer.name, 64);
+        if !self.clipboard.detects_concealed() && !self.auto() {
+            tracing::info!(peer = %name, "clipboard get refused: sharing is off (no concealed check)");
+            return Err(refused(SHARING_OFF_MSG));
+        }
         let snap = super::read(&self.clipboard).await.map_err(|e| {
             tracing::warn!(error = %e, "clipboard read failed");
             RpcError::new(ErrorCode::Internal, "the clipboard could not be read")
         })?;
-        if snap.concealed {
-            tracing::info!(peer = %peer.name, "clipboard get refused: concealed copy");
-            return Err(refused(CONCEALED_MSG));
-        }
-        let text = snap.text().map(str::to_owned);
-        if let Some(t) = &text {
-            if t.len() > MAX_TEXT {
-                return Err(refused(too_large(t.len())));
+        let text = match snap.sendable() {
+            Ok(t) => Some(t.to_owned()),
+            Err(Unsendable::NoText) => None,
+            Err(why) => {
+                tracing::info!(peer = %name, reason = %why, "clipboard get refused");
+                return Err(refused(why.to_string()));
             }
-            self.record_sent(&clean(&peer.name, 64), t.len());
-            tracing::info!(peer = %peer.name, bytes = t.len(), "clipboard served");
+        };
+        if let Some(t) = &text {
+            self.record_sent(&name, t.len());
+            tracing::info!(peer = %name, bytes = t.len(), "clipboard served");
         }
         Ok(ClipboardContent {
             text,
@@ -588,48 +683,38 @@ impl ClipSync {
         })
     }
 
-    /// Prepare a copy for auto mode; `None` (and a log line) when it must
-    /// not leave: concealed, empty or too large.
-    pub fn outgoing(&self, snap: &super::Snapshot) -> Option<Outgoing> {
-        if snap.concealed {
-            tracing::info!("clipboard: concealed copy (password manager); not sent");
-            return None;
+    /// Prepare a new copy for auto mode, with its sequence number; `None`
+    /// (and a log line, no text) when it must not leave: concealed, empty
+    /// or too large.
+    pub fn outgoing(&self, snap: &Snapshot) -> Option<Outgoing> {
+        match snap.sendable() {
+            Ok(text) => Some(Outgoing {
+                text: Arc::from(text),
+                hash: self.hash(text),
+                seq: self.next_seq(),
+            }),
+            Err(Unsendable::NoText) => None,
+            Err(why) => {
+                tracing::info!(reason = %why, "clipboard: copy not sent");
+                None
+            }
         }
-        let text = snap.text()?;
-        if text.len() > MAX_TEXT {
-            tracing::info!(
-                bytes = text.len(),
-                max = MAX_TEXT,
-                "clipboard: copy too large; not sent"
-            );
-            return None;
-        }
-        Some(Outgoing {
-            text: Arc::from(text),
-            hash: self.hash(text),
-        })
     }
 
-    /// Auto mode: send `out` to every approved, reachable machine in
-    /// `machines`, all at once; one slow or offline peer does not hold up the
-    /// others (each dial has its own deadline). Returns how many got it.
-    pub async fn send_auto(
-        self: &Arc<Self>,
-        out: Outgoing,
-        machines: Vec<Machine>,
-        local: LocalInfo,
-    ) -> usize {
+    /// Auto mode: the machines in `machines` to send to: not offline, and
+    /// approved here. This is a cheap filter on the endpoint id the engine
+    /// claimed when it was approved; [`ClipSync::send_auto_one`] decides on
+    /// its key after the handshake.
+    pub async fn auto_targets(&self, machines: Vec<Machine>) -> Vec<Machine> {
         let approved = match self.approvals.snapshot().await {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!(error = %e, "clipboard: cannot read approvals; nothing sent");
                 self.record_error(format!("cannot read approvals: {e}"));
-                return 0;
+                return Vec::new();
             }
         };
-        // A cheap first filter on the endpoint id the engine claimed when it
-        // was approved; the decision is made on its key after the handshake.
-        let targets: Vec<Machine> = machines
+        machines
             .into_iter()
             .filter(|m| m.state != Online::Offline)
             .filter(|m| {
@@ -638,65 +723,27 @@ impl ClipSync {
                     .iter()
                     .any(|a| a.endpoint_id == m.endpoint_id)
             })
-            .collect();
-        if targets.is_empty() {
-            tracing::debug!("clipboard: no approved machine online; nothing sent");
-            return 0;
-        }
-        let seq = self.next_seq();
-        let mut set = JoinSet::new();
-        for m in targets {
-            let (me, out, local) = (self.clone(), out.clone(), local.clone());
-            set.spawn(async move {
-                let label = m.label();
-                (label, me.send_one(&m, &local, &out, seq).await)
-            });
-        }
-        let mut ok = 0;
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((label, Ok(()))) => {
-                    ok += 1;
-                    self.record_sent(&label, out.text.len());
-                    tracing::info!(peer = %label, bytes = out.text.len(), hash = %out.hash, "clipboard sent (auto)");
-                }
-                Ok((label, Err(e))) => {
-                    tracing::warn!(peer = %label, error = %e, "clipboard: auto send failed");
-                    self.record_error(format!("{label:?}: {e}"));
-                }
-                Err(e) => tracing::warn!(error = %e, "clipboard: send task failed"),
-            }
-        }
-        ok
+            .collect()
     }
 
-    async fn send_one(
-        &self,
-        m: &Machine,
-        local: &LocalInfo,
-        out: &Outgoing,
-        seq: u64,
-    ) -> Result<()> {
-        let mut link = self.dialer.dial(m, local).await?;
-        // The engine that answered proved its key: it must be approved here.
-        let key = link.server().key;
-        let res = match self.approvals.approved(&key).await {
-            Ok(Some(_)) => {
-                link.clipboard_push(ClipboardPush {
-                    text: out.text.to_string(),
-                    origin: self.identity.fingerprint(),
-                    seq,
-                })
-                .await
+    /// Auto mode: send `out` to one machine, if the engine answering there
+    /// is approved here by key. Logs and records the outcome (no text).
+    pub async fn send_auto_one(&self, m: &Machine, local: &LocalInfo, out: &Outgoing) -> bool {
+        let msg = self.push_msg(out.text.to_string(), out.seq, false);
+        let bytes = out.text.len();
+        match self.push_link(m, local, msg, true).await {
+            Ok(label) => {
+                self.record_sent(&label, bytes);
+                tracing::info!(peer = %label, bytes, hash = %out.hash, "clipboard sent (auto)");
+                true
             }
-            Ok(None) => Err(NestError::Clipboard(format!(
-                "the engine answering there ({}) is not approved here; not sent",
-                key.fingerprint()
-            ))),
-            Err(e) => Err(e),
-        };
-        link.close().await;
-        res
+            Err(e) => {
+                let label = m.label();
+                tracing::warn!(peer = %label, bytes, hash = %out.hash, error = %e, "clipboard: auto send failed");
+                self.record_error(format!("{label:?}: {e}"));
+                false
+            }
+        }
     }
 }
 
@@ -714,9 +761,12 @@ mod tests {
     }
 
     fn fx() -> Fx {
+        fx_with(MemoryClipboard::new())
+    }
+
+    fn fx_with(clip: MemoryClipboard) -> Fx {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::at(tmp.path().join("home")).unwrap();
-        let clip = MemoryClipboard::new();
         let opts = ClipOptions {
             clipboard: Arc::new(clip.clone()),
             ..ClipOptions::default()
@@ -743,18 +793,29 @@ mod tests {
         }
     }
 
-    fn push(text: &str, seq: u64) -> ClipboardPush {
+    fn auto_push(text: &str, seq: u64) -> ClipboardPush {
         ClipboardPush {
             text: text.into(),
             origin: String::new(),
             seq,
+            manual: false,
+        }
+    }
+
+    fn manual_push(text: &str, seq: u64) -> ClipboardPush {
+        ClipboardPush {
+            manual: true,
+            ..auto_push(text, seq)
         }
     }
 
     #[tokio::test]
     async fn receive_sets_clipboard_and_marks_it_seen() {
         let f = fx();
-        f.sync.receive(&f.peer, push("hello", 5)).await.unwrap();
+        f.sync
+            .receive(&f.peer, auto_push("hello", 5))
+            .await
+            .unwrap();
         assert_eq!(f.clip.text().as_deref(), Some("hello"));
         assert_eq!(f.sync.last_seen(), Some(f.sync.hash("hello")));
         // The watcher seeing it is not a new copy; seeing it again neither.
@@ -769,40 +830,92 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_or_repeated_push_is_dropped_so_last_copy_wins() {
+    async fn stale_auto_push_is_refused_so_last_copy_wins() {
         let f = fx();
-        f.sync.receive(&f.peer, push("three", 30)).await.unwrap();
-        // Arrives late (another connection): older sequence number.
-        f.sync.receive(&f.peer, push("two", 20)).await.unwrap();
         f.sync
-            .receive(&f.peer, push("three-again", 30))
+            .receive(&f.peer, auto_push("three", 30))
             .await
             .unwrap();
+        // Arrives late (another connection): older sequence number. The
+        // sender hears it was refused; it is not reported as delivered.
+        let e = f
+            .sync
+            .receive(&f.peer, auto_push("two", 20))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (ErrorCode::Refused, STALE_MSG)
+        );
+        let e = f
+            .sync
+            .receive(&f.peer, auto_push("three-again", 30))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Refused);
+        assert!(!e.message.contains("three"), "{e:?}");
         assert_eq!(f.clip.text().as_deref(), Some("three"));
         assert_eq!(f.clip.writes(), vec!["three".to_owned()]);
+        assert_eq!(f.sync.status().received, 1);
         // Another sender has its own sequence.
         let other = LinkPeer {
             key: Identity::generate().unwrap().public_key(),
             ..f.peer.clone()
         };
-        f.sync.receive(&other, push("other", 1)).await.unwrap();
+        f.sync.receive(&other, auto_push("other", 1)).await.unwrap();
         assert_eq!(f.clip.text().as_deref(), Some("other"));
+    }
+
+    #[tokio::test]
+    async fn manual_push_applies_whatever_its_sequence() {
+        let f = fx();
+        f.sync
+            .receive(&f.peer, auto_push("auto", 50))
+            .await
+            .unwrap();
+        // The user asked for it: applied even though its number is older.
+        f.sync
+            .receive(&f.peer, manual_push("manual", 40))
+            .await
+            .unwrap();
+        assert_eq!(f.clip.text().as_deref(), Some("manual"));
+        // It does not lower the bar for auto pushes.
+        let e = f
+            .sync
+            .receive(&f.peer, auto_push("late", 45))
+            .await
+            .unwrap_err();
+        assert_eq!(e.message, STALE_MSG);
+        // A manual push with a newer number raises it.
+        f.sync
+            .receive(&f.peer, manual_push("m2", 60))
+            .await
+            .unwrap();
+        assert!(f.sync.receive(&f.peer, auto_push("a", 55)).await.is_err());
+        f.sync.receive(&f.peer, auto_push("a", 61)).await.unwrap();
+        assert_eq!(f.clip.writes(), vec!["auto", "manual", "m2", "a"]);
     }
 
     #[tokio::test]
     async fn receive_refuses_empty_and_oversized() {
         let f = fx();
-        let e = f.sync.receive(&f.peer, push("", 1)).await.unwrap_err();
+        let e = f.sync.receive(&f.peer, auto_push("", 1)).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::Refused);
         let big = "x".repeat(MAX_TEXT + 1);
-        let e = f.sync.receive(&f.peer, push(&big, 2)).await.unwrap_err();
+        let e = f
+            .sync
+            .receive(&f.peer, auto_push(&big, 2))
+            .await
+            .unwrap_err();
         assert_eq!(e.code, ErrorCode::Refused);
         assert!(f.clip.writes().is_empty());
     }
 
     #[tokio::test]
     async fn serve_get_refuses_concealed_and_reports_no_text() {
+        // A backend with the concealed check (macOS): served with auto off.
         let f = fx();
+        assert!(!f.sync.auto());
         let c = f.sync.serve_get(&f.peer).await.unwrap();
         assert_eq!(c.text, None);
         f.clip.copy_non_text();
@@ -811,28 +924,98 @@ mod tests {
         let e = f.sync.serve_get(&f.peer).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::Refused);
         assert!(!e.message.contains("pa55word"));
+        f.clip.copy("y".repeat(MAX_TEXT + 1));
+        assert_eq!(
+            f.sync.serve_get(&f.peer).await.unwrap_err().code,
+            ErrorCode::Refused
+        );
         f.clip.copy("fine");
         assert_eq!(
             f.sync.serve_get(&f.peer).await.unwrap().text.as_deref(),
             Some("fine")
         );
+        assert!(f.sync.status().concealed_check);
     }
 
     #[tokio::test]
-    async fn sendable_text_rules_and_messages_hold_no_text() {
+    async fn serve_get_without_concealed_check_needs_auto_mode() {
+        let f = fx_with(MemoryClipboard::new().without_concealed_check());
+        f.clip.copy("hunter2");
+        assert!(!f.sync.status().concealed_check);
+        let reads = f.clip.reads();
+        let e = f.sync.serve_get(&f.peer).await.unwrap_err();
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (ErrorCode::Refused, SHARING_OFF_MSG)
+        );
+        assert!(e.message.contains("`nestwork clip auto on`"));
+        assert!(SHARING_OFF_MSG.len() <= 200, "{}", SHARING_OFF_MSG.len());
+        assert_eq!(
+            f.clip.reads(),
+            reads,
+            "refused before reading the clipboard"
+        );
+        f.sync.set_auto(true).await.unwrap();
+        assert_eq!(
+            f.sync.serve_get(&f.peer).await.unwrap().text.as_deref(),
+            Some("hunter2")
+        );
+        f.sync.set_auto(false).await.unwrap();
+        assert!(f.sync.serve_get(&f.peer).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn push_checks_the_clipboard_before_looking_up_the_peer() {
         let f = fx();
-        let empty = f.sync.sendable_text().await.unwrap_err().to_string();
+        let looked_up = || async { Err(NestError::Engine("peer looked up".into())) };
+        let empty = f.sync.push_to(looked_up()).await.unwrap_err().to_string();
         assert!(empty.contains("empty or holds no text"), "{empty}");
         f.clip.copy("");
-        assert!(f.sync.sendable_text().await.is_err());
+        assert!(f.sync.push_to(looked_up()).await.is_err());
         f.clip.copy_concealed("hunter2");
-        let e = f.sync.sendable_text().await.unwrap_err().to_string();
+        let e = f.sync.push_to(looked_up()).await.unwrap_err().to_string();
         assert!(e.contains("concealed") && !e.contains("hunter2"), "{e}");
-        f.clip.copy("y".repeat(MAX_TEXT));
-        assert_eq!(f.sync.sendable_text().await.unwrap().len(), MAX_TEXT);
         f.clip.copy("y".repeat(MAX_TEXT + 1));
-        let e = f.sync.sendable_text().await.unwrap_err().to_string();
+        let e = f.sync.push_to(looked_up()).await.unwrap_err().to_string();
         assert!(e.contains(&format!("{} bytes", MAX_TEXT + 1)), "{e}");
+        f.clip.copy("y".repeat(MAX_TEXT));
+        let e = f.sync.push_to(looked_up()).await.unwrap_err().to_string();
+        assert!(e.contains("peer looked up"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn baseline_makes_the_current_copy_old() {
+        let f = fx();
+        f.clip.copy("before");
+        f.sync.take_baseline().await;
+        assert!(!f.sync.claim_new(f.sync.hash("before")));
+        assert!(f.sync.claim_new(f.sync.hash("after")));
+        // Unreadable at start: the first successful read is the baseline.
+        let g = fx();
+        g.clip.copy("x");
+        g.clip.fail_reads(true);
+        g.sync.take_baseline().await;
+        assert!(g.sync.settle_baseline(Some(g.sync.hash("x"))));
+        assert!(!g.sync.settle_baseline(Some(g.sync.hash("y"))));
+        assert!(!g.sync.claim_new(g.sync.hash("x")));
+    }
+
+    #[test]
+    fn outgoing_carries_one_sequence_number_and_no_text_in_debug() {
+        let f = fx();
+        let snap = |t: &str| Snapshot {
+            content: super::super::Content::Text(t.into()),
+            concealed: false,
+        };
+        let a = f.sync.outgoing(&snap("hunter2")).unwrap();
+        let b = f.sync.outgoing(&snap("next")).unwrap();
+        assert!(b.seq > a.seq);
+        assert!(!format!("{a:?}").contains("hunter2"));
+        let concealed = Snapshot {
+            concealed: true,
+            ..snap("pw")
+        };
+        assert!(f.sync.outgoing(&concealed).is_none());
     }
 
     #[test]
@@ -842,6 +1025,17 @@ mod tests {
         let b = f.sync.next_seq();
         assert!(b > a);
         assert!(a > 1_600_000_000_000, "{a}");
+    }
+
+    #[test]
+    fn transfer_timeout_covers_lookup_dial_and_one_request() {
+        let d = DialOptions::default();
+        let t = transfer_timeout(&d);
+        assert!(
+            t >= d.deadline + d.link.read_timeout + d.link.write_timeout,
+            "{t:?}"
+        );
+        assert!(t > d.deadline + crate::ray::client::DEFAULT_TIMEOUT);
     }
 
     #[test]

@@ -4,8 +4,13 @@
 //! [`MemoryClipboard::copy`] (or a concealed / non-text copy), and see what
 //! the engine wrote with [`MemoryClipboard::text`] and
 //! [`MemoryClipboard::writes`]. Cheap to clone; clones share one clipboard.
+//!
+//! By default it behaves like the macOS backend: it tells concealed copies
+//! apart and keeps a change counter ([`Clipboard::change_marker`]).
+//! [`MemoryClipboard::without_concealed_check`] and
+//! [`MemoryClipboard::without_change_marker`] make it behave like Linux.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::{Clipboard, Content, Snapshot};
 use crate::error::{NestError, Result};
@@ -16,11 +21,19 @@ struct State {
     /// Every text written by the engine, in order.
     writes: Vec<String>,
     fail_reads: bool,
+    /// Bumped on every copy and write.
+    changes: i64,
+    /// Writes wait while this is set ([`MemoryClipboard::block_writes`]).
+    block_writes: bool,
+    /// Writes waiting on `block_writes`.
+    blocked_writes: usize,
 }
 
 #[derive(Clone)]
 pub struct MemoryClipboard {
-    state: Arc<Mutex<State>>,
+    state: Arc<(Mutex<State>, Condvar)>,
+    detects_concealed: bool,
+    has_change_marker: bool,
 }
 
 /// Sizes only, like every clipboard type.
@@ -45,20 +58,53 @@ impl MemoryClipboard {
     /// An empty clipboard.
     pub fn new() -> Self {
         Self {
-            state: Arc::new(Mutex::new(State {
-                snapshot: Snapshot {
-                    content: Content::NoText,
-                    concealed: false,
-                },
-                reads: 0,
-                writes: Vec::new(),
-                fail_reads: false,
-            })),
+            state: Arc::new((
+                Mutex::new(State {
+                    snapshot: Snapshot {
+                        content: Content::NoText,
+                        concealed: false,
+                    },
+                    reads: 0,
+                    writes: Vec::new(),
+                    fail_reads: false,
+                    changes: 0,
+                    block_writes: false,
+                    blocked_writes: 0,
+                }),
+                Condvar::new(),
+            )),
+            detects_concealed: true,
+            has_change_marker: true,
         }
     }
 
+    /// Like an OS that cannot tell password-manager copies apart (Linux):
+    /// [`Clipboard::detects_concealed`] is `false`.
+    pub fn without_concealed_check(mut self) -> Self {
+        self.detects_concealed = false;
+        self
+    }
+
+    /// Like an OS without a change counter (Linux): every poll reads.
+    pub fn without_change_marker(mut self) -> Self {
+        self.has_change_marker = false;
+        self
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Make engine writes wait (`true`) until released (`false`): a receiver
+    /// busy setting its clipboard.
+    pub fn block_writes(&self, block: bool) {
+        self.lock().block_writes = block;
+        self.state.1.notify_all();
+    }
+
+    /// Writes waiting on [`MemoryClipboard::block_writes`].
+    pub fn blocked_writes(&self) -> usize {
+        self.lock().blocked_writes
     }
 
     /// The user copies `text`.
@@ -77,7 +123,9 @@ impl MemoryClipboard {
     }
 
     fn set(&self, content: Content, concealed: bool) {
-        self.lock().snapshot = Snapshot { content, concealed };
+        let mut s = self.lock();
+        s.snapshot = Snapshot { content, concealed };
+        s.changes += 1;
     }
 
     /// Current text, if the clipboard holds text.
@@ -116,16 +164,32 @@ impl Clipboard for MemoryClipboard {
 
     fn write(&self, text: &str) -> Result<()> {
         let mut s = self.lock();
+        if s.block_writes {
+            s.blocked_writes += 1;
+            while s.block_writes {
+                s = self.state.1.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            s.blocked_writes -= 1;
+        }
         s.snapshot = Snapshot {
             content: Content::Text(text.to_owned()),
             concealed: false,
         };
         s.writes.push(text.to_owned());
+        s.changes += 1;
         Ok(())
     }
 
     fn name(&self) -> &'static str {
         "memory"
+    }
+
+    fn detects_concealed(&self) -> bool {
+        self.detects_concealed
+    }
+
+    fn change_marker(&self) -> Option<i64> {
+        self.has_change_marker.then(|| self.lock().changes)
     }
 }
 
@@ -140,5 +204,41 @@ mod tests {
         c.write("s3cret").unwrap();
         let d = format!("{c:?}");
         assert!(!d.contains("hunter2") && !d.contains("s3cret"), "{d}");
+    }
+
+    #[test]
+    fn change_marker_moves_on_copy_and_write_only() {
+        let c = MemoryClipboard::new();
+        let m0 = c.change_marker().unwrap();
+        c.read().unwrap();
+        assert_eq!(c.change_marker(), Some(m0));
+        c.copy("a");
+        let m1 = c.change_marker().unwrap();
+        assert_ne!(m1, m0);
+        c.write("b").unwrap();
+        assert_ne!(c.change_marker(), Some(m1));
+        assert_eq!(
+            MemoryClipboard::new()
+                .without_change_marker()
+                .change_marker(),
+            None
+        );
+    }
+
+    #[test]
+    fn blocked_write_waits_for_release() {
+        let c = MemoryClipboard::new();
+        c.block_writes(true);
+        let w = {
+            let c = c.clone();
+            std::thread::spawn(move || c.write("late").unwrap())
+        };
+        while c.blocked_writes() == 0 {
+            std::thread::yield_now();
+        }
+        assert!(c.writes().is_empty());
+        c.block_writes(false);
+        w.join().unwrap();
+        assert_eq!(c.writes(), vec!["late"]);
     }
 }

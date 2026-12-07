@@ -37,6 +37,7 @@ tracing.workspace = true       # S1+: logging (never secrets; see AGENTS.md)
 rustix.workspace = true        # S6: getuid() for the control boundary and owner checks
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true            # S8: clip/concealed.rs (autoreleasepool; approved in NW-11 r1)
 objc2-foundation.workspace = true # S8: clip/concealed.rs (pasteboard types)
 objc2-app-kit.workspace = true    # S8: clip/concealed.rs (NSPasteboard)
 

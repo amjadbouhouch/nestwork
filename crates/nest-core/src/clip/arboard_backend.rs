@@ -59,18 +59,16 @@ fn unavailable(e: &arboard::Error) -> NestError {
 
 impl Clipboard for ArboardClipboard {
     fn read(&self) -> Result<Snapshot> {
-        let before = concealed::pasteboard_is_concealed();
-        let content = self.with(|cb| match cb.get_text() {
-            Ok(t) => Ok(Content::Text(t)),
-            Err(arboard::Error::ContentNotAvailable) => Ok(Content::NoText),
-            Err(e) => Err(unavailable(&e)),
+        // Markers checked before and after the text, with the change count
+        // pinning all three to one copy (`concealed::checked_read`).
+        let (content, concealed) = concealed::checked_read(concealed::pasteboard_state, || {
+            self.with(|cb| match cb.get_text() {
+                Ok(t) => Ok(Content::Text(t)),
+                Err(arboard::Error::ContentNotAvailable) => Ok(Content::NoText),
+                Err(e) => Err(unavailable(&e)),
+            })
         })?;
-        // Checked again after the read: a password copied in between is caught.
-        let after = concealed::pasteboard_is_concealed();
-        Ok(Snapshot {
-            content,
-            concealed: before || after,
-        })
+        Ok(Snapshot { content, concealed })
     }
 
     fn write(&self, text: &str) -> Result<()> {
@@ -92,6 +90,14 @@ impl Clipboard for ArboardClipboard {
 
     fn name(&self) -> &'static str {
         "system"
+    }
+
+    fn detects_concealed(&self) -> bool {
+        concealed::SUPPORTED
+    }
+
+    fn change_marker(&self) -> Option<i64> {
+        concealed::change_count()
     }
 }
 

@@ -127,9 +127,14 @@ pub struct ClipboardPush {
     /// Fingerprint or name of the machine where the copy happened.
     #[serde(default)]
     pub origin: String,
-    /// Sender's copy counter; lets the receiver drop stale or repeated pushes.
+    /// Sender's copy counter; lets the receiver refuse stale auto pushes.
     #[serde(default)]
     pub seq: u64,
+    /// The user asked for this push (`nestwork clip push`): the receiver
+    /// applies it whatever its `seq`. Auto pushes older than the last one
+    /// applied are refused.
+    #[serde(default)]
+    pub manual: bool,
 }
 
 impl fmt::Debug for ClipboardPush {
@@ -138,6 +143,7 @@ impl fmt::Debug for ClipboardPush {
             .field("text_len", &self.text.len())
             .field("origin", &self.origin)
             .field("seq", &self.seq)
+            .field("manual", &self.manual)
             .finish()
     }
 }
@@ -275,6 +281,7 @@ mod tests {
                 text: "hi".into(),
                 origin: "nest:AAAA".into(),
                 seq: 9,
+                manual: true,
             }),
         ];
         for call in reqs {
@@ -346,11 +353,23 @@ mod tests {
     }
 
     #[test]
+    fn push_from_an_older_engine_is_not_manual() {
+        #[derive(Serialize)]
+        struct OldPush {
+            text: &'static str,
+            seq: u64,
+        }
+        let p: ClipboardPush = decode(&encode(&OldPush { text: "t", seq: 4 }).unwrap()).unwrap();
+        assert_eq!((p.seq, p.manual), (4, false));
+    }
+
+    #[test]
     fn debug_hides_clipboard_text() {
         let p = ClipboardPush {
             text: "hunter2".into(),
             origin: String::new(),
             seq: 0,
+            manual: false,
         };
         let c = ClipboardContent {
             text: Some("hunter2".into()),

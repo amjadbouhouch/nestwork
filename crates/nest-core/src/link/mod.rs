@@ -242,6 +242,7 @@ mod tests {
                 text: "hello".into(),
                 origin: a.id.fingerprint(),
                 seq: 1,
+                manual: false,
             })
             .await
             .unwrap();
@@ -792,6 +793,7 @@ mod tests {
             text: "x".repeat(n),
             origin: String::new(),
             seq: n as u64,
+            manual: false,
         };
         client
             .clipboard_push(push(MAX_CLIPBOARD_TEXT))

@@ -441,6 +441,10 @@ impl Engine {
             config.clip.clone(),
             clip_settings.auto,
         )?);
+        if clip.auto() {
+            // Saved on: what is on the clipboard now was not copied for us to send.
+            clip.take_baseline().await;
+        }
         let link_handler = Arc::new(EngineLinkHandler::new(clip.clone()));
         let (local, known) = match config.local.clone() {
             Some(l) => (l, true),

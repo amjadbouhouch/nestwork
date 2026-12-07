@@ -2138,6 +2138,7 @@ dependencies = [
  "ed25519-dalek",
  "listeners",
  "nest-testkit",
+ "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "rand",

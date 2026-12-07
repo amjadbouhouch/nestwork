@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use nest_core::NestError;
 use nest_core::approvals::PeerClaim;
-use nest_core::clip::{ClipOptions, MAX_TEXT, MemoryClipboard};
+use nest_core::clip::{ClipOptions, ClipSettings, MAX_TEXT, MemoryClipboard};
 use nest_core::engine::Engine;
 use nest_core::files::FilesOptions;
 use nest_core::identity::{Identity, PublicKey};
@@ -85,24 +85,52 @@ const DEAD: Spec = Spec {
 
 /// One engine reachable over mesh SSH.
 struct Node {
-    eng: TestEngine,
+    eng: Option<TestEngine>,
+    spec: Spec,
+    opts: NodeOpts,
     clip: MemoryClipboard,
     ssh: TestSshServer,
     _ssh_root: tempfile::TempDir,
-    _ray: FakeRay,
+    ray: FakeRay,
+}
+
+/// How a node's engine runs.
+#[derive(Clone)]
+struct NodeOpts {
+    deadline: Duration,
+    debounce: Duration,
+    clip: MemoryClipboard,
+}
+
+impl NodeOpts {
+    fn new(deadline: Duration) -> Self {
+        Self {
+            deadline,
+            debounce: DEBOUNCE,
+            clip: MemoryClipboard::new(),
+        }
+    }
 }
 
 impl Node {
     fn engine(&self) -> &Engine {
-        self.eng.engine()
+        self.eng.as_ref().expect("engine running").engine()
     }
 
     fn fingerprint(&self) -> String {
-        self.eng.fingerprint()
+        self.eng.as_ref().expect("engine running").fingerprint()
     }
 
     fn key(&self) -> PublicKey {
         self.engine().identity().public_key()
+    }
+
+    /// Stop the engine, run `between` on its home, start it again (same
+    /// home, clipboard, Rayfish and SSH server).
+    async fn restart(&mut self, between: impl FnOnce(&TempHome)) {
+        let home = self.eng.take().expect("engine running").stop().await;
+        between(&home);
+        self.eng = Some(start_engine(home, self.spec, &self.ray, &self.opts).await);
     }
 }
 
@@ -120,27 +148,34 @@ fn roster(me: Spec, all: &[Spec]) -> FakeStatus {
     FakeStatus::new(me.seed).network(network("home", RayRole::Member, peers))
 }
 
-async fn start_node(me: Spec, all: &[Spec], deadline: Duration) -> Node {
-    let ray = FakeRay::start();
-    ray.on(Kind::status(), Reply::status(roster(me, all)));
-    let clip = MemoryClipboard::new();
+async fn start_engine(home: TempHome, me: Spec, ray: &FakeRay, opts: &NodeOpts) -> TestEngine {
     let ray_socket = ray.socket().to_owned();
-    let clip_for_cfg = clip.clone();
-    let eng = TestEngine::start_with(TempHome::new().unwrap(), me.name, move |cfg| {
+    let opts = opts.clone();
+    TestEngine::start_with(home, me.name, move |cfg| {
         cfg.ray = RayClient::new(ray_socket).with_timeout(Duration::from_secs(3));
         cfg.local = Some(LocalInfo {
             name: me.name.to_owned(),
             endpoint_id: endpoint_hex(me.seed),
         });
         cfg.clip = ClipOptions {
-            clipboard: Arc::new(clip_for_cfg),
+            clipboard: Arc::new(opts.clip),
             poll_interval: POLL,
-            debounce: DEBOUNCE,
-            dial: dial_options(deadline),
+            debounce: opts.debounce,
+            dial: dial_options(opts.deadline),
         };
     })
     .await
-    .unwrap();
+    .unwrap()
+}
+
+async fn start_node(me: Spec, all: &[Spec], deadline: Duration) -> Node {
+    start_node_with(me, all, NodeOpts::new(deadline)).await
+}
+
+async fn start_node_with(me: Spec, all: &[Spec], opts: NodeOpts) -> Node {
+    let ray = FakeRay::start();
+    ray.on(Kind::status(), Reply::status(roster(me, all)));
+    let eng = start_engine(TempHome::new().unwrap(), me, &ray, &opts).await;
     // The SSH login's home: `.nestwork` there is this engine's home, as on a
     // real machine where the engine runs with the default `~/.nestwork`.
     let ssh_root = tempfile::Builder::new().prefix("ssh").tempdir().unwrap();
@@ -152,11 +187,13 @@ async fn start_node(me: Spec, all: &[Spec], deadline: Duration) -> Node {
         .await
         .unwrap();
     Node {
-        eng,
-        clip,
+        eng: Some(eng),
+        spec: me,
+        clip: opts.clip.clone(),
+        opts,
         ssh,
         _ssh_root: ssh_root,
-        _ray: ray,
+        ray,
     }
 }
 
@@ -166,7 +203,7 @@ fn write_ports(node: &Node, ports: &[(Spec, u16)]) {
     for (s, port) in ports {
         text.push_str(&format!("{:?} = {port}\n", endpoint_hex(s.seed)));
     }
-    std::fs::write(node.eng.paths().config_file(), text).unwrap();
+    std::fs::write(node.engine().paths().config_file(), text).unwrap();
 }
 
 /// Approve `key` (claimed endpoint id of `spec`) on `on`, as `nestwork approve` would.
@@ -195,9 +232,14 @@ struct Mesh {
 
 /// Engines a and b, each reachable from the other, not approved yet.
 async fn mesh() -> Mesh {
+    let o = NodeOpts::new(Duration::from_secs(10));
+    mesh_with(o.clone(), NodeOpts::new(o.deadline)).await
+}
+
+async fn mesh_with(a: NodeOpts, b: NodeOpts) -> Mesh {
     let all = [A, B];
-    let a = start_node(A, &all, Duration::from_secs(10)).await;
-    let b = start_node(B, &all, Duration::from_secs(10)).await;
+    let a = start_node_with(A, &all, a).await;
+    let b = start_node_with(B, &all, b).await;
     write_ports(&a, &[(B, b.ssh.port())]);
     write_ports(&b, &[(A, a.ssh.port())]);
     Mesh { a, b }
@@ -205,7 +247,10 @@ async fn mesh() -> Mesh {
 
 /// a and b, each approved on the other.
 async fn approved_mesh() -> Mesh {
-    let m = mesh().await;
+    approve_both(mesh().await).await
+}
+
+async fn approve_both(m: Mesh) -> Mesh {
     approve_key(&m.a, m.b.key(), B).await;
     approve_key(&m.b, m.a.key(), A).await;
     m
@@ -413,6 +458,98 @@ async fn auto_mode_sends_only_to_engines_approved_here() {
     assert_eq!(m.a.engine().clip_status().sent, 0);
 }
 
+#[tokio::test]
+async fn auto_mode_checks_the_key_not_the_endpoint_id() {
+    need_sftp_server!();
+    // b approved a, so b would accept. On a, b's endpoint id is approved,
+    // but with another engine's key: the engine answering there is not it.
+    let m = mesh().await;
+    approve_key(&m.b, m.a.key(), A).await;
+    approve_key(&m.a, Identity::generate().unwrap().public_key(), B).await;
+    m.a.engine().clip_auto(true).await.unwrap();
+    m.a.clip.copy("for the approved key only");
+    assert!(
+        eventually(WAIT, || m.a.engine().clip_status().last_error.is_some()).await,
+        "a never tried b"
+    );
+    let err = m.a.engine().clip_status().last_error.unwrap();
+    assert!(err.contains("not approved here"), "{err}");
+    assert!(err.contains(&m.b.fingerprint()), "{err}");
+    assert!(
+        m.b.ssh.recorded().connections >= 1,
+        "the endpoint-id filter passed b"
+    );
+    settle(4).await;
+    assert!(m.b.clip.writes().is_empty());
+    assert_eq!(m.a.engine().clip_status().sent, 0);
+}
+
+#[tokio::test]
+async fn pull_refuses_text_from_an_engine_not_approved_here() {
+    need_sftp_server!();
+    // b approved a (so b serves a), but a never approved b.
+    let m = mesh().await;
+    approve_key(&m.b, m.a.key(), A).await;
+    m.b.clip.copy("from an engine a does not trust");
+    let err = m.a.engine().clip_pull("b").await.unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, NestError::Clipboard(_)), "{msg}");
+    assert!(msg.contains("not approved here"), "{msg}");
+    assert!(
+        msg.contains(&format!("run `nestwork approve {}`", m.b.fingerprint())),
+        "{msg}"
+    );
+    assert!(m.a.clip.writes().is_empty());
+    assert_eq!(m.a.engine().clip_status().received, 0);
+    // b is now pending on a, so the hint works; after it, the pull does.
+    let pending = m.a.engine().pending().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].fingerprint, m.b.fingerprint());
+    m.a.engine()
+        .approve(&m.b.fingerprint(), None)
+        .await
+        .unwrap();
+    m.a.engine().clip_pull("b").await.unwrap();
+    assert_eq!(
+        m.a.clip.text().as_deref(),
+        Some("from an engine a does not trust")
+    );
+}
+
+#[tokio::test]
+async fn without_a_concealed_check_the_clipboard_is_shared_only_in_auto_mode() {
+    need_sftp_server!();
+    // b's OS cannot tell password-manager copies apart (Linux).
+    let d = Duration::from_secs(10);
+    let b = NodeOpts {
+        clip: MemoryClipboard::new().without_concealed_check(),
+        ..NodeOpts::new(d)
+    };
+    let m = approve_both(mesh_with(NodeOpts::new(d), b).await).await;
+    assert!(!m.b.engine().clip_status().concealed_check);
+    m.b.clip.copy("maybe a password");
+    let err = m.a.engine().clip_pull("b").await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("clipboard sharing is off on that machine"),
+        "{msg}"
+    );
+    assert!(msg.contains("run `nestwork clip auto on` there"), "{msg}");
+    assert!(!msg.contains("maybe a password"), "{msg}");
+    assert!(m.a.clip.writes().is_empty());
+    // Auto mode on there: approved machines may read it.
+    m.b.engine().clip_auto(true).await.unwrap();
+    m.a.engine().clip_pull("b").await.unwrap();
+    assert_eq!(m.a.clip.text().as_deref(), Some("maybe a password"));
+
+    // a has the check (macOS): it serves approved machines with auto off.
+    assert!(m.a.engine().clip_status().concealed_check);
+    assert!(!m.a.engine().clip_status().auto);
+    m.a.clip.copy("from a mac");
+    m.b.engine().clip_pull("a").await.unwrap();
+    assert_eq!(m.b.clip.text().as_deref(), Some("from a mac"));
+}
+
 // ---------------------------------------------------------------------------
 // Auto mode: echo, duplicates, ordering, off
 // ---------------------------------------------------------------------------
@@ -461,17 +598,55 @@ async fn echo_a_to_b_to_a_does_not_bounce() {
 #[tokio::test]
 async fn three_rapid_copies_last_one_wins() {
     need_sftp_server!();
-    let m = approved_mesh().await;
+    // Copies two polls apart: each one is seen, and only the debounce keeps
+    // the first two from going out.
+    let a = NodeOpts {
+        debounce: Duration::from_millis(800),
+        ..NodeOpts::new(Duration::from_secs(10))
+    };
+    let m = approve_both(mesh_with(a, NodeOpts::new(Duration::from_secs(10))).await).await;
     m.a.engine().clip_auto(true).await.unwrap();
     for t in ["one", "two", "three"] {
         m.a.clip.copy(t);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(POLL * 2).await;
     }
     assert!(eventually(WAIT, || m.b.clip.text().as_deref() == Some("three")).await);
     settle(10).await;
-    // Still the last one (no late stale push), and it was the last write.
-    assert_eq!(m.b.clip.text().as_deref(), Some("three"));
-    assert_eq!(m.b.clip.writes().last().map(String::as_str), Some("three"));
+    // Only the last copy was ever written there.
+    assert_eq!(m.b.clip.writes(), vec!["three".to_owned()]);
+    assert_eq!(m.a.engine().clip_status().sent, 1);
+}
+
+#[tokio::test]
+async fn copies_made_during_a_send_wait_and_only_the_newest_follows() {
+    need_sftp_server!();
+    let m = approved_mesh().await;
+    m.a.engine().clip_auto(true).await.unwrap();
+    // b is slow to set its clipboard: a's push of "one" stays in flight.
+    // (Released on panic too: a blocked write would hang the runtime's shutdown.)
+    struct Release(MemoryClipboard);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.block_writes(false);
+        }
+    }
+    let _release = Release(m.b.clip.clone());
+    m.b.clip.block_writes(true);
+    m.a.clip.copy("one");
+    assert!(eventually(WAIT, || m.b.clip.blocked_writes() == 1).await);
+    m.a.clip.copy("two");
+    settle(3).await;
+    m.a.clip.copy("three");
+    settle(3).await;
+    assert_eq!(m.b.clip.blocked_writes(), 1, "one push at a time per peer");
+    m.b.clip.block_writes(false);
+    assert!(eventually(WAIT, || m.b.clip.text().as_deref() == Some("three")).await);
+    settle(6).await;
+    assert_eq!(
+        m.b.clip.writes(),
+        vec!["one".to_owned(), "three".to_owned()]
+    );
+    assert_eq!(m.a.engine().clip_status().sent, 2);
 }
 
 #[tokio::test]
@@ -513,6 +688,68 @@ async fn auto_mode_persists_across_engine_restarts() {
     let home = eng.stop().await;
     let eng = TestEngine::start_with(home, "a", |_| {}).await.unwrap();
     assert!(!eng.engine().clip_status().auto);
+}
+
+#[tokio::test]
+async fn engine_start_with_auto_saved_on_does_not_send_what_is_already_copied() {
+    need_sftp_server!();
+    let mut m = approved_mesh().await;
+    m.a.clip.copy("copied before the engine started");
+    // `nestwork clip auto on` while the engine is stopped, then it starts.
+    m.a.restart(|home| ClipSettings { auto: true }.save(home.paths()).unwrap())
+        .await;
+    assert!(m.a.engine().clip_status().auto);
+    let reads = m.a.clip.reads();
+    settle(8).await;
+    assert!(m.a.clip.reads() > reads, "the watcher is running");
+    assert!(m.b.clip.writes().is_empty());
+    assert_eq!(m.b.ssh.recorded().connections, 0);
+    // A copy made after the start is sent.
+    m.a.clip.copy("copied after");
+    assert!(eventually(WAIT, || m.b.clip.text().as_deref() == Some("copied after")).await);
+    assert_eq!(m.b.clip.writes(), vec!["copied after".to_owned()]);
+}
+
+#[tokio::test]
+async fn unreadable_clip_settings_keep_auto_mode_off() {
+    let eng = TestEngine::start("a").await.unwrap();
+    eng.engine().clip_auto(true).await.unwrap();
+    let home = eng.stop().await;
+    let path = home.paths().clip_settings();
+    std::fs::write(&path, "auto = \"yes, please\"\n").unwrap();
+    let eng = TestEngine::start_with(home, "a", |_| {}).await.unwrap();
+    assert!(!eng.engine().clip_status().auto, "fail closed");
+    // Turning it on again rewrites the file.
+    eng.engine().clip_auto(true).await.unwrap();
+    let home = eng.stop().await;
+    assert!(ClipSettings::load(home.paths()).unwrap().auto);
+}
+
+#[tokio::test]
+async fn unchanged_clipboard_is_not_read_again() {
+    need_sftp_server!();
+    let n = start_node(A, &[A], Duration::from_secs(5)).await;
+    n.clip.copy("sits there");
+    n.engine().clip_auto(true).await.unwrap();
+    settle(3).await;
+    let reads = n.clip.reads();
+    settle(6).await;
+    assert_eq!(n.clip.reads(), reads, "change marker unchanged: no read");
+    n.clip.copy("new");
+    assert!(eventually(WAIT, || n.clip.reads() > reads).await);
+
+    // Without a change marker (Linux), every poll reads.
+    let opts = NodeOpts {
+        clip: MemoryClipboard::new().without_change_marker(),
+        ..NodeOpts::new(Duration::from_secs(5))
+    };
+    let n = start_node_with(A, &[A], opts).await;
+    n.clip.copy("sits there");
+    n.engine().clip_auto(true).await.unwrap();
+    settle(3).await;
+    let reads = n.clip.reads();
+    settle(3).await;
+    assert!(n.clip.reads() > reads);
 }
 
 // ---------------------------------------------------------------------------
