@@ -112,7 +112,6 @@ pub fn terminal_text(bytes: &[u8]) -> String {
         match c {
             '\n' | '\t' => out.push(c),
             '\r' if chars.peek() == Some(&'\n') => out.push(c),
-            '\\' => out.push('\\'),
             c if is_unsafe_char(c) => out.push_str(&escape_text(&c.to_string())),
             c => out.push(c),
         }

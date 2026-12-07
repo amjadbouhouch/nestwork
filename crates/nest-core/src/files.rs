@@ -476,6 +476,13 @@ impl Sftp {
                 after: Duration::from_secs(whole_secs(self.opts.request_timeout)),
             },
             SftpError::IO(_) => self.closed(),
+            // russh-sftp 4.0.0 has no variant for "the stream ended": a pending
+            // request gets `UnexpectedBehavior("sender dropped")`, a new one
+            // `UnexpectedBehavior("session closed")` (client/rawsession.rs), and a
+            // dead write half a "SendError"/"RecvError" text. Matching the text
+            // is tied to that pinned version; guarded by the tests
+            // `session_dropped_mid_read_is_an_error_not_partial_content` and
+            // `ssh_connection_dropped_before_read_is_an_error` (tests/files.rs).
             SftpError::UnexpectedBehavior(m)
                 if m.contains("session closed")
                     || m.contains("sender dropped")
