@@ -99,6 +99,11 @@ impl Paths {
         self.home.join("known_peers.toml")
     }
 
+    /// Clipboard settings the engine keeps across restarts (`clip auto on|off`). 0600.
+    pub fn clip_settings(&self) -> PathBuf {
+        self.home.join("clip.toml")
+    }
+
     /// Runtime directory for sockets and the lock file. 0700.
     pub fn run_dir(&self) -> PathBuf {
         self.home.join("run")
@@ -127,6 +132,7 @@ impl Paths {
             self.approvals(),
             self.approvals_lock(),
             self.known_peers(),
+            self.clip_settings(),
             self.run_dir(),
             self.control_socket(),
             self.link_socket(),

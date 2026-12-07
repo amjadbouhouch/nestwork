@@ -14,6 +14,7 @@
 //! calls live in [`ApprovalsApi`] so the CLI can run them on the file when no
 //! engine is running (the file lock makes that safe).
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
@@ -25,6 +26,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::approvals::{ApprovalStore, Approvals, MAX_ENDPOINT_ID_LEN, MAX_NAME_LEN, clean};
+use crate::clip::{self, ClipOptions, ClipReport, ClipSettings, ClipStatus, ClipSync};
 use crate::config::Paths;
 use crate::control::server::{
     AcceptConfig, Boundary, InstanceLock, Limits, ServerStats, SocketFile, accept_loop,
@@ -33,8 +35,9 @@ use crate::control::server::{
 use crate::control::{ControlError, ControlErrorCode, ControlRequest, ControlResponse};
 use crate::error::{NestError, Result};
 use crate::identity::{Identity, PublicKey, private_fs};
-use crate::link::{LinkConfig, LinkHandler, LinkServer, LocalInfo};
-use crate::ray::{Overview, RayClient};
+use crate::link::rpc::{ClipboardContent, ClipboardPush, RpcError};
+use crate::link::{LinkConfig, LinkHandler, LinkPeer, LinkServer, LocalInfo};
+use crate::ray::{Machine, Overview, RayClient};
 
 /// Default Rayfish poll period while the engine is in use.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -288,6 +291,8 @@ pub struct EngineConfig {
     pub max_link_connections: usize,
     pub link: LinkConfig,
     pub poll_interval: Duration,
+    /// Clipboard backend, watcher timing and dial deadlines (S8).
+    pub clip: ClipOptions,
 }
 
 impl EngineConfig {
@@ -301,6 +306,7 @@ impl EngineConfig {
             max_link_connections: 32,
             link: LinkConfig::default(),
             poll_interval: POLL_INTERVAL,
+            clip: ClipOptions::default(),
         }
     }
 }
@@ -310,11 +316,34 @@ impl EngineConfig {
 // ---------------------------------------------------------------------------
 
 /// The engine's link handler. Ping is answered by [`LinkServer`] itself;
-/// clipboard (S8) and services (S9) answer `Unsupported` until those slices.
-#[derive(Debug, Default)]
-pub struct EngineLinkHandler;
+/// the server has checked the peer's approval before any method runs.
+#[derive(Debug)]
+pub struct EngineLinkHandler {
+    clip: Arc<ClipSync>,
+}
 
-impl LinkHandler for EngineLinkHandler {}
+impl EngineLinkHandler {
+    pub fn new(clip: Arc<ClipSync>) -> Self {
+        Self { clip }
+    }
+}
+
+impl LinkHandler for EngineLinkHandler {
+    fn clipboard_push(
+        &self,
+        peer: &LinkPeer,
+        push: ClipboardPush,
+    ) -> impl Future<Output = std::result::Result<(), RpcError>> + Send {
+        self.clip.receive(peer, push)
+    }
+
+    fn clipboard_get(
+        &self,
+        peer: &LinkPeer,
+    ) -> impl Future<Output = std::result::Result<ClipboardContent, RpcError>> + Send {
+        self.clip.serve_get(peer)
+    }
+}
 
 struct Fetched {
     at: Instant,
@@ -342,6 +371,8 @@ struct Inner {
     /// One Rayfish refresh at a time.
     refresh: tokio::sync::Mutex<()>,
     link: RwLock<LinkState>,
+    link_handler: Arc<EngineLinkHandler>,
+    clip: Arc<ClipSync>,
     control_stats: Arc<ServerStats>,
     link_stats: Arc<ServerStats>,
 }
@@ -383,20 +414,34 @@ impl Engine {
     pub async fn start(config: EngineConfig) -> Result<EngineHandle> {
         let paths = config.paths.clone();
         let owner = config.boundary.owner_uid;
-        let (lock, identity) = {
+        let (lock, identity, clip_settings) = {
             let paths = paths.clone();
-            tokio::task::spawn_blocking(move || -> Result<(InstanceLock, Identity)> {
+            tokio::task::spawn_blocking(move || -> Result<(InstanceLock, Identity, ClipSettings)> {
                 private_fs::ensure_private_dir(paths.home())?;
                 prepare_run_dir(&paths.run_dir(), owner)?;
                 let lock = InstanceLock::acquire(&paths)?;
                 let identity = Identity::load_or_create(&paths)?;
-                Ok((lock, identity))
+                // Unreadable settings keep auto mode off (fail closed).
+                let clip_settings = ClipSettings::load(&paths).unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "clipboard settings unreadable; auto mode stays off");
+                    ClipSettings::default()
+                });
+                Ok((lock, identity, clip_settings))
             })
             .await
             .map_err(|e| NestError::Io(std::io::Error::other(format!("engine start: {e}"))))??
         };
         let identity = Arc::new(identity);
         let store = ApprovalStore::new(&paths);
+        let clip = Arc::new(ClipSync::new(
+            paths.clone(),
+            config.ray.clone(),
+            identity.clone(),
+            store.clone(),
+            config.clip.clone(),
+            clip_settings.auto,
+        )?);
+        let link_handler = Arc::new(EngineLinkHandler::new(clip.clone()));
         let (local, known) = match config.local.clone() {
             Some(l) => (l, true),
             None => (
@@ -411,7 +456,7 @@ impl Engine {
             identity.clone(),
             local.clone(),
             store.clone(),
-            Arc::new(EngineLinkHandler),
+            link_handler.clone(),
             config.link.clone(),
         );
         let (activity, _) = watch::channel(0usize);
@@ -432,6 +477,8 @@ impl Engine {
                     local,
                     server,
                 }),
+                link_handler,
+                clip,
                 control_stats: Arc::new(ServerStats::default()),
                 link_stats: Arc::new(ServerStats::default()),
             }),
@@ -488,6 +535,11 @@ impl Engine {
         )));
 
         tasks.push(tokio::spawn(poll_loop(engine.clone(), cancel.clone())));
+        tasks.push(tokio::spawn(clip::watcher::run(
+            engine.inner.clip.clone(),
+            engine.clone(),
+            cancel.clone(),
+        )));
 
         tracing::info!(
             fingerprint = %engine.inner.identity.fingerprint(),
@@ -596,7 +648,7 @@ impl Engine {
                 self.inner.identity.clone(),
                 local.clone(),
                 self.inner.approvals.store().clone(),
-                Arc::new(EngineLinkHandler),
+                self.inner.link_handler.clone(),
                 self.inner.link_config.clone(),
             );
             g.local = local;
@@ -688,6 +740,14 @@ impl Engine {
             }
             ControlRequest::Deny { fingerprint } => entry(self.deny(&fingerprint).await),
             ControlRequest::Revoke { fingerprint } => entry(self.revoke(&fingerprint).await),
+            ControlRequest::ClipPush { peer } => {
+                self.clip_push(&peer).await.map(ControlResponse::ClipDone)
+            }
+            ControlRequest::ClipPull { peer } => {
+                self.clip_pull(&peer).await.map(ControlResponse::ClipDone)
+            }
+            ControlRequest::ClipAuto { on } => self.clip_auto(on).await.map(ControlResponse::Clip),
+            ControlRequest::ClipStatus => Ok(ControlResponse::Clip(self.clip_status())),
             ControlRequest::Unknown => {
                 return ControlResponse::Error(ControlError::new(
                     ControlErrorCode::Unsupported,
@@ -696,6 +756,64 @@ impl Engine {
             }
         };
         res.unwrap_or_else(|e| ControlResponse::Error(ControlError::from_nest(&e)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard (S8)
+// ---------------------------------------------------------------------------
+
+impl Engine {
+    /// The engine's clipboard state (tests, diagnostics).
+    pub fn clip(&self) -> &Arc<ClipSync> {
+        &self.inner.clip
+    }
+
+    /// `name` in Rayfish status now, and the identity to claim when dialing it.
+    async fn machine_to_dial(&self, name: &str) -> Result<(Machine, LocalInfo)> {
+        let overview = self.inner.ray.overview().await?;
+        let machine = overview.find(name)?.clone();
+        Ok((machine, self.dial_identity().await))
+    }
+
+    /// Our link identity, learned from Rayfish first if still unknown.
+    async fn dial_identity(&self) -> LocalInfo {
+        let _ = self.link_server().await;
+        self.local_info()
+    }
+
+    /// `nestwork clip push <peer>`: send this machine's clipboard text.
+    pub async fn clip_push(&self, peer: &str) -> Result<ClipReport> {
+        let _active = self.activity();
+        self.inner.clip.push_to(self.machine_to_dial(peer)).await
+    }
+
+    /// `nestwork clip pull <peer>`: set this machine's clipboard to the peer's text.
+    pub async fn clip_pull(&self, peer: &str) -> Result<ClipReport> {
+        let _active = self.activity();
+        let (machine, local) = self.machine_to_dial(peer).await?;
+        self.inner.clip.pull(&machine, &local).await
+    }
+
+    /// `nestwork clip auto on|off`: saved in `clip.toml`, kept across restarts.
+    pub async fn clip_auto(&self, on: bool) -> Result<ClipStatus> {
+        self.inner.clip.set_auto(on).await
+    }
+
+    pub fn clip_status(&self) -> ClipStatus {
+        self.inner.clip.status()
+    }
+}
+
+/// Auto mode sends to the machines of the (cached) Rayfish status.
+impl clip::watcher::Targets for Engine {
+    async fn targets(&self) -> Result<(Vec<Machine>, LocalInfo)> {
+        let _active = self.activity();
+        self.refresh_peers(self.inner.poll_interval).await;
+        let machines = self.peers().map(|o| o.machines.clone()).ok_or_else(|| {
+            NestError::Engine("Rayfish status is not available; is Rayfish running?".into())
+        })?;
+        Ok((machines, self.dial_identity().await))
     }
 }
 

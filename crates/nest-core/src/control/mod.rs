@@ -22,6 +22,7 @@ pub mod server;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::clip::{ClipReport, ClipStatus};
 use crate::engine::{EngineEntry, EngineStatus};
 use crate::error::{NestError, Result};
 
@@ -54,6 +55,23 @@ pub enum ControlRequest {
     Deny { fingerprint: String },
     /// [`Engine::revoke`](crate::engine::Engine::revoke).
     Revoke { fingerprint: String },
+    /// [`Engine::clip_push`](crate::engine::Engine::clip_push) (S8).
+    ClipPush {
+        #[serde(default)]
+        peer: String,
+    },
+    /// [`Engine::clip_pull`](crate::engine::Engine::clip_pull) (S8).
+    ClipPull {
+        #[serde(default)]
+        peer: String,
+    },
+    /// [`Engine::clip_auto`](crate::engine::Engine::clip_auto) (S8).
+    ClipAuto {
+        #[serde(default)]
+        on: bool,
+    },
+    /// [`Engine::clip_status`](crate::engine::Engine::clip_status) (S8).
+    ClipStatus,
     /// A request type this build does not know.
     #[serde(other)]
     Unknown,
@@ -70,6 +88,10 @@ impl ControlRequest {
             ControlRequest::Approve { .. } => "Approve",
             ControlRequest::Deny { .. } => "Deny",
             ControlRequest::Revoke { .. } => "Revoke",
+            ControlRequest::ClipPush { .. } => "ClipPush",
+            ControlRequest::ClipPull { .. } => "ClipPull",
+            ControlRequest::ClipAuto { .. } => "ClipAuto",
+            ControlRequest::ClipStatus => "ClipStatus",
             ControlRequest::Unknown => "Unknown",
         }
     }
@@ -86,6 +108,10 @@ pub enum ControlResponse {
     Entry {
         entry: EngineEntry,
     },
+    /// Clipboard state (`ClipAuto`, `ClipStatus`).
+    Clip(ClipStatus),
+    /// A finished `ClipPush` / `ClipPull`.
+    ClipDone(ClipReport),
     Error(ControlError),
     #[serde(other)]
     Unknown,
@@ -256,6 +282,14 @@ mod tests {
             ControlRequest::Revoke {
                 fingerprint: "x".into(),
             },
+            ControlRequest::ClipPush {
+                peer: "desktop".into(),
+            },
+            ControlRequest::ClipPull {
+                peer: "desktop".into(),
+            },
+            ControlRequest::ClipAuto { on: true },
+            ControlRequest::ClipStatus,
         ];
         for r in reqs {
             let body = encode(&r).unwrap();

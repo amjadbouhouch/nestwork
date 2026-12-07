@@ -360,8 +360,8 @@ async fn two_engines_link_only_after_approval() {
     assert_eq!(entry.state, EntryState::Approved);
     let mut link = a.dial(b).await.unwrap();
     link.ping().await.unwrap();
-    // Clipboard is not offered yet (S8).
-    assert!(link.clipboard_get().await.is_err());
+    // Clipboard (S8): b's test clipboard is empty, so no text comes back.
+    assert_eq!(link.clipboard_get().await.unwrap().text, None);
     link.close().await;
 
     // The other direction still needs b approved on a.
