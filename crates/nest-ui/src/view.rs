@@ -26,6 +26,9 @@ use nest_core::engine::EngineView;
 use nest_core::ray::model::{Conn, Machine, Online, Overview, clean_message, clean_name};
 use nest_core::ray::mutate::check_ray_label;
 
+/// Invite window logic (S-M7).
+pub mod invite;
+
 /// The Rayfish version this Nestwork is built against: one pin, in
 /// [`crate::install::RAYFISH_VERSION`] (next to the binary hashes).
 pub const SUPPORTED_RAYFISH: &str = crate::install::RAYFISH_VERSION;

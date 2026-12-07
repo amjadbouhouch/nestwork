@@ -3305,8 +3305,10 @@ dependencies = [
  "nest-core",
  "nest-testkit",
  "qrcode",
+ "serde",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

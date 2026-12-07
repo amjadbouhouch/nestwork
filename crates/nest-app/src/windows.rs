@@ -8,7 +8,17 @@
 use nest_ui::view::OpenKind;
 use tauri::{AppHandle, Runtime};
 
-/// Open the window (or run the setup step) for `kind`. Stub (S-M5).
+/// Open the window (or run the setup step) for `kind`.
 pub fn open<R: Runtime>(app: &AppHandle<R>, kind: OpenKind) {
-    let _ = (app, kind);
+    match kind {
+        OpenKind::AddDevice => crate::commands::invite::open_window(app),
+        // Not built yet (other slices).
+        OpenKind::Approvals
+        | OpenKind::JoinNetwork
+        | OpenKind::SetupRayfish
+        | OpenKind::StartRayfish
+        | OpenKind::UpdateRayfish
+        | OpenKind::OpenRayfishApp
+        | OpenKind::RestartEngine => {}
+    }
 }
