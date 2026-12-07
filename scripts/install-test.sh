@@ -61,6 +61,8 @@ make_release() {
     mkdir -p "$d/app/Nestwork.app/Contents/MacOS" "$d/app/Nestwork.app/Contents/Resources" \
         "$d/app/Nestwork.app/Contents/_CodeSignature"
     app="$d/app/Nestwork.app"
+    # The stand-in script's own $1 stays literal.
+    # shellcheck disable=SC2016
     printf '#!/bin/sh\n[ "${1:-}" = --version ] && echo "nestwork %s"\nexit 0\n' "$v" >"$d/nestwork"
     cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -333,7 +335,7 @@ suite() {
     run --
     expect_rc 0 "linux install"
     [[ "$("$H/.local/bin/nestwork" --version)" == "nestwork $V" ]] || fail "linux CLI not installed"
-    [[ "$(ls -ld "$H/.local/bin" | cut -c1-10)" == drwxr-xr-x ]] || fail "~/.local/bin is not 0755"
+    [[ -n "$(find "$H/.local/bin" -maxdepth 0 -type d -perm 755)" ]] || fail "\$HOME/.local/bin is not 0755"
     called "curl [--proto] [=file] [--proto-redir] [=file] [--tlsv1.2]" || fail "curl flags: $(cat "$NWT/calls")"
     called "nestwork-v$V-linux-aarch64.tar.gz" || fail "wrong archive"
     expect_out 'PATH does not include ~/.local/bin' "linux PATH hint"
@@ -600,7 +602,7 @@ suite() {
 # sh, plus dash or bash so that both run it (Debian's sh is dash, macOS's is bash).
 shells=${NWT_SHELLS:-}
 if [[ -z "$shells" ]]; then
-    shells=sh
+    shells='sh'
     case "$(readlink /bin/sh 2>/dev/null || true)" in
         *dash) if command -v bash >/dev/null; then shells="sh bash"; fi ;;
         *) if command -v dash >/dev/null; then shells="sh dash"; fi ;;
