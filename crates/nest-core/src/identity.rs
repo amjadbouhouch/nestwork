@@ -637,7 +637,11 @@ pub(crate) mod private_fs {
         File::open(dir).and_then(|d| d.sync_all()).map_err(|e| {
             NestError::Io(std::io::Error::new(
                 e.kind(),
-                format!("cannot sync {}: {e}", dir.display()),
+                format!(
+                    "cannot sync {}: {e}. The change may already be saved, \
+                     but it may not survive a crash",
+                    dir.display()
+                ),
             ))
         })
     }
@@ -1075,6 +1079,9 @@ mod tests {
         std::fs::set_permissions(paths.home(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let msg = res.unwrap_err().to_string();
         assert!(msg.contains("cannot sync"), "{msg}");
+        assert!(msg.contains("may already be saved"), "{msg}");
+        // It was: the rename happened before the failed sync.
+        assert_eq!(std::fs::read(&target).unwrap(), b"x");
     }
 
     #[test]
