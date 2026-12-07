@@ -59,8 +59,13 @@ cur=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' 
     || die "not every workspace crate is at $cur (each must use version.workspace = true)"
 IFS=. read -r c1 c2 c3 <<<"$cur"
 IFS=. read -r n1 n2 n3 <<<"$new"
+# The workspace starts at its first release version (0.1.0), so the first
+# release keeps it: the same version is allowed while no release tag exists.
+# The tag and CHANGELOG-section checks above still apply.
 if ! ((n1 > c1 || (n1 == c1 && (n2 > c2 || (n2 == c2 && n3 > c3))))); then
-    die "$new is not newer than the current version $cur"
+    if [[ "$new" != "$cur" || -n "$(git tag --list 'v*')" ]]; then
+        die "$new is not newer than the current version $cur"
+    fi
 fi
 
 # --- CHANGELOG ---------------------------------------------------------------

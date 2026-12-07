@@ -155,9 +155,22 @@ expect_fail release_refuses_existing_tag 'already exists' "$repo/scripts/release
 ok release_refuses_existing_tag
 
 repo=$(new_repo older)
+git -C "$repo" tag v0.0.1
 expect_fail release_refuses_same_version 'not newer' "$repo/scripts/release.sh" 0.1.0
 expect_fail release_refuses_older_version 'not newer' "$repo/scripts/release.sh" 0.0.9
 ok release_refuses_version_not_newer
+
+# First release: the workspace already has its first version and no release
+# tag exists yet, so the same version is cut (only CHANGELOG.md changes).
+repo=$(new_repo first)
+awk '/^## \[0.1.0\]/ { exit } { print }' "$repo/CHANGELOG.md" >"$repo/CHANGELOG.new" \
+    && mv "$repo/CHANGELOG.new" "$repo/CHANGELOG.md"
+git -C "$repo" commit -q -am "docs: no released section"
+out=$("$repo/scripts/release.sh" 0.1.0 2>&1) || fail "release_first_keeps_the_version: $out"
+[[ "$(git -C "$repo" cat-file -t refs/tags/v0.1.0)" == tag ]] || fail "first release: v0.1.0 is not an annotated tag"
+grep -qx 'version = "0.1.0"' "$repo/Cargo.toml" || fail "first release changed the version"
+grep -q '^## \[0.1.0\] - ' "$repo/CHANGELOG.md" || fail "first release: no 0.1.0 section"
+ok release_first_keeps_the_version
 
 repo=$(new_repo empty-notes)
 awk '/^### Added/ && !s { s = 1; next } /^- The first thing\./ { next } { print }' \
