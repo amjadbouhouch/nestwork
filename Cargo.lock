@@ -3239,6 +3239,7 @@ dependencies = [
  "nest-core",
  "nest-testkit",
  "nest-ui",
+ "rustix",
  "tauri",
  "tauri-build",
  "tempfile",
