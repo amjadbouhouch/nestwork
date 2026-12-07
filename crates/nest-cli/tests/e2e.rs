@@ -215,7 +215,9 @@ async fn two_machines_end_to_end() {
     let so = ok(&run(&a, &argv).await, "exec quoting");
     let want: String = hostile.iter().map(|h| format!("[{h}]\n")).collect();
     assert_eq!(so, want);
+    // One SSH login per command so far (ls, cat, two execs), all as alice.
     let rec = b.ssh().recorded();
+    assert_eq!(rec.auth_attempts.len(), 4, "{rec:?}");
     assert!(
         rec.auth_attempts
             .iter()
@@ -252,7 +254,9 @@ async fn two_machines_end_to_end() {
     assert_eq!(clip_b.text().as_deref(), Some(sent));
     assert_eq!(b.engine().clip_status().received, 1);
     // Over mesh SSH streamlocal to b's link socket.
+    // Both pushes (refused, then sent) reached b's link socket.
     let rec = b.ssh().recorded();
+    assert_eq!(rec.direct_streamlocal.len(), 2, "{rec:?}");
     assert!(
         rec.direct_streamlocal
             .iter()
