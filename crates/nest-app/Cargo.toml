@@ -24,9 +24,12 @@ workspace = true
 tauri.workspace = true
 nest-core.workspace = true
 nest-ui.workspace = true
+tokio.workspace = true         # S-M5: live.rs (Watch loop timers), spawn_blocking
+arboard.workspace = true       # S-M5: copy a device name / address (plain text)
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 tauri-build.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tempfile.workspace = true
+nest-testkit.workspace = true  # S-M5: fake Rayfish for the toggle tests

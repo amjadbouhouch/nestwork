@@ -11,4 +11,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+nest-core.workspace = true     # S-M5: view.rs builds the menu from engine/Rayfish types
 qrcode.workspace = true        # S-M0/S-M7: qr.rs (SVG only)
