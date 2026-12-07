@@ -18,15 +18,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 const USER: &str = "alice";
 
+/// The system `sftp-server`. Missing is a test failure, not a skip: these
+/// tests are the proof that S4 works.
 macro_rules! need_sftp_server {
     () => {
-        match sftp_server_path() {
-            Some(p) => p,
-            None => {
-                eprintln!("skip: no OpenSSH sftp-server on this machine");
-                return;
-            }
-        }
+        sftp_server_path().expect(
+            "OpenSSH sftp-server not found: install it (Debian/Ubuntu: \
+             `apt-get install openssh-sftp-server`; macOS ships /usr/libexec/sftp-server)",
+        )
     };
 }
 
@@ -375,11 +374,16 @@ fn cut_sftp_server(dir: &Path, real: &Path, bytes: usize) -> PathBuf {
     // sftp-server writes into a FIFO; `dd bs=1` passes on exactly `bytes`
     // bytes unbuffered (`head -c` would buffer), then the script kills
     // sftp-server and exits, which closes the channel mid-reply.
+    // stdin is saved on fd 3 first: POSIX sh without job control gives a
+    // background job /dev/null as stdin before its own redirections run, so
+    // `0<&0` on the job would read /dev/null (dash does this; macOS sh does not).
     fs::write(
         &script,
         format!(
             "#!/bin/sh\nrm -f '{fifo}'; mkfifo '{fifo}' || exit 1\n\
-             '{real}' 0<&0 >'{fifo}' &\npid=$!\n\
+             exec 3<&0\n\
+             '{real}' <&3 >'{fifo}' 3<&- &\npid=$!\n\
+             exec 3<&-\n\
              dd bs=1 count={bytes} <'{fifo}' 2>/dev/null\n\
              kill $pid\n",
             fifo = fifo.display(),

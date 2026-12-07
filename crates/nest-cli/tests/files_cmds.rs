@@ -17,12 +17,14 @@ use nest_testkit::ssh_server::{TestSshServer, sftp_server_path};
 
 const USER: &str = "alice";
 
+/// Missing `sftp-server` fails the test (it must not pass silently).
 macro_rules! need_sftp_server {
     () => {
-        if sftp_server_path().is_none() {
-            eprintln!("skip: no OpenSSH sftp-server on this machine");
-            return;
-        }
+        assert!(
+            sftp_server_path().is_some(),
+            "OpenSSH sftp-server not found: install it (Debian/Ubuntu: \
+             `apt-get install openssh-sftp-server`; macOS ships /usr/libexec/sftp-server)"
+        );
     };
 }
 
