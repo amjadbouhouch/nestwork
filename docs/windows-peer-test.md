@@ -85,5 +85,6 @@ Run 2026-12-07, win1 = WSL2 Ubuntu (Path B, kernel 5.15.167.4-microsoft-standard
 | 11 | pass | | before share: curl timeout; after: `shared-ok` |
 | 12 | pass | | `Done. Nothing else lets TCP port 8765 in…`; curl timeout again |
 | 13 | pass | | `forward win1:8799 --local 18799` → `forwarded-ok`; Ctrl-C exit 0 |
-| 14–15 | | | needs `ray ssh deny`/`allow` on win1 |
+| 14 | pass | | `win1 (<WIN1_ID>) refused SSH login as <WINDOWS_USER>. On that machine, allow this one: `ray ssh allow <network> <this machine> --user <WINDOWS_USER>`` (placeholders only, no peer text) |
+| 15 | | | re-allow pending |
 | extra | pass | | `trust-reset win1` forgot the key; next `ls` re-pinned it; `ls win1:/no/such/dir` → `not found`, exit 1 |
