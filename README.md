@@ -26,9 +26,17 @@ Nestwork talks to a running Rayfish daemon (v0.5.21) and never modifies it.
 
 ## Install
 
-Release builds and install scripts: coming in v0.1.0.
+macOS and Linux, for your user (no sudo):
 
-Until then, build from source with Rust (the version in `rust-toolchain.toml`):
+```sh
+curl -fsSL https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.sh | sh
+```
+
+macOS gets `Nestwork.app` and the `nestwork` command (`~/.local/bin`); Linux gets the `nestwork`
+command and engine. Pinning a version, upgrade, uninstall, verifying downloads and installing
+Rayfish (`--with-rayfish`): [docs/install.md](docs/install.md). Windows: planned.
+
+From source, with Rust (the version in `rust-toolchain.toml`):
 
 ```sh
 cargo build --release -p nest-cli     # target/release/nestwork

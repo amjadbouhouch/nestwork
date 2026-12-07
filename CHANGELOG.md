@@ -24,3 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release archives for macOS (Apple silicon, Intel: `Nestwork.app` and `nestwork`) and Linux
   (x86_64, aarch64: static `nestwork`), with `SHA256SUMS`, GitHub build attestations and
   third-party license notices.
+- `install.sh` for macOS and Linux (`curl -fsSL …/install.sh | sh`): installs one pinned release
+  per user without sudo, checks every download against the SHA-256 built into it, upgrades and
+  downgrades in place, uninstalls (`--uninstall`, `--purge`); `--with-rayfish` installs Rayfish on
+  macOS with one sudo prompt and prints the pinned steps on Linux
+  ([docs/install.md](docs/install.md)).
