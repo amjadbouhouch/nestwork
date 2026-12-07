@@ -357,7 +357,9 @@ async fn exec_exit_signal_reports_name_and_128_plus_n() {
         ("kill -USR2 $$", "USR2", 128 + USR2),
     ] {
         let (io, _stdin, _stdout, _stderr) = pipes();
-        let argv = ["sh", "-c", cmd].map(String::from).to_vec();
+        // `exec`: the remote shell becomes the process that dies (dash, the
+        // Linux /bin/sh, does not exec the last command on its own).
+        let argv = ["exec", "sh", "-c", cmd].map(String::from).to_vec();
         let outcome = bounded(term::exec(&r.session, &argv, io, Controls::default()))
             .await
             .unwrap();

@@ -254,7 +254,8 @@ async fn exec_forwards_stdin_with_eof_and_raw_bytes_both_ways() {
 async fn exec_remote_signal_is_named_and_exits_128_plus_n() {
     let e = env().await;
     let out = e
-        .run(&["exec", "desktop", "--", "sh", "-c", "kill -TERM $$"])
+        // `exec`: the remote shell itself dies (dash does not exec the last command).
+        .run(&["exec", "desktop", "--", "exec", "sh", "-c", "kill -TERM $$"])
         .await;
     assert_eq!(out.status.code(), Some(143), "{}", text(&out.stderr));
     let err = text(&out.stderr);
