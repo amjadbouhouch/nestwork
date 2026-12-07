@@ -946,6 +946,19 @@ mod tests {
         let (a, b, c) = (side("alice"), side("bob"), side("carol"));
         b.approve(a.id.public_key(), "alice").await;
         b.approve(c.id.public_key(), "carol").await;
+        // First contact pins bob's key on the client: a file write with two
+        // fsyncs, which can take longer than 500 ms on a loaded CI runner
+        // (NW-29). Do it here, against a server with the normal budget, so
+        // every handshake under the 500 ms budget below writes nothing.
+        let (warm, _) = server_of(&b, fast());
+        for s in [&a, &c] {
+            let (res, t) = connect(s, &b, &warm).await;
+            res.unwrap().close().await;
+            server_result(t).await.unwrap();
+        }
+        let writes = || [&a, &b, &c].map(|s| s.store.write_count());
+        let writes_before = writes();
+
         let cfg = LinkConfig {
             handshake_timeout: Duration::from_millis(500),
             max_connections: 32,
@@ -973,12 +986,17 @@ mod tests {
                 Err(NestError::Timeout { .. })
             ));
         }
+        // A timed-out connection gives its slot back before its task ends.
+        assert_eq!(srv.free_handshake_slots(), 8);
         let (res, t) = connect(&c, &b, &srv).await;
         res.unwrap().close().await;
         server_result(t).await.unwrap();
         alice.ping().await.unwrap();
         alice.close().await;
         server_result(task).await.unwrap();
+        // Nothing above touched the disk, so the 500 ms budget timed only
+        // the handshake itself.
+        assert_eq!(writes(), writes_before);
     }
 
     /// Outcome counts: [accepted, not approved, refused for capacity, timed out].
