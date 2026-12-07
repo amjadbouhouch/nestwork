@@ -5,7 +5,11 @@
 /// capability must grant; with the list declared, an ungranted command is
 /// refused (Tauri ACL). Keep in sync with `commands::handler`.
 #[cfg(target_os = "macos")]
-const APP_COMMANDS: &[&str] = &[];
+const APP_COMMANDS: &[&str] = &[
+    "approvals_load",
+    "approvals_decide_request",
+    "approvals_decide_engine",
+];
 
 fn main() {
     // Branch on the target, not the host (`cfg!` in a build script is the host).

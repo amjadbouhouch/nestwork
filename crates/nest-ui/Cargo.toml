@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 qrcode.workspace = true        # S-M0/S-M7: qr.rs (SVG only)
 nest-core.workspace = true     # S-M3: setup.rs probes Rayfish; S-M5: view.rs menu from engine/Rayfish types
+serde.workspace = true         # S-M8: the Approvals page model crosses to the webview as JSON
 
 [dev-dependencies]
 tempfile.workspace = true      # S-M3: install script tests (fake root dirs)
