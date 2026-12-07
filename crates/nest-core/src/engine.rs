@@ -279,7 +279,8 @@ pub struct EngineConfig {
     /// Name and Rayfish endpoint id this engine claims in link handshakes.
     /// `None`: learned from Rayfish `Status` (tests set it; no Rayfish there).
     pub local: Option<LocalInfo>,
-    /// Who may connect and own `run/`. Tests change it to simulate another uid.
+    /// Who may connect and own `run/`. Only `Boundary::default()` outside
+    /// tests (overrides need the `test-boundary` feature).
     pub boundary: Boundary,
     /// Control socket caps and timeouts.
     pub control: Limits,

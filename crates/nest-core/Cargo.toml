@@ -10,6 +10,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Lets tests replace the control boundary's uid checks (Boundary setters).
+# Only nest-testkit enables it; shipped builds never do.
+test-boundary = []
+
 [dependencies]
 thiserror.workspace = true
 

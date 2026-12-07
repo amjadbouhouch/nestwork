@@ -50,15 +50,21 @@ pub type PeerUidFn = Arc<dyn Fn(&UnixStream) -> std::io::Result<u32> + Send + Sy
 
 /// Who may use our sockets and own our runtime dir.
 ///
-/// Production uses [`Boundary::default`]: our real uid and the kernel's peer
-/// credentials. Tests replace either to simulate another uid (tests cannot
-/// change uid); the CLI never does.
+/// The only constructor is [`Boundary::default`]: our real uid and the
+/// kernel's peer credentials. Tests simulate another uid (they cannot change
+/// uid) with the setters behind the `test-boundary` cargo feature, which only
+/// `nest-testkit` turns on; shipped builds (CLI, later the UI) cannot weaken
+/// the check.
+///
+/// A peer engine whose mesh SSH login is root reaches `run/link.sock` as
+/// uid 0 (Rayfish connects as the login account) and is refused like any
+/// other uid that is not ours.
 #[derive(Clone)]
 pub struct Boundary {
     /// The only uid allowed to connect, and the required owner of `run/`.
-    pub owner_uid: u32,
+    pub(crate) owner_uid: u32,
     /// How the peer's uid is read from an accepted connection.
-    pub peer_uid: PeerUidFn,
+    pub(crate) peer_uid: PeerUidFn,
 }
 
 impl Default for Boundary {
@@ -79,6 +85,23 @@ impl std::fmt::Debug for Boundary {
 }
 
 impl Boundary {
+    /// The only uid allowed to connect.
+    pub fn owner_uid(&self) -> u32 {
+        self.owner_uid
+    }
+
+    /// Tests only: expect `uid` as the owner of `run/` and of peers.
+    #[cfg(feature = "test-boundary")]
+    pub fn set_owner_uid(&mut self, uid: u32) {
+        self.owner_uid = uid;
+    }
+
+    /// Tests only: read the peer's uid with `f` instead of the kernel.
+    #[cfg(feature = "test-boundary")]
+    pub fn set_peer_uid(&mut self, f: PeerUidFn) {
+        self.peer_uid = f;
+    }
+
     /// Is the peer of `stream` our own uid? An error reading the credentials
     /// counts as "no".
     pub fn allows(&self, stream: &UnixStream) -> std::result::Result<(), Option<u32>> {

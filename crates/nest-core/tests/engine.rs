@@ -129,7 +129,7 @@ async fn run_dir_owned_by_another_uid_refuses_start() {
     let home = TempHome::new().unwrap();
     let p = home.paths().clone();
     let mut cfg = TestEngine::config(&home, "a");
-    cfg.boundary.owner_uid = uid() + 1;
+    cfg.boundary.set_owner_uid(uid() + 1);
     let err = Engine::start(cfg).await.expect_err("start must be refused");
     let msg = err.to_string();
     assert!(msg.contains("owned by uid"), "{msg}");
@@ -161,7 +161,7 @@ async fn connection_from_another_uid_is_closed_without_reply() {
     let other = uid() + 1;
     let e = TestEngine::start_with(home, "a", |c| {
         // Every peer looks like another user.
-        c.boundary.peer_uid = Arc::new(move |_| Ok(other));
+        c.boundary.set_peer_uid(Arc::new(move |_| Ok(other)));
     })
     .await
     .unwrap();
@@ -191,7 +191,8 @@ async fn connection_from_another_uid_is_closed_without_reply() {
 async fn credential_error_counts_as_another_uid() {
     let home = TempHome::new().unwrap();
     let e = TestEngine::start_with(home, "a", |c| {
-        c.boundary.peer_uid = Arc::new(|_| Err(std::io::Error::other("no creds")));
+        c.boundary
+            .set_peer_uid(Arc::new(|_| Err(std::io::Error::other("no creds"))));
     })
     .await
     .unwrap();
