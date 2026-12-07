@@ -19,6 +19,11 @@
 //! also refuse auto pushes older than the last one they applied (sequence
 //! numbers, [`ClipSync::receive`]), so the last copy wins.
 //!
+//! Auto mode off, then on again, never sends a copy queued before: every
+//! [`ClipSync::set_auto`] starts a new generation, turning it off empties
+//! every peer slot, and a sender checks the generation before dialing and
+//! again right before the push ([`ClipSync::is_current`]).
+//!
 //! Echo guard: texts this engine wrote after a receive or pull are recorded
 //! by hash ([`ClipSync::claim_new`]), so they are never sent back.
 //! The same text copied twice in a row is sent once.
@@ -161,24 +166,42 @@ async fn send_loop<T: Targets>(
     // Per peer (endpoint id): the slot its sender task takes the next copy from.
     let mut peers: HashMap<String, watch::Sender<Option<Job>>> = HashMap::new();
     let mut tasks = JoinSet::new();
+    let mut auto = sync.subscribe_auto();
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
+            r = auto.changed() => {
+                if r.is_err() { break }
+                if !*auto.borrow_and_update() {
+                    // Auto mode off: every queued copy is dropped (senders
+                    // end after any push in flight).
+                    peers.clear();
+                }
+                continue;
+            }
             r = latest.changed() => if r.is_err() { break },
         }
         let Some(out) = latest.borrow_and_update().clone() else {
             continue;
         };
-        if !sync.auto() {
+        if !sync.is_current(&out) {
             continue;
         }
-        let (machines, local) = match targets.targets().await {
+        let listed = tokio::select! {
+            _ = cancel.cancelled() => break,
+            t = targets.targets() => t,
+        };
+        let (machines, local) = match listed {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, "clipboard: cannot list machines; not sent");
                 continue;
             }
         };
+        // Auto mode may have changed while Rayfish answered.
+        if !sync.is_current(&out) {
+            continue;
+        }
         let targets = sync.auto_targets(machines).await;
         if targets.is_empty() {
             tracing::debug!("clipboard: no approved machine online; nothing sent");
@@ -219,12 +242,78 @@ async fn peer_sender(
         let Some(job) = slot.borrow_and_update().clone() else {
             continue;
         };
-        if !sync.auto() {
+        // Copied before auto mode last changed: never sent. `send_auto_one`
+        // checks again right before the push.
+        if !sync.is_current(&job.out) {
             continue;
         }
         tokio::select! {
             _ = cancel.cancelled() => return,
             _ = sync.send_auto_one(&job.machine, &job.local, &job.out) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::approvals::ApprovalStore;
+    use crate::clip::{ClipOptions, MemoryClipboard};
+    use crate::config::Paths;
+    use crate::identity::Identity;
+    use crate::ray::RayClient;
+
+    /// Rayfish that never answers.
+    struct Stuck(Arc<AtomicBool>);
+
+    impl Targets for Stuck {
+        async fn targets(&self) -> Result<(Vec<Machine>, LocalInfo)> {
+            self.0.store(true, Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn stops_while_waiting_for_the_machine_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(tmp.path().join("home")).unwrap();
+        let clip = MemoryClipboard::new();
+        let opts = ClipOptions {
+            clipboard: Arc::new(clip.clone()),
+            poll_interval: Duration::from_millis(10),
+            debounce: Duration::from_millis(10),
+            ..ClipOptions::default()
+        };
+        let sync = Arc::new(
+            ClipSync::new(
+                paths.clone(),
+                RayClient::new(tmp.path().join("no-ray.sock")),
+                Arc::new(Identity::generate().unwrap()),
+                ApprovalStore::new(&paths),
+                opts,
+                false,
+            )
+            .unwrap(),
+        );
+        sync.set_auto(true).await.unwrap();
+        let asked = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run(sync, Stuck(asked.clone()), cancel.clone()));
+        clip.copy("new copy");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !asked.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the watcher never asked for machines");
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the watcher did not stop while Rayfish was silent")
+            .unwrap();
     }
 }

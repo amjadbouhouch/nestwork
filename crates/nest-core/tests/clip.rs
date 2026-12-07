@@ -530,11 +530,13 @@ async fn without_a_concealed_check_the_clipboard_is_shared_only_in_auto_mode() {
     m.b.clip.copy("maybe a password");
     let err = m.a.engine().clip_pull("b").await.unwrap_err();
     let msg = err.to_string();
+    // The hint is a's own text for b's SharingOff code.
+    assert!(matches!(err, NestError::Clipboard(_)), "{msg}");
+    assert!(msg.contains("clipboard sharing is off on \"b\""), "{msg}");
     assert!(
-        msg.contains("clipboard sharing is off on that machine"),
+        msg.contains("run `nestwork clip auto on` on that machine"),
         "{msg}"
     );
-    assert!(msg.contains("run `nestwork clip auto on` there"), "{msg}");
     assert!(!msg.contains("maybe a password"), "{msg}");
     assert!(m.a.clip.writes().is_empty());
     // Auto mode on there: approved machines may read it.
@@ -647,6 +649,40 @@ async fn copies_made_during_a_send_wait_and_only_the_newest_follows() {
         vec!["one".to_owned(), "three".to_owned()]
     );
     assert_eq!(m.a.engine().clip_status().sent, 2);
+}
+
+#[tokio::test]
+async fn copy_queued_before_auto_off_is_not_sent_after_auto_on() {
+    need_sftp_server!();
+    let m = approved_mesh().await;
+    m.a.engine().clip_auto(true).await.unwrap();
+    struct Release(MemoryClipboard);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.block_writes(false);
+        }
+    }
+    let _release = Release(m.b.clip.clone());
+    // "in flight" is being pushed (b is slow); "queued" waits in b's slot.
+    m.b.clip.block_writes(true);
+    m.a.clip.copy("in flight");
+    assert!(eventually(WAIT, || m.b.clip.blocked_writes() == 1).await);
+    m.a.clip.copy("queued");
+    settle(3).await;
+    // Off, then on again, before b finishes.
+    m.a.engine().clip_auto(false).await.unwrap();
+    m.a.engine().clip_auto(true).await.unwrap();
+    m.b.clip.block_writes(false);
+    assert!(eventually(WAIT, || m.b.clip.text().as_deref() == Some("in flight")).await);
+    settle(8).await;
+    assert_eq!(m.b.clip.writes(), vec!["in flight".to_owned()]);
+    // A copy made after auto mode came back on is sent.
+    m.a.clip.copy("after");
+    assert!(eventually(WAIT, || m.b.clip.text().as_deref() == Some("after")).await);
+    assert_eq!(
+        m.b.clip.writes(),
+        vec!["in flight".to_owned(), "after".to_owned()]
+    );
 }
 
 #[tokio::test]

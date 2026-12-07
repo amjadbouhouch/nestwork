@@ -21,6 +21,7 @@ struct State {
     /// Every text written by the engine, in order.
     writes: Vec<String>,
     fail_reads: bool,
+    fail_writes: bool,
     /// Bumped on every copy and write.
     changes: i64,
     /// Writes wait while this is set ([`MemoryClipboard::block_writes`]).
@@ -67,6 +68,7 @@ impl MemoryClipboard {
                     reads: 0,
                     writes: Vec::new(),
                     fail_reads: false,
+                    fail_writes: false,
                     changes: 0,
                     block_writes: false,
                     blocked_writes: 0,
@@ -150,6 +152,11 @@ impl MemoryClipboard {
     pub fn fail_reads(&self, fail: bool) {
         self.lock().fail_reads = fail;
     }
+
+    /// Make writes fail.
+    pub fn fail_writes(&self, fail: bool) {
+        self.lock().fail_writes = fail;
+    }
 }
 
 impl Clipboard for MemoryClipboard {
@@ -170,6 +177,11 @@ impl Clipboard for MemoryClipboard {
                 s = self.state.1.wait(s).unwrap_or_else(|e| e.into_inner());
             }
             s.blocked_writes -= 1;
+        }
+        if s.fail_writes {
+            return Err(NestError::Clipboard(
+                "test clipboard refused the write".into(),
+            ));
         }
         s.snapshot = Snapshot {
             content: Content::Text(text.to_owned()),

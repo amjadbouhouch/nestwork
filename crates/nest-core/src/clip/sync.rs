@@ -25,6 +25,7 @@
 //! peer names only.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -218,16 +219,19 @@ pub struct Outgoing {
     text: Arc<str>,
     hash: TextHash,
     seq: u64,
+    /// Auto-mode generation it was copied in ([`ClipSync::is_current`]).
+    generation: u64,
 }
 
 impl std::fmt::Debug for Outgoing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Outgoing({} bytes, {}, seq {})",
+            "Outgoing({} bytes, {}, seq {}, gen {})",
             self.text.len(),
             self.hash,
-            self.seq
+            self.seq,
+            self.generation
         )
     }
 }
@@ -242,6 +246,10 @@ pub struct ClipSync {
     hasher: Hasher,
     opts: ClipOptions,
     auto: watch::Sender<bool>,
+    /// Bumped by every [`ClipSync::set_auto`]: a copy from an older
+    /// generation is never sent, so nothing queued before auto mode went
+    /// off goes out after it comes back on.
+    generation: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -268,21 +276,21 @@ fn refused(message: impl Into<String>) -> RpcError {
 /// Refusal of an auto push older than the last one applied from that engine.
 pub const STALE_MSG: &str = "older than the last copy received";
 
-/// Refusal of `ClipboardGet` on an OS without the concealed check, while
-/// auto mode is off there. Names no peer-supplied text; short enough for
-/// the 200-character cap the dialing side puts on a peer's message.
-pub const SHARING_OFF_MSG: &str = "clipboard sharing is off on that machine: it cannot spot \
-     password-manager copies, so it shares only in auto mode. To share it, run \
-     `nestwork clip auto on` there";
+/// Message of the [`ErrorCode::SharingOff`] refusal (`ClipboardGet` on an
+/// OS without the concealed check, auto mode off). No command in it: the
+/// dialing side writes its own hint from the code.
+pub const SHARING_OFF_MSG: &str =
+    "clipboard sharing is off on this machine (no password-manager check, auto mode off)";
 
-/// Upper bound of one `clip push` / `clip pull` inside the engine: the
-/// Rayfish lookup, the whole dial, one request and its reply, and closing
-/// (one more write). The CLI waits a little longer than this for the
-/// engine's answer.
+/// Upper bound of one `clip push` / `clip pull` inside the engine: two
+/// Rayfish calls (the peer lookup, and learning our own identity on first
+/// use), the whole dial, one request and its reply. The link is closed in
+/// the background after the answer ([`ClipSync::close_later`]), so the
+/// close is not part of it. The CLI waits a little longer than this.
 pub fn transfer_timeout(dial: &DialOptions) -> Duration {
-    crate::ray::client::DEFAULT_TIMEOUT
+    crate::ray::client::DEFAULT_TIMEOUT * 2
         + dial.deadline
-        + dial.link.write_timeout * 2
+        + dial.link.write_timeout
         + dial.link.read_timeout
 }
 
@@ -313,6 +321,7 @@ impl ClipSync {
             hasher: Hasher::new()?,
             opts,
             auto: watch::channel(auto).0,
+            generation: AtomicU64::new(0),
             state: Mutex::new(State::default()),
         })
     }
@@ -346,6 +355,8 @@ impl ClipSync {
     /// changes only if the file was written. Turning it on takes the
     /// baseline first ([`ClipSync::take_baseline`]).
     pub async fn set_auto(&self, on: bool) -> Result<ClipStatus> {
+        // First: copies queued until now are dropped, whatever happens next.
+        self.generation.fetch_add(1, Ordering::SeqCst);
         let paths = self.paths.clone();
         tokio::task::spawn_blocking(move || ClipSettings { auto: on }.save(&paths))
             .await
@@ -356,6 +367,12 @@ impl ClipSync {
         self.auto.send_replace(on);
         tracing::info!(auto = on, "clipboard auto mode changed");
         Ok(self.status())
+    }
+
+    /// Whether auto mode is on and `out` was copied in its current
+    /// generation (not before a [`ClipSync::set_auto`]).
+    pub fn is_current(&self, out: &Outgoing) -> bool {
+        self.auto() && out.generation == self.generation.load(Ordering::SeqCst)
     }
 
     /// Baseline: what is on the clipboard now is not a new copy, so auto
@@ -519,27 +536,43 @@ impl ClipSync {
         }))
     }
 
-    /// Dial `machine`, push `msg`, close. With `require_approved`, the
-    /// answering engine must be approved here ([`ClipSync::ensure_approved`]).
-    /// Returns the peer's label.
+    /// Dial `machine`, push `msg`, close (in the background). `auto` = an
+    /// auto-mode copy: the answering engine must be approved here
+    /// ([`ClipSync::ensure_approved`]) and the copy still current
+    /// ([`ClipSync::is_current`]) right before the push. Returns the peer's
+    /// label, or `None` when an auto copy was dropped.
     async fn push_link(
         &self,
         machine: &Machine,
         local: &LocalInfo,
         msg: ClipboardPush,
-        require_approved: bool,
-    ) -> Result<String> {
+        auto: Option<&Outgoing>,
+    ) -> Result<Option<String>> {
         let mut link = self.dialer.dial(machine, local).await?;
         let res = async {
-            if require_approved {
+            if let Some(out) = auto {
                 self.ensure_approved(&link, machine, "not sent").await?;
+                if !self.is_current(out) {
+                    return Ok(false);
+                }
             }
-            link.clipboard_push(msg).await
+            link.clipboard_push(msg).await.map(|()| true)
         }
         .await;
         let label = link.label().to_owned();
-        link.close().await;
-        res.map(|()| label)
+        self.close_later(link);
+        res.map(|sent| sent.then_some(label))
+    }
+
+    /// Close `link` on its own task, bounded: the answer (already in) does
+    /// not wait for the SSH close.
+    fn close_later(&self, link: PeerLink) {
+        let bound = self.opts.dial.link.write_timeout + self.opts.dial.ssh.op_timeout;
+        tokio::spawn(async move {
+            if tokio::time::timeout(bound, link.close()).await.is_err() {
+                tracing::debug!("link close timed out");
+            }
+        });
     }
 
     /// `nestwork clip push <peer>`: send this machine's clipboard text to the
@@ -559,7 +592,10 @@ impl ClipSync {
         let bytes = text.len();
         let (machine, local) = target.await?;
         let msg = self.push_msg(text, self.next_seq(), true);
-        let label = self.push_link(&machine, &local, msg, false).await?;
+        let label = self
+            .push_link(&machine, &local, msg, None)
+            .await?
+            .expect("a manual push is never dropped");
         self.record_sent(&label, bytes);
         tracing::info!(peer = %label, bytes, hash = %hash, "clipboard pushed");
         Ok(ClipReport {
@@ -580,7 +616,7 @@ impl ClipSync {
             link.clipboard_get().await
         }
         .await;
-        link.close().await;
+        self.close_later(link);
         let text = match res?.text {
             Some(t) if !t.is_empty() => t,
             _ => {
@@ -624,19 +660,14 @@ impl ClipSync {
         }
         let hash = self.hash(&text);
         let bytes = text.len();
-        if seq != 0 {
-            let mut s = self.lock();
-            // Keyed by the verified key, never by the claimed endpoint id.
-            let key = peer.key.to_bytes();
-            let last = s.last_in.get(&key).copied();
-            if !manual && last.is_some_and(|l| seq <= l) {
+        // Keyed by the verified key, never by the claimed endpoint id.
+        let key = peer.key.to_bytes();
+        if seq != 0 && !manual {
+            let last = self.lock().last_in.get(&key).copied();
+            if last.is_some_and(|l| seq <= l) {
                 tracing::info!(peer = %name, bytes, "clipboard push older than the last copy received; refused");
                 return Err(refused(STALE_MSG));
             }
-            if s.last_in.len() >= MAX_SENDERS && last.is_none() {
-                s.last_in.clear();
-            }
-            s.last_in.insert(key, last.map_or(seq, |l| l.max(seq)));
         }
         // Before the write: the watcher must never see it as a new copy.
         self.mark_written(hash);
@@ -646,6 +677,15 @@ impl ClipSync {
                 ErrorCode::Internal,
                 "the clipboard could not be set on that machine",
             ));
+        }
+        // Only once applied: a failed write does not make a retry look stale.
+        if seq != 0 {
+            let mut s = self.lock();
+            let last = s.last_in.get(&key).copied();
+            if s.last_in.len() >= MAX_SENDERS && last.is_none() {
+                s.last_in.clear();
+            }
+            s.last_in.insert(key, last.map_or(seq, |l| l.max(seq)));
         }
         self.record_received(&name, bytes);
         tracing::info!(peer = %name, bytes, hash = %hash, manual, "clipboard received");
@@ -658,7 +698,7 @@ impl ClipSync {
         let name = clean(&peer.name, 64);
         if !self.clipboard.detects_concealed() && !self.auto() {
             tracing::info!(peer = %name, "clipboard get refused: sharing is off (no concealed check)");
-            return Err(refused(SHARING_OFF_MSG));
+            return Err(RpcError::new(ErrorCode::SharingOff, SHARING_OFF_MSG));
         }
         let snap = super::read(&self.clipboard).await.map_err(|e| {
             tracing::warn!(error = %e, "clipboard read failed");
@@ -692,6 +732,7 @@ impl ClipSync {
                 text: Arc::from(text),
                 hash: self.hash(text),
                 seq: self.next_seq(),
+                generation: self.generation.load(Ordering::SeqCst),
             }),
             Err(Unsendable::NoText) => None,
             Err(why) => {
@@ -729,10 +770,18 @@ impl ClipSync {
     /// Auto mode: send `out` to one machine, if the engine answering there
     /// is approved here by key. Logs and records the outcome (no text).
     pub async fn send_auto_one(&self, m: &Machine, local: &LocalInfo, out: &Outgoing) -> bool {
-        let msg = self.push_msg(out.text.to_string(), out.seq, false);
         let bytes = out.text.len();
-        match self.push_link(m, local, msg, true).await {
-            Ok(label) => {
+        if !self.is_current(out) {
+            tracing::debug!(bytes, hash = %out.hash, "clipboard: auto mode changed since this copy; not sent");
+            return false;
+        }
+        let msg = self.push_msg(out.text.to_string(), out.seq, false);
+        match self.push_link(m, local, msg, Some(out)).await {
+            Ok(None) => {
+                tracing::debug!(bytes, hash = %out.hash, "clipboard: auto mode changed during the dial; not sent");
+                false
+            }
+            Ok(Some(label)) => {
                 self.record_sent(&label, bytes);
                 tracing::info!(peer = %label, bytes, hash = %out.hash, "clipboard sent (auto)");
                 true
@@ -897,6 +946,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_write_does_not_make_the_retry_stale() {
+        let f = fx();
+        f.clip.fail_writes(true);
+        let e = f
+            .sync
+            .receive(&f.peer, auto_push("x", 10))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Internal);
+        f.clip.fail_writes(false);
+        f.sync.receive(&f.peer, auto_push("x", 10)).await.unwrap();
+        assert_eq!(f.clip.writes(), vec!["x"]);
+        assert!(f.sync.receive(&f.peer, auto_push("y", 10)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn every_set_auto_retires_earlier_copies() {
+        let f = fx();
+        f.sync.set_auto(true).await.unwrap();
+        let snap = Snapshot {
+            content: super::super::Content::Text("queued".into()),
+            concealed: false,
+        };
+        let out = f.sync.outgoing(&snap).unwrap();
+        assert!(f.sync.is_current(&out));
+        f.sync.set_auto(false).await.unwrap();
+        assert!(!f.sync.is_current(&out));
+        f.sync.set_auto(true).await.unwrap();
+        assert!(!f.sync.is_current(&out), "off then on: still retired");
+        // Even `on` while already on retires it.
+        let out = f.sync.outgoing(&snap).unwrap();
+        f.sync.set_auto(true).await.unwrap();
+        assert!(!f.sync.is_current(&out));
+        // Dropped before any dial (no Rayfish here: a dial would fail and
+        // be recorded as an error).
+        let local = LocalInfo {
+            name: "a".into(),
+            endpoint_id: "ep-a".into(),
+        };
+        assert!(
+            !f.sync
+                .send_auto_one(&machine_for_test(), &local, &out)
+                .await
+        );
+        assert_eq!(f.sync.status().last_error, None);
+    }
+
+    fn machine_for_test() -> Machine {
+        Machine {
+            endpoint_id: "ep".into(),
+            short_id: "ep".into(),
+            hostname: Some("b".into()),
+            networks: Vec::new(),
+            state: Online::Online,
+            conn: None,
+            rtt_ms: None,
+            is_coordinator: false,
+            own_device: false,
+            incompatible: false,
+            user_identity: None,
+        }
+    }
+
+    #[tokio::test]
     async fn receive_refuses_empty_and_oversized() {
         let f = fx();
         let e = f.sync.receive(&f.peer, auto_push("", 1)).await.unwrap_err();
@@ -946,10 +1059,13 @@ mod tests {
         let e = f.sync.serve_get(&f.peer).await.unwrap_err();
         assert_eq!(
             (e.code, e.message.as_str()),
-            (ErrorCode::Refused, SHARING_OFF_MSG)
+            (ErrorCode::SharingOff, SHARING_OFF_MSG)
         );
-        assert!(e.message.contains("`nestwork clip auto on`"));
-        const { assert!(SHARING_OFF_MSG.len() <= 200) };
+        assert!(
+            !e.message.contains('`'),
+            "no command from this side: {}",
+            e.message
+        );
         assert_eq!(
             f.clip.reads(),
             reads,
@@ -1031,11 +1147,13 @@ mod tests {
     fn transfer_timeout_covers_lookup_dial_and_one_request() {
         let d = DialOptions::default();
         let t = transfer_timeout(&d);
-        assert!(
-            t >= d.deadline + d.link.read_timeout + d.link.write_timeout,
-            "{t:?}"
+        // Peer lookup + our identity (two Rayfish calls), dial, push, reply;
+        // the close runs after the answer.
+        let ray = crate::ray::client::DEFAULT_TIMEOUT;
+        assert_eq!(
+            t,
+            ray + ray + d.deadline + d.link.write_timeout + d.link.read_timeout
         );
-        assert!(t > d.deadline + crate::ray::client::DEFAULT_TIMEOUT);
     }
 
     #[test]
