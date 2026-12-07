@@ -26,9 +26,9 @@ use nest_core::engine::EngineView;
 use nest_core::ray::model::{Conn, Machine, Online, Overview, clean_message, clean_name};
 use nest_core::ray::mutate::check_ray_label;
 
-/// The Rayfish version this Nestwork is built against (the `ray-proto` tag
-/// in the root Cargo.toml; bump together).
-pub const SUPPORTED_RAYFISH: &str = "0.5.21";
+/// The Rayfish version this Nestwork is built against: one pin, in
+/// [`crate::install::RAYFISH_VERSION`] (next to the binary hashes).
+pub const SUPPORTED_RAYFISH: &str = crate::install::RAYFISH_VERSION;
 
 /// Device rows shown at most; the rest are summed up in one row.
 pub const MAX_DEVICE_ROWS: usize = 25;

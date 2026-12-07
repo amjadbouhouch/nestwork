@@ -25,7 +25,7 @@ tauri.workspace = true
 nest-core.workspace = true
 nest-ui.workspace = true
 tokio.workspace = true         # S-M4: --engine runs Engine::start; S-M5: live.rs timers, spawn_blocking
-rustix.workspace = true        # S-M4: getuid() for launchctl's gui/<uid> domain
+rustix.workspace = true        # S-M4: getuid() for launchctl's gui/<uid> domain; S-M3: privileged uid check
 arboard.workspace = true       # S-M5: copy a device name / address (plain text)
 
 [target.'cfg(target_os = "macos")'.build-dependencies]

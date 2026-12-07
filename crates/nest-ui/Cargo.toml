@@ -11,5 +11,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-nest-core.workspace = true     # S-M5: view.rs builds the menu from engine/Rayfish types
 qrcode.workspace = true        # S-M0/S-M7: qr.rs (SVG only)
+nest-core.workspace = true     # S-M3: setup.rs probes Rayfish; S-M5: view.rs menu from engine/Rayfish types
+
+[dev-dependencies]
+tempfile.workspace = true      # S-M3: install script tests (fake root dirs)
+nest-testkit.workspace = true  # S-M3: fake Rayfish for the Status probe
+tokio.workspace = true         # S-M3: runtime for the probe test
