@@ -703,5 +703,7 @@ fn done_text(network: Option<&NetworkDone>, active: bool) -> String {
     text
 }
 
-#[cfg(test)]
+// Unix only until the Windows app slices (plan-xplat X-WA*): these tests use
+// the fake Rayfish daemon (a Unix socket) or macOS paths and tools.
+#[cfg(all(test, unix))]
 mod tests;

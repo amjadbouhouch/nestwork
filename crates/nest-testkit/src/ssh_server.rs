@@ -44,6 +44,10 @@
 //! - `direct-tcpip`: connects to host:port from this machine.
 //! - `direct-streamlocal`: connects to the Unix socket path.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// runs commands with /bin/sh and serves Unix streamlocal.
+#![cfg(unix)]
+
 use std::collections::HashMap;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};

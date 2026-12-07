@@ -5,6 +5,10 @@
 //! output change: `UPDATE_GOLDEN=1 cargo test -p nest-cli --test ray_cmds`,
 //! then review the diff.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 

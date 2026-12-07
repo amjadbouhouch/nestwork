@@ -2,6 +2,10 @@
 //! `machines` as a real binary, in temp homes. Slice S6.
 //! No Rayfish (a socket path nothing listens on), no network, no sudo.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Output, Stdio};

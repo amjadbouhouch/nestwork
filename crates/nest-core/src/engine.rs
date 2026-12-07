@@ -35,7 +35,7 @@ use crate::clip::{self, ClipOptions, ClipReport, ClipSettings, ClipStatus, ClipS
 use crate::config::Paths;
 use crate::control::server::{
     AcceptConfig, Boundary, InstanceLock, Limits, ServerStats, accept_loop, bind_socket,
-    busy_frame, prepare_run_dir, serve_control,
+    busy_frame, prepare_run_dir_owned, serve_control,
 };
 use crate::control::{
     ControlError, ControlErrorCode, ControlRequest, ControlResponse, MAX_RESPONSE,
@@ -610,14 +610,22 @@ impl Engine {
     /// Refused: `run/` (or home) a symlink, not private, or owned by another
     /// uid; another engine holding the lock (`EngineAlreadyRunning`); a live
     /// socket at either path.
+    ///
+    /// Windows (X-W0): `Unsupported` before anything is touched; the control
+    /// pipe and the link transport come with X-W1/X-W3.
     pub async fn start(config: EngineConfig) -> Result<EngineHandle> {
+        if cfg!(windows) {
+            return Err(NestError::Unsupported(
+                crate::control::transport::ENGINE_NOT_YET,
+            ));
+        }
         let paths = config.paths.clone();
         let owner = config.boundary.owner_uid;
         let (lock, identity, clip_settings) = {
             let paths = paths.clone();
             tokio::task::spawn_blocking(move || -> Result<(InstanceLock, Identity, ClipSettings)> {
                 private_fs::ensure_private_dir(paths.home())?;
-                prepare_run_dir(&paths.run_dir(), owner)?;
+                prepare_run_dir_owned(&paths.run_dir(), owner)?;
                 let lock = InstanceLock::acquire(&paths)?;
                 let identity = Identity::load_or_create(&paths)?;
                 // Unreadable settings keep auto mode off (fail closed).

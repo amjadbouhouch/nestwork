@@ -4,12 +4,16 @@
 //! shuts it down cleanly: both sockets removed, exit 0. The signal handlers
 //! are installed before the sockets exist, so a signal that arrives as soon
 //! as the engine is reachable is still a clean stop.
+//!
+//! Windows: Ctrl-C and closing the console stop it (X-W0); the engine itself
+//! is not yet on Windows, so today it exits 2 with that message.
 
 use std::process::ExitCode;
 
 use nest_core::Paths;
 use nest_core::engine::{Engine, EngineConfig};
 use nest_core::ray::RayClient;
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
 /// Run the Nestwork engine in the foreground (Ctrl-C stops it)
@@ -17,8 +21,16 @@ use tokio::signal::unix::{SignalKind, signal};
 pub struct Args {}
 
 pub async fn run(_args: Args) -> anyhow::Result<ExitCode> {
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = (
+        signal(SignalKind::interrupt())?,
+        signal(SignalKind::terminate())?,
+    );
+    #[cfg(windows)]
+    let (mut interrupt, mut terminate) = (
+        tokio::signal::windows::ctrl_c()?,
+        tokio::signal::windows::ctrl_close()?,
+    );
     let paths = Paths::from_env()?;
     let handle = Engine::start(EngineConfig::new(paths.clone(), RayClient::from_env())).await?;
     println!("Nestwork engine running.");

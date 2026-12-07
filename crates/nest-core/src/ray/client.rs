@@ -6,6 +6,9 @@
 //! The socket path comes from `NEST_RAY_SOCKET`, else the per-OS default.
 //! We never call `ray_proto::ipc::connect`/`set_socket_path`: that path is a
 //! process-global set-once value.
+//!
+//! Windows (X-W0): no transport yet; every request returns `Unsupported`
+//! (exit 2 in the CLI). X-W2 brings the named-pipe client.
 
 use std::error::Error as StdError;
 use std::ffi::OsString;
@@ -14,11 +17,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ray_proto::ipc::{self, IpcMessage, NodeStatus};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio_util::codec::LengthDelimitedCodecError;
 
 use super::model::{Conn, Machine, Overview, PingReport, clean_message, clean_text};
 use crate::config::NEST_RAY_SOCKET_ENV;
+use crate::control::transport::Stream;
 use crate::error::{NestError, Result};
 
 /// Default per-request timeout.
@@ -51,9 +56,13 @@ pub fn ping_timeout(base: Duration, count: u32, interval: Duration) -> Duration 
         .saturating_add(per_probe.saturating_mul(count))
 }
 
-/// Where the Rayfish daemon listens on this OS.
+/// Where the Rayfish daemon listens on this OS. Windows: Rayfish's fixed
+/// pipe (rf:ray-proto/src/ipc.rs:1909,1946), shown in messages only until
+/// X-W2.
 pub fn default_socket_path() -> PathBuf {
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        PathBuf::from(r"\\.\pipe\rayfish")
+    } else if cfg!(target_os = "macos") {
         PathBuf::from("/var/run/rayfish.sock")
     } else {
         PathBuf::from("/var/run/rayfish/rayfish.sock")
@@ -131,7 +140,7 @@ impl RayClient {
         op: &str,
         msg: IpcMessage,
         timeout: Duration,
-        verify: impl FnOnce(&UnixStream) -> Result<()> + Send,
+        verify: impl FnOnce(&Stream) -> Result<()> + Send,
     ) -> Result<IpcMessage> {
         let reply = match tokio::time::timeout(timeout, self.exchange_with(msg, verify)).await {
             Ok(reply) => reply?,
@@ -152,11 +161,9 @@ impl RayClient {
     async fn exchange_with(
         &self,
         msg: IpcMessage,
-        verify: impl FnOnce(&UnixStream) -> Result<()>,
+        verify: impl FnOnce(&Stream) -> Result<()>,
     ) -> Result<IpcMessage> {
-        let stream = UnixStream::connect(&self.socket)
-            .await
-            .map_err(|e| self.connect_error(e))?;
+        let stream = self.connect_stream().await?;
         verify(&stream)?;
         let mut framed = ipc::framed(stream);
         ipc::send(&mut framed, msg)
@@ -167,6 +174,22 @@ impl RayClient {
             .map_err(|e| transport_error(Stage::Reply, e.chain()))
     }
 
+    #[cfg(unix)]
+    async fn connect_stream(&self) -> Result<Stream> {
+        UnixStream::connect(&self.socket)
+            .await
+            .map_err(|e| self.connect_error(e))
+    }
+
+    /// Windows (X-W0): no Rayfish transport yet (X-W2).
+    #[cfg(windows)]
+    async fn connect_stream(&self) -> Result<Stream> {
+        Err(NestError::Unsupported(
+            crate::control::transport::RAYFISH_NOT_YET,
+        ))
+    }
+
+    #[cfg(unix)]
     fn connect_error(&self, e: std::io::Error) -> NestError {
         match e.kind() {
             // No socket file, or a stale one nobody listens on.
@@ -375,6 +398,8 @@ mod tests {
             default_socket_path(),
             PathBuf::from("/var/run/rayfish/rayfish.sock")
         );
+        #[cfg(windows)]
+        assert_eq!(default_socket_path(), PathBuf::from(r"\\.\pipe\rayfish"));
     }
 
     #[test]

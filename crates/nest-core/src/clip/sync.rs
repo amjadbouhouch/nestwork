@@ -1298,12 +1298,15 @@ mod tests {
         assert!(!ClipSettings::default().auto);
         ClipSettings { auto: true }.save(&paths).unwrap();
         assert!(ClipSettings::load(&paths).unwrap().auto);
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(paths.clip_settings())
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(paths.clip_settings())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         std::fs::write(paths.clip_settings(), "auto = \"yes\"").unwrap();
         assert!(ClipSettings::load(&paths).is_err());
     }

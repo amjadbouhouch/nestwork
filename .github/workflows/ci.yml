@@ -3,6 +3,9 @@
 # - linux: the same image as the old local Docker proof
 #   (~/.crew/nestwork/linux-test.sh).
 # - macos: the GitHub macOS runner with the toolchain from rust-toolchain.toml.
+# - windows: the GitHub Windows runner (MSVC host), check.sh under Git Bash.
+#   nest-core and nest-cli build and test; the engine's transports are not
+#   on Windows yet (X-W0; plan-xplat §2).
 # Every action is pinned to a full commit SHA; the comment names its release.
 name: ci
 
@@ -73,6 +76,32 @@ jobs:
         run: brew install fish
       # The runner's rustup installs the channel and components named in
       # rust-toolchain.toml (rustup >= 1.28: no argument = the toolchain file).
+      - name: Rust toolchain
+        run: rustup toolchain install && rustc -vV
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: scripts/check.sh
+        run: scripts/check.sh
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        # Git Bash: check.sh and unsafe-guard.sh run as on the other OSes.
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      # private_fs tests: the runner may create symlinks (admin), so a
+      # missing symlink privilege is a failure, not a skip.
+      NW_REQUIRE_SYMLINKS: "1"
+    steps:
+      # .gitattributes keeps LF; the bash scripts and include_str! tests need it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: rustup toolchain install && rustc -vV
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

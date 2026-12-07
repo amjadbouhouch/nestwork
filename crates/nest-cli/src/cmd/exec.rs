@@ -155,10 +155,20 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_utf8_argument_is_a_usage_error() {
         use std::os::unix::ffi::OsStringExt;
         let e = utf8_argv(vec![OsString::from_vec(vec![b'a', 0xff])]).unwrap_err();
+        assert!(matches!(e, NestError::Usage(_)), "{e}");
+    }
+
+    /// Windows twin: an unpaired surrogate is the argument that is not UTF-8.
+    #[cfg(windows)]
+    #[test]
+    fn non_utf8_argument_is_a_usage_error() {
+        use std::os::windows::ffi::OsStringExt;
+        let e = utf8_argv(vec![OsString::from_wide(&[u16::from(b'a'), 0xD800])]).unwrap_err();
         assert!(matches!(e, NestError::Usage(_)), "{e}");
     }
 }

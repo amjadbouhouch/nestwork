@@ -50,6 +50,10 @@
 //! networks created here); then the fake creates the network or flips its
 //! data plane ([`FakeRay::set_active`]) and answers with Rayfish's texts.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// the fake daemon listens on a Unix socket.
+#![cfg(unix)]
+
 use std::collections::{HashMap, VecDeque};
 use std::mem::Discriminant;
 use std::net::Ipv6Addr;

@@ -1,6 +1,10 @@
 //! `nest_core::ray::mutate` against the strict fake daemon: every request is
 //! asserted field by field with `take_requests()`. Slice S2.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};

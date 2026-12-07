@@ -15,7 +15,9 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use nest_core::term::{self, Controls, LocalSignal, RawMode, SessionIo, TermSize, Terminal};
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
+#[cfg(unix)]
 use tokio::sync::mpsc;
 
 use super::{remote, session};
@@ -98,12 +100,17 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         if let Some(raw) = &raw {
             term::install_panic_hook(raw.restorer());
         }
+        // Windows: no SIGWINCH; resizes come with X-W4 (crossterm events).
+        #[cfg(unix)]
+        let resize = if interactive {
+            Some(resize_events()?)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let resize = None;
         let controls = Controls {
-            resize: if interactive {
-                Some(resize_events()?)
-            } else {
-                None
-            },
+            resize,
             stop: Some(session::stop_signals(
                 &stop_signals_for(interactive),
                 raw.as_ref().map(RawMode::restorer),
@@ -124,6 +131,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
 }
 
 /// SIGWINCH → the new terminal size.
+#[cfg(unix)]
 fn resize_events() -> std::io::Result<mpsc::Receiver<TermSize>> {
     let mut winch = signal(SignalKind::window_change())?;
     let (tx, rx) = mpsc::channel(4);

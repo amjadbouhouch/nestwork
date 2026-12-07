@@ -151,30 +151,37 @@ impl Paths {
 mod tests {
     use super::*;
 
+    /// `p` (written Unix style) as an absolute path on this OS: Windows
+    /// needs a drive for a path to be absolute.
+    fn abs(p: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("C:{p}"))
+        } else {
+            PathBuf::from(p)
+        }
+    }
+
     #[test]
     fn nest_home_unset_uses_dot_nestwork_in_user_home() {
-        let p = Paths::resolve(None, Some("/Users/alice".into())).unwrap();
-        assert_eq!(p.home(), Path::new("/Users/alice/.nestwork"));
-        assert_eq!(
-            p.identity_key(),
-            Path::new("/Users/alice/.nestwork/identity.key")
-        );
+        let p = Paths::resolve(None, Some(abs("/Users/alice"))).unwrap();
+        assert_eq!(p.home(), abs("/Users/alice/.nestwork"));
+        assert_eq!(p.identity_key(), abs("/Users/alice/.nestwork/identity.key"));
         assert_eq!(
             p.control_socket(),
-            Path::new("/Users/alice/.nestwork/run/control.sock")
+            abs("/Users/alice/.nestwork/run/control.sock")
         );
     }
 
     #[test]
     fn nest_home_empty_counts_as_unset() {
-        let p = Paths::resolve(Some("".into()), Some("/home/bob".into())).unwrap();
-        assert_eq!(p.home(), Path::new("/home/bob/.nestwork"));
+        let p = Paths::resolve(Some("".into()), Some(abs("/home/bob"))).unwrap();
+        assert_eq!(p.home(), abs("/home/bob/.nestwork"));
     }
 
     #[test]
     fn nest_home_set_puts_every_path_under_it() {
         let tmp = tempfile::tempdir().unwrap();
-        let p = Paths::resolve(Some(tmp.path().into()), Some("/home/bob".into())).unwrap();
+        let p = Paths::resolve(Some(tmp.path().into()), Some(abs("/home/bob"))).unwrap();
         assert_eq!(p.home(), tmp.path());
         for path in p.all() {
             assert!(path.starts_with(tmp.path()), "{} escapes", path.display());
@@ -198,7 +205,7 @@ mod tests {
 
     #[test]
     fn relative_nest_home_is_rejected() {
-        let err = Paths::resolve(Some("rel/dir".into()), Some("/h".into())).unwrap_err();
+        let err = Paths::resolve(Some("rel/dir".into()), Some(abs("/h"))).unwrap_err();
         assert!(matches!(err, NestError::Config(m) if m.contains("absolute")));
     }
 
@@ -208,7 +215,7 @@ mod tests {
             Paths::at("relative/home"),
             Err(NestError::Config(m)) if m.contains("absolute")
         ));
-        assert!(Paths::at("/abs/home").is_ok());
+        assert!(Paths::at(abs("/abs/home")).is_ok());
     }
 
     #[test]
@@ -243,6 +250,8 @@ mod tests {
             ])
             .env(CHILD, "1")
             .env("HOME", home)
+            // Windows: `home_dir` reads USERPROFILE.
+            .env("USERPROFILE", home)
             .env_remove(NEST_HOME_ENV);
             if let Some(dir) = nest_home {
                 cmd.env(NEST_HOME_ENV, dir);

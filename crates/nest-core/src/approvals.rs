@@ -35,7 +35,10 @@
 //!   is older than [`PENDING_REFRESH_SECS`].
 
 use std::fs::Metadata;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -431,6 +434,7 @@ type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 /// What identifies one version of the file without reading it. The atomic
 /// write makes a new inode each time; `mode` makes a `chmod` force a re-read
 /// (which then refuses an open mode).
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     dev: u64,
@@ -441,7 +445,22 @@ struct Stamp {
     mode: u32,
 }
 
+/// Windows: std has no file index without an open handle, so the stamp is
+/// size, last-write time (100 ns units), creation time and attributes. The
+/// temp file of each atomic write has its own write time. Limit: two writes
+/// of the same size within one clock tick of each other look alike; X-W1
+/// (the first slice that runs an engine on Windows) revisits this.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    written: u64,
+    created: u64,
+    attributes: u32,
+}
+
 impl Stamp {
+    #[cfg(unix)]
     fn of(m: &Metadata) -> Self {
         Self {
             dev: m.dev(),
@@ -450,6 +469,16 @@ impl Stamp {
             mtime: m.mtime(),
             mtime_nsec: m.mtime_nsec(),
             mode: m.mode(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn of(m: &Metadata) -> Self {
+        Self {
+            len: m.len(),
+            written: m.last_write_time(),
+            created: m.creation_time(),
+            attributes: m.file_attributes(),
         }
     }
 
@@ -739,6 +768,7 @@ fn write_file(paths: &Paths, data: &Approvals) -> Result<Metadata> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -780,8 +810,11 @@ mod tests {
         assert_eq!(d.pending[0].endpoint_id, "ep-laptop");
         assert_eq!(d.pending[0].first_seen, 1_000);
         assert!(d.approved.is_empty());
-        let mode = std::fs::metadata(s.path()).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(s.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[tokio::test]
@@ -849,12 +882,15 @@ mod tests {
         s.admit(claim(k, "a")).await.unwrap();
         s.approve(k.fingerprint(), None).await.unwrap();
         assert!(s.approved(&k).await.unwrap().is_some());
-        std::fs::set_permissions(s.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(
-            s.approved(&k).await.is_err(),
-            "cached answer must not hide a bad file"
-        );
-        std::fs::set_permissions(s.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(s.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                s.approved(&k).await.is_err(),
+                "cached answer must not hide a bad file"
+            );
+            std::fs::set_permissions(s.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         std::fs::write(s.path(), "approved = 7").unwrap();
         assert!(s.approved(&k).await.is_err());
     }
@@ -1019,13 +1055,16 @@ mod tests {
     async fn broken_or_open_file_is_refused() {
         let (_t, s, _) = store();
         s.admit(claim(key(), "a")).await.unwrap();
-        std::fs::set_permissions(s.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
-        let msg = s.load().await.unwrap_err().to_string();
-        assert!(msg.contains("chmod 600"), "{msg}");
-        // Writes refuse too (they read first), so nothing is overwritten.
-        assert!(s.admit(claim(key(), "b")).await.is_err());
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(s.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+            let msg = s.load().await.unwrap_err().to_string();
+            assert!(msg.contains("chmod 600"), "{msg}");
+            // Writes refuse too (they read first), so nothing is overwritten.
+            assert!(s.admit(claim(key(), "b")).await.is_err());
 
-        std::fs::set_permissions(s.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(s.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         std::fs::write(s.path(), "approved = 7").unwrap();
         assert!(matches!(s.load().await, Err(NestError::Config(_))));
     }
@@ -1050,6 +1089,8 @@ mod tests {
         }
     }
 
+    /// Windows: reparse points are refused by `private_fs` (its tests).
+    #[cfg(unix)]
     #[tokio::test]
     async fn symlinked_file_is_refused() {
         let (t, s, _) = store();
@@ -1255,14 +1296,18 @@ mod tests {
         for k in &early {
             assert!(engine.approved(k).await.unwrap().is_some());
         }
-        let mode = std::fs::metadata(engine.inner.paths.approvals_lock())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(engine.inner.paths.approvals_lock())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn symlinked_lock_file_is_refused() {
         let (t, s, _) = store();

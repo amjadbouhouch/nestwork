@@ -1,6 +1,10 @@
 //! The engine and its local control boundary, in temp homes. Slice S6.
 //! No Rayfish (a socket path nothing listens on, or `FakeRay`), no network.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

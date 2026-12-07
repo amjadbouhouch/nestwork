@@ -2,6 +2,10 @@
 //! answers `Status` and `FirewallSshShow`, the testkit SSH server on `::1`
 //! runs the system `sftp-server` over a temp tree. Slice S4.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::fs;
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};

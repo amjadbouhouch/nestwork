@@ -20,36 +20,46 @@
 //!   wait for a request, not the engine's work on it: a `Watch` long-poll
 //!   (≤ [`WATCH_MAX_WAIT`](crate::engine::WATCH_MAX_WAIT)) runs between two
 //!   reads and is ended early if the client goes away meanwhile.
+//!
+//! Windows (X-W0): no sockets yet ([`super::transport`]); [`bind_socket`]
+//! returns `Unsupported`. The locks and `run/` checks work as on Unix, with
+//! Windows' private-dir rules (`identity::private_fs`).
 
 use std::fs::File;
 use std::future::Future;
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Paths;
+use crate::control::transport::{Listener, Stream};
 use crate::control::{
     ControlError, ControlRequest, ControlResponse, MAX_REQUEST, MAX_RESPONSE, frame_bytes,
     read_frame, write_frame,
 };
 use crate::engine::Engine;
 use crate::error::{NestError, Result};
-use crate::identity::private_fs::{self, FileId};
+#[cfg(unix)]
+use crate::identity::private_fs::FileId;
+use crate::identity::private_fs::{self, Owner};
 use crate::link::codec::decode;
 
 /// Longest socket path we bind (macOS `sun_path` is 104 bytes with the NUL).
 pub const MAX_SOCKET_PATH: usize = 103;
 
 /// Returns the uid of the process on the other end of a Unix stream.
-pub type PeerUidFn = Arc<dyn Fn(&UnixStream) -> std::io::Result<u32> + Send + Sync>;
+#[cfg(unix)]
+pub type PeerUidFn = Arc<dyn Fn(&Stream) -> std::io::Result<u32> + Send + Sync>;
 
 /// Who may use our sockets and own our runtime dir.
 ///
@@ -62,19 +72,25 @@ pub type PeerUidFn = Arc<dyn Fn(&UnixStream) -> std::io::Result<u32> + Send + Sy
 /// A peer engine whose mesh SSH login is root reaches `run/link.sock` as
 /// uid 0 (Rayfish connects as the login account) and is refused like any
 /// other uid that is not ours.
+///
+/// Windows (X-W0): no connection can be accepted yet, so [`Boundary::allows`]
+/// refuses everything; `owner_uid` stands for the profile rule of
+/// `identity::private_fs`. X-W1 brings the pipe DACL and the pid check.
 #[derive(Clone)]
 pub struct Boundary {
     /// The only uid allowed to connect, and the required owner of `run/`.
-    pub(crate) owner_uid: u32,
+    pub(crate) owner_uid: Owner,
     /// How the peer's uid is read from an accepted connection.
+    #[cfg(unix)]
     pub(crate) peer_uid: PeerUidFn,
 }
 
 impl Default for Boundary {
     fn default() -> Self {
         Self {
-            owner_uid: private_fs::current_uid(),
-            peer_uid: Arc::new(|s: &UnixStream| s.peer_cred().map(|c| c.uid())),
+            owner_uid: private_fs::current_owner(),
+            #[cfg(unix)]
+            peer_uid: Arc::new(|s: &Stream| s.peer_cred().map(|c| c.uid())),
         }
     }
 }
@@ -89,30 +105,38 @@ impl std::fmt::Debug for Boundary {
 
 impl Boundary {
     /// The only uid allowed to connect.
+    #[cfg(unix)]
     pub fn owner_uid(&self) -> u32 {
         self.owner_uid
     }
 
     /// Tests only: expect `uid` as the owner of `run/` and of peers.
-    #[cfg(feature = "test-boundary")]
+    #[cfg(all(unix, feature = "test-boundary"))]
     pub fn set_owner_uid(&mut self, uid: u32) {
         self.owner_uid = uid;
     }
 
     /// Tests only: read the peer's uid with `f` instead of the kernel.
-    #[cfg(feature = "test-boundary")]
+    #[cfg(all(unix, feature = "test-boundary"))]
     pub fn set_peer_uid(&mut self, f: PeerUidFn) {
         self.peer_uid = f;
     }
 
     /// Is the peer of `stream` our own uid? An error reading the credentials
     /// counts as "no".
-    pub fn allows(&self, stream: &UnixStream) -> std::result::Result<(), Option<u32>> {
+    #[cfg(unix)]
+    pub fn allows(&self, stream: &Stream) -> std::result::Result<(), Option<u32>> {
         match (self.peer_uid)(stream) {
             Ok(uid) if uid == self.owner_uid => Ok(()),
             Ok(uid) => Err(Some(uid)),
             Err(_) => Err(None),
         }
+    }
+
+    /// Windows (X-W0): nobody; no connection can exist yet anyway.
+    #[cfg(windows)]
+    pub fn allows(&self, _stream: &Stream) -> std::result::Result<(), Option<u32>> {
+        Err(None)
     }
 }
 
@@ -155,8 +179,15 @@ pub struct ServerStats {
 
 /// Create `run/` 0700 if missing; refuse it if it is a symlink, not a dir,
 /// open to group/other, or not owned by `owner_uid`. Blocking.
+#[cfg(unix)]
 pub fn prepare_run_dir(dir: &Path, owner_uid: u32) -> Result<()> {
-    private_fs::ensure_private_subdir_owned(dir, owner_uid)
+    prepare_run_dir_owned(dir, owner_uid)
+}
+
+/// [`prepare_run_dir`] for any OS (Windows: no uid; the private-dir rules of
+/// `identity::private_fs` apply).
+pub(crate) fn prepare_run_dir_owned(dir: &Path, owner: Owner) -> Result<()> {
+    private_fs::ensure_private_subdir_owned(dir, owner)
 }
 
 /// The single-instance lock of one home. Released when dropped (or when the
@@ -195,7 +226,7 @@ impl AppLock {
     /// app instance holds it. Blocking; call only when the app really starts.
     pub fn try_acquire(paths: &Paths) -> Result<Option<Self>> {
         private_fs::ensure_private_dir(paths.home())?;
-        prepare_run_dir(&paths.run_dir(), private_fs::current_uid())?;
+        prepare_run_dir_owned(&paths.run_dir(), private_fs::current_owner())?;
         let file = private_fs::open_lock_file(&paths.app_lock())?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file })),
@@ -206,13 +237,14 @@ impl AppLock {
 }
 
 /// Longest wait for a connect probe of a socket path.
+#[cfg(unix)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A socket we bound, and the file identity of its path, so we only ever
 /// remove our own socket file.
 #[derive(Debug)]
 pub struct BoundSocket {
-    pub listener: UnixListener,
+    pub listener: Listener,
     pub file: SocketFile,
 }
 
@@ -226,12 +258,27 @@ impl BoundSocket {
 }
 
 /// Path and identity of a socket file we created.
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 pub struct SocketFile {
     pub path: PathBuf,
     id: FileId,
 }
 
+/// Windows (X-W0): no socket file is ever made ([`bind_socket`]).
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct SocketFile {
+    pub path: PathBuf,
+}
+
+#[cfg(windows)]
+impl SocketFile {
+    /// Nothing to remove (see the type).
+    pub async fn remove(&self) {}
+}
+
+#[cfg(unix)]
 impl SocketFile {
     /// Remove the socket file if it is still the one we bound. Call it only
     /// after our listener is closed.
@@ -277,6 +324,7 @@ impl SocketFile {
 /// that accepts a connection means another engine listens (refused); a socket
 /// that refuses (`ConnectionRefused`) is a dead engine's leftover and is
 /// removed. Any other connect error is returned and nothing is removed.
+#[cfg(unix)]
 pub async fn bind_socket(path: &Path) -> Result<BoundSocket> {
     if path.as_os_str().len() > MAX_SOCKET_PATH {
         return Err(NestError::Config(format!(
@@ -327,6 +375,13 @@ pub async fn bind_socket(path: &Path) -> Result<BoundSocket> {
     })
 }
 
+/// Windows (X-W0): no sockets yet; `Unsupported`, nothing is touched.
+#[cfg(windows)]
+pub async fn bind_socket(path: &Path) -> Result<BoundSocket> {
+    let _ = path;
+    Err(NestError::Unsupported(super::transport::ENGINE_NOT_YET))
+}
+
 /// Settings of one [`accept_loop`].
 pub(crate) struct AcceptConfig {
     /// Socket name for logs.
@@ -343,12 +398,12 @@ pub(crate) struct AcceptConfig {
 /// else, cap concurrent connections, and run `serve` per connection. On
 /// return, every connection task is aborted.
 pub(crate) async fn accept_loop<F, Fut>(
-    listener: UnixListener,
+    listener: Listener,
     cfg: AcceptConfig,
     cancel: CancellationToken,
     serve: F,
 ) where
-    F: Fn(UnixStream) -> Fut,
+    F: Fn(Stream) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let AcceptConfig {
@@ -415,7 +470,7 @@ pub(crate) fn busy_frame() -> Vec<u8> {
 /// until EOF, a read timeout, or a frame that is oversize or does not decode
 /// (then the connection is closed without a reply).
 pub(crate) async fn serve_control(
-    mut stream: UnixStream,
+    mut stream: Stream,
     engine: Engine,
     limits: Limits,
     stats: Arc<ServerStats>,
@@ -486,7 +541,7 @@ pub(crate) async fn serve_control(
 /// Resolves when the client closes its end or sends anything (one request
 /// at a time: a byte before our reply is a protocol error, and the
 /// connection is closed). Reads at most one byte.
-async fn client_gone(stream: &UnixStream) {
+async fn client_gone(stream: &Stream) {
     loop {
         if stream.readable().await.is_err() {
             return;
@@ -499,7 +554,7 @@ async fn client_gone(stream: &UnixStream) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::MetadataExt;
 
@@ -760,5 +815,61 @@ mod tests {
         let err = AppLock::try_acquire(&paths).unwrap_err();
         assert!(err.to_string().contains("private"), "{err}");
         assert!(!paths.app_lock().exists());
+    }
+}
+
+/// Windows twins of the lock and `run/` tests above; the socket tests have
+/// no Windows code path yet (X-W1).
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn home() -> (tempfile::TempDir, Paths) {
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let paths = Paths::at(t.path().join("home")).unwrap();
+        (t, paths)
+    }
+
+    #[test]
+    fn run_dir_is_created_and_rechecked() {
+        let (_t, paths) = home();
+        private_fs::ensure_private_dir(paths.home()).unwrap();
+        prepare_run_dir_owned(&paths.run_dir(), private_fs::current_owner()).unwrap();
+        prepare_run_dir_owned(&paths.run_dir(), private_fs::current_owner()).unwrap();
+        assert!(paths.run_dir().is_dir());
+    }
+
+    #[test]
+    fn second_instance_lock_is_refused() {
+        let (_t, paths) = home();
+        private_fs::ensure_private_dir(paths.home()).unwrap();
+        prepare_run_dir_owned(&paths.run_dir(), private_fs::current_owner()).unwrap();
+        let first = InstanceLock::acquire(&paths).unwrap();
+        let err = InstanceLock::acquire(&paths).unwrap_err();
+        assert!(
+            matches!(err, NestError::EngineAlreadyRunning { .. }),
+            "{err}"
+        );
+        drop(first);
+        InstanceLock::acquire(&paths).unwrap();
+    }
+
+    #[test]
+    fn second_app_instance_gets_none_until_the_first_drops() {
+        let (_t, paths) = home();
+        let first = AppLock::try_acquire(&paths).unwrap().expect("first lock");
+        assert!(AppLock::try_acquire(&paths).unwrap().is_none());
+        let _engine = InstanceLock::acquire(&paths).unwrap();
+        drop(first);
+        assert!(AppLock::try_acquire(&paths).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn binding_a_socket_is_not_yet_supported() {
+        let (_t, paths) = home();
+        let err = bind_socket(&paths.control_socket()).await.unwrap_err();
+        assert!(matches!(err, NestError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("not yet on Windows"), "{err}");
+        assert!(!paths.home().exists(), "nothing is created");
     }
 }

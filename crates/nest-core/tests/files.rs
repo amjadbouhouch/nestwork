@@ -4,6 +4,10 @@
 //! APFS, endless folders, a server that never answers).
 //! No Rayfish, no sudo, no network beyond `::1`.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};

@@ -1,6 +1,10 @@
 //! Mesh SSH client (slice S3) against the testkit SSH server on `[::1]`.
 //! No Rayfish, no sudo, no network beyond loopback.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::fs;
 use std::net::Ipv6Addr;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};

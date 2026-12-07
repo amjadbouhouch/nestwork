@@ -4,6 +4,7 @@
 //! so no slice needs to edit this file. Per-command behaviour is tested in the
 //! slice's own test file.
 
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -109,11 +110,14 @@ fn no_subcommand_is_a_usage_error() {
 /// Help and version never touch disk or the Rayfish socket: `--help`,
 /// `--version` and `<cmd> --help` for every command each exit 0, create no
 /// file anywhere under the temp root, and never connect to the socket.
+/// Windows: no Rayfish socket to watch yet (X-W2); the file check still runs.
 #[test]
 fn help_and_version_write_no_files_and_make_no_connections() {
     let home = TempHome::new().unwrap();
     let ray_socket = home.root().join("ray.sock");
+    #[cfg(unix)]
     let listener = UnixListener::bind(&ray_socket).unwrap();
+    #[cfg(unix)]
     listener.set_nonblocking(true).unwrap();
     let before = tree(home.root());
 
@@ -141,10 +145,37 @@ fn help_and_version_write_no_files_and_make_no_connections() {
         before,
         "files appeared under the temp root"
     );
+    #[cfg(unix)]
     match listener.accept() {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
         other => panic!("nestwork connected to the Rayfish socket: {other:?}"),
     }
+}
+
+/// Windows (X-W0): what needs the engine or Rayfish says it is not there
+/// yet and exits 2, without creating anything.
+#[cfg(windows)]
+#[test]
+fn status_and_daemon_are_not_yet_on_windows() {
+    let home = TempHome::new().unwrap();
+    let ray_socket = home.root().join("ray.sock");
+    let before = tree(home.root());
+    for (args, what) in [
+        (&["status"][..], "talking to Rayfish"),
+        (&["daemon"][..], "the Nestwork engine"),
+        (&["machines"][..], "the Nestwork engine"),
+    ] {
+        let out = run(nestwork(&home, &ray_socket, args));
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("not yet on Windows"), "{args:?}: {err}");
+        assert!(err.contains(what), "{args:?}: {err}");
+    }
+    assert_eq!(
+        tree(home.root()),
+        before,
+        "files appeared under the temp root"
+    );
 }
 
 /// Every command, run bare with an empty home and no Rayfish daemon, ends with

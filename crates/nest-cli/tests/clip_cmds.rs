@@ -3,6 +3,10 @@
 //! `MemoryClipboard`. Moving text between engines is tested in
 //! nest-core/tests/clip.rs. No Rayfish, no network, no real clipboard.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;

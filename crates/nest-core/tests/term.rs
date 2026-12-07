@@ -1,6 +1,10 @@
 //! Remote shell and exec (slice S7) against the testkit SSH server on `[::1]`.
 //! The local terminal is a fake ([`FakeTerm`]): no real TTY, no Rayfish.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
