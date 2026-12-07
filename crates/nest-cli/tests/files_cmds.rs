@@ -175,8 +175,13 @@ async fn ls_json_is_exact_and_escaped() {
     assert!(stdout.is_ascii(), "{stdout}");
     assert!(
         stdout.contains(concat!(
-            r#"{"name": "a\n\u001b\u202e\u00e9", "name_lossy": false, "#,
-            r#""kind": "file", "size": 5, "mtime": "#
+            r#"      "name": "a\n\u001b\u202e\u00e9","#,
+            "\n",
+            r#"      "name_lossy": false,"#,
+            "\n",
+            r#"      "kind": "file","#,
+            "\n",
+            r#"      "size": 5,"#,
         )),
         "{stdout}"
     );

@@ -12,6 +12,7 @@ use std::process::ExitCode;
 
 use nest_core::files::{self, Entry, EntryKind, Listing, escape_text};
 
+use super::peers::Json;
 use super::remote;
 
 /// List a folder on a peer
@@ -148,61 +149,33 @@ pub fn fmt_time(secs: u32) -> String {
     )
 }
 
-/// `{"path": …, "truncated": …, "entries": [{name, name_lossy, kind, size, mtime, mode}]}`.
+/// `{"path": …, "truncated": …, "entries": [{name, name_lossy, kind, size, mtime, mode}]}`,
+/// written by the shared ASCII-safe [`Json`] writer.
 pub fn render_json(l: &Listing) -> String {
-    let mut out = String::from("{\n  \"path\": ");
-    json_str(&mut out, &l.path);
-    let _ = write!(
-        out,
-        ",\n  \"truncated\": {},\n  \"entries\": [",
-        l.truncated
-    );
-    for (i, e) in l.entries.iter().enumerate() {
-        out.push_str(if i == 0 { "\n" } else { ",\n" });
-        entry_json(&mut out, e);
-    }
-    if !l.entries.is_empty() {
-        out.push_str("\n  ");
-    }
-    out.push_str("]\n}\n");
+    let int = |v: Option<u64>| v.map_or(Json::Null, Json::Int);
+    let entries = l
+        .entries
+        .iter()
+        .map(|e: &Entry| {
+            Json::Obj(vec![
+                ("name", Json::Str(e.name.clone())),
+                ("name_lossy", Json::Bool(e.name_lossy)),
+                ("kind", Json::Str(e.kind.as_str().to_owned())),
+                ("size", int(e.size)),
+                ("mtime", int(e.mtime.map(u64::from))),
+                ("mode", int(e.mode.map(u64::from))),
+            ])
+        })
+        .collect();
+    let mut out = String::new();
+    Json::Obj(vec![
+        ("path", Json::Str(l.path.clone())),
+        ("truncated", Json::Bool(l.truncated)),
+        ("entries", Json::Arr(entries)),
+    ])
+    .write(&mut out, 0);
+    out.push('\n');
     out
-}
-
-fn entry_json(out: &mut String, e: &Entry) {
-    let num = |v: Option<u64>| v.map_or_else(|| "null".to_owned(), |n| n.to_string());
-    out.push_str("    {\"name\": ");
-    json_str(out, &e.name);
-    let _ = write!(
-        out,
-        ", \"name_lossy\": {}, \"kind\": \"{}\", \"size\": {}, \"mtime\": {}, \"mode\": {}}}",
-        e.name_lossy,
-        e.kind.as_str(),
-        num(e.size),
-        num(e.mtime.map(u64::from)),
-        num(e.mode.map(u64::from)),
-    );
-}
-
-/// JSON string with every character outside printable ASCII as `\uXXXX`
-/// (UTF-16 surrogate pairs above U+FFFF): exact, and inert on a terminal.
-pub fn json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            ' '..='~' => out.push(c),
-            c => {
-                let mut units = [0u16; 2];
-                for u in c.encode_utf16(&mut units) {
-                    let _ = write!(out, "\\u{u:04x}");
-                }
-            }
-        }
-    }
-    out.push('"');
 }
 
 #[cfg(test)]
@@ -264,9 +237,15 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("\"truncated\": true"), "{out}");
-        assert!(
-            out.contains("\"kind\": \"file\", \"size\": 12, \"mtime\": 1765100000, \"mode\": 420}")
-        );
+        for want in [
+            "\"kind\": \"file\"",
+            "\"size\": 12",
+            "\"mtime\": 1765100000",
+            "\"mode\": 420",
+            "\"name_lossy\": false",
+        ] {
+            assert!(out.contains(want), "{want} in {out}");
+        }
         let empty = Listing {
             path: "/".into(),
             entries: vec![],

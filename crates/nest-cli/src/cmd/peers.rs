@@ -151,11 +151,15 @@ fn machine_json(m: &Machine) -> Json {
     ])
 }
 
-/// Minimal JSON value with a pretty printer (2-space indent).
+/// Minimal JSON value with a pretty printer (2-space indent). The one JSON
+/// writer of the CLI (`peers`, `status`, `ls`). Strings are ASCII-only (see
+/// [`write_json_str`]), so peer-supplied text is inert on a terminal.
 pub enum Json {
     Null,
     Bool(bool),
     Num(f64),
+    /// Exact integer (sizes, times, modes): no float rounding.
+    Int(u64),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(&'static str, Json)>),
@@ -171,6 +175,9 @@ impl Json {
                 let _ = write!(out, "{n}");
             }
             Json::Num(_) => out.push_str("null"),
+            Json::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
             Json::Str(s) => write_json_str(out, s),
             Json::Arr(items) if items.is_empty() => out.push_str("[]"),
             Json::Arr(items) => {
@@ -200,7 +207,10 @@ impl Json {
     }
 }
 
-fn write_json_str(out: &mut String, s: &str) {
+/// JSON string with every character outside printable ASCII written as
+/// `\uXXXX` (UTF-16 surrogate pairs above U+FFFF): exact for a JSON parser,
+/// and inert on a terminal (no raw controls, escapes or bidi characters).
+pub fn write_json_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -209,10 +219,13 @@ fn write_json_str(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+            ' '..='~' => out.push(c),
+            c => {
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units) {
+                    let _ = write!(out, "\\u{u:04x}");
+                }
             }
-            c => out.push(c),
         }
     }
     out.push('"');
@@ -231,12 +244,14 @@ mod tests {
             ("i", Json::Num(3.0)),
             ("nan", Json::Num(f64::NAN)),
             ("e", Json::Arr(vec![])),
+            ("u", Json::Str("\u{202E}é\u{1F600}\u{7f}".into())),
+            ("big", Json::Int(u64::MAX)),
             ("a", Json::Arr(vec![Json::Null, Json::Bool(true)])),
         ])
         .write(&mut out, 0);
         assert_eq!(
             out,
-            "{\n  \"s\": \"a\\\"b\\\\c\\u0001\\n\",\n  \"n\": 12.5,\n  \"i\": 3,\n  \"nan\": null,\n  \"e\": [],\n  \"a\": [\n    null,\n    true\n  ]\n}"
+            "{\n  \"s\": \"a\\\"b\\\\c\\u0001\\n\",\n  \"n\": 12.5,\n  \"i\": 3,\n  \"nan\": null,\n  \"e\": [],\n  \"u\": \"\\u202e\\u00e9\\ud83d\\ude00\\u007f\",\n  \"big\": 18446744073709551615,\n  \"a\": [\n    null,\n    true\n  ]\n}"
         );
     }
 
