@@ -97,6 +97,10 @@ mod tests {
         pushes: Mutex<Vec<(String, ClipboardPush)>>,
         /// `clipboard_get` answers with this error when set.
         get_error: Mutex<Option<RpcError>>,
+        /// `clipboard_push` answers with this error when set.
+        push_error: Mutex<Option<RpcError>>,
+        /// `list_services` answers with this error when set (else Unsupported).
+        services_error: Mutex<Option<RpcError>>,
     }
 
     impl LinkHandler for TestHandler {
@@ -105,6 +109,9 @@ mod tests {
             peer: &LinkPeer,
             push: ClipboardPush,
         ) -> Result<(), RpcError> {
+            if let Some(e) = self.push_error.lock().unwrap().clone() {
+                return Err(e);
+            }
             self.pushes.lock().unwrap().push((peer.name.clone(), push));
             Ok(())
         }
@@ -122,7 +129,20 @@ mod tests {
                 }),
             )
         }
-        // list_services: default (Unsupported).
+
+        async fn list_services(&self, _peer: &LinkPeer) -> Result<ServiceList, RpcError> {
+            Err(self
+                .services_error
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::Unsupported,
+                        "ListServices is not offered by this engine",
+                    )
+                }))
+        }
     }
 
     fn fast() -> LinkConfig {
@@ -309,6 +329,31 @@ mod tests {
             "{msg}"
         );
         assert!(!msg.contains("rm -rf"), "{msg}");
+
+        // SharingOff is about `ClipboardGet` only: on a push or a services
+        // list it gets no clipboard hint, just the generic refusal.
+        let sharing_off = || Some(RpcError::new(ErrorCode::SharingOff, "off"));
+        *h.push_error.lock().unwrap() = sharing_off();
+        *h.services_error.lock().unwrap() = sharing_off();
+        let push = client
+            .clipboard_push(ClipboardPush {
+                text: "x".into(),
+                origin: String::new(),
+                seq: 1,
+                manual: true,
+            })
+            .await
+            .unwrap_err();
+        let list = client.list_services().await.unwrap_err();
+        for err in [push, list] {
+            let msg = err.to_string();
+            assert!(!matches!(err, crate::NestError::Clipboard(_)), "{msg}");
+            assert!(
+                msg.contains("\"bob\" refused the request (SharingOff); its message: \"off\""),
+                "{msg}"
+            );
+            assert!(!msg.contains("nestwork clip auto on"), "{msg}");
+        }
         client.close().await;
         server_result(task).await.unwrap();
     }
