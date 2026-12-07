@@ -545,28 +545,44 @@ pub(crate) mod private_fs {
     /// Open `path` read-only without following a link, and make sure it is
     /// the object `pre` (from [`lstat`]) described.
     pub(crate) fn open_checked(path: &Path, pre: &Pre) -> Result<File> {
+        open_if_unchanged(path, pre)?.ok_or_else(|| changed(path))
+    }
+
+    /// [`open_checked`], but `None` (not an error) when `path` now names
+    /// another object than `pre`, or nothing: a writer replaced it by rename
+    /// (or removed it) between the [`lstat`] and the open.
+    fn open_if_unchanged(path: &Path, pre: &Pre) -> Result<Option<File>> {
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
         opts.custom_flags(o_nofollow());
         #[cfg(windows)]
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-        let file = opts
-            .open(path)
-            .map_err(|e| match fs::symlink_metadata(path) {
-                Ok(m) if is_link(&m) => symlink_refused(path),
-                Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => changed(path),
-                _ => NestError::Io(e),
-            })?;
+        let file = match opts.open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                return match fs::symlink_metadata(path) {
+                    Ok(m) if is_link(&m) => Err(symlink_refused(path)),
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    _ => Err(NestError::Io(e)),
+                };
+            }
+        };
         // Windows opens a reparse point itself (no error): refuse it here.
         if is_link(&file.metadata()?) {
             return Err(symlink_refused(path));
         }
         if FileId::of_file(&file)? != pre.id {
-            return Err(changed(path));
+            return Ok(None);
         }
-        Ok(file)
+        Ok(Some(file))
     }
+
+    /// How often [`read_private_file`] looks again when the file was replaced
+    /// while it was being opened. Our own writers replace secrets by rename
+    /// ([`write_private_file_atomic`]), so a concurrent read sees this; a path
+    /// that keeps changing still ends in an error.
+    const OPEN_ATTEMPTS: usize = 8;
 
     /// Create `dir` 0700 if missing (missing parents too, also 0700), then check it.
     pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
@@ -740,24 +756,33 @@ pub(crate) mod private_fs {
     pub(crate) fn read_private_file(path: &Path, max_len: u64) -> Result<Vec<u8>> {
         let dir = parent_of(path)?;
         let dir_id = check_private_dir(dir)?;
-        let pre = match lstat(path) {
-            Ok(p) if is_link(&p.meta) => return Err(symlink_refused(path)),
-            Ok(p) => p,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(NestError::NotFound {
-                    path: path.display().to_string(),
-                });
+        let mut attempt = 0;
+        let file = loop {
+            attempt += 1;
+            let pre = match lstat(path) {
+                Ok(p) if is_link(&p.meta) => return Err(symlink_refused(path)),
+                Ok(p) => p,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(NestError::NotFound {
+                        path: path.display().to_string(),
+                    });
+                }
+                Err(e) => return Err(e.into()),
+            };
+            // Refuse non-regular files before opening: opening a FIFO would block.
+            if !pre.meta.is_file() {
+                return Err(NestError::Config(format!(
+                    "{} is not a regular file; remove it",
+                    path.display()
+                )));
             }
-            Err(e) => return Err(e.into()),
+            match open_if_unchanged(path, &pre)? {
+                Some(file) => break file,
+                // Replaced by rename (or removed) since the lstat: look again.
+                None if attempt < OPEN_ATTEMPTS => continue,
+                None => return Err(changed(path)),
+            }
         };
-        // Refuse non-regular files before opening: opening a FIFO would block.
-        if !pre.meta.is_file() {
-            return Err(NestError::Config(format!(
-                "{} is not a regular file; remove it",
-                path.display()
-            )));
-        }
-        let file = open_checked(path, &pre)?;
         // Checks on the open handle, so they cover the file we actually read.
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -1067,6 +1092,52 @@ mod tests {
         {
             win::allowed(std::os::windows::fs::symlink_file(target, link))
         }
+    }
+
+    /// A reader racing our own atomic writer reads the old or the new file,
+    /// never "changed while it was being opened" (seen on Linux CI with 100
+    /// concurrent handshakes recording pending peers in approvals.toml).
+    #[test]
+    fn read_while_replaced_by_rename_reads_old_or_new() {
+        let (_t, paths) = home();
+        private_fs::ensure_private_dir(paths.home()).unwrap();
+        let target = paths.home().join("approvals.toml");
+        private_fs::write_private_file_atomic(&target, b"a").unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let (target, stop) = (target.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut n = 0u32;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let bytes: &[u8] = if (n + w).is_multiple_of(2) {
+                            b"b"
+                        } else {
+                            b"a"
+                        };
+                        private_fs::write_private_file_atomic(&target, bytes).unwrap();
+                        n += 1;
+                    }
+                    n
+                })
+            })
+            .collect();
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..2000 {
+                        let got = private_fs::read_private_file(&target, 16).unwrap();
+                        assert!(got == b"a" || got == b"b", "{got:?}");
+                    }
+                })
+            })
+            .collect();
+        let read_ok = readers.into_iter().all(|r| r.join().is_ok());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let writes: u32 = writers.into_iter().map(|w| w.join().unwrap()).sum();
+        assert!(read_ok, "a read failed while the file was being replaced");
+        assert!(writes > 0, "the writers never ran");
     }
 
     #[test]
