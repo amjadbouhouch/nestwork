@@ -129,6 +129,11 @@ pub enum ControlErrorCode {
     Busy,
     /// Any other failure; `message` says what.
     Failed,
+    /// The engine could not reach Rayfish (`path` = its socket). The CLI
+    /// exits 3 for it, as when it cannot reach Rayfish itself.
+    RayUnavailable,
+    /// The engine could not reach an engine it needed (`path` = its socket).
+    EngineUnavailable,
     #[serde(other)]
     Unknown,
 }
@@ -143,6 +148,9 @@ pub struct ControlError {
     pub fingerprint: String,
     #[serde(default)]
     pub candidates: Vec<String>,
+    /// Socket path for `RayUnavailable` / `EngineUnavailable`.
+    #[serde(default)]
+    pub path: String,
 }
 
 impl ControlError {
@@ -152,6 +160,7 @@ impl ControlError {
             message: message.into(),
             fingerprint: String::new(),
             candidates: Vec::new(),
+            path: String::new(),
         }
     }
 
@@ -166,16 +175,21 @@ impl ControlError {
     pub fn from_nest(e: &NestError) -> Self {
         match e {
             NestError::UnknownEngine { fingerprint } => Self {
-                code: ControlErrorCode::UnknownEngine,
-                message: e.to_string(),
                 fingerprint: fingerprint.clone(),
-                candidates: Vec::new(),
+                ..Self::new(ControlErrorCode::UnknownEngine, e.to_string())
             },
             NestError::AmbiguousEngine { prefix, candidates } => Self {
-                code: ControlErrorCode::AmbiguousEngine,
-                message: e.to_string(),
                 fingerprint: prefix.clone(),
                 candidates: candidates.clone(),
+                ..Self::new(ControlErrorCode::AmbiguousEngine, e.to_string())
+            },
+            NestError::RayUnavailable { socket } => Self {
+                path: socket.display().to_string(),
+                ..Self::new(ControlErrorCode::RayUnavailable, e.to_string())
+            },
+            NestError::EngineUnavailable { socket } => Self {
+                path: socket.display().to_string(),
+                ..Self::new(ControlErrorCode::EngineUnavailable, e.to_string())
             },
             other => Self::new(ControlErrorCode::Failed, other.to_string()),
         }
@@ -192,6 +206,12 @@ impl ControlError {
             ControlErrorCode::AmbiguousEngine => NestError::AmbiguousEngine {
                 prefix: clean(&self.fingerprint),
                 candidates: self.candidates.iter().take(64).map(|c| clean(c)).collect(),
+            },
+            ControlErrorCode::RayUnavailable => NestError::RayUnavailable {
+                socket: clean(&self.path).into(),
+            },
+            ControlErrorCode::EngineUnavailable => NestError::EngineUnavailable {
+                socket: clean(&self.path).into(),
             },
             _ => NestError::Engine(clean(&self.message)),
         }
@@ -262,6 +282,44 @@ pub(crate) async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
 mod tests {
     use super::*;
     use crate::link::codec::{decode, encode};
+
+    #[test]
+    fn unavailable_errors_keep_their_kind_across_the_socket() {
+        for e in [
+            NestError::RayUnavailable {
+                socket: "/var/run/rayfish.sock".into(),
+            },
+            NestError::EngineUnavailable {
+                socket: "/h/.nestwork/run/control.sock".into(),
+            },
+        ] {
+            let wire = encode(&ControlResponse::Error(ControlError::from_nest(&e))).unwrap();
+            let ControlResponse::Error(back) = decode(&wire).unwrap() else {
+                panic!("not an error");
+            };
+            let back = back.into_nest();
+            assert_eq!(back.to_string(), e.to_string());
+            assert_eq!(std::mem::discriminant(&back), std::mem::discriminant(&e));
+        }
+        // An older engine (no `path`, unknown code) still decodes.
+        #[derive(Serialize)]
+        struct Old {
+            code: &'static str,
+            message: &'static str,
+        }
+        let old: ControlError = decode(
+            &encode(&Old {
+                code: "SomethingNew",
+                message: "m",
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (old.code, old.path.as_str()),
+            (ControlErrorCode::Unknown, "")
+        );
+    }
 
     #[test]
     fn requests_round_trip_as_named_maps() {
