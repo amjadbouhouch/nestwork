@@ -236,6 +236,10 @@ notes=$("$steps" notes 0.1.0 v0.5.21 owner/repo)
 [[ "$notes" == *"nestwork-v0.1.0-macos-arm64.tar.gz"* && "$notes" == *"--repo owner/repo"* && "$notes" == *"Rayfish v0.5.21"* ]] \
     || fail "notes content: $notes"
 [[ "$notes" != *"first thing"* ]] || fail "notes include Unreleased"
+[[ "$notes" == *"curl -fsSL https://github.com/owner/repo/releases/latest/download/install.sh | sh"* \
+    && "$notes" == *"curl -fsSL https://github.com/owner/repo/releases/download/v0.1.0/install.sh | sh"* \
+    && "$notes" == *"gh attestation verify install.sh --repo owner/repo"* ]] \
+    || fail "notes lack the install one-liners: $notes"
 expect_fail release_notes_reject_bad_repo 'bad repository' "$steps" notes 0.1.0 v0.5.21 'owner/repo;x'
 ok release_notes_from_changelog
 

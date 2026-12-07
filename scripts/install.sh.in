@@ -1,0 +1,647 @@
+#!/bin/sh
+# Nestwork @VERSION@ installer for macOS and Linux (docs/install.md).
+#
+#   curl -fsSL https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/amjadbouhouch/nestwork/releases/download/v@VERSION@/install.sh | sh
+#   ... | sh -s -- --uninstall            (options go after `sh -s --`)
+#
+# Rendered by `scripts/release-steps.sh render-install` from scripts/install.sh.in:
+# the version, the download URL, the SHA-256 of every archive and the Rayfish
+# pins are baked in, so this file installs exactly one version and checks what
+# it downloads against those hashes. It installs per user and never asks for
+# sudo, except once with --with-rayfish on macOS (see rayfish_macos).
+#
+# Everything is a function; the last line runs `main`, inside braces, so a
+# download cut short anywhere runs nothing.
+
+NESTWORK_VERSION='@VERSION@'
+# Release downloads: <BASE_URL>v<version>/<archive>. PROTO is curl's --proto.
+BASE_URL='@BASE_URL@'
+PROTO='@PROTO@'
+# Where a user who may write there (admin group, the macOS default) gets the app.
+SYSTEM_APPS='@SYSTEM_APPS@'
+# Where --purge reads its confirmation (curl | sh: stdin is the script).
+TTY='@TTY@'
+SHA256_MACOS_ARM64='@SHA256_MACOS_ARM64@'
+SHA256_MACOS_X86_64='@SHA256_MACOS_X86_64@'
+SHA256_LINUX_X86_64='@SHA256_LINUX_X86_64@'
+SHA256_LINUX_AARCH64='@SHA256_LINUX_AARCH64@'
+RAYFISH_VERSION='@RAYFISH_VERSION@'
+# `<asset> <sha256>` per line: RAYFISH_ASSETS of crates/nest-ui/src/install.rs.
+RAYFISH_PINS='@RAYFISH_PINS@'
+
+BUNDLE_ID='app.nestwork.Nestwork'
+ENGINE_LABEL='app.nestwork.Nestwork.engine'
+APP_LABEL='app.nestwork.Nestwork.app'
+# Lowest glibc of Rayfish's gnu Linux build (rf:install.sh:50-52).
+GLIBC_MIN_MAJOR=2
+GLIBC_MIN_MINOR=35
+# $HOME and $PATH stay literal: they expand when the profile runs.
+# shellcheck disable=SC2016
+PATH_LINE='export PATH="$HOME/.local/bin:$PATH" # added by the Nestwork installer'
+
+say() { printf 'nestwork-install: %s\n' "$*"; }
+warn() { printf 'nestwork-install: warning: %s\n' "$*" >&2; }
+die() {
+  printf 'nestwork-install: error: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<EOF
+Nestwork $NESTWORK_VERSION installer for macOS and Linux.
+
+Usage: install.sh [options]      (curl -fsSL <url>/install.sh | sh -s -- [options])
+
+Installs for the current user, without sudo:
+  macOS  Nestwork.app in $SYSTEM_APPS (or ~/Applications) and ~/.local/bin/nestwork
+  Linux  ~/.local/bin/nestwork
+
+Options:
+  --cli-only      macOS: install the nestwork command only, not the app
+  --no-start      do not open the app or restart the engine afterwards
+  --modify-path   add ~/.local/bin to PATH in your shell profile
+  --with-rayfish  also install Rayfish $RAYFISH_VERSION (macOS: one sudo prompt;
+                  Linux: prints the commands to run)
+  --uninstall     remove the app, its LaunchAgents and the nestwork command;
+                  keeps ~/.nestwork (engine key, approvals)
+  --purge         with --uninstall: also delete ~/.nestwork (asks first)
+  --yes           do not ask before --purge
+  -h, --help      this text
+EOF
+}
+
+tmp=''
+cleanup() {
+  if [ -n "$tmp" ]; then
+    rm -rf -- "$tmp"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Platform and tools
+
+# Sets OS (macos|linux), ARCH (aarch64|x86_64), PLATFORM (archive suffix) and
+# ARCHIVE_SHA256. Refuses anything else before a file is written.
+detect_platform() {
+  kernel=$(uname -s 2>/dev/null) || kernel=''
+  machine=$(uname -m 2>/dev/null) || machine=''
+  case $kernel in
+    Darwin) OS=macos ;;
+    Linux) OS=linux ;;
+    *) die "this system ('$kernel') is not supported: install.sh is for macOS and Linux" ;;
+  esac
+  case $machine in
+    arm64 | aarch64) ARCH=aarch64 ;;
+    x86_64 | amd64) ARCH=x86_64 ;;
+    *) die "this processor ('$machine') is not supported: Nestwork is built for arm64/aarch64 and x86_64" ;;
+  esac
+  if [ "$OS" = macos ] && [ "$ARCH" = x86_64 ]; then
+    # A Rosetta shell on Apple silicon reports x86_64; install the native build.
+    translated=$(sysctl -n sysctl.proc_translated 2>/dev/null) || translated=''
+    if [ "$translated" = 1 ]; then
+      ARCH=aarch64
+      say "running under Rosetta: installing the Apple silicon build"
+    fi
+  fi
+  case $OS-$ARCH in
+    macos-aarch64) PLATFORM=macos-arm64 ARCHIVE_SHA256=$SHA256_MACOS_ARM64 ;;
+    macos-x86_64) PLATFORM=macos-x86_64 ARCHIVE_SHA256=$SHA256_MACOS_X86_64 ;;
+    linux-x86_64) PLATFORM=linux-x86_64 ARCHIVE_SHA256=$SHA256_LINUX_X86_64 ;;
+    linux-aarch64) PLATFORM=linux-aarch64 ARCHIVE_SHA256=$SHA256_LINUX_AARCH64 ;;
+  esac
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+need_tools() {
+  for t in tar mktemp; do
+    have "$t" || die "'$t' is needed and was not found"
+  done
+  have sha256sum || have shasum || die "'sha256sum' or 'shasum' is needed to check the download"
+  have curl || have wget || die "'curl' or 'wget' is needed to download Nestwork"
+}
+
+sha256_of() {
+  if have sha256sum; then
+    sum=$(sha256sum "$1") || return 1
+  else
+    sum=$(shasum -a 256 "$1") || return 1
+  fi
+  printf '%s\n' "${sum%% *}"
+}
+
+# download URL FILE
+download() {
+  if have curl; then
+    curl --proto "$PROTO" --proto-redir "$PROTO" --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 \
+      -o "$2" "$1"
+  elif wget --help 2>&1 | grep -q BusyBox; then
+    # BusyBox wget has no TLS options; the SHA-256 check below still applies.
+    wget -q -O "$2" "$1"
+  else
+    wget --https-only --secure-protocol=TLSv1_2 -q -O "$2" "$1"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Versions and what is installed
+
+# semver X.Y.Z or nothing.
+semver_or_empty() {
+  case $1 in
+    '' | *[!0-9.]* | .* | *. | *..*) return 0 ;;
+  esac
+  case $1 in
+    *.*.*.*) return 0 ;;
+    *.*.*) printf '%s\n' "$1" ;;
+  esac
+}
+
+# version_cmp A B: prints lt, eq or gt (both X.Y.Z).
+version_cmp() {
+  va=$1 vb=$2
+  for _ in 1 2 3; do
+    na=${va%%.*} nb=${vb%%.*}
+    if [ "$na" -lt "$nb" ]; then
+      echo lt
+      return 0
+    fi
+    if [ "$na" -gt "$nb" ]; then
+      echo gt
+      return 0
+    fi
+    va=${va#*.} vb=${vb#*.}
+  done
+  echo eq
+}
+
+# The version `nestwork --version` reports, or nothing.
+cli_version() {
+  if [ ! -f "$BIN_DIR/nestwork" ] || [ ! -x "$BIN_DIR/nestwork" ]; then
+    return 0
+  fi
+  out=$("$BIN_DIR/nestwork" --version 2>/dev/null </dev/null) || return 0
+  case $out in
+    'nestwork '*) semver_or_empty "${out#nestwork }" ;;
+  esac
+}
+
+# plist_string FILE KEY: the <string> after <key>KEY</key> in an XML plist.
+plist_string() {
+  [ -f "$1" ] || return 0
+  awk -v key="<key>$2</key>" '
+    function value(s) {
+      if (match(s, /<string>[^<]*<\/string>/)) { print substr(s, RSTART + 8, RLENGTH - 17); return 1 }
+      return 0
+    }
+    found { if (value($0)) exit; next }
+    index($0, key) { found = 1; if (value(substr($0, index($0, key) + length(key)))) exit }
+  ' "$1"
+}
+
+# is_our_app DIR: DIR is a Nestwork.app bundle (not a symlink) with our bundle id.
+is_our_app() {
+  [ -d "$1" ] && [ ! -L "$1" ] &&
+    [ "$(plist_string "$1/Contents/Info.plist" CFBundleIdentifier)" = "$BUNDLE_ID" ]
+}
+
+app_version() {
+  is_our_app "$1" || return 0
+  semver_or_empty "$(plist_string "$1/Contents/Info.plist" CFBundleShortVersionString)"
+}
+
+# Sets APP_PARENT, the folder that gets Nestwork.app: where it already is, else
+# SYSTEM_APPS when this user may write there, else ~/Applications.
+choose_app_parent() {
+  sys_app=$SYSTEM_APPS/Nestwork.app
+  user_app=$HOME/Applications/Nestwork.app
+  if [ -d "$SYSTEM_APPS" ] && [ -w "$SYSTEM_APPS" ] && { [ -e "$sys_app" ] || [ ! -e "$user_app" ]; }; then
+    APP_PARENT=$SYSTEM_APPS
+  else
+    APP_PARENT=$HOME/Applications
+    if [ -e "$sys_app" ] && [ ! -e "$user_app" ]; then
+      warn "$SYSTEM_APPS is not writable for you: installing to ~/Applications; the copy in $SYSTEM_APPS stays (remove it with an admin account)"
+    fi
+  fi
+  APP_TARGET=$APP_PARENT/Nestwork.app
+  if [ -e "$APP_TARGET" ] || [ -L "$APP_TARGET" ]; then
+    is_our_app "$APP_TARGET" || die "$APP_TARGET is not Nestwork's app ($BUNDLE_ID); not replacing it"
+  fi
+}
+
+nest_home() {
+  case ${NEST_HOME:-} in
+    /*) printf '%s\n' "$NEST_HOME" ;;
+    *) printf '%s\n' "$HOME/.nestwork" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# macOS: the menu bar app and the engine LaunchAgent
+
+engine_loaded() { launchctl print "gui/$USER_ID/$ENGINE_LABEL" >/dev/null 2>&1; }
+
+# Pids of the menu bar app (not the engine, whose last argument is --engine).
+app_pids() {
+  pgrep -U "$USER_ID" -f '/Nestwork\.app/Contents/MacOS/Nestwork$' 2>/dev/null || true
+}
+
+# bootout LABEL: stop and unload one of our LaunchAgents (0 = done, 3 = not loaded).
+bootout() {
+  rc=0
+  launchctl bootout "gui/$USER_ID/$1" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || warn "launchctl bootout $1 failed (exit $rc)"
+}
+
+# Quit the menu bar app, then stop the engine. The app first: if it does not
+# quit, nothing has changed yet.
+stop_macos() {
+  ENGINE_WAS_LOADED=no
+  pids=$(app_pids)
+  if [ -n "$pids" ]; then
+    say "quitting the Nestwork menu bar app"
+    printf '%s\n' "$pids" | while read -r p; do
+      case $p in '' | *[!0-9]*) continue ;; esac
+      kill -TERM "$p" 2>/dev/null || true
+    done
+    n=0
+    while [ -n "$(app_pids)" ]; do
+      [ "$n" -lt 10 ] || die "the Nestwork app did not quit; quit it from its menu and run the installer again (nothing was changed)"
+      sleep 1
+      n=$((n + 1))
+    done
+  fi
+  if engine_loaded; then
+    ENGINE_WAS_LOADED=yes
+    say "stopping the Nestwork engine (LaunchAgent $ENGINE_LABEL)"
+    bootout "$ENGINE_LABEL"
+  fi
+}
+
+start_macos() {
+  plist=$HOME/Library/LaunchAgents/$ENGINE_LABEL.plist
+  if [ "$NO_START" = yes ]; then
+    if [ "$ENGINE_WAS_LOADED" = yes ]; then
+      say "the engine stays stopped (--no-start); it starts at your next login, or now with:"
+      say "  launchctl bootstrap gui/$USER_ID ~/Library/LaunchAgents/$ENGINE_LABEL.plist"
+    fi
+    return 0
+  fi
+  if [ "$ENGINE_WAS_LOADED" = yes ] && [ -f "$plist" ]; then
+    say "starting the new Nestwork engine"
+    launchctl bootstrap "gui/$USER_ID" "$plist" >/dev/null 2>&1 ||
+      warn "launchctl bootstrap failed; open Nestwork and choose Restart engine"
+  fi
+  open "$APP_TARGET" >/dev/null 2>&1 || warn "could not open $APP_TARGET; open it from Finder"
+}
+
+# install_app SRC: SRC (an unpacked Nestwork.app) becomes APP_TARGET. Staged
+# next to it, then renamed; the old copy is put back if the rename fails.
+install_app() {
+  mkdir -p "$APP_PARENT" || die "cannot create $APP_PARENT"
+  new=$APP_PARENT/.Nestwork.app.new
+  old=$APP_PARENT/.Nestwork.app.old
+  rm -rf -- "$new" "$old" || die "cannot remove a leftover $new or $old"
+  mv "$1" "$new" || die "cannot move Nestwork.app to $APP_PARENT"
+  if [ -e "$APP_TARGET" ]; then
+    mv "$APP_TARGET" "$old" || die "cannot move the old Nestwork.app aside"
+  fi
+  if ! mv "$new" "$APP_TARGET"; then
+    if [ -e "$old" ]; then mv "$old" "$APP_TARGET" || true; fi
+    die "cannot put Nestwork.app in $APP_PARENT"
+  fi
+  rm -rf -- "$old" || warn "could not remove $old"
+  say "installed $APP_TARGET"
+}
+
+# ---------------------------------------------------------------------------
+# The command, PATH
+
+install_cli() {
+  mkdir -p "$BIN_DIR" || die "cannot create $BIN_DIR"
+  [ -d "$BIN_DIR" ] || die "$BIN_DIR is not a directory"
+  [ ! -d "$BIN_DIR/nestwork" ] || die "$BIN_DIR/nestwork is a directory; not replacing it"
+  cp "$1" "$BIN_DIR/.nestwork.new" || die "cannot write to $BIN_DIR"
+  chmod 0755 "$BIN_DIR/.nestwork.new" || die "cannot make $BIN_DIR/.nestwork.new executable"
+  mv -f "$BIN_DIR/.nestwork.new" "$BIN_DIR/nestwork" || die "cannot replace $BIN_DIR/nestwork"
+  say "installed $BIN_DIR/nestwork"
+}
+
+profile_file() {
+  if [ "$OS" = macos ]; then
+    printf '%s\n' "$HOME/.zprofile"
+    return 0
+  fi
+  case ${SHELL:-} in
+    */zsh) printf '%s\n' "$HOME/.zprofile" ;;
+    *) printf '%s\n' "$HOME/.profile" ;;
+  esac
+}
+
+setup_path() {
+  case ":$PATH:" in
+    *":$BIN_DIR:"*)
+      found=$(command -v nestwork 2>/dev/null) || found=''
+      if [ -n "$found" ] && [ "$found" != "$BIN_DIR/nestwork" ]; then
+        warn "another nestwork comes first on your PATH: $found"
+      fi
+      return 0
+      ;;
+  esac
+  profile=$(profile_file)
+  if [ "$MODIFY_PATH" = yes ]; then
+    if [ -f "$profile" ] && grep -qxF "$PATH_LINE" "$profile"; then
+      say "$profile already adds ~/.local/bin to PATH; open a new terminal"
+      return 0
+    fi
+    if [ -s "$profile" ] && [ -n "$(tail -c 1 "$profile")" ]; then
+      printf '\n' >>"$profile" || die "cannot write $profile"
+    fi
+    printf '%s\n' "$PATH_LINE" >>"$profile" || die "cannot write $profile"
+    say "added ~/.local/bin to PATH in $profile; open a new terminal"
+  else
+    say "your PATH does not include ~/.local/bin. Add it (or run again with --modify-path):"
+    say "  echo '$PATH_LINE' >> \"$profile\""
+  fi
+}
+
+remove_path_line() {
+  for f in "$HOME/.zprofile" "$HOME/.profile"; do
+    if [ ! -f "$f" ] || ! grep -qxF "$PATH_LINE" "$f"; then
+      continue
+    fi
+    grep -vxF "$PATH_LINE" "$f" >"$f.nestwork-tmp" || true
+    cat "$f.nestwork-tmp" >"$f" && rm -f -- "$f.nestwork-tmp"
+    say "removed the PATH line from $f"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Rayfish (--with-rayfish)
+
+# The script the Nestwork app runs as root for "Install Rayfish"
+# (root_script() of crates/nest-ui/src/install.rs, copied in at render time):
+# pinned URL and SHA-256, root-owned target checks, `ray install`,
+# `ray set-operator <uid>`. Takes `<uid> install`; nothing else reaches it.
+rayfish_root_script() {
+  cat <<'NESTWORK_ROOT_SCRIPT_END'
+@MACOS_ROOT_SCRIPT@
+NESTWORK_ROOT_SCRIPT_END
+}
+
+rayfish_macos() {
+  if [ -e "$SYSTEM_APPS/Rayfish.app" ]; then
+    say "Rayfish.app is installed: Nestwork uses it; not installing the Rayfish service"
+    return 0
+  fi
+  have sudo || die "--with-rayfish needs sudo"
+  script=$(rayfish_root_script)
+  say "installing Rayfish $RAYFISH_VERSION as root: sudo asks for your password once"
+  # Same command line as the app's osascript (nest-ui install::applescript):
+  # empty environment, the fixed script, then only the numeric uid and a fixed word.
+  if sudo /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root \
+    /bin/sh -c "$script" nestwork-setup "$USER_ID" install; then
+    say "Rayfish $RAYFISH_VERSION is installed and your account may control it"
+  else
+    die "Rayfish was not installed (see the message above); Nestwork itself is installed"
+  fi
+}
+
+# True when this Linux needs Rayfish's static musl build: a musl libc, or a
+# glibc older than the gnu build's floor (rf:install.sh:62-75).
+linux_needs_musl() {
+  ldd --version 2>&1 | grep -qi musl && return 0
+  have_glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null) || have_glibc=''
+  have_glibc=${have_glibc#glibc }
+  case $have_glibc in
+    [0-9]*.[0-9]*) ;;
+    *) return 1 ;;
+  esac
+  gmaj=${have_glibc%%.*}
+  gmin=${have_glibc#*.}
+  gmin=${gmin%%.*}
+  case $gmaj$gmin in *[!0-9]*) return 1 ;; esac
+  [ "$gmaj" -lt "$GLIBC_MIN_MAJOR" ] && return 0
+  [ "$gmaj" -eq "$GLIBC_MIN_MAJOR" ] && [ "$gmin" -lt "$GLIBC_MIN_MINOR" ] && return 0
+  return 1
+}
+
+# Linux: no root script here yet (the app's Linux setup is a later slice). Print
+# the pinned steps for the user to run.
+rayfish_linux() {
+  asset=ray-linux-$ARCH
+  if linux_needs_musl; then
+    asset=$asset-musl
+  fi
+  pin=$(printf '%s\n' "$RAYFISH_PINS" | awk -v a="$asset" '$1 == a { print $2 }')
+  [ -n "$pin" ] || die "no pinned Rayfish build for $asset"
+  cat <<EOF
+nestwork-install: Rayfish $RAYFISH_VERSION needs root to install; on Linux this installer does not
+nestwork-install: run sudo. Run these steps yourself (the SHA-256 is pinned in this release):
+
+  cd "\$(mktemp -d)"
+  curl -fLO --proto '=https' https://github.com/rayfish/rayfish/releases/download/v$RAYFISH_VERSION/$asset
+  echo '$pin  $asset' | sha256sum -c -
+  sudo install -o root -g root -m 0755 $asset /usr/local/bin/ray
+  sudo /usr/local/bin/ray install
+  sudo /usr/local/bin/ray set-operator $USER_ID
+
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Install, uninstall
+
+do_install() {
+  need_tools
+  cur_cli=$(cli_version)
+  want_app=no
+  if [ "$OS" = macos ] && [ "$CLI_ONLY" = no ]; then
+    want_app=yes
+    choose_app_parent
+    cur_app=$(app_version "$APP_TARGET")
+  fi
+
+  if [ "$cur_cli" = "$NESTWORK_VERSION" ] && { [ "$want_app" = no ] || [ "$cur_app" = "$NESTWORK_VERSION" ]; }; then
+    say "Nestwork $NESTWORK_VERSION is already installed"
+    return 0
+  fi
+  for v in "$cur_cli" "${cur_app:-}"; do
+    if [ -n "$v" ] && [ "$(version_cmp "$NESTWORK_VERSION" "$v")" = lt ]; then
+      warn "Nestwork $v is installed; going back to $NESTWORK_VERSION. Settings that only $v knows are dropped when $NESTWORK_VERSION rewrites them."
+      break
+    fi
+  done
+
+  archive=nestwork-v$NESTWORK_VERSION-$PLATFORM.tar.gz
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/nestwork-install.XXXXXX") || {
+    tmp=''
+    die "cannot create a temporary directory"
+  }
+  say "downloading $archive"
+  download "$BASE_URL""v$NESTWORK_VERSION/$archive" "$tmp/$archive" ||
+    die "downloading $archive failed; nothing was installed"
+  got=$(sha256_of "$tmp/$archive") || die "cannot compute the SHA-256 of $archive; nothing was installed"
+  [ "$got" = "$ARCHIVE_SHA256" ] ||
+    die "$archive does not match the SHA-256 in this installer; nothing was installed"
+  mkdir "$tmp/x" || die "cannot create $tmp/x"
+  tar -xzf "$tmp/$archive" -C "$tmp/x" || die "cannot unpack $archive; nothing was installed"
+  [ -f "$tmp/x/bin/nestwork" ] || die "$archive has no bin/nestwork; nothing was installed"
+  if [ "$want_app" = yes ]; then
+    [ "$(app_version "$tmp/x/Nestwork.app")" = "$NESTWORK_VERSION" ] ||
+      die "$archive has no Nestwork.app $NESTWORK_VERSION; nothing was installed"
+    stop_macos
+    install_app "$tmp/x/Nestwork.app"
+  fi
+  install_cli "$tmp/x/bin/nestwork"
+  if [ "$(cli_version)" != "$NESTWORK_VERSION" ]; then
+    warn "$BIN_DIR/nestwork --version does not report $NESTWORK_VERSION"
+  fi
+  if [ "$want_app" = yes ]; then
+    start_macos
+  elif [ "$OS" = linux ]; then
+    restart_linux_engine
+  fi
+  INSTALLED=yes
+}
+
+restart_linux_engine() {
+  [ "$NO_START" = no ] || return 0
+  if have systemctl && systemctl --user is-active --quiet nestwork.service 2>/dev/null; then
+    say "restarting the nestwork.service user unit"
+    systemctl --user restart nestwork.service || warn "systemctl --user restart nestwork.service failed"
+  elif [ -S "$(nest_home)/run/control.sock" ]; then
+    say "a Nestwork engine is running the old version: stop 'nestwork daemon' and start it again"
+  fi
+}
+
+confirm_purge() {
+  [ "$YES" = yes ] && return 0
+  # A subshell: dash exits on a failed redirection of a special builtin.
+  if ! (: <"$TTY") 2>/dev/null; then
+    die "--purge deletes $HOME/.nestwork and cannot ask here (no terminal); add --yes to confirm"
+  fi
+  printf 'nestwork-install: delete %s (this machine'"'"'s engine key, approvals, known peers)? [y/N] ' \
+    "$HOME/.nestwork" >&2
+  answer=''
+  read -r answer <"$TTY" || answer=''
+  case $answer in
+    y | Y | yes | YES) return 0 ;;
+  esac
+  die "not confirmed; nothing was removed"
+}
+
+do_uninstall() {
+  [ "$PURGE" = no ] || confirm_purge
+  removed=no
+  if [ "$OS" = macos ]; then
+    stop_macos
+    bootout "$APP_LABEL"
+    for label in "$ENGINE_LABEL" "$APP_LABEL"; do
+      f=$HOME/Library/LaunchAgents/$label.plist
+      if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(plist_string "$f" Label)" = "$label" ]; then
+        rm -f -- "$f" && say "removed $f" && removed=yes
+      fi
+    done
+    for d in "$SYSTEM_APPS" "$HOME/Applications"; do
+      if is_our_app "$d/Nestwork.app"; then
+        rm -rf -- "$d/Nestwork.app" || die "cannot remove $d/Nestwork.app"
+        say "removed $d/Nestwork.app"
+        removed=yes
+      fi
+    done
+  elif [ -S "$(nest_home)/run/control.sock" ]; then
+    say "a Nestwork engine may still be running: stop 'nestwork daemon'"
+  fi
+  if [ -f "$BIN_DIR/nestwork" ] || [ -L "$BIN_DIR/nestwork" ]; then
+    rm -f -- "$BIN_DIR/nestwork" || die "cannot remove $BIN_DIR/nestwork"
+    say "removed $BIN_DIR/nestwork"
+    removed=yes
+  fi
+  remove_path_line
+  if [ "$PURGE" = yes ]; then
+    rm -rf -- "$HOME/.nestwork" || die "cannot remove $HOME/.nestwork"
+    say "deleted $HOME/.nestwork"
+    if [ "$OS" = macos ]; then
+      rm -rf -- "$HOME/Library/Logs/Nestwork" || true
+    fi
+    if [ -n "${NEST_HOME:-}" ] && [ "$NEST_HOME" != "$HOME/.nestwork" ]; then
+      say "NEST_HOME is set; $NEST_HOME was not deleted"
+    fi
+  else
+    [ ! -d "$HOME/.nestwork" ] || say "kept $HOME/.nestwork (engine key, approvals); --purge deletes it"
+  fi
+  [ "$removed" = yes ] || say "Nestwork was not installed here"
+  say "Rayfish stays installed. To remove its service: sudo ray uninstall"
+}
+
+# ---------------------------------------------------------------------------
+
+main() {
+  set -eu
+  umask 022
+  CLI_ONLY=no NO_START=no MODIFY_PATH=no WITH_RAYFISH=no UNINSTALL=no PURGE=no YES=no
+  INSTALLED=no
+  for arg in "$@"; do
+    case $arg in
+      --cli-only) CLI_ONLY=yes ;;
+      --no-start) NO_START=yes ;;
+      --modify-path) MODIFY_PATH=yes ;;
+      --with-rayfish) WITH_RAYFISH=yes ;;
+      --uninstall) UNINSTALL=yes ;;
+      --purge) PURGE=yes ;;
+      --yes) YES=yes ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *)
+        usage >&2
+        printf 'nestwork-install: error: unknown option: %s\n' "$arg" >&2
+        exit 2
+        ;;
+    esac
+  done
+  if [ "$UNINSTALL" = yes ]; then
+    case $CLI_ONLY$NO_START$MODIFY_PATH$WITH_RAYFISH in
+      *yes*)
+        printf 'nestwork-install: error: --uninstall takes only --purge and --yes\n' >&2
+        exit 2
+        ;;
+    esac
+  elif [ "$PURGE" = yes ] || [ "$YES" = yes ]; then
+    printf 'nestwork-install: error: --purge and --yes go with --uninstall\n' >&2
+    exit 2
+  fi
+
+  [ -n "${HOME:-}" ] || die "HOME is not set"
+  case $HOME in /*) ;; *) die "HOME is not an absolute path" ;; esac
+  detect_platform
+  USER_ID=$(id -u)
+  case $USER_ID in '' | *[!0-9]*) die "cannot read your user id" ;; esac
+  BIN_DIR=$HOME/.local/bin
+  trap cleanup EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  if [ "$UNINSTALL" = yes ]; then
+    do_uninstall
+    return 0
+  fi
+  if [ "$WITH_RAYFISH" = yes ] && [ "$OS" = macos ] && [ "$USER_ID" -eq 0 ]; then
+    die "--with-rayfish gives your account control of Rayfish: run the installer as that user, not root"
+  fi
+
+  do_install
+  setup_path
+  if [ "$WITH_RAYFISH" = yes ]; then
+    if [ "$OS" = macos ]; then rayfish_macos; else rayfish_linux; fi
+  fi
+  if [ "$INSTALLED" = yes ]; then
+    say "Nestwork $NESTWORK_VERSION is installed. Next: docs/install.md (https://github.com/amjadbouhouch/nestwork/blob/main/docs/install.md)"
+  fi
+}
+
+{ main "$@"; }
