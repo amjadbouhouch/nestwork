@@ -19,7 +19,7 @@ use crate::control::{
     ControlError, ControlErrorCode, ControlRequest, ControlResponse, MAX_REQUEST, MAX_RESPONSE,
     read_frame, write_frame,
 };
-use crate::engine::{EngineEntry, EngineStatus};
+use crate::engine::{EngineEntry, EngineStatus, EngineView};
 use crate::error::{NestError, Result};
 use crate::identity::private_fs;
 use crate::link::codec::decode;
@@ -30,6 +30,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Wait for a reply. Covers a `Status` that refreshes Rayfish (5 s timeout)
 /// and an approvals write that waits for the file lock (5 s).
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Wait for a `Watch` reply: the engine's cap
+/// ([`WATCH_MAX_WAIT`](crate::engine::WATCH_MAX_WAIT), 25 s) plus margin.
+pub const WATCH_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Handle on the engine's control socket. Cheap; holds no connection.
 #[derive(Debug, Clone)]
@@ -113,6 +116,31 @@ impl ControlClient {
     /// Send one request on a fresh connection and return the reply. An
     /// engine error reply becomes `Err`.
     pub async fn call(&self, req: &ControlRequest) -> Result<ControlResponse> {
+        match self.exchange(req).await? {
+            ControlResponse::Error(e) => Err(e.into_nest()),
+            other => Ok(other),
+        }
+    }
+
+    /// [`ControlClient::call`] for a request added after the first engines
+    /// shipped: an engine that does not know it gets a clear message.
+    async fn call_newer(&self, req: &ControlRequest) -> Result<ControlResponse> {
+        match self.exchange(req).await? {
+            ControlResponse::Error(e) if e.code == ControlErrorCode::Unsupported => {
+                Err(NestError::Engine(format!(
+                    "the running engine is older than this nestwork and does not support {}; \
+                     restart it (`nestwork daemon`)",
+                    req.kind()
+                )))
+            }
+            ControlResponse::Error(e) => Err(e.into_nest()),
+            other => Ok(other),
+        }
+    }
+
+    /// One request → one reply on a fresh connection; error replies are
+    /// returned as replies.
+    async fn exchange(&self, req: &ControlRequest) -> Result<ControlResponse> {
         let mut stream = self.connect().await?;
         let after = self.reply_timeout;
         let exchange = async {
@@ -146,7 +174,6 @@ impl ControlClient {
             }
         };
         match decode::<ControlResponse>(&body)? {
-            ControlResponse::Error(e) => Err(e.into_nest()),
             ControlResponse::Unknown => Err(NestError::Protocol(
                 "the engine sent a reply this nestwork does not understand; \
                  are the engine and CLI the same version?"
@@ -220,6 +247,39 @@ impl ControlClient {
     async fn clip_state(&self, req: ControlRequest) -> Result<ClipStatus> {
         match self.call(&req).await? {
             ControlResponse::Clip(s) => Ok(s),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// The engine's view for a menu (Rayfish overview, engine approvals,
+    /// state version), cleaned for display.
+    pub async fn overview(&self) -> Result<EngineView> {
+        match self.call_newer(&ControlRequest::Overview).await? {
+            ControlResponse::View(v) => Ok(v.cleaned()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Long-poll: the engine's view once its version differs from `since`,
+    /// or the same version after the engine's cap (25 s). Waits up to
+    /// [`WATCH_REPLY_TIMEOUT`] for the reply (or this client's reply
+    /// timeout, if longer).
+    pub async fn watch(&self, since: u64) -> Result<EngineView> {
+        self.watch_for(since, Duration::ZERO).await
+    }
+
+    /// [`ControlClient::watch`] waiting at most `wait` (the engine clamps it
+    /// to its cap; zero = the cap).
+    pub async fn watch_for(&self, since: u64, wait: Duration) -> Result<EngineView> {
+        let req = ControlRequest::Watch {
+            since,
+            wait_ms: u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+        };
+        let client = self
+            .clone()
+            .with_reply_timeout(self.reply_timeout.max(WATCH_REPLY_TIMEOUT));
+        match client.call_newer(&req).await? {
+            ControlResponse::View(v) => Ok(v.cleaned()),
             _ => Err(unexpected()),
         }
     }

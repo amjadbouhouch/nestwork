@@ -9,6 +9,11 @@
 //! - `run/control.sock` (local control, see [`crate::control`]) and
 //!   `run/link.sock` (nest-link, served by [`LinkServer`]).
 //!
+//! - a state version for menus ([`Engine::view`], [`Engine::watch`]): bumped
+//!   only when what a menu shows changed (the polled overview, the Rayfish
+//!   error, engine approvals), published on a `tokio::sync::watch` channel so
+//!   every waiting long-poll wakes at once.
+//!
 //! The public methods of [`Engine`] are the control protocol: every
 //! [`ControlRequest`] maps to one of them ([`Engine::handle`]). The approval
 //! calls live in [`ApprovalsApi`] so the CLI can run them on the file when no
@@ -18,7 +23,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -32,7 +37,9 @@ use crate::control::server::{
     AcceptConfig, Boundary, InstanceLock, Limits, ServerStats, SocketFile, accept_loop,
     bind_socket, busy_frame, prepare_run_dir, serve_control,
 };
-use crate::control::{ControlError, ControlErrorCode, ControlRequest, ControlResponse};
+use crate::control::{
+    ControlError, ControlErrorCode, ControlRequest, ControlResponse, MAX_RESPONSE,
+};
 use crate::error::{NestError, Result};
 use crate::identity::{Identity, PublicKey, private_fs};
 use crate::link::rpc::{ClipboardContent, ClipboardPush, RpcError};
@@ -42,6 +49,14 @@ use crate::services::{self, PeerServices};
 
 /// Default Rayfish poll period while the engine is in use.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Longest a [`Engine::watch`] long-poll waits (server-side cap; a client's
+/// value is clamped to it). Below the client's 30 s reply timeout
+/// ([`WATCH_REPLY_TIMEOUT`](crate::control::client::WATCH_REPLY_TIMEOUT)).
+pub const WATCH_MAX_WAIT: Duration = Duration::from_secs(25);
+
+/// Room left in a control frame for the `View` tag and map header.
+const VIEW_FRAME_SLACK: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // API types (also the control protocol's payloads; msgpack named maps)
@@ -89,6 +104,148 @@ pub struct RayfishState {
     /// Seconds since this was fetched.
     #[serde(default)]
     pub age_secs: u64,
+}
+
+/// What a menu shows, as of `version` (`Overview` / `Watch` reply).
+///
+/// Every field defaults, so a newer client reads an older engine's reply.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EngineView {
+    /// State version. Bumped by one for every change of the fields below;
+    /// the same version always means the same content. It starts at the
+    /// engine's start time in ms, so a restarted engine's versions are
+    /// above the ones a client saw from the engine before.
+    #[serde(default)]
+    pub version: u64,
+    /// The last Rayfish `Status`. `None` when Rayfish could not be read
+    /// (`ray_error` says why) or has not been asked yet.
+    #[serde(default)]
+    pub overview: Option<Overview>,
+    /// Why the last Rayfish `Status` failed; `None` when it worked.
+    #[serde(default)]
+    pub ray_error: Option<String>,
+    /// Engines waiting for approval (`nestwork pending`), oldest first.
+    #[serde(default)]
+    pub pending_engines: Vec<EngineEntry>,
+    /// Number of approved engines (`nestwork machines`).
+    #[serde(default)]
+    pub approved_engines: usize,
+    /// Why the approvals file could not be read; the two fields above are
+    /// then empty.
+    #[serde(default)]
+    pub approvals_error: Option<String>,
+    /// `overview` was cut so the reply fits one control frame: its machine
+    /// list (sorted by name) lost its tail. `total_machines` has the count.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Machines in the full overview (more than listed when `truncated`).
+    #[serde(default)]
+    pub total_machines: usize,
+}
+
+impl EngineView {
+    /// For display on the client: text that crossed the socket loses its
+    /// control characters (the engine cleaned it already; this is the second
+    /// fence, as for errors and services).
+    pub fn cleaned(mut self) -> Self {
+        use crate::ray::model::clean_text;
+        let msg = |s: &mut Option<String>| {
+            if let Some(t) = s.as_mut() {
+                *t = clean(t, 2000);
+            }
+        };
+        msg(&mut self.ray_error);
+        msg(&mut self.approvals_error);
+        for e in &mut self.pending_engines {
+            e.fingerprint = clean(&e.fingerprint, MAX_ENDPOINT_ID_LEN);
+            e.name = clean(&e.name, MAX_NAME_LEN);
+            e.endpoint_id = clean(&e.endpoint_id, MAX_ENDPOINT_ID_LEN);
+        }
+        if let Some(o) = self.overview.as_mut() {
+            for t in [&mut o.endpoint_id, &mut o.short_id, &mut o.daemon_version] {
+                *t = clean_text(t);
+            }
+            for n in &mut o.networks {
+                n.name = clean_text(&n.name);
+                n.role = clean_text(&n.role);
+                if let Some(h) = n.my_hostname.as_mut() {
+                    *h = clean_text(h);
+                }
+            }
+            for n in &mut o.pending_networks {
+                *n = clean_text(n);
+            }
+            for (n, reason) in &mut o.inactive_networks {
+                *n = clean_text(n);
+                if let Some(r) = reason.as_mut() {
+                    *r = clean_text(r);
+                }
+            }
+            for m in &mut o.machines {
+                m.endpoint_id = clean_text(&m.endpoint_id);
+                m.short_id = clean_text(&m.short_id);
+                if let Some(h) = m.hostname.as_mut() {
+                    *h = clean_text(h);
+                }
+                if let Some(u) = m.user_identity.as_mut() {
+                    *u = clean_text(u);
+                }
+                for n in &mut m.networks {
+                    n.name = clean_text(&n.name);
+                }
+            }
+        }
+        self
+    }
+}
+
+/// Encoded size of `view` (as a frame body), or `usize::MAX` if it does not
+/// encode within the codec's limit.
+fn encoded_len(view: &EngineView) -> usize {
+    crate::link::codec::encode(view).map_or(usize::MAX, |b| b.len())
+}
+
+/// `view` as it may go on the wire: unchanged if its reply fits one control
+/// frame ([`MAX_RESPONSE`]), else with the fewest machines dropped from the
+/// end of the (name-sorted) list, `truncated` set. Should even no machine
+/// fit (absurd network lists), the network lists go too.
+fn fit_view(mut view: EngineView) -> EngineView {
+    let budget = MAX_RESPONSE - VIEW_FRAME_SLACK;
+    view.total_machines = view.overview.as_ref().map_or(0, |o| o.machines.len());
+    if encoded_len(&view) <= budget {
+        return view;
+    }
+    view.truncated = true;
+    let all = match view.overview.as_mut() {
+        Some(o) => std::mem::take(&mut o.machines),
+        None => return view,
+    };
+    let with = |view: &mut EngineView, n: usize| {
+        if let Some(o) = view.overview.as_mut() {
+            o.machines = all[..n].to_vec();
+        }
+    };
+    // Largest n in 0..=len that fits; 0 fits or nothing does.
+    let (mut lo, mut hi) = (0, all.len());
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        with(&mut view, mid);
+        if encoded_len(&view) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    with(&mut view, lo);
+    if lo == 0
+        && encoded_len(&view) > budget
+        && let Some(o) = view.overview.as_mut()
+    {
+        o.networks.clear();
+        o.pending_networks.clear();
+        o.inactive_networks.clear();
+    }
+    view
 }
 
 /// Where an engine key stands on this machine.
@@ -169,6 +326,17 @@ impl EngineEntry {
 // Approvals API (engine and offline CLI)
 // ---------------------------------------------------------------------------
 
+/// The pending engines of `d`, oldest request first.
+fn pending_entries(d: &Approvals) -> Vec<EngineEntry> {
+    let mut v: Vec<EngineEntry> = d
+        .pending
+        .iter()
+        .filter_map(|p| EngineEntry::of(d, &p.key))
+        .collect();
+    v.sort_by_key(|e| e.first_seen);
+    v
+}
+
 /// The approval calls of the [`Engine`] API, over one [`ApprovalStore`].
 /// The engine uses its own store; the CLI builds one on the file when no
 /// engine runs (`approve` while the engine is down).
@@ -188,14 +356,7 @@ impl ApprovalsApi {
 
     /// Engines waiting for approval, oldest request first.
     pub async fn pending(&self) -> Result<Vec<EngineEntry>> {
-        let d = self.store.snapshot().await?;
-        let mut v: Vec<EngineEntry> = d
-            .pending
-            .iter()
-            .filter_map(|p| EngineEntry::of(&d, &p.key))
-            .collect();
-        v.sort_by_key(|e| e.first_seen);
-        Ok(v)
+        Ok(pending_entries(&*self.store.snapshot().await?))
     }
 
     /// Approved engines, oldest approval first.
@@ -292,6 +453,8 @@ pub struct EngineConfig {
     pub max_link_connections: usize,
     pub link: LinkConfig,
     pub poll_interval: Duration,
+    /// Server-side cap of one `Watch` long-poll ([`WATCH_MAX_WAIT`]).
+    pub watch_max_wait: Duration,
     /// Clipboard backend, watcher timing and dial deadlines (S8).
     pub clip: ClipOptions,
 }
@@ -307,6 +470,7 @@ impl EngineConfig {
             max_link_connections: 32,
             link: LinkConfig::default(),
             poll_interval: POLL_INTERVAL,
+            watch_max_wait: WATCH_MAX_WAIT,
             clip: ClipOptions::default(),
         }
     }
@@ -385,6 +549,14 @@ struct Inner {
     clip: Arc<ClipSync>,
     control_stats: Arc<ServerStats>,
     link_stats: Arc<ServerStats>,
+    watch_max_wait: Duration,
+    /// The published view; `version` grows by one per change.
+    view: watch::Sender<Arc<EngineView>>,
+    /// Serializes [`Engine::update_view`]; holds the last full (not
+    /// truncated) view compared against, `None` until the first update.
+    view_last: tokio::sync::Mutex<Option<EngineView>>,
+    /// Cancelled when the engine stops (ends open long-polls at once).
+    shutdown: CancellationToken,
 }
 
 /// Handle on a running engine. Cheap to clone. Its methods are the control
@@ -474,6 +646,14 @@ impl Engine {
             config.link.clone(),
         );
         let (activity, _) = watch::channel(0usize);
+        let first_version = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX / 2));
+        let (view, _) = watch::channel(Arc::new(EngineView {
+            version: first_version,
+            ..EngineView::default()
+        }));
+        let cancel = CancellationToken::new();
         let engine = Engine {
             inner: Arc::new(Inner {
                 paths: paths.clone(),
@@ -495,6 +675,10 @@ impl Engine {
                 clip,
                 control_stats: Arc::new(ServerStats::default()),
                 link_stats: Arc::new(ServerStats::default()),
+                watch_max_wait: config.watch_max_wait,
+                view,
+                view_last: tokio::sync::Mutex::new(None),
+                shutdown: cancel.clone(),
             }),
         };
 
@@ -506,7 +690,6 @@ impl Engine {
                 return Err(e);
             }
         };
-        let cancel = CancellationToken::new();
         let mut tasks = Vec::new();
 
         let e = engine.clone();
@@ -638,6 +821,7 @@ impl Engine {
             at: Instant::now(),
             result,
         });
+        self.update_view().await;
     }
 
     /// The link server to use for a new connection. While our own name and
@@ -724,18 +908,21 @@ impl Engine {
     pub async fn approve(&self, fingerprint: &str, name: Option<&str>) -> Result<EngineEntry> {
         let e = self.inner.approvals.approve(fingerprint, name).await?;
         tracing::info!(fingerprint = %e.fingerprint, "engine approved");
+        self.update_view().await;
         Ok(e)
     }
 
     pub async fn deny(&self, fingerprint: &str) -> Result<EngineEntry> {
         let e = self.inner.approvals.deny(fingerprint).await?;
         tracing::info!(fingerprint = %e.fingerprint, "engine denied");
+        self.update_view().await;
         Ok(e)
     }
 
     pub async fn revoke(&self, fingerprint: &str) -> Result<EngineEntry> {
         let e = self.inner.approvals.revoke(fingerprint).await?;
         tracing::info!(fingerprint = %e.fingerprint, "engine revoked");
+        self.update_view().await;
         Ok(e)
     }
 
@@ -766,6 +953,10 @@ impl Engine {
                 .list_services(&peer)
                 .await
                 .map(ControlResponse::Services),
+            ControlRequest::Overview => Ok(ControlResponse::View(self.view().await)),
+            ControlRequest::Watch { since, wait_ms } => Ok(ControlResponse::View(
+                self.watch(since, Duration::from_millis(wait_ms)).await,
+            )),
             ControlRequest::Unknown => {
                 return ControlResponse::Error(ControlError::new(
                     ControlErrorCode::Unsupported,
@@ -774,6 +965,108 @@ impl Engine {
             }
         };
         res.unwrap_or_else(|e| ControlResponse::Error(ControlError::from_nest(&e)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State version for menus (S-M2)
+// ---------------------------------------------------------------------------
+
+impl Engine {
+    /// The view as published now (no refresh).
+    pub fn current_view(&self) -> Arc<EngineView> {
+        self.inner.view.borrow().clone()
+    }
+
+    /// `nestwork` menu: the current view, Rayfish refreshed first if the
+    /// cached answer is older than the poll interval (as [`Engine::status`]).
+    pub async fn view(&self) -> EngineView {
+        let _active = self.activity();
+        tokio::select! {
+            _ = self.inner.shutdown.cancelled() => {}
+            _ = async {
+                self.refresh_peers(self.inner.poll_interval).await;
+                self.update_view().await;
+            } => {}
+        }
+        (*self.current_view()).clone()
+    }
+
+    /// Long-poll: the view as soon as its version differs from `since`
+    /// (newer, or `since` from another engine run or made up: at once), else
+    /// the same view after `wait` (0 or above the cap: the cap,
+    /// [`EngineConfig::watch_max_wait`]). Ends at once when the engine stops.
+    ///
+    /// No poller of its own: the caller counts as engine activity, so the
+    /// regular poll loop refreshes Rayfish every poll interval meanwhile.
+    pub async fn watch(&self, since: u64, wait: Duration) -> EngineView {
+        let _active = self.activity();
+        let cap = self.inner.watch_max_wait;
+        let wait = if wait.is_zero() { cap } else { wait.min(cap) };
+        let mut rx = self.inner.view.subscribe();
+        tokio::select! {
+            _ = self.inner.shutdown.cancelled() => {}
+            _ = tokio::time::timeout(wait, async {
+                // Never computed yet: compute first, so the first answer
+                // has content instead of the empty start state.
+                if self.inner.view_last.lock().await.is_none() {
+                    self.refresh_peers(self.inner.poll_interval).await;
+                    self.update_view().await;
+                }
+                let _ = rx.wait_for(|v| v.version != since).await;
+            }) => {}
+        }
+        let v = rx.borrow().clone();
+        (*v).clone()
+    }
+
+    /// Rebuild the view from the peer cache and the approvals file; publish
+    /// it with the next version only if it differs from the last one.
+    async fn update_view(&self) {
+        let mut last = self.inner.view_last.lock().await;
+        let full = self.build_view().await;
+        if last.as_ref() == Some(&full) {
+            return;
+        }
+        let wire = fit_view(full.clone());
+        self.inner.view.send_modify(|v| {
+            *v = Arc::new(EngineView {
+                version: v.version.saturating_add(1),
+                ..wire
+            });
+        });
+        tracing::debug!(
+            version = self.inner.view.borrow().version,
+            "engine view changed"
+        );
+        *last = Some(full);
+    }
+
+    /// The view's content (version 0, not fitted to a frame).
+    async fn build_view(&self) -> EngineView {
+        let (overview, ray_error) = {
+            let g = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
+            match g.as_ref().map(|f| &f.result) {
+                Some(Ok(o)) => (Some((**o).clone()), None),
+                Some(Err(e)) => (None, Some(e.clone())),
+                None => (None, None),
+            }
+        };
+        let (pending_engines, approved_engines, approvals_error) =
+            match self.inner.approvals.store().snapshot().await {
+                Ok(d) => (pending_entries(&d), d.approved.len(), None),
+                Err(e) => (Vec::new(), 0, Some(e.to_string())),
+            };
+        EngineView {
+            version: 0,
+            overview,
+            ray_error,
+            pending_engines,
+            approved_engines,
+            approvals_error,
+            truncated: false,
+            total_machines: 0,
+        }
     }
 }
 
@@ -882,7 +1175,12 @@ async fn poll_loop(engine: Engine, cancel: CancellationToken) {
             .saturating_sub(Duration::from_millis(1));
         tokio::select! {
             _ = cancel.cancelled() => return,
-            _ = engine.refresh_peers(max_age) => {}
+            _ = async {
+                engine.refresh_peers(max_age).await;
+                // Approvals change without a Rayfish change too (a new
+                // pending engine, a write by another process).
+                engine.update_view().await;
+            } => {}
         }
         tokio::select! {
             _ = cancel.cancelled() => return,
@@ -952,5 +1250,220 @@ impl Engine {
     /// Control connections being served now (tests).
     pub fn active_control_connections(&self) -> usize {
         self.inner.control_stats.active.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv6Addr;
+
+    use super::*;
+    use crate::control::ControlResponse;
+    use crate::link::codec::{decode, encode};
+    use crate::ray::model::{MAX_TEXT_CHARS, NetworkInfo};
+    use crate::ray::{Conn, MachineNetwork, Online};
+
+    fn machine(i: usize, hostname: String, networks: usize) -> Machine {
+        Machine {
+            endpoint_id: format!("{i:064x}"),
+            short_id: format!("{i:010x}"),
+            hostname: Some(hostname),
+            networks: (0..networks)
+                .map(|n| MachineNetwork {
+                    name: format!("net{n}"),
+                    ipv6: Ipv6Addr::new(0xfd00, 0, 0, 0, 0, n as u16, 0, i as u16),
+                    is_coordinator: false,
+                })
+                .collect(),
+            state: Online::Online,
+            conn: Some(Conn::Direct),
+            rtt_ms: Some(4.25),
+            is_coordinator: false,
+            own_device: false,
+            user_identity: Some(format!("{i:064x}")),
+            incompatible: false,
+        }
+    }
+
+    fn overview(machines: Vec<Machine>, networks: usize, net_name: &str) -> Overview {
+        Overview {
+            endpoint_id: "ab".repeat(32),
+            short_id: "ab".repeat(5),
+            active: true,
+            daemon_version: "0.5.21".into(),
+            networks: (0..networks)
+                .map(|n| NetworkInfo {
+                    name: format!("{net_name}{n}"),
+                    role: "member".into(),
+                    my_ipv6: Ipv6Addr::LOCALHOST,
+                    my_hostname: Some("me".into()),
+                    peers: machines.len(),
+                    online: machines.len(),
+                    incompatible: None,
+                    pending_requests: 0,
+                })
+                .collect(),
+            pending_networks: Vec::new(),
+            inactive_networks: Vec::new(),
+            machines,
+        }
+    }
+
+    /// 50 pending engines (the cap) with the longest names and ids.
+    fn worst_pending() -> Vec<EngineEntry> {
+        (0..crate::approvals::PENDING_CAP)
+            .map(|i| EngineEntry {
+                fingerprint: format!("nest:{i:04}-AAAA-AAAA-AAAA-AAAA"),
+                state: EntryState::Pending,
+                name: "\u{1D11E}".repeat(MAX_NAME_LEN),
+                name_is_claimed: true,
+                endpoint_id: "\u{1D11E}".repeat(MAX_ENDPOINT_ID_LEN),
+                first_seen: u64::MAX,
+                last_seen: u64::MAX,
+                approved_at: 0,
+                denied_at: 0,
+            })
+            .collect()
+    }
+
+    fn reply_len(view: &EngineView) -> usize {
+        encode(&ControlResponse::View(view.clone())).unwrap().len()
+    }
+
+    #[test]
+    fn view_of_500_machines_fits_one_control_response_untruncated() {
+        // Realistic worst: 500 peers, 63-char names, each on 4 networks.
+        let machines = (0..500).map(|i| machine(i, "h".repeat(63), 4)).collect();
+        let view = fit_view(EngineView {
+            overview: Some(overview(machines, 4, "home")),
+            pending_engines: worst_pending(),
+            ..EngineView::default()
+        });
+        assert!(!view.truncated);
+        assert_eq!(view.total_machines, 500);
+        assert_eq!(view.overview.as_ref().unwrap().machines.len(), 500);
+        assert!(reply_len(&view) <= MAX_RESPONSE, "{}", reply_len(&view));
+    }
+
+    #[test]
+    fn hostile_500_machine_view_is_truncated_with_a_flag_and_fits() {
+        // Hostnames at the stored bound, 4-byte chars: ~8 MiB untruncated.
+        let long = "\u{1D11E}".repeat(MAX_TEXT_CHARS);
+        let machines: Vec<Machine> = (0..500).map(|i| machine(i, long.clone(), 4)).collect();
+        let full = EngineView {
+            overview: Some(overview(machines.clone(), 4, "home")),
+            pending_engines: worst_pending(),
+            ..EngineView::default()
+        };
+        assert!(encoded_len(&full) > MAX_RESPONSE);
+        let view = fit_view(full);
+        assert!(view.truncated);
+        assert_eq!(view.total_machines, 500);
+        let kept = &view.overview.as_ref().unwrap().machines;
+        assert!(!kept.is_empty() && kept.len() < 500, "{}", kept.len());
+        // The head of the sorted list is kept, in order.
+        assert_eq!(kept[..], machines[..kept.len()]);
+        let len = reply_len(&view);
+        assert!(len <= MAX_RESPONSE, "{len}");
+        // As many as fit: one more would not.
+        let mut more = view.clone();
+        more.overview.as_mut().unwrap().machines = machines[..kept.len() + 1].to_vec();
+        assert!(encoded_len(&more) > MAX_RESPONSE - VIEW_FRAME_SLACK);
+        // Pending engines are never cut.
+        assert_eq!(view.pending_engines.len(), crate::approvals::PENDING_CAP);
+    }
+
+    #[test]
+    fn absurd_network_lists_are_dropped_when_no_machine_fits() {
+        let long = "\u{1D11E}".repeat(MAX_TEXT_CHARS);
+        let view = fit_view(EngineView {
+            overview: Some(overview(vec![machine(1, long.clone(), 1)], 200, &long)),
+            ..EngineView::default()
+        });
+        assert!(view.truncated);
+        let o = view.overview.as_ref().unwrap();
+        assert!(o.machines.is_empty() && o.networks.is_empty());
+        assert!(reply_len(&view) <= MAX_RESPONSE);
+    }
+
+    #[test]
+    fn view_and_watch_decode_from_older_or_newer_peers() {
+        // An engine without some field (older) or with an extra one (newer).
+        #[derive(Serialize)]
+        struct Sparse {
+            r#type: &'static str,
+            version: u64,
+            something_new: bool,
+        }
+        let body = encode(&Sparse {
+            r#type: "View",
+            version: 7,
+            something_new: true,
+        })
+        .unwrap();
+        let ControlResponse::View(v) = decode(&body).unwrap() else {
+            panic!("not a view")
+        };
+        assert_eq!(
+            v,
+            EngineView {
+                version: 7,
+                ..EngineView::default()
+            }
+        );
+        // A Watch without its fields is `since: 0`, `wait_ms: 0` (= the cap).
+        #[derive(Serialize)]
+        struct BareWatch {
+            r#type: &'static str,
+        }
+        let body = encode(&BareWatch { r#type: "Watch" }).unwrap();
+        assert_eq!(
+            decode::<ControlRequest>(&body).unwrap(),
+            ControlRequest::Watch {
+                since: 0,
+                wait_ms: 0
+            }
+        );
+        // A full view round-trips (named map).
+        let view = EngineView {
+            version: 3,
+            overview: Some(overview(vec![machine(1, "desk".into(), 1)], 1, "home")),
+            ray_error: Some("x".into()),
+            pending_engines: worst_pending(),
+            approved_engines: 2,
+            approvals_error: None,
+            truncated: true,
+            total_machines: 9,
+        };
+        let body = encode(&ControlResponse::View(view.clone())).unwrap();
+        assert!(body.windows(15).any(|w| w == b"pending_engines"));
+        assert_eq!(
+            decode::<ControlResponse>(&body).unwrap(),
+            ControlResponse::View(view)
+        );
+    }
+
+    #[test]
+    fn cleaned_view_loses_control_characters() {
+        let bad = "a\u{1b}[2J\u{202e}b".to_owned();
+        let mut m = machine(1, bad.clone(), 1);
+        m.networks[0].name = bad.clone();
+        let mut o = overview(vec![m], 1, &bad);
+        o.pending_networks = vec![bad.clone()];
+        o.inactive_networks = vec![(bad.clone(), Some(bad.clone()))];
+        o.daemon_version = bad.clone();
+        let mut pending = worst_pending();
+        pending.truncate(1);
+        pending[0].name = bad.clone();
+        let v = EngineView {
+            overview: Some(o),
+            ray_error: Some(bad.clone()),
+            pending_engines: pending,
+            ..EngineView::default()
+        }
+        .cleaned();
+        let text = format!("{v:?}");
+        assert!(!text.contains("\\u{1b}"), "{text}");
+        assert!(!text.contains("\\u{202e}"), "{text}");
     }
 }
