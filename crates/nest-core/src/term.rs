@@ -296,9 +296,10 @@ pub fn quote_command(argv: &[String]) -> Result<String> {
     }
     if argv.iter().any(|a| a.contains(['\n', '\r'])) {
         return Err(NestError::Usage(
-            "a command argument contains a newline, which cannot be passed safely to every \
-             login shell (csh/tcsh would run the next line as a command); put the commands \
-             in a script on the remote machine and run that, or join them with `;`"
+            "a command argument contains a newline or carriage return, which cannot be \
+             passed safely to every login shell (csh/tcsh would run the next line as a \
+             command); put the commands in a script on the remote machine and run that, \
+             or join them with `;`"
                 .into(),
         ));
     }
@@ -309,8 +310,9 @@ pub fn quote_command(argv: &[String]) -> Result<String> {
         .join(" "))
 }
 
-/// `arg` quoted for the remote login shell (see [`quote_command`]).
-pub fn quote_arg(arg: &str) -> String {
+/// `arg` quoted for the remote login shell (see [`quote_command`]). Private:
+/// it does not refuse newlines or NUL; only `quote_command` may build a command.
+fn quote_arg(arg: &str) -> String {
     let mut q = String::with_capacity(arg.len() + 2);
     q.push('\'');
     for c in arg.chars() {
@@ -1092,7 +1094,7 @@ mod tests {
             let argv = vec!["printf".to_string(), bad.to_string()];
             match quote_command(&argv) {
                 Err(NestError::Usage(msg)) => {
-                    assert!(msg.contains("newline"), "{msg}");
+                    assert!(msg.contains("newline or carriage return"), "{msg}");
                     assert!(msg.contains("script"), "{msg}");
                 }
                 other => panic!("{bad:?}: {other:?}"),

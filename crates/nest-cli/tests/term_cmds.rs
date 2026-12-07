@@ -247,7 +247,13 @@ async fn exec_hostile_arguments_reach_the_program_unchanged() {
 /// login shell from passwd (rf:src/ssh/session_env.rs:100-103).
 async fn hostile_args_under(shell: &str) {
     if !Path::new(shell).is_file() {
-        eprintln!("skip: {shell} is not installed");
+        // The Linux proof image installs tcsh and fish and sets
+        // NW_REQUIRE_FISH=1: there a missing shell is a failure.
+        assert!(
+            std::env::var_os("NW_REQUIRE_FISH").is_none(),
+            "{shell} is not installed"
+        );
+        println!("{shell}: skipped, not installed");
         return;
     }
     let e = env_with(TestSshServer::builder().login_shell(shell)).await;
@@ -277,7 +283,10 @@ async fn assert_newlines_refused(e: &Env) {
         let out = e.run(argv).await;
         let err = text(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{err}");
-        assert!(err.contains("newline") && err.contains("script"), "{err}");
+        assert!(
+            err.contains("newline or carriage return") && err.contains("script"),
+            "{err}"
+        );
     }
     assert_eq!(e.srv.recorded().connections, before, "nothing dialed");
     assert!(!e.home_dir.join("pwned1").exists());
