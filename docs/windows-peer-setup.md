@@ -82,7 +82,7 @@ Continue when you have the code.
 ## 5. Join the network
 
 ```powershell
-ray join <invite-code>
+ray join --hostname <HOSTNAME> <invite-code>
 ray status
 ```
 

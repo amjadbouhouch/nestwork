@@ -74,7 +74,7 @@ A3. Join and SSH. Try unelevated first; if Rayfish says it needs admin/operator 
 commands through the A1 pattern (elevated, logged):
 
 ```powershell
-ray join <invite-code>
+ray join --hostname <HOSTNAME> <invite-code>
 ray status
 ray ssh on
 ray ssh allow home mac -u <windows-user>
@@ -115,7 +115,7 @@ B3. Install Rayfish, the SFTP server and the login user (all inside the distro, 
 ```powershell
 wsl -d <distro> -u root -- bash -lc '
   set -e
-  apt-get update && apt-get install -y curl openssh-sftp-server
+  apt-get update && apt-get install -y --no-install-recommends curl ca-certificates openssh-sftp-server
   curl -fsSL https://rayfish.xyz/install.sh | RAY_VERSION=v0.5.21 sh
   ray up
   ray --version
@@ -130,7 +130,7 @@ wsl -d <distro> -u root -- bash -lc '
 B4. Join and SSH (as root inside the distro):
 
 ```powershell
-wsl -d <distro> -u root -- bash -lc 'ray join <invite-code>'
+wsl -d <distro> -u root -- bash -lc 'ray join --hostname <HOSTNAME> <invite-code>'
 wsl -d <distro> -u root -- bash -lc '
   ray status
   ray ssh on
