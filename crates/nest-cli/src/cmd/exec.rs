@@ -1,34 +1,32 @@
 //! `nestwork exec`. Slice S7.
-//!
-//! Also holds the parts `shell` shares: local stop signals and turning a
-//! session [`Outcome`] into a message and exit code.
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use nest_core::NestError;
-use nest_core::term::{self, Controls, LocalSignal, Outcome, SessionIo};
-use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
+use nest_core::term::{self, Controls, LocalSignal, SessionIo};
 
-use super::remote;
+use super::{remote, session};
 
 /// Run a command on a peer and return its exit code
 ///
 /// Everything after PEER (or after `--`) is the command and its arguments.
 /// Each argument reaches the remote program exactly as typed: nestwork
-/// quotes it for the remote shell, so `$x`, `*`, `;` and quotes are not
-/// interpreted there. For a pipeline, run a shell yourself:
-/// `nestwork exec desktop -- sh -c 'ls | wc -l'`.
+/// quotes it for the remote login shell (sh, bash, zsh, fish, csh/tcsh), so
+/// `$x`, `*`, `;`, quotes and backslashes are not interpreted there. Under
+/// csh/tcsh an argument with a newline or `!` fails instead. For a pipeline,
+/// run a shell yourself: `nestwork exec desktop -- sh -c 'ls | wc -l'`.
 ///
 /// No terminal (PTY) is allocated; stdout and stderr stay separate; stdin is
-/// forwarded and its end is passed on.
+/// forwarded and its end is passed on. Ctrl-C (SIGINT), SIGTERM, SIGHUP and
+/// SIGQUIT end the command; a second one exits at once.
 ///
 /// Exit status: the remote command's; 128+n if it was killed by signal n
-/// (the signal is named on stderr); 255 if the connection was lost. Errors
-/// before the command starts use nestwork's codes (1, 2 usage, 3 Rayfish
-/// not running).
+/// (the signal is named on stderr) or if a local signal n ended it; 255 for
+/// any nestwork failure after the arguments were read (Rayfish not running,
+/// unknown peer, connect, login refused, --timeout, connection lost); 2 for
+/// bad arguments.
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Machine name, short id, endpoint id or mesh IPv6
@@ -36,7 +34,7 @@ pub struct Args {
     /// Login user on the peer (default: per-peer config, else your user name)
     #[arg(short, long)]
     pub user: Option<String>,
-    /// Stop the command and fail after this many seconds (default: no limit)
+    /// Stop the command and exit 255 after this many seconds (default: no limit)
     #[arg(long, value_name = "SECS",
           value_parser = clap::value_parser!(u64).range(1..=7 * 24 * 3600))]
     pub timeout: Option<u64>,
@@ -50,23 +48,35 @@ pub struct Args {
     pub command: Vec<OsString>,
 }
 
+/// Local signals that end an exec session.
+const STOP: &[LocalSignal] = &[
+    LocalSignal::Int,
+    LocalSignal::Term,
+    LocalSignal::Hup,
+    LocalSignal::Quit,
+];
+
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
+    // Bad arguments: usage error, exit 2, nothing sent.
     let argv = utf8_argv(args.command)?;
     term::quote_command(&argv)?;
-    let (_machine, peer) = remote::resolve_peer(&args.peer).await?;
-    let session = remote::connect(&peer, args.user.as_deref()).await?;
-    let controls = Controls {
-        resize: None,
-        stop: Some(stop_signals()?),
-        deadline: args.timeout.map(Duration::from_secs),
-    };
-    let io = SessionIo {
-        stdin: term::detached_stdin()?,
-        stdout: tokio::io::stdout(),
-        stderr: tokio::io::stderr(),
-    };
-    let result = term::exec(&session, &argv, io, controls).await;
-    finish(session, result).await
+    session::run(async {
+        let (_machine, peer) = remote::resolve_peer(&args.peer).await?;
+        let ssh = remote::connect(&peer, args.user.as_deref()).await?;
+        let controls = Controls {
+            resize: None,
+            stop: Some(session::stop_signals(STOP, None)?),
+            deadline: args.timeout.map(Duration::from_secs),
+        };
+        let io = SessionIo {
+            stdin: term::detached_stdin()?,
+            stdout: tokio::io::stdout(),
+            stderr: tokio::io::stderr(),
+        };
+        let result = term::exec(&ssh, &argv, io, controls).await;
+        session::finish(ssh, result).await
+    })
+    .await
 }
 
 /// The command line as UTF-8: Rayfish reads the exec string as UTF-8
@@ -83,43 +93,6 @@ fn utf8_argv(command: Vec<OsString>) -> Result<Vec<String>, NestError> {
             })
         })
         .collect()
-}
-
-/// SIGTERM, SIGHUP and SIGINT end the session (the channel is closed and the
-/// peer hangs up the remote process) instead of killing nestwork mid-way.
-pub(super) fn stop_signals() -> std::io::Result<mpsc::Receiver<LocalSignal>> {
-    let mut term_sig = signal(SignalKind::terminate())?;
-    let mut hup = signal(SignalKind::hangup())?;
-    let mut int = signal(SignalKind::interrupt())?;
-    let (tx, rx) = mpsc::channel(1);
-    tokio::spawn(async move {
-        let sig = tokio::select! {
-            Some(()) = term_sig.recv() => LocalSignal::Term,
-            Some(()) = hup.recv() => LocalSignal::Hup,
-            Some(()) = int.recv() => LocalSignal::Int,
-            else => return,
-        };
-        let _ = tx.send(sig).await;
-    });
-    Ok(rx)
-}
-
-/// Close the session, report how it ended, and pick the exit code. The
-/// terminal must already be restored. Messages name the peer by its
-/// sanitized label only.
-pub(super) async fn finish(
-    session: nest_core::ssh::SshSession,
-    result: nest_core::Result<Outcome>,
-) -> anyhow::Result<ExitCode> {
-    let label = session.peer().label();
-    if !matches!(result, Ok(Outcome::ConnectionLost)) {
-        let _ = session.close().await;
-    }
-    let outcome = result?;
-    if let Some(msg) = outcome.message(&label) {
-        eprintln!("nestwork: {msg}");
-    }
-    Ok(ExitCode::from(outcome.exit_code()))
 }
 
 #[cfg(test)]

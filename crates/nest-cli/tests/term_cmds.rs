@@ -15,7 +15,7 @@ use nest_testkit::fake_ray::{
     peer,
 };
 use nest_testkit::homes::TempHome;
-use nest_testkit::ssh_server::TestSshServer;
+use nest_testkit::ssh_server::{TestSshServer, TestSshServerBuilder};
 use tokio::io::AsyncWriteExt;
 
 const USER: &str = "alice";
@@ -49,10 +49,14 @@ struct Env {
 }
 
 async fn env() -> Env {
+    env_with(TestSshServer::builder()).await
+}
+
+async fn env_with(builder: TestSshServerBuilder) -> Env {
     let tree = TempHome::new().unwrap();
     let home_dir = fs::canonicalize(tree.root()).unwrap().join("home");
     fs::create_dir(&home_dir).unwrap();
-    let srv = TestSshServer::builder()
+    let srv = builder
         .allow_user(USER)
         .home_dir(&home_dir)
         .start()
@@ -171,43 +175,54 @@ async fn exec_10_mib_output_is_intact() {
     assert!(out.stdout == data, "10 MiB output differs");
 }
 
-#[tokio::test]
-async fn exec_hostile_arguments_reach_the_program_unchanged() {
-    let e = env().await;
-    fs::write(e.home_dir.join("a b"), b"").unwrap();
-    let hostile = [
-        "a b",
-        "$(touch pwned1)",
-        "`touch pwned2`",
-        "'; touch pwned3; '",
-        "\"; touch pwned4; \"",
-        "it's",
-        "\\",
-        "*",
-        "~",
-        "$HOME",
-        "line1\nline2",
-        "-n",
-        "",
-        "!!",
-        "&& touch pwned5",
-        "\x01\x1b[2J",
-    ];
-    // printf repeats its format for each argument: one NUL-terminated record each.
-    let mut args = vec!["exec", "desktop", "--", "printf", "%s\\0"];
-    args.extend(hostile);
-    let out = e.run(&args).await;
+/// Arguments that would run something, expand, or end a quote if quoted wrong.
+const HOSTILE: &[&str] = &[
+    "a b",
+    "$(touch pwned1)",
+    "`touch pwned2`",
+    "'; touch pwned3; '",
+    "\"; touch pwned4; \"",
+    "it's",
+    "\\",
+    "a\\",
+    "\\'; touch pwned6 #",
+    "\\\\'\\",
+    "*",
+    "~",
+    "$HOME",
+    "-n",
+    "",
+    "&& touch pwned5",
+    "\x01\x1b[2J",
+];
+
+/// Run `printf '%s\0' <args>` on the peer and check each argument arrived as
+/// one NUL-terminated record, unchanged, and nothing ran.
+async fn assert_args_arrive(e: &Env, args: &[&str]) {
+    let mut argv = vec!["exec", "desktop", "--", "printf", "%s\\0"];
+    argv.extend(args);
+    let out = e.run(&argv).await;
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let got: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
-    let want: Vec<&[u8]> = hostile
+    let want: Vec<&[u8]> = args
         .iter()
         .map(|s| s.as_bytes())
         .chain([&b""[..]])
         .collect();
     assert_eq!(got, want);
-    for n in 1..=5 {
+    for n in 1..=6 {
         assert!(!e.home_dir.join(format!("pwned{n}")).exists(), "pwned{n}");
     }
+}
+
+#[tokio::test]
+async fn exec_hostile_arguments_reach_the_program_unchanged() {
+    let e = env().await;
+    fs::write(e.home_dir.join("a b"), b"").unwrap();
+    let mut args = HOSTILE.to_vec();
+    // POSIX shells also keep a newline and `!` inside quotes.
+    args.extend(["line1\nline2", "!!"]);
+    assert_args_arrive(&e, &args).await;
     // The README example: `ls "a b" '$(x)'` gets exactly two arguments.
     let out = e.run(&["exec", "desktop", "--", "ls", "a b", "$(x)"]).await;
     assert_eq!(text(&out.stdout), "a b\n");
@@ -218,6 +233,44 @@ async fn exec_hostile_arguments_reach_the_program_unchanged() {
     );
     let rec = e.srv.recorded();
     assert_eq!(rec.exec_commands.last().unwrap(), r#"'ls' 'a b' '$(x)'"#);
+}
+
+/// The test server runs exec commands as `<shell> -c`, like Rayfish with the
+/// login shell from passwd (rf:src/ssh/session_env.rs:100-103).
+async fn hostile_args_under(shell: &str) {
+    if !Path::new(shell).is_file() {
+        eprintln!("skip: {shell} is not installed");
+        return;
+    }
+    let e = env_with(TestSshServer::builder().login_shell(shell)).await;
+    assert_args_arrive(&e, HOSTILE).await;
+    // csh/tcsh refuse a newline inside quotes: an error, nothing run.
+    let out = e
+        .run(&["exec", "desktop", "--", "printf", "%s", "x\n; touch pwned1"])
+        .await;
+    if shell.ends_with("csh") {
+        assert_ne!(out.status.code(), Some(0), "{shell}: newline");
+    }
+    assert!(!e.home_dir.join("pwned1").exists());
+}
+
+#[tokio::test]
+async fn exec_hostile_arguments_under_tcsh() {
+    hostile_args_under("/bin/tcsh").await;
+}
+
+#[tokio::test]
+async fn exec_hostile_arguments_under_fish() {
+    for fish in [
+        "/usr/bin/fish",
+        "/usr/local/bin/fish",
+        "/opt/homebrew/bin/fish",
+    ] {
+        if Path::new(fish).is_file() {
+            return hostile_args_under(fish).await;
+        }
+    }
+    eprintln!("skip: fish is not installed");
 }
 
 #[tokio::test]
@@ -310,7 +363,7 @@ async fn exec_user_not_allowed_is_ssh_auth_error() {
     .await
     .unwrap();
     let err = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert_eq!(out.status.code(), Some(255), "{err}");
     assert!(err.contains("ray ssh allow"), "{err}");
     assert!(err.contains("mallory"), "{err}");
     assert!(e.srv.recorded().exec_commands.is_empty());
@@ -346,15 +399,13 @@ async fn exec_sigterm_ends_session_with_143() {
     let child = command(
         e.ray.socket(),
         &e.nest,
-        &["exec", "--user", USER, "desktop", "--", "sleep", "60"],
+        &[
+            "exec", "--user", USER, "desktop", "--", "exec", "sh", "-c", SLEEPER,
+        ],
     )
     .spawn()
     .unwrap();
-    let (_, seen) = e
-        .srv
-        .wait_for(Duration::from_secs(20), |r| !r.exec_commands.is_empty())
-        .await;
-    assert!(seen, "command never started");
+    let remote = remote_pid(&e.home_dir).await;
     let pid = child.id().unwrap().to_string();
     let killed = tokio::process::Command::new("kill")
         .args(["-TERM", &pid])
@@ -369,6 +420,7 @@ async fn exec_sigterm_ends_session_with_143() {
     let err = text(&out.stderr);
     assert_eq!(out.status.code(), Some(143), "{err}");
     assert!(err.contains("interrupted by SIGTERM"), "{err}");
+    assert_gone(remote).await;
 }
 
 #[tokio::test]
@@ -389,4 +441,193 @@ async fn exec_exits_without_waiting_for_stdin() {
         .expect("nestwork waited on stdin after the command ended")
         .unwrap();
     assert_eq!(status.code(), Some(0));
+}
+
+/// Writes its pid to `pid` in the remote home, then sleeps as that process.
+const SLEEPER: &str = "echo $$ > pid; exec sleep 60";
+
+async fn remote_pid(dir: &Path) -> u32 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(t) = fs::read_to_string(dir.join("pid"))
+            && let Ok(pid) = t.trim().parse()
+        {
+            return pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "remote command never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn assert_gone(pid: u32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        if !alive {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "remote process {pid} still runs"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// ---- failures after argument parsing exit 255 (OpenSSH convention) ----
+
+#[tokio::test]
+async fn exec_connect_failure_exits_255() {
+    let e = env().await;
+    e.srv.stop();
+    let out = e.run(&["exec", "desktop", "--", "true"]).await;
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(255), "{err}");
+    assert!(
+        err.contains("offline or unreachable") || err.contains("desktop"),
+        "{err}"
+    );
+    let out = e.run_with_stdin(&["shell", "desktop"], Some(b"")).await;
+    assert_eq!(out.status.code(), Some(255), "{}", text(&out.stderr));
+}
+
+#[tokio::test]
+async fn exec_rayfish_not_running_exits_255() {
+    let e = env().await;
+    let nest = TempHome::new().unwrap();
+    let missing = nest.root().join("no-daemon.sock");
+    for sub in [
+        &["exec", "--user", USER, "desktop", "--", "true"][..],
+        &["shell", "desktop"][..],
+    ] {
+        let out = command(&missing, &nest, sub).output().await.unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(255),
+            "{sub:?}: {}",
+            text(&out.stderr)
+        );
+    }
+    assert_eq!(e.srv.recorded().connections, 0);
+}
+
+#[tokio::test]
+async fn exec_timeout_exits_255_and_hangs_up_the_remote_process() {
+    let e = env().await;
+    let started = std::time::Instant::now();
+    let out = e
+        .run(&[
+            "exec",
+            "desktop",
+            "--timeout",
+            "1",
+            "--",
+            "exec",
+            "sh",
+            "-c",
+            SLEEPER,
+        ])
+        .await;
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(255), "{err}");
+    assert!(err.contains("timed out"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_gone(remote_pid(&e.home_dir).await).await;
+}
+
+#[tokio::test]
+async fn exec_usage_errors_exit_2() {
+    let e = env().await;
+    for args in [
+        &["exec", "desktop"][..],
+        &["exec", "--timeout", "0", "desktop", "--", "true"][..],
+        &["shell"][..],
+    ] {
+        let out = command(e.ray.socket(), &e.nest, args)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn exec_message_to_a_closed_stderr_keeps_the_exit_code() {
+    let e = env().await;
+    let mut child = command(
+        e.ray.socket(),
+        &e.nest,
+        &[
+            "exec",
+            "--user",
+            USER,
+            "desktop",
+            "--",
+            "exec",
+            "sh",
+            "-c",
+            "kill -TERM $$",
+        ],
+    )
+    .spawn()
+    .unwrap();
+    // Nobody reads stderr: the "killed by signal" line hits EPIPE.
+    drop(child.stderr.take());
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(143));
+}
+
+#[tokio::test]
+async fn exec_timeout_ends_even_when_stdout_is_never_read() {
+    // `nestwork exec --timeout 2 p -- yes | sleep 3600`: stdout fills up and
+    // its write blocks; the deadline must still end the process.
+    let e = env().await;
+    let mut child = command(
+        e.ray.socket(),
+        &e.nest,
+        &[
+            "exec",
+            "--user",
+            USER,
+            "--timeout",
+            "2",
+            "desktop",
+            "--",
+            "yes",
+        ],
+    )
+    .spawn()
+    .unwrap();
+    let _stdout_never_read = child.stdout.take().unwrap();
+    let started = std::time::Instant::now();
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("nestwork hung on a blocked stdout")
+        .unwrap();
+    assert_eq!(status.code(), Some(255));
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
 }

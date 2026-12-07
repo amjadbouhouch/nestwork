@@ -1,19 +1,22 @@
 //! `nestwork shell`. Slice S7. High review: raw terminal mode and escape handling.
 //!
 //! The terminal is restored on every way out: the raw-mode scope ends before
-//! `term::open_shell` returns (normal exit, error, peer drop, `~.`, SIGTERM /
-//! SIGHUP / SIGINT, which end the session instead of killing us), the
-//! `RawMode` guard restores on drop, and a panic hook restores on a panic in
-//! any thread. Only SIGKILL can leave it raw (`reset` fixes that).
+//! `term::open_shell` returns (normal exit, error, peer drop, `~.`, and
+//! SIGTERM / SIGHUP / SIGINT / SIGQUIT / SIGTSTP, which end the session
+//! instead of killing or stopping us), the `RawMode` guard restores on drop,
+//! a second signal restores and exits at once, and a panic hook restores on a
+//! panic in any thread. Only SIGKILL and SIGSTOP can leave it raw (`reset`
+//! fixes that). SIGTSTP from another process ends the session (restore,
+//! exit 128+n) rather than suspending it; Ctrl-Z itself is sent to the peer.
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
-use nest_core::term::{self, Controls, RawMode, SessionIo, TermSize, Terminal};
+use nest_core::term::{self, Controls, LocalSignal, RawMode, SessionIo, TermSize, Terminal};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
-use super::{exec, remote};
+use super::{remote, session};
 
 /// Open an interactive shell on a peer
 ///
@@ -23,8 +26,10 @@ use super::{exec, remote};
 /// sends one `~`). When stdin is not a terminal, the shell runs without a
 /// PTY and reads commands from stdin.
 ///
-/// Exit status: the shell's; 128+n if it was killed by signal n; 255 if the
-/// connection was lost or closed with `~.`.
+/// Exit status: the shell's; 128+n if it was killed by signal n or a local
+/// signal n ended the session; 255 if the connection was lost or closed with
+/// `~.`, and for any nestwork failure after the arguments were read (Rayfish
+/// not running, unknown peer, connect, login refused); 2 for bad arguments.
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Machine name, short id, endpoint id or mesh IPv6
@@ -53,42 +58,58 @@ fn terminal_size() -> Option<TermSize> {
         .map(|(cols, rows)| TermSize { cols, rows })
 }
 
+/// Local signals that end a shell session (raw mode turns Ctrl-C, Ctrl-\ and
+/// Ctrl-Z into bytes for the peer; these come from other processes).
+const STOP: &[LocalSignal] = &[
+    LocalSignal::Term,
+    LocalSignal::Hup,
+    LocalSignal::Int,
+    LocalSignal::Quit,
+    LocalSignal::Tstp,
+];
+
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
-    let (_machine, peer) = remote::resolve_peer(&args.peer).await?;
-    let session = remote::connect(&peer, args.user.as_deref()).await?;
-    let interactive = std::io::stdin().is_terminal();
-    let pty = interactive.then(|| {
-        let term_env = std::env::var("TERM").ok();
-        term::pty_spec(term_env.as_deref(), terminal_size())
-    });
-    if !interactive {
-        eprintln!(
-            "nestwork: stdin is not a terminal; starting the shell on {:?} without a PTY",
-            peer.label()
-        );
-    }
-    let raw = interactive.then(|| RawMode::new(Crossterm));
-    if let Some(raw) = &raw {
-        term::install_panic_hook(raw.restorer());
-    }
-    let controls = Controls {
-        resize: if interactive {
-            Some(resize_events()?)
-        } else {
-            None
-        },
-        stop: Some(exec::stop_signals()?),
-        deadline: None,
-    };
-    let io = SessionIo {
-        stdin: term::detached_stdin()?,
-        stdout: tokio::io::stdout(),
-        stderr: tokio::io::stderr(),
-    };
-    let result = term::open_shell(&session, pty.as_ref(), raw.as_ref(), io, controls).await;
-    // Already restored by open_shell; dropping makes sure before any message.
-    drop(raw);
-    exec::finish(session, result).await
+    session::run(async {
+        let (_machine, peer) = remote::resolve_peer(&args.peer).await?;
+        let ssh = remote::connect(&peer, args.user.as_deref()).await?;
+        let interactive = std::io::stdin().is_terminal();
+        let pty = interactive.then(|| {
+            let term_env = std::env::var("TERM").ok();
+            term::pty_spec(term_env.as_deref(), terminal_size())
+        });
+        if !interactive {
+            session::say(&format!(
+                "stdin is not a terminal; starting the shell on {:?} without a PTY",
+                peer.label()
+            ));
+        }
+        let raw = interactive.then(|| RawMode::new(Crossterm));
+        if let Some(raw) = &raw {
+            term::install_panic_hook(raw.restorer());
+        }
+        let controls = Controls {
+            resize: if interactive {
+                Some(resize_events()?)
+            } else {
+                None
+            },
+            stop: Some(session::stop_signals(
+                STOP,
+                raw.as_ref().map(RawMode::restorer),
+            )?),
+            deadline: None,
+        };
+        let io = SessionIo {
+            stdin: term::detached_stdin()?,
+            stdout: tokio::io::stdout(),
+            stderr: tokio::io::stderr(),
+        };
+        let result = term::open_shell(&ssh, pty.as_ref(), raw.as_ref(), io, controls).await;
+        // Already restored by open_shell; dropping makes sure before any message.
+        drop(raw);
+        session::finish(ssh, result).await
+    })
+    .await
 }
 
 /// SIGWINCH → the new terminal size.

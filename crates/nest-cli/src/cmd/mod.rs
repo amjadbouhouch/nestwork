@@ -27,6 +27,8 @@ pub mod remote;
 pub mod requests;
 pub mod revoke;
 pub mod services;
+/// What `shell` and `exec` share (S7). Not a subcommand.
+pub mod session;
 pub mod share;
 pub mod shell;
 pub mod ssh_access;
