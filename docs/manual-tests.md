@@ -360,15 +360,20 @@ Setup: on both machines, a terminal running `nestwork daemon`.
   Expect: `engine key for "linux" changed: pinned …, offered …. If Nestwork was reinstalled there,
   run `nestwork trust-reset <endpoint id>``. Nothing sent.
   Do on `mac`: the `nestwork trust-reset <endpoint id>` from the message, with `nestwork daemon` running.
-  Expect: `forgot host key …` and `forgot engine key … which is not approved until you run
-  `nestwork approve` for it`.
+  Expect: `forgot host key …` and `forgot engine key …; the next link pins the key it offers;
+  a key that is not on your approved list stays pending until `nestwork approve``.
   Do on `mac`: `nestwork clip push linux`.
-  Expect: works (`linux` kept its approvals file, so it still approves `mac`).
+  Expect: works (`linux` kept its approvals file, so it still approves `mac`). Note: a manual
+  push goes to the newly pinned engine key even before `mac` approves it (push needs only the
+  receiver's approval); `clip pull` and `services` wait for the approval below.
   Do on `mac`: `nestwork services linux`, then `nestwork pending`.
   Expect: refused, `not approved here`; `pending` lists `linux`'s new fingerprint (compare with
   `nestwork engine status` on `linux`). After `nestwork approve --yes <that fingerprint>`,
   `nestwork services linux` works.
-  Repeat with `nestwork daemon` stopped on `mac` while you run trust-reset: same result after you start it.
+  Repeat with `nestwork daemon` stopped on `mac`: first change `linux`'s key again (on `linux`:
+  stop the daemon, `mv ~/.nestwork/identity.key /tmp/identity.key.2`, start the daemon), so there
+  is a new key to find. Then on `mac`: stop `nestwork daemon`, run the trust-reset, start the
+  daemon again, and do the push, services, pending and approve steps above. Same results.
   (Put the old key back afterwards if you want, then trust-reset and approve again.)
 - [ ] **11.9 Files are private.**
   Do: `ls -l ~/.nestwork/identity.key ~/.nestwork/approvals.toml ~/.nestwork/known_peers.toml`
@@ -539,7 +544,8 @@ or any service bound to 127.0.0.1).
   Expect: first prints `forgot host key SHA256:… of "linux" (<endpoint id>); the next connection pins the key it offers`
   and, if `mac` has linked to `linux`'s engine, `forgot engine key nest:… of "linux" (<endpoint id>); …`;
   second prints `no pinned host key or engine key for "nosuch" (in …/known_peers.toml and …/approvals.toml)`, exit 1.
-  After the first, `nestwork clip pull linux` or `services linux` lists `linux` as pending on `mac` until you approve it again.
+  After the first, `nestwork services linux` works at once if `linux`'s engine key did not
+  change (approvals are kept by key). Only a changed key shows as pending on `mac` until you approve it.
 
 ## 17. Known limits (check they are still true, and documented)
 
