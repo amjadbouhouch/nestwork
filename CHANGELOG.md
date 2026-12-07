@@ -21,3 +21,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nestwork exec` to Windows peers: the command is quoted for Windows PowerShell, so arguments
   arrive unchanged and the program's exit code comes back; arguments PowerShell 5.1 cannot pass
   (empty, with `"`) are refused ([docs/exec-windows.md](docs/exec-windows.md)).
+- Release archives for macOS (Apple silicon, Intel: `Nestwork.app` and `nestwork`) and Linux
+  (x86_64, aarch64: static `nestwork`), with `SHA256SUMS`, GitHub build attestations and
+  third-party license notices.

@@ -1,20 +1,71 @@
 #!/usr/bin/env bash
-# Build Nestwork.app for this Mac: release build of nest-app, bundle assembled
-# by hand (no tauri-cli, no npm), ad-hoc signed (own Macs only, plan §10).
+# Build Nestwork.app: release build of nest-app, bundle assembled by hand (no
+# tauri-cli, no npm), ad-hoc signed (own Macs only, plan §10).
 # Result: <cargo target dir>/bundle/Nestwork.app. Running it again replaces it.
 # Installs nothing and needs no sudo; docs/app-install.md says what comes next.
+#
+#   scripts/bundle-app.sh [--target <triple>] [--out <dir>]
+#
+# --target aarch64-apple-darwin | x86_64-apple-darwin: build for that Mac
+#   instead of this one (the release workflow cross-builds x86_64 on arm64;
+#   `rustup target add <triple>` first). Default: this Mac's architecture.
+# --out <dir>: put Nestwork.app in <dir> (created if missing) instead of
+#   <cargo target dir>/bundle.
 set -euo pipefail
+
+usage() {
+    echo "usage: scripts/bundle-app.sh [--target aarch64-apple-darwin|x86_64-apple-darwin] [--out <dir>]"
+}
+
+die() {
+    echo "bundle-app.sh: $*" >&2
+    exit 1
+}
+
+target=""
+out=""
+while (($# > 0)); do
+    case "$1" in
+        --target)
+            (($# >= 2)) || { usage >&2; exit 2; }
+            target=$2
+            shift 2
+            ;;
+        --out)
+            (($# >= 2)) || { usage >&2; exit 2; }
+            out=$2
+            shift 2
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+case "$target" in
+    "") lipo_arch="" ;;
+    aarch64-apple-darwin) lipo_arch=arm64 ;;
+    x86_64-apple-darwin) lipo_arch=x86_64 ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac
+if [[ -n "$out" ]]; then
+    # Relative to where the script was started, before the cd below.
+    [[ "$out" == /* ]] || out="$PWD/$out"
+fi
+
 cd "$(dirname "$0")/.."
 
 if [[ "$(uname -s)" != Darwin ]]; then
     echo "bundle-app.sh: Nestwork.app is macOS only; nothing to do on $(uname -s)" >&2
     exit 2
 fi
-
-die() {
-    echo "bundle-app.sh: $*" >&2
-    exit 1
-}
 
 crate=crates/nest-app
 bundle_id=app.nestwork.Nestwork
@@ -39,16 +90,26 @@ min_macos=$(sed -n 's/.*"minimumSystemVersion": *"\([^"]*\)".*/\1/p' "$conf")
 # custom-protocol = a production Tauri build (what tauri-cli builds): no
 # `cfg(dev)`, MACOSX_DEPLOYMENT_TARGET from minimumSystemVersion. The pages in
 # ui/ are embedded either way (no devUrl).
-echo "==> cargo build --release -p nest-app"
-nice -n 10 cargo build --release --locked -p nest-app --features tauri/custom-protocol
+if [[ -n "$target" ]]; then
+    echo "==> cargo build --release -p nest-app --target $target"
+    nice -n 10 cargo build --release --locked -p nest-app --features tauri/custom-protocol \
+        --target "$target"
+else
+    echo "==> cargo build --release -p nest-app"
+    nice -n 10 cargo build --release --locked -p nest-app --features tauri/custom-protocol
+fi
 
 target_dir=$(cargo metadata --no-deps --format-version 1 --locked \
     | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 [[ "$target_dir" == /* && -d "$target_dir" ]] || die "cannot find cargo's target directory"
-bin="$target_dir/release/nestwork-app"
+bin="$target_dir/${target:+$target/}release/nestwork-app"
 [[ -f "$bin" && -x "$bin" ]] || die "missing build output $bin"
+if [[ -n "$lipo_arch" ]]; then
+    archs=$(lipo -archs "$bin")
+    [[ "$archs" == "$lipo_arch" ]] || die "$bin is built for '$archs', not $lipo_arch"
+fi
 
-bundle_dir="$target_dir/bundle"
+bundle_dir="${out:-$target_dir/bundle}"
 app="$bundle_dir/Nestwork.app"
 mkdir -p "$bundle_dir"
 # Assemble next to the result, then swap it in: a failed run leaves the old

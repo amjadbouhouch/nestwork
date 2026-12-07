@@ -5,12 +5,12 @@ Network base: Rayfish (pinned git tag in Cargo.toml). Never modify Rayfish; talk
 Plan: docs/headless-core-plan.md (§11 decisions are binding). Targets: macOS (arm64, x86_64), Linux (x86_64, aarch64), Windows (x86_64). Code must build and pass check.sh on all three (CI jobs `linux`, `macos`, `windows`; the `windows` job arrives with X-W0); cfg-gate OS-only parts; never leave an OS uncompilable.
 
 ## Build & test
-scripts/check.sh   # unsafe guard; cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace
+scripts/check.sh   # unsafe guard; release-script tests (scripts/release-test.sh); cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace
 Aliases: `cargo t` (test --workspace), `cargo lint` (clippy -D warnings). Cold build ~1-3 min (iroh via ray-proto), +~1-2 min on macOS for Tauri (first build only).
 `cargo run -p nest-app` needs a GUI session (menu bar icon); tests never do.
-scripts/bundle-app.sh   # macOS: release build → <target>/bundle/Nestwork.app, ad-hoc signed; installs nothing (docs/app-install.md)
+scripts/bundle-app.sh [--target <triple>] [--out <dir>]   # macOS: release build → <target>/bundle/Nestwork.app, ad-hoc signed; installs nothing (docs/app-install.md)
 CI runs check.sh on Linux, macOS and Windows (`.github/workflows/ci.yml`; until X1 it is `linux.yml`, Linux only; the windows job arrives with X-W0); do not build for other OSes locally.
-Releases (X2/X3): `scripts/release.sh X.Y.Z`, tag `vX.Y.Z`, `.github/workflows/release.yml` makes a draft release; install scripts are rendered from `scripts/install.{sh,ps1}.in`.
+Releases: `scripts/release.sh X.Y.Z` on a clean `main` (bumps the workspace version and CHANGELOG, commits, annotated tag `vX.Y.Z`; never pushes); pushing the tag runs `.github/workflows/release.yml` (verify → build → draft release; `workflow_dispatch` = dry run, never publishes). Its checks live in `scripts/release-steps.sh`, archives in `scripts/package-release.sh`, notices in `about.toml`. Install scripts (X3) are rendered from `scripts/install.{sh,ps1}.in`.
 Tests must not need: a Rayfish daemon, a second machine, sudo, network, or the real clipboard. Use nest-testkit.
 Tests needing a real clipboard/terminal are #[ignore] with a reason string.
 OS-specific tests are `cfg(unix)`/`cfg(windows)`; a Unix-only test needs a Windows twin when the code path exists on Windows.
@@ -48,4 +48,4 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 - Conventional commits. Remote: `origin` (public GitHub). Only the orchestrator pushes: `main` after a proven merge, worker branches for CI only (deleted after merge), and release tags made by `scripts/release.sh`.
 
 ## Security-critical paths (High review)
-ray/mutate.rs, ssh/, term.rs, forward.rs, identity.rs, approvals.rs, link/, control/, clip/concealed.rs, clip/sync.rs, nest-cli cmd/shell.rs, Cargo.toml pins, nest-ui/src/install.rs, nest-app/src/privileged.rs, nest-app/src/commands/, nest-app/tauri.conf.json, nest-app/capabilities/, nest-app/build.rs (APP_COMMANDS), .github/workflows/**, scripts/release.sh, scripts/install.sh.in, scripts/install.ps1.in. See REVIEW.md.
+ray/mutate.rs, ssh/, term.rs, forward.rs, identity.rs, approvals.rs, link/, control/, clip/concealed.rs, clip/sync.rs, nest-cli cmd/shell.rs, Cargo.toml pins, nest-ui/src/install.rs, nest-app/src/privileged.rs, nest-app/src/commands/, nest-app/tauri.conf.json, nest-app/capabilities/, nest-app/build.rs (APP_COMMANDS), .github/workflows/**, scripts/release.sh, scripts/release-steps.sh, scripts/package-release.sh, scripts/install.sh.in, scripts/install.ps1.in. See REVIEW.md.

@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Pack one release archive (plan-xplat §2.1) and check its layout:
+#
+#   scripts/package-release.sh --platform <platform> --version X.Y.Z \
+#       --cli <nestwork binary> [--app <Nestwork.app>] --notices <html> --out <dir>
+#
+# <platform>: macos-arm64, macos-x86_64 (need --app), linux-x86_64,
+# linux-aarch64 (CLI only until the Linux app lands, X-L1).
+# Writes <dir>/nestwork-vX.Y.Z-<platform>.tar.gz holding, at the top level:
+#   bin/nestwork, Nestwork.app/ (macOS), LICENSE-MIT, LICENSE-APACHE,
+#   THIRD-PARTY-LICENSES.html (the --notices file).
+# The `tar -tzf` listing must equal expected_listing below, file for file:
+# a new or missing file fails here (and in scripts/release-test.sh) until the
+# list is changed on purpose. On failure no archive is left behind.
+set -euo pipefail
+
+die() {
+    echo "package-release.sh: $*" >&2
+    exit 1
+}
+
+usage() {
+    echo "usage: scripts/package-release.sh --platform <platform> --version X.Y.Z --cli <file> [--app <Nestwork.app>] --notices <file> --out <dir>" >&2
+    exit 2
+}
+
+# Sorted (LC_ALL=C) `tar -tzf` listing of a good archive for <platform>.
+expected_listing() {
+    {
+        printf '%s\n' LICENSE-APACHE LICENSE-MIT THIRD-PARTY-LICENSES.html bin/ bin/nestwork
+        case "$1" in
+            macos-*)
+                printf '%s\n' \
+                    Nestwork.app/ \
+                    Nestwork.app/Contents/ \
+                    Nestwork.app/Contents/Info.plist \
+                    Nestwork.app/Contents/MacOS/ \
+                    Nestwork.app/Contents/MacOS/Nestwork \
+                    Nestwork.app/Contents/PkgInfo \
+                    Nestwork.app/Contents/Resources/ \
+                    Nestwork.app/Contents/Resources/icon.icns \
+                    Nestwork.app/Contents/_CodeSignature/ \
+                    Nestwork.app/Contents/_CodeSignature/CodeResources
+                ;;
+        esac
+    } | LC_ALL=C sort
+}
+
+platform="" version="" cli="" app="" notices="" out=""
+while (($# > 0)); do
+    (($# >= 2)) || usage
+    case "$1" in
+        --platform) platform=$2 ;;
+        --version) version=$2 ;;
+        --cli) cli=$2 ;;
+        --app) app=$2 ;;
+        --notices) notices=$2 ;;
+        --out) out=$2 ;;
+        *) usage ;;
+    esac
+    shift 2
+done
+[[ -n "$platform" && -n "$version" && -n "$cli" && -n "$notices" && -n "$out" ]] || usage
+[[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "bad version '$version'"
+case "$platform" in
+    macos-arm64 | macos-x86_64) [[ -n "$app" ]] || die "$platform needs --app" ;;
+    linux-x86_64 | linux-aarch64) [[ -z "$app" ]] || die "$platform archives hold no app yet" ;;
+    *) die "unknown platform '$platform'" ;;
+esac
+[[ -f "$cli" ]] || die "no CLI binary at $cli"
+[[ -f "$notices" ]] || die "no notices file at $notices"
+[[ -z "$app" || -d "$app" ]] || die "no app bundle at $app"
+mkdir -p "$out"
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+stage=$(mktemp -d)
+archive="$out/nestwork-v$version-$platform.tar.gz"
+packed=no
+cleanup() {
+    rm -rf -- "$stage"
+    if [[ "$packed" != yes ]]; then rm -f -- "$archive"; fi
+}
+trap cleanup EXIT
+
+mkdir "$stage/bin"
+cp "$cli" "$stage/bin/nestwork"
+chmod 0755 "$stage/bin/nestwork"
+cp "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$stage/"
+cp "$notices" "$stage/THIRD-PARTY-LICENSES.html"
+chmod 0644 "$stage/LICENSE-MIT" "$stage/LICENSE-APACHE" "$stage/THIRD-PARTY-LICENSES.html"
+entries=(bin LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.html)
+if [[ -n "$app" ]]; then
+    # -R keeps the bundle as built (signature files included); the workflow
+    # verifies the signature again after unpacking the archive.
+    cp -R "$app" "$stage/Nestwork.app"
+    entries+=(Nestwork.app)
+fi
+
+# COPYFILE_DISABLE: macOS tar would otherwise add ._* AppleDouble entries.
+COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" "${entries[@]}"
+
+listing=$(tar -tzf "$archive" | LC_ALL=C sort)
+if [[ "$listing" != "$(expected_listing "$platform")" ]]; then
+    echo "package-release.sh: $archive: unexpected layout (- expected, + got):" >&2
+    diff <(expected_listing "$platform") <(printf '%s\n' "$listing") >&2 || true
+    exit 1
+fi
+packed=yes
+echo "$archive"
