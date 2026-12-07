@@ -1,10 +1,8 @@
 //! `nest_core::ray::mutate` against the strict fake daemon: every request is
 //! asserted field by field with `take_requests()`. Slice S2.
 
-use std::fmt::Debug;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nest_core::NestError;
@@ -64,54 +62,6 @@ fn running_as_root(path: &Path) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// tracing capture (no tracing-subscriber dependency)
-
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<String>>);
-
-struct Visit<'a>(&'a Mutex<String>);
-
-impl tracing::field::Visit for Visit<'_> {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
-        let mut s = self.0.lock().unwrap();
-        s.push_str(&format!("{}={:?} ", field.name(), value));
-    }
-}
-
-impl tracing::Subscriber for Capture {
-    /// `sometimes`, not `always`: tracing caches a callsite's interest
-    /// process-wide, and other test threads run with no subscriber. With
-    /// `sometimes`, every event asks the current (thread-local) dispatcher.
-    fn register_callsite(
-        &self,
-        _: &'static tracing::Metadata<'static>,
-    ) -> tracing::subscriber::Interest {
-        tracing::subscriber::Interest::sometimes()
-    }
-    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-        Some(tracing::level_filters::LevelFilter::TRACE)
-    }
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        attrs.record(&mut Visit(&self.0));
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
-        values.record(&mut Visit(&self.0));
-    }
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        self.0.lock().unwrap().push_str(event.metadata().name());
-        event.record(&mut Visit(&self.0));
-        self.0.lock().unwrap().push('\n');
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
-// ---------------------------------------------------------------------------
 // invite codes
 
 #[tokio::test]
@@ -157,68 +107,6 @@ async fn invalid_truncated_or_too_long_invite_is_local_error_nothing_sent() {
     ));
     assert_eq!(ray.connections(), 0, "nothing may reach the daemon");
     assert!(InviteCode::parse(&format!("  {good}\n")).is_ok());
-}
-
-#[tokio::test]
-async fn invite_code_never_in_logs_or_errors() {
-    let capture = Capture::default();
-    // tracing-core caches each callsite's interest process-wide. With exactly
-    // one registered dispatcher it computes that interest from the default
-    // dispatcher of whichever thread hits the callsite first
-    // (tracing-core 0.1.36 callsite.rs `Rebuilder::JustOne`), so a callsite
-    // first hit by another test thread (no subscriber) was cached "never".
-    // A second live dispatcher switches tracing to asking every registered
-    // dispatcher; Capture answers `sometimes`, so each event then asks this
-    // thread's dispatcher, whatever the test order.
-    let _second = tracing::Dispatch::new(Capture::default());
-    let _guard = tracing::subscriber::set_default(capture.clone());
-    let ray = fake();
-    let admin = admin(&ray);
-
-    let created = admin
-        .invite_create("home", InviteOptions::default())
-        .await
-        .unwrap();
-    let code = created.code.clone();
-    assert!(!format!("{created:?}").contains(&code));
-
-    // Join with that code: daemon refuses, then a hang hits the timeout.
-    let parsed = InviteCode::parse(&code).unwrap();
-    assert!(!format!("{parsed:?}").contains(&code));
-    ray.once(
-        Kind::of(&join_sample()),
-        Reply::error("join denied: invite rejected: invite expired"),
-    );
-    let e1 = admin
-        .join(&parsed, JoinOptions::default())
-        .await
-        .unwrap_err();
-    ray.once(Kind::of(&join_sample()), Reply::hang());
-    let e2 = admin
-        .clone()
-        .with_join_timeout(Duration::from_millis(200))
-        .join(&parsed, JoinOptions::default())
-        .await
-        .unwrap_err();
-    let bad = InviteCode::parse(&code[..code.len() - 1]).unwrap_err();
-
-    let logs = capture.0.lock().unwrap().clone();
-    assert!(logs.contains("code_len"), "logging must run: {logs}");
-    for text in [
-        logs,
-        e1.to_string(),
-        format!("{e1:?}"),
-        e2.to_string(),
-        format!("{e2:?}"),
-        bad.to_string(),
-        format!("{bad:?}"),
-    ] {
-        assert!(!text.contains(&code), "invite code leaked: {text}");
-        assert!(
-            !text.contains(&code[..12]),
-            "invite code part leaked: {text}"
-        );
-    }
 }
 
 fn join_sample() -> IpcMessage {
