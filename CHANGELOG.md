@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-07
+
 ### Added
 - `nestwork` command-line tool (macOS and Linux): show your Rayfish networks and peers, create and
   accept invites, and manage who may log in over mesh SSH.
