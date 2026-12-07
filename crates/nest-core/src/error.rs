@@ -108,6 +108,12 @@ pub enum NestError {
     #[error("{0}")]
     Usage(String),
 
+    /// A part of Nestwork this OS does not have yet (e.g. the engine's
+    /// control socket on Windows until X-W1). A fixed text naming what is
+    /// missing; nothing was sent or changed. The CLI exits 2.
+    #[error("{0}")]
+    Unsupported(&'static str),
+
     /// A well-formed name or id matched nothing, or more than one thing
     /// (an invite id, a pending request, a machine not on that network).
     #[error("{0}")]

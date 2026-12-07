@@ -65,7 +65,10 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let session = Arc::new(remote::connect(&peer, args.user.as_deref()).await?);
     // Registered once, before we announce the forward, so a Ctrl-C right
     // after the announcement is caught (macOS and Linux only, like the app).
+    #[cfg(unix)]
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    #[cfg(windows)]
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
     let mut fwd = forward::local_with(
         session.clone(),
         remote_port,

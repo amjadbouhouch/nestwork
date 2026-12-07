@@ -225,8 +225,11 @@ fn listen_on(addr: SocketAddr) -> std::io::Result<TcpListener> {
 #[cfg(target_os = "linux")]
 const EAFNOSUPPORT: i32 = 97;
 /// `EAFNOSUPPORT` on macOS and the BSDs (`sys/errno.h`).
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 const EAFNOSUPPORT: i32 = 47;
+/// `WSAEAFNOSUPPORT` (winsock2.h): Windows sockets report this code.
+#[cfg(windows)]
+const EAFNOSUPPORT: i32 = 10047;
 
 /// The host cannot use `::1` at all (no IPv6, or no loopback address).
 fn ipv6_unavailable(e: &std::io::Error) -> bool {

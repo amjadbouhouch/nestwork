@@ -13,6 +13,7 @@ use std::io::{self, Write};
 
 use nest_core::ssh::SshSession;
 use nest_core::term::{EXIT_CONNECTION, LocalSignal, Outcome, Restorer};
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
@@ -45,6 +46,7 @@ pub fn say(msg: &str) {
     let _ = writeln!(io::stderr().lock(), "nestwork: {msg}");
 }
 
+#[cfg(unix)]
 fn kind(sig: LocalSignal) -> SignalKind {
     match sig {
         LocalSignal::Hup => SignalKind::hangup(),
@@ -53,6 +55,48 @@ fn kind(sig: LocalSignal) -> SignalKind {
         LocalSignal::Term => SignalKind::terminate(),
         LocalSignal::Tstp => SignalKind::from_raw(i32::from(sig.number())),
     }
+}
+
+/// Spawn a task that sends `sig` to `tx` each time it arrives.
+#[cfg(unix)]
+fn listen(sig: LocalSignal, tx: mpsc::Sender<LocalSignal>) -> io::Result<()> {
+    let mut stream = signal(kind(sig))?;
+    tokio::spawn(async move {
+        while stream.recv().await.is_some() {
+            if tx.send(sig).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Windows console events standing in for the signals (X-W4 refines this):
+/// Ctrl-C → INT, Ctrl-Break → QUIT, console closed → HUP, logoff or
+/// shutdown → TERM. TSTP has no counterpart and is not caught.
+#[cfg(windows)]
+fn listen(sig: LocalSignal, tx: mpsc::Sender<LocalSignal>) -> io::Result<()> {
+    use tokio::signal::windows;
+    macro_rules! forward {
+        ($stream:expr) => {{
+            let mut stream = $stream?;
+            tokio::spawn(async move {
+                while stream.recv().await.is_some() {
+                    if tx.send(sig).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }};
+    }
+    match sig {
+        LocalSignal::Int => forward!(windows::ctrl_c()),
+        LocalSignal::Quit => forward!(windows::ctrl_break()),
+        LocalSignal::Hup => forward!(windows::ctrl_close()),
+        LocalSignal::Term => forward!(windows::ctrl_shutdown()),
+        LocalSignal::Tstp => {}
+    }
+    Ok(())
 }
 
 /// Catch `which`. The first one goes to the session, which closes the channel
@@ -64,15 +108,7 @@ pub fn stop_signals(
 ) -> io::Result<mpsc::Receiver<LocalSignal>> {
     let (any_tx, mut any_rx) = mpsc::channel::<LocalSignal>(4);
     for &sig in which {
-        let mut stream = signal(kind(sig))?;
-        let any_tx = any_tx.clone();
-        tokio::spawn(async move {
-            while stream.recv().await.is_some() {
-                if any_tx.send(sig).await.is_err() {
-                    break;
-                }
-            }
-        });
+        listen(sig, any_tx.clone())?;
     }
     drop(any_tx);
     let (tx, rx) = mpsc::channel(1);

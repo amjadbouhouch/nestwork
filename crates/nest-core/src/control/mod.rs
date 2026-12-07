@@ -15,9 +15,13 @@
 //! `SO_PEERCRED`/`getpeereid` on every connection before a byte is read. Other
 //! programs of the same user can connect too; that is the accepted v1 limit
 //! (plan §11 item 6).
+//!
+//! Windows: no control socket yet (X-W1 brings a named pipe); see
+//! [`transport`].
 
 pub mod client;
 pub mod server;
+pub mod transport;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};

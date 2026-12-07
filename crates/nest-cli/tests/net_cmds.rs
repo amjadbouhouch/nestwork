@@ -5,6 +5,10 @@
 //! change: `UPDATE_GOLDEN=1 cargo test -p nest-cli --test net_cmds`, then
 //! review the diff.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};

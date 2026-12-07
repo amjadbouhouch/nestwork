@@ -5,6 +5,10 @@
 //! the others. Clipboards are `MemoryClipboard`s. No Rayfish, no sudo, no
 //! network beyond `::1`, no real clipboard.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::net::Ipv6Addr;
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -3,6 +3,10 @@
 //! from the server machine and refuses the channel when that fails
 //! (rf:src/ssh.rs:789-844). No Rayfish, no sudo, loopback only.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdListener};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

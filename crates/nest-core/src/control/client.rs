@@ -5,22 +5,31 @@
 //! must be our private dir and the process serving the socket must run as our
 //! uid, so a request (which may name a fingerprint to approve) never goes to
 //! someone else's listener.
+//!
+//! Windows (X-W0): no control socket yet; [`ControlClient::connect`] returns
+//! `Unsupported` (exit 2 in the CLI). X-W1 brings the pipe client.
 
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 use crate::clip::{ClipReport, ClipStatus};
 use crate::config::Paths;
+#[cfg(unix)]
+use crate::control::ControlError;
+use crate::control::transport::Stream;
 use crate::control::{
-    ControlError, ControlErrorCode, ControlRequest, ControlResponse, MAX_REQUEST, MAX_RESPONSE,
-    read_frame, write_frame,
+    ControlErrorCode, ControlRequest, ControlResponse, MAX_REQUEST, MAX_RESPONSE, read_frame,
+    write_frame,
 };
 use crate::engine::{EngineEntry, EngineStatus, EngineView};
 use crate::error::{NestError, Result};
+#[cfg(unix)]
 use crate::identity::private_fs;
 use crate::link::codec::decode;
 use crate::services::RemoteService;
@@ -35,6 +44,8 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const WATCH_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Handle on the engine's control socket. Cheap; holds no connection.
+// Windows (X-W0): the paths are used only by the Unix connect until X-W1.
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct ControlClient {
     run_dir: PathBuf,
@@ -51,14 +62,24 @@ impl ControlClient {
         }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     fn unavailable(&self) -> NestError {
         NestError::EngineUnavailable {
             socket: self.socket.clone(),
         }
     }
 
+    /// Windows (X-W0): no control socket yet.
+    #[cfg(windows)]
+    pub async fn connect(&self) -> Result<Stream> {
+        Err(NestError::Unsupported(
+            crate::control::transport::ENGINE_NOT_YET,
+        ))
+    }
+
     /// Open a checked connection. `EngineUnavailable` when no engine runs.
-    pub async fn connect(&self) -> Result<UnixStream> {
+    #[cfg(unix)]
+    pub async fn connect(&self) -> Result<Stream> {
         let run_dir = self.run_dir.clone();
         let socket = self.socket.clone();
         let checked = tokio::task::spawn_blocking(move || -> Result<bool> {
@@ -344,6 +365,7 @@ fn closed_without_reply() -> NestError {
 /// `getpeereid` → ENOTCONN). Read what it may have left, but show only fixed
 /// local text: a `Busy` code becomes our own busy message, anything else
 /// "closed without a reply". Text from an unverified peer is never printed.
+#[cfg(unix)]
 async fn closed_early(mut stream: UnixStream) -> NestError {
     match tokio::time::timeout(
         Duration::from_secs(1),

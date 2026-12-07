@@ -1,0 +1,4 @@
+# LF everywhere, on every OS. The Windows runner (and Git for Windows by
+# default) checks text out with CRLF, which breaks the bash scripts under Git
+# Bash and include_str! tests that expect LF (X-W0, plan-xplat §2.7).
+* text=auto eol=lf

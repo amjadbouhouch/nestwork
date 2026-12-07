@@ -1,6 +1,10 @@
 //! `nest_core::ray` against the fake daemon: transport faults, error mapping,
 //! dedupe, online state, name lookup, ping. Slice S1.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::time::{Duration, Instant};
 
 use nest_core::NestError;

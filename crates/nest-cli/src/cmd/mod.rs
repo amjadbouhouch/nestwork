@@ -94,8 +94,11 @@ pub fn exit_code(err: &anyhow::Error) -> ExitCode {
             NestError::RayUnavailable { .. } | NestError::EngineUnavailable { .. } => {
                 exit::UNAVAILABLE
             }
-            // Bad arguments caught before anything was sent.
-            NestError::Usage(_) | NestError::InvalidInvite { .. } => exit::USAGE,
+            // Bad arguments caught before anything was sent; a part this OS
+            // does not have yet counts as "not yet implemented".
+            NestError::Usage(_) | NestError::InvalidInvite { .. } | NestError::Unsupported(_) => {
+                exit::USAGE
+            }
             _ => exit::FAILURE,
         }
     } else {
@@ -136,6 +139,11 @@ mod tests {
         assert_eq!(exit_code(&usage), ExitCode::from(2));
         let invite: anyhow::Error = NestError::InvalidInvite { reason: "empty" }.into();
         assert_eq!(exit_code(&invite), ExitCode::from(2));
+        // A part this OS does not have yet (X-W0: the engine on Windows).
+        let unsupported: anyhow::Error =
+            NestError::Unsupported("the engine is not yet on Windows").into();
+        assert_eq!(unsupported.to_string(), "the engine is not yet on Windows");
+        assert_eq!(exit_code(&unsupported), ExitCode::from(2));
         let missing: anyhow::Error = NestError::NoMatch("no invite".into()).into();
         assert_eq!(exit_code(&missing), ExitCode::from(1));
     }

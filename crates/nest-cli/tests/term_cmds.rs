@@ -3,6 +3,10 @@
 //! server on `::1` runs the commands. stdin is never a terminal here; the
 //! PTY path is covered in nest-core/tests/term.rs with a fake terminal.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::fs;
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};

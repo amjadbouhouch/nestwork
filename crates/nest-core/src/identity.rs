@@ -8,7 +8,8 @@
 //! shared with `approvals` (crate-private; merged with S3's helpers later).
 //!
 //! Owners: every private dir and file must be owned by our uid (`rustix`'s
-//! safe `getuid`, slice S6), besides the mode and symlink checks.
+//! safe `getuid`, slice S6), besides the mode and symlink checks. Windows has
+//! no modes or uids here: a profile boundary instead (see `private_fs`).
 
 use std::fmt;
 use std::path::Path;
@@ -303,16 +304,35 @@ fn base32_decode(s: &str, len: usize) -> Option<Vec<u8>> {
 /// read. Without `openat` (no libc) a dir swapped and swapped back between
 /// those checks is not detected; that needs write access to the dir above
 /// the 0700 home, i.e. the same user.
+///
+/// Windows (plan-xplat §2.3, decision Q3 = C; ACL checks come with X-W6):
+/// - Boundary: every private dir must be inside the user's profile
+///   (`%USERPROFILE%`, [`std::env::home_dir`]), whose default DACL lets in only
+///   the owner, SYSTEM and Administrators; files inherit it. No component
+///   between the profile and the dir may be a reparse point (symlink,
+///   junction or any other kind), checked with no-follow opens. Mode bits and
+///   owners are not read (that needs FFI): the profile boundary stands in.
+/// - Opens use `FILE_FLAG_OPEN_REPARSE_POINT`, so a reparse point is opened
+///   itself, never followed, and is then refused by its attributes.
+/// - "Same object" uses the volume serial number and file index of an open
+///   handle (`same-file`); both handles stay open while they are compared,
+///   as the index is stable only then. So [`Pre`] holds a handle.
+/// - No directory fsync after a rename: Windows has no such call for a
+///   directory handle; NTFS journals the rename itself.
 pub(crate) mod private_fs {
     use std::fs::{self, File, Metadata, OpenOptions};
     use std::io::{Read, Write};
+    #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    #[cfg(windows)]
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
 
     use super::os_random;
     use crate::error::{NestError, Result};
 
     /// `O_NOFOLLOW` (std has no constant without libc): the open fails on a symlink.
+    #[cfg(unix)]
     pub(crate) fn o_nofollow() -> i32 {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
@@ -346,11 +366,47 @@ pub(crate) mod private_fs {
         }
     }
 
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` (winbase.h): open a reparse point
+    /// itself instead of what it points to.
+    #[cfg(windows)]
+    pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    /// `FILE_FLAG_BACKUP_SEMANTICS` (winbase.h): needed to open a directory.
+    #[cfg(windows)]
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` (winnt.h).
+    #[cfg(windows)]
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
     /// Our real uid (safe wrapper; no `unsafe` in our code).
+    #[cfg(unix)]
     pub(crate) fn current_uid() -> u32 {
         rustix::process::getuid().as_raw()
     }
 
+    /// Who private dirs must belong to. Unix: a uid (tests pass another one
+    /// to simulate a foreign owner).
+    #[cfg(unix)]
+    pub(crate) type Owner = u32;
+
+    /// Who private dirs must belong to. Windows: owners are not read (see
+    /// the module docs); the profile boundary stands in for the check.
+    #[cfg(windows)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Owner;
+
+    /// The account running Nestwork.
+    pub(crate) fn current_owner() -> Owner {
+        #[cfg(unix)]
+        {
+            current_uid()
+        }
+        #[cfg(windows)]
+        {
+            Owner
+        }
+    }
+
+    #[cfg(unix)]
     fn not_owned(path: &Path, owner: u32, uid: u32) -> NestError {
         NestError::Config(format!(
             "{} is owned by uid {owner}, not by you (uid {uid}); Nestwork refuses to use it",
@@ -358,13 +414,15 @@ pub(crate) mod private_fs {
         ))
     }
 
-    /// Identity of a file system object.
+    /// Identity of a file system object: (dev, ino).
+    #[cfg(unix)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct FileId {
         dev: u64,
         ino: u64,
     }
 
+    #[cfg(unix)]
     impl FileId {
         pub(crate) fn of(m: &Metadata) -> Self {
             Self {
@@ -372,15 +430,81 @@ pub(crate) mod private_fs {
                 ino: m.ino(),
             }
         }
+
+        fn of_file(file: &File) -> std::io::Result<Self> {
+            Ok(Self::of(&file.metadata()?))
+        }
+    }
+
+    /// Identity of a file system object: volume serial and file index of an
+    /// open handle, kept open so the index stays valid (module docs).
+    #[cfg(windows)]
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) struct FileId(same_file::Handle);
+
+    #[cfg(windows)]
+    impl FileId {
+        fn of_file(file: &File) -> std::io::Result<Self> {
+            same_file::Handle::from_file(file.try_clone()?).map(Self)
+        }
+    }
+
+    /// What a path is right now, without following it: its metadata and its
+    /// identity, taken together. [`open_checked`] then opens only that object.
+    #[derive(Debug)]
+    pub(crate) struct Pre {
+        meta: Metadata,
+        id: FileId,
+    }
+
+    /// [`Pre`] of `path` (`lstat` on Unix; a no-follow, no-access open on
+    /// Windows). `NotFound` when nothing is there.
+    pub(crate) fn lstat(path: &Path) -> std::io::Result<Pre> {
+        #[cfg(unix)]
+        {
+            let meta = fs::symlink_metadata(path)?;
+            let id = FileId::of(&meta);
+            Ok(Pre { meta, id })
+        }
+        #[cfg(windows)]
+        {
+            // Access 0: attributes and identity only; works on dirs (backup
+            // semantics) and does not block on another process's open.
+            let file = OpenOptions::new()
+                .access_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)?;
+            let meta = file.metadata()?;
+            let id = same_file::Handle::from_file(file).map(FileId)?;
+            Ok(Pre { meta, id })
+        }
+    }
+
+    /// A symlink, or on Windows any reparse point (junctions included).
+    pub(crate) fn is_link(m: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            m.file_type().is_symlink()
+        }
+        #[cfg(windows)]
+        {
+            m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        }
     }
 
     fn symlink_refused(path: &Path) -> NestError {
         NestError::Config(format!(
-            "{} is a symlink; Nestwork refuses to follow one to a secret. \
+            "{} is a {LINK}; Nestwork refuses to follow one to a secret. \
              Replace it with the real file or directory",
             path.display()
         ))
     }
+
+    /// What [`symlink_refused`] calls the object.
+    #[cfg(unix)]
+    const LINK: &str = "symlink";
+    #[cfg(windows)]
+    const LINK: &str = "symlink or junction (reparse point)";
 
     /// Which directory a check is about, for the fix hint.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +518,9 @@ pub(crate) mod private_fs {
 
     fn dir_symlink_refused(dir: &Path, kind: DirKind) -> NestError {
         let fix = match kind {
+            DirKind::Home if cfg!(windows) => {
+                "Replace it with a real directory, or set NEST_HOME to the real path"
+            }
             DirKind::Home => {
                 "Replace it with a real directory (mode 700), or set NEST_HOME to the real path"
             }
@@ -403,7 +530,7 @@ pub(crate) mod private_fs {
             }
         };
         NestError::Config(format!(
-            "{} is a symlink; Nestwork refuses a symlinked directory for its secrets. {fix}",
+            "{} is a {LINK}; Nestwork refuses a linked directory for its secrets. {fix}",
             dir.display()
         ))
     }
@@ -415,19 +542,27 @@ pub(crate) mod private_fs {
         ))
     }
 
-    /// Open `path` read-only without following a symlink, and make sure it is
-    /// the object `pre` (from `symlink_metadata`) described.
-    pub(crate) fn open_checked(path: &Path, pre: &Metadata) -> Result<File> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(o_nofollow())
+    /// Open `path` read-only without following a link, and make sure it is
+    /// the object `pre` (from [`lstat`]) described.
+    pub(crate) fn open_checked(path: &Path, pre: &Pre) -> Result<File> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(o_nofollow());
+        #[cfg(windows)]
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        let file = opts
             .open(path)
             .map_err(|e| match fs::symlink_metadata(path) {
-                Ok(m) if m.file_type().is_symlink() => symlink_refused(path),
+                Ok(m) if is_link(&m) => symlink_refused(path),
                 Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => changed(path),
                 _ => NestError::Io(e),
             })?;
-        if FileId::of(&file.metadata()?) != FileId::of(pre) {
+        // Windows opens a reparse point itself (no error): refuse it here.
+        if is_link(&file.metadata()?) {
+            return Err(symlink_refused(path));
+        }
+        if FileId::of_file(&file)? != pre.id {
             return Err(changed(path));
         }
         Ok(file)
@@ -435,29 +570,33 @@ pub(crate) mod private_fs {
 
     /// Create `dir` 0700 if missing (missing parents too, also 0700), then check it.
     pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
-        ensure_private_dir_owned(dir, current_uid())
+        ensure_private_dir_owned(dir, current_owner())
     }
 
-    /// [`ensure_private_dir`] with the owner uid given (tests simulate another uid).
-    pub(crate) fn ensure_private_dir_owned(dir: &Path, uid: u32) -> Result<()> {
-        ensure_dir(dir, uid, DirKind::Home)
+    /// [`ensure_private_dir`] with the owner given (tests simulate another uid).
+    pub(crate) fn ensure_private_dir_owned(dir: &Path, owner: Owner) -> Result<()> {
+        ensure_dir(dir, owner, DirKind::Home)
     }
 
     /// [`ensure_private_dir_owned`] for a dir inside the home (`run/`): the
     /// same checks, with a fix hint that fits it.
-    pub(crate) fn ensure_private_subdir_owned(dir: &Path, uid: u32) -> Result<()> {
-        ensure_dir(dir, uid, DirKind::Sub)
+    pub(crate) fn ensure_private_subdir_owned(dir: &Path, owner: Owner) -> Result<()> {
+        ensure_dir(dir, owner, DirKind::Sub)
     }
 
-    fn ensure_dir(dir: &Path, uid: u32, kind: DirKind) -> Result<()> {
+    fn ensure_dir(dir: &Path, owner: Owner, kind: DirKind) -> Result<()> {
         match fs::symlink_metadata(dir) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir)
-                {
+                // Windows: refuse a dir outside the profile before creating
+                // anything there.
+                #[cfg(windows)]
+                check_inside_profile(dir)?;
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                builder.mode(0o700);
+                match builder.create(dir) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(e.into()),
@@ -465,28 +604,31 @@ pub(crate) mod private_fs {
             }
             Err(e) => return Err(e.into()),
         }
-        check_dir(dir, uid, kind).map(|_| ())
+        check_dir(dir, owner, kind).map(|_| ())
     }
 
     /// `dir` must be a real directory (not a symlink) owned by us with no
-    /// group/other bits. Returns its identity for a later "still the same dir" check.
+    /// group/other bits (Windows: inside the profile, no reparse point on the
+    /// way). Returns its identity for a later "still the same dir" check.
     pub(crate) fn check_private_dir(dir: &Path) -> Result<FileId> {
-        check_private_dir_owned(dir, current_uid())
+        check_private_dir_owned(dir, current_owner())
     }
 
-    /// [`check_private_dir`] with the owner uid given (tests simulate another uid).
-    pub(crate) fn check_private_dir_owned(dir: &Path, uid: u32) -> Result<FileId> {
-        check_dir(dir, uid, DirKind::Home)
+    /// [`check_private_dir`] with the owner given (tests simulate another uid).
+    pub(crate) fn check_private_dir_owned(dir: &Path, owner: Owner) -> Result<FileId> {
+        check_dir(dir, owner, DirKind::Home)
     }
 
     /// [`check_private_dir`] for a dir inside the home (`run/`).
+    // Windows (X-W0): its only caller, the control client, comes with X-W1.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn check_private_subdir(dir: &Path) -> Result<FileId> {
-        check_dir(dir, current_uid(), DirKind::Sub)
+        check_dir(dir, current_owner(), DirKind::Sub)
     }
 
-    fn check_dir(dir: &Path, uid: u32, kind: DirKind) -> Result<FileId> {
-        let meta = match fs::symlink_metadata(dir) {
-            Ok(m) => m,
+    fn check_dir(dir: &Path, owner: Owner, kind: DirKind) -> Result<FileId> {
+        let pre = match lstat(dir) {
+            Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(NestError::NotFound {
                     path: dir.display().to_string(),
@@ -494,7 +636,8 @@ pub(crate) mod private_fs {
             }
             Err(e) => return Err(e.into()),
         };
-        if meta.file_type().is_symlink() {
+        let meta = &pre.meta;
+        if is_link(meta) {
             return Err(dir_symlink_refused(dir, kind));
         }
         if !meta.is_dir() {
@@ -503,20 +646,85 @@ pub(crate) mod private_fs {
                 dir.display()
             )));
         }
-        if meta.uid() != uid {
-            return Err(not_owned(dir, meta.uid(), uid));
+        #[cfg(unix)]
+        {
+            let uid = owner;
+            if meta.uid() != uid {
+                return Err(not_owned(dir, meta.uid(), uid));
+            }
+            let mode = meta.mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(NestError::Config(format!(
+                    "{} has mode {mode:04o}; it must be private. Fix: chmod 700 '{}'",
+                    dir.display(),
+                    dir.display()
+                )));
+            }
         }
-        let mode = meta.mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(NestError::Config(format!(
-                "{} has mode {mode:04o}; it must be private. Fix: chmod 700 '{}'",
-                dir.display(),
-                dir.display()
-            )));
+        #[cfg(windows)]
+        {
+            let _: Owner = owner;
+            check_inside_profile(dir)?;
         }
         // The dir itself, opened without following links, must be the one checked.
-        open_checked(dir, &meta)?;
-        Ok(FileId::of(&meta))
+        open_checked(dir, &pre)?;
+        Ok(pre.id)
+    }
+
+    /// Windows boundary: `dir` must be the profile or below it, with no
+    /// reparse point between the two (module docs).
+    #[cfg(windows)]
+    fn check_inside_profile(dir: &Path) -> Result<()> {
+        let profile = std::env::home_dir().ok_or_else(|| {
+            NestError::Config(
+                "cannot find your user profile directory (USERPROFILE); Nestwork keeps its \
+                 secrets only inside it on Windows"
+                    .into(),
+            )
+        })?;
+        check_inside(dir, &profile)
+    }
+
+    /// [`check_inside_profile`] with the profile given (tests).
+    ///
+    /// Walks from `dir` up to the root. Each existing step is compared with
+    /// the profile by identity (so 8.3 short names, case and `\\?\` prefixes
+    /// do not matter); below the profile, a reparse point is refused. Steps
+    /// that do not exist yet (a home about to be created) are skipped. The
+    /// profile itself is the anchor and may be anything the OS set up.
+    #[cfg(windows)]
+    pub(crate) fn check_inside(dir: &Path, profile: &Path) -> Result<()> {
+        let anchor = same_file::Handle::from_path(profile).map_err(|e| {
+            NestError::Config(format!(
+                "cannot open your user profile directory {}: {e}",
+                profile.display()
+            ))
+        })?;
+        for step in dir.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            let pre = match lstat(step) {
+                Ok(p) => p,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if pre.id.0 == anchor {
+                return Ok(());
+            }
+            if is_link(&pre.meta) {
+                return Err(NestError::Config(format!(
+                    "{} is a {LINK} on the way to {}; Nestwork refuses a linked path for its \
+                     secrets. Set NEST_HOME to the real path",
+                    step.display(),
+                    dir.display()
+                )));
+            }
+        }
+        Err(NestError::Config(format!(
+            "{} is not inside your user profile ({}). On Windows Nestwork keeps its secrets \
+             only there, where the profile's permissions keep other users out. Set NEST_HOME \
+             to a directory inside it, or unset NEST_HOME",
+            dir.display(),
+            profile.display()
+        )))
     }
 
     fn parent_of(path: &Path) -> Result<&Path> {
@@ -527,13 +735,14 @@ pub(crate) mod private_fs {
     /// Read a private file of at most `max_len` bytes. Its dir must pass
     /// [`check_private_dir`]; the file must not be a symlink (checked before
     /// and at open), must be regular, and must have no group/other mode bit
-    /// (error has a `chmod` hint). Missing file or dir → `NestError::NotFound`.
+    /// (error has a `chmod` hint; not on Windows, see the module docs).
+    /// Missing file or dir → `NestError::NotFound`.
     pub(crate) fn read_private_file(path: &Path, max_len: u64) -> Result<Vec<u8>> {
         let dir = parent_of(path)?;
         let dir_id = check_private_dir(dir)?;
-        let pre = match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_symlink() => return Err(symlink_refused(path)),
-            Ok(m) => m,
+        let pre = match lstat(path) {
+            Ok(p) if is_link(&p.meta) => return Err(symlink_refused(path)),
+            Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(NestError::NotFound {
                     path: path.display().to_string(),
@@ -542,7 +751,7 @@ pub(crate) mod private_fs {
             Err(e) => return Err(e.into()),
         };
         // Refuse non-regular files before opening: opening a FIFO would block.
-        if !pre.is_file() {
+        if !pre.meta.is_file() {
             return Err(NestError::Config(format!(
                 "{} is not a regular file; remove it",
                 path.display()
@@ -557,17 +766,20 @@ pub(crate) mod private_fs {
                 path.display()
             )));
         }
-        if meta.uid() != current_uid() {
-            return Err(not_owned(path, meta.uid(), current_uid()));
-        }
-        let mode = meta.mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(NestError::Config(format!(
-                "{} has mode {mode:04o}; it holds secrets and must be private. \
-                 Fix: chmod 600 '{}'",
-                path.display(),
-                path.display()
-            )));
+        #[cfg(unix)]
+        {
+            if meta.uid() != current_uid() {
+                return Err(not_owned(path, meta.uid(), current_uid()));
+            }
+            let mode = meta.mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(NestError::Config(format!(
+                    "{} has mode {mode:04o}; it holds secrets and must be private. \
+                     Fix: chmod 600 '{}'",
+                    path.display(),
+                    path.display()
+                )));
+            }
         }
         if meta.len() > max_len {
             return Err(NestError::Config(format!(
@@ -585,8 +797,8 @@ pub(crate) mod private_fs {
             )));
         }
         // The dir we read through must still be the one we checked.
-        match fs::symlink_metadata(dir) {
-            Ok(m) if !m.file_type().is_symlink() && FileId::of(&m) == dir_id => Ok(buf),
+        match lstat(dir) {
+            Ok(p) if !is_link(&p.meta) && p.id == dir_id => Ok(buf),
             _ => {
                 buf.fill(0);
                 Err(changed(dir))
@@ -606,15 +818,15 @@ pub(crate) mod private_fs {
     }
 
     /// Remove temp files a crashed writer of `name` left in `dir`: same
-    /// prefix, a regular file (not a symlink) owned by us, last changed more
-    /// than [`STALE_TEMP_AGE`] ago. A live writer finishes within seconds,
-    /// so its temp file is never that old. Best effort: errors are ignored.
+    /// prefix, a regular file (not a symlink) owned by us (Windows: owners
+    /// are not read; the dir is inside the profile), last changed more than
+    /// [`STALE_TEMP_AGE`] ago. A live writer finishes within seconds, so its
+    /// temp file is never that old. Best effort: errors are ignored.
     fn sweep_stale_temps(dir: &Path, name: &std::ffi::OsStr) {
         let prefix = temp_prefix(name);
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
-        let uid = current_uid();
         for entry in entries.take(MAX_SWEEP_ENTRIES).flatten() {
             if !entry.file_name().to_string_lossy().starts_with(&prefix) {
                 continue;
@@ -628,7 +840,11 @@ pub(crate) mod private_fs {
                 .ok()
                 .and_then(|m| m.elapsed().ok())
                 .is_some_and(|age| age > STALE_TEMP_AGE);
-            if meta.file_type().is_file() && meta.uid() == uid && old {
+            #[cfg(unix)]
+            let ours = meta.uid() == current_uid();
+            #[cfg(windows)]
+            let ours = true;
+            if meta.file_type().is_file() && !is_link(&meta) && ours && old {
                 let _ = fs::remove_file(&path);
             }
         }
@@ -658,15 +874,18 @@ pub(crate) mod private_fs {
             std::process::id(),
             u64::from_le_bytes(rnd)
         ));
-        // create_new = O_CREAT|O_EXCL: never follows or reuses an existing path.
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(o_nofollow())
-            .open(&tmp)?;
+        // create_new = O_CREAT|O_EXCL (Windows: CREATE_NEW): never follows or
+        // reuses an existing path.
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600).custom_flags(o_nofollow());
+        #[cfg(windows)]
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let mut f = opts.open(&tmp)?;
         let res = (|| -> std::io::Result<Metadata> {
             // The umask can only remove bits, but make 0600 explicit anyway.
+            #[cfg(unix)]
             f.set_permissions(fs::Permissions::from_mode(0o600))?;
             f.write_all(bytes)?;
             f.sync_all()?;
@@ -683,18 +902,27 @@ pub(crate) mod private_fs {
 
     /// fsync `dir`, so a rename or link in it survives a crash. An error is
     /// returned (the new file may already be in place): the caller must not
-    /// report a secret as safely stored when that is unknown.
+    /// report a secret as safely stored when that is unknown. Windows: no
+    /// directory fsync exists (module docs); nothing to do.
     fn sync_dir(dir: &Path) -> Result<()> {
-        File::open(dir).and_then(|d| d.sync_all()).map_err(|e| {
-            NestError::Io(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "cannot sync {}: {e}. The change may already be saved, \
-                     but it may not survive a crash",
-                    dir.display()
-                ),
-            ))
-        })
+        #[cfg(windows)]
+        {
+            let _ = dir;
+            Ok(())
+        }
+        #[cfg(unix)]
+        {
+            File::open(dir).and_then(|d| d.sync_all()).map_err(|e| {
+                NestError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "cannot sync {}: {e}. The change may already be saved, \
+                         but it may not survive a crash",
+                        dir.display()
+                    ),
+                ))
+            })
+        }
     }
 
     /// Atomically replace `path` with `bytes` (temp file + rename). The parent
@@ -703,7 +931,7 @@ pub(crate) mod private_fs {
     /// Returns the metadata of the file now at `path`.
     pub(crate) fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<Metadata> {
         if let Ok(m) = fs::symlink_metadata(path)
-            && m.file_type().is_symlink()
+            && is_link(&m)
         {
             return Err(symlink_refused(path));
         }
@@ -717,12 +945,13 @@ pub(crate) mod private_fs {
     }
 
     /// Open (creating if missing) a 0600 lock file that holds no data. Refuses
-    /// a symlink (`O_NOFOLLOW`), anything but a regular file (checked before
-    /// opening, so a FIFO cannot block us), and a file owned by another uid.
+    /// a symlink (`O_NOFOLLOW`; Windows: any reparse point), anything but a
+    /// regular file (checked before opening, so a FIFO cannot block us), and
+    /// a file owned by another uid (not on Windows, see the module docs).
     /// The parent must already be a private dir.
     pub(crate) fn open_lock_file(path: &Path) -> Result<File> {
         match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_symlink() => return Err(symlink_refused(path)),
+            Ok(m) if is_link(&m) => return Err(symlink_refused(path)),
             Ok(m) if !m.is_file() => {
                 return Err(NestError::Config(format!(
                     "{} is not a regular file; remove it",
@@ -733,31 +962,37 @@ pub(crate) mod private_fs {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(o_nofollow())
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        opts.mode(0o600).custom_flags(o_nofollow());
+        #[cfg(windows)]
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts
             .open(path)
             .map_err(|e| match fs::symlink_metadata(path) {
-                Ok(m) if m.file_type().is_symlink() => symlink_refused(path),
+                Ok(m) if is_link(&m) => symlink_refused(path),
                 _ => NestError::Io(e),
             })?;
         let meta = file.metadata()?;
+        if is_link(&meta) {
+            return Err(symlink_refused(path));
+        }
         if !meta.is_file() {
             return Err(NestError::Config(format!(
                 "{} is not a regular file; remove it",
                 path.display()
             )));
         }
-        let uid = current_uid();
-        if meta.uid() != uid {
-            return Err(not_owned(path, meta.uid(), uid));
-        }
-        if meta.mode() & 0o077 != 0 {
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        #[cfg(unix)]
+        {
+            let uid = current_uid();
+            if meta.uid() != uid {
+                return Err(not_owned(path, meta.uid(), uid));
+            }
+            if meta.mode() & 0o077 != 0 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
         }
         Ok(file)
     }
@@ -802,6 +1037,7 @@ pub(crate) mod private_fs {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::*;
@@ -812,16 +1048,36 @@ mod tests {
         (tmp, paths)
     }
 
+    #[cfg(unix)]
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// A file symlink at `link`. Windows: `false` when the OS refuses for
+    /// lack of the privilege (not an administrator, no developer mode); the
+    /// caller then skips its link checks. `NW_REQUIRE_SYMLINKS=1` (the CI
+    /// windows job, whose runner is an administrator) makes that a failure.
+    fn symlink_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+            true
+        }
+        #[cfg(windows)]
+        {
+            win::allowed(std::os::windows::fs::symlink_file(target, link))
+        }
     }
 
     #[test]
     fn create_then_load_same_key_with_private_modes() {
         let (_t, paths) = home();
         let a = Identity::load_or_create(&paths).unwrap();
-        assert_eq!(mode(paths.home()), 0o700);
-        assert_eq!(mode(&paths.identity_key()), 0o600);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(paths.home()), 0o700);
+            assert_eq!(mode(&paths.identity_key()), 0o600);
+        }
         assert_eq!(std::fs::metadata(paths.identity_key()).unwrap().len(), 32);
         let b = Identity::load_or_create(&paths).unwrap();
         let c = Identity::load(&paths).unwrap();
@@ -835,6 +1091,7 @@ mod tests {
     fn load_without_key_is_not_found() {
         let (_t, paths) = home();
         std::fs::create_dir(paths.home()).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(paths.home(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(
             Identity::load(&paths),
@@ -842,6 +1099,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn identity_file_0644_is_refused_with_fix_hint() {
         let (_t, paths) = home();
@@ -855,6 +1113,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn identity_dir_symlink_is_refused() {
         let (t, paths) = home();
@@ -877,11 +1136,16 @@ mod tests {
         Identity::load_or_create(&paths).unwrap();
         let elsewhere = t.path().join("other.key");
         std::fs::rename(paths.identity_key(), &elsewhere).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, paths.identity_key()).unwrap();
-        let msg = Identity::load(&paths).unwrap_err().to_string();
-        assert!(msg.contains("symlink"), "{msg}");
+        if !symlink_file(&elsewhere, &paths.identity_key()) {
+            return;
+        }
+        for res in [Identity::load(&paths), Identity::load_or_create(&paths)] {
+            let msg = res.unwrap_err().to_string();
+            assert!(msg.contains("symlink"), "{msg}");
+        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn group_readable_home_is_refused() {
         let (_t, paths) = home();
@@ -977,24 +1241,25 @@ mod tests {
 
     #[test]
     fn symlink_swapped_in_before_open_is_refused() {
-        use std::os::unix::fs::OpenOptionsExt;
         let (t, paths) = home();
         Identity::load_or_create(&paths).unwrap();
         let path = paths.identity_key();
         // The reader's lstat saw the real key file …
-        let pre = std::fs::symlink_metadata(&path).unwrap();
-        // … then the path is swapped for a link to another 0600 file.
+        let pre = private_fs::lstat(&path).unwrap();
+        // … then the path is swapped for a link to another private file.
         let other = t.path().join("other.key");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&other)
-            .unwrap()
-            .write_all(&[7u8; 32])
-            .unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&other, &path).unwrap();
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        opts.open(&other).unwrap().write_all(&[7u8; 32]).unwrap();
+        // Made beside it and renamed over it: Windows keeps a deleted name
+        // while `pre` holds its handle, a rename replaces it at once.
+        let link = paths.home().join("swap");
+        if !symlink_file(&other, &link) {
+            return;
+        }
+        std::fs::rename(&link, &path).unwrap();
         let msg = private_fs::open_checked(&path, &pre)
             .unwrap_err()
             .to_string();
@@ -1006,9 +1271,10 @@ mod tests {
         let (t, paths) = home();
         Identity::load_or_create(&paths).unwrap();
         let path = paths.identity_key();
-        let pre = std::fs::symlink_metadata(&path).unwrap();
+        let pre = private_fs::lstat(&path).unwrap();
         let other = t.path().join("other.key");
         std::fs::write(&other, [7u8; 32]).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::rename(&other, &path).unwrap();
         let msg = private_fs::open_checked(&path, &pre)
@@ -1017,6 +1283,7 @@ mod tests {
         assert!(msg.contains("changed"), "{msg}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn o_nofollow_refuses_a_symlink_on_open() {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1038,6 +1305,7 @@ mod tests {
     }
 
     /// Tests cannot chown, so the expected owner is changed instead.
+    #[cfg(unix)]
     #[test]
     fn private_dir_owned_by_another_uid_is_refused() {
         let (_t, paths) = home();
@@ -1053,11 +1321,12 @@ mod tests {
     }
 
     #[test]
-    fn lock_file_is_0600_and_refuses_symlink_and_fifo_like_paths() {
+    fn lock_file_is_private_and_refuses_symlink_and_dir_paths() {
         let (t, paths) = home();
         private_fs::ensure_private_dir(paths.home()).unwrap();
         let lock = paths.home().join("x.lock");
         let f = private_fs::open_lock_file(&lock).unwrap();
+        #[cfg(unix)]
         assert_eq!(mode(&lock), 0o600);
         private_fs::lock_exclusive(&f, "x", std::time::Duration::from_secs(1)).unwrap();
         // A second handle (as another process would) times out.
@@ -1067,19 +1336,17 @@ mod tests {
         assert!(matches!(err, NestError::Timeout { .. }), "{err}");
         drop(f);
         private_fs::lock_exclusive(&g, "x", std::time::Duration::from_secs(1)).unwrap();
-        // A symlink or a directory at the path is refused.
-        let link = paths.home().join("l.lock");
-        std::os::unix::fs::symlink(t.path().join("target"), &link).unwrap();
-        assert!(
-            private_fs::open_lock_file(&link)
-                .unwrap_err()
-                .to_string()
-                .contains("symlink")
-        );
-        assert!(!t.path().join("target").exists());
+        // A directory at the path is refused.
         let dir = paths.home().join("d.lock");
         std::fs::create_dir(&dir).unwrap();
         assert!(private_fs::open_lock_file(&dir).is_err());
+        // A symlink at the path is refused, and nothing is made at its target.
+        let link = paths.home().join("l.lock");
+        if symlink_file(&t.path().join("target"), &link) {
+            let msg = private_fs::open_lock_file(&link).unwrap_err().to_string();
+            assert!(msg.contains("symlink"), "{msg}");
+            assert!(!t.path().join("target").exists());
+        }
     }
 
     /// A crash during the first create can leave a temp copy of the key next
@@ -1105,19 +1372,25 @@ mod tests {
         let outside = t.path().join("outside");
         std::fs::write(&outside, "x").unwrap();
         let link = paths.home().join(".identity.key.tmp-5-6");
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let linked = symlink_file(&outside, &link);
 
         let again = Identity::load_or_create(&paths).unwrap();
         assert_eq!(again.public_key(), id.public_key());
         assert!(!stale.exists(), "stale temp copy of the key kept");
         assert!(fresh.exists(), "a live writer's temp file was removed");
         assert!(other.exists() && outside.exists());
-        assert!(std::fs::symlink_metadata(&link).is_ok());
-        assert_eq!(mode(paths.home()), 0o700);
-        assert_eq!(mode(&paths.identity_key()), 0o600);
+        if linked {
+            assert!(std::fs::symlink_metadata(&link).is_ok());
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(paths.home()), 0o700);
+            assert_eq!(mode(&paths.identity_key()), 0o600);
+        }
     }
 
     /// A refused home (symlink) is not swept: the load fails first.
+    #[cfg(unix)]
     #[test]
     fn identity_temp_files_behind_a_symlinked_home_are_not_swept() {
         let (t, paths) = home();
@@ -1155,18 +1428,21 @@ mod tests {
         let unrelated = make("notes.txt", Some(old_at));
         // An old symlink with the prefix is left alone (not a regular file).
         let link = paths.home().join(".known_peers.toml.tmp-5-6");
-        std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+        let linked = symlink_file(&unrelated, &link);
 
         private_fs::write_private_file_atomic(&target, b"x = 1\n").unwrap();
         assert!(!stale.exists(), "stale temp file kept");
         assert!(fresh.exists(), "a live writer's temp file was removed");
         assert!(other.exists() && unrelated.exists());
-        assert!(std::fs::symlink_metadata(&link).is_ok());
+        if linked {
+            assert!(std::fs::symlink_metadata(&link).is_ok());
+        }
         assert_eq!(std::fs::read(&target).unwrap(), b"x = 1\n");
     }
 
     /// The dir fsync after the rename is reported, not ignored. A dir we can
     /// write but not read makes `open(dir)` fail (root reads it anyway).
+    #[cfg(unix)]
     #[test]
     fn failed_dir_sync_after_rename_is_an_error() {
         if private_fs::current_uid() == 0 {
@@ -1203,5 +1479,153 @@ mod tests {
         assert!(!id.public_key().verify(b"hello", &sig[..63]));
         let other = Identity::generate().unwrap();
         assert!(!other.public_key().verify(b"hello", &sig));
+    }
+
+    /// Windows twins of the symlink checks above (junctions, directory
+    /// symlinks) and the profile boundary (plan-xplat §2.3, Q3 = C).
+    #[cfg(windows)]
+    mod win {
+        use std::path::Path;
+        use std::process::{Command, Stdio};
+
+        use super::*;
+
+        /// `ERROR_PRIVILEGE_NOT_HELD`: creating a symlink needs an
+        /// administrator or developer mode.
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+        /// See [`super::symlink_file`].
+        pub(super) fn allowed(made: std::io::Result<()>) -> bool {
+            match made {
+                Ok(()) => true,
+                Err(e) if e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                    assert!(
+                        std::env::var_os("NW_REQUIRE_SYMLINKS").is_none(),
+                        "NW_REQUIRE_SYMLINKS is set but this account may not make symlinks: {e}"
+                    );
+                    eprintln!("skipped the symlink part: {e}");
+                    false
+                }
+                Err(e) => panic!("symlink: {e}"),
+            }
+        }
+
+        /// A directory junction (`mklink /J`; needs no privilege).
+        fn junction(target: &Path, link: &Path) {
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+
+        fn real_dir(t: &tempfile::TempDir) -> std::path::PathBuf {
+            let real = t.path().join("real");
+            std::fs::create_dir(&real).unwrap();
+            real
+        }
+
+        #[test]
+        fn junction_home_is_refused_and_nothing_is_written_through_it() {
+            let (t, paths) = home();
+            let real = real_dir(&t);
+            junction(&real, paths.home());
+            for res in [Identity::load(&paths), Identity::load_or_create(&paths)] {
+                let msg = res.unwrap_err().to_string();
+                assert!(msg.contains("junction"), "{msg}");
+                assert!(msg.contains("or set NEST_HOME to the real path"), "{msg}");
+            }
+            assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn symlinked_home_dir_is_refused() {
+            let (t, paths) = home();
+            let real = real_dir(&t);
+            if !allowed(std::os::windows::fs::symlink_dir(&real, paths.home())) {
+                return;
+            }
+            for res in [Identity::load(&paths), Identity::load_or_create(&paths)] {
+                let msg = res.unwrap_err().to_string();
+                assert!(msg.contains("symlink"), "{msg}");
+            }
+            assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+        }
+
+        /// A junction higher up (between the profile and the home) is
+        /// refused too: the final no-follow open alone would not see it.
+        #[test]
+        fn junction_above_the_home_is_refused() {
+            let t = tempfile::tempdir().unwrap();
+            let real = real_dir(&t);
+            let via = t.path().join("via");
+            junction(&real, &via);
+            let paths = Paths::at(via.join("nest")).unwrap();
+            let msg = Identity::load_or_create(&paths).unwrap_err().to_string();
+            assert!(msg.contains("junction"), "{msg}");
+            assert!(msg.contains(&via.display().to_string()), "{msg}");
+            assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn junction_swapped_in_before_open_is_refused() {
+            let (t, paths) = home();
+            private_fs::ensure_private_dir(paths.home()).unwrap();
+            let dir = paths.home().join("sub");
+            std::fs::create_dir(&dir).unwrap();
+            let pre = private_fs::lstat(&dir).unwrap();
+            // Moved aside, not deleted: `pre` holds it open, and a deleted
+            // name may linger until that handle closes.
+            std::fs::rename(&dir, paths.home().join("aside")).unwrap();
+            junction(&real_dir(&t), &dir);
+            let msg = private_fs::open_checked(&dir, &pre)
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains("junction"), "{msg}");
+        }
+
+        #[test]
+        fn lock_file_junction_is_refused() {
+            let (t, paths) = home();
+            private_fs::ensure_private_dir(paths.home()).unwrap();
+            let link = paths.home().join("j.lock");
+            junction(&real_dir(&t), &link);
+            let msg = private_fs::open_lock_file(&link).unwrap_err().to_string();
+            assert!(msg.contains("junction"), "{msg}");
+        }
+
+        /// NEST_HOME outside the profile (option C): refused with the
+        /// reason, before anything is created.
+        #[test]
+        fn home_outside_the_profile_is_refused() {
+            let t = tempfile::tempdir().unwrap();
+            let profile = t.path().join("profile");
+            std::fs::create_dir(&profile).unwrap();
+            let elsewhere = t.path().join("elsewhere").join(".nestwork");
+            let msg = private_fs::check_inside(&elsewhere, &profile)
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains("not inside your user profile"), "{msg}");
+            assert!(msg.contains("NEST_HOME"), "{msg}");
+            assert!(!elsewhere.exists());
+            // Inside it (existing or not yet), and the profile itself, pass.
+            private_fs::check_inside(&profile.join(".nestwork").join("run"), &profile).unwrap();
+            private_fs::check_inside(&profile, &profile).unwrap();
+            // Same dir under another spelling (8.3 names, case, `\\?\`) too.
+            let verbatim = std::fs::canonicalize(&profile).unwrap();
+            private_fs::check_inside(&verbatim.join("x"), &profile).unwrap();
+        }
+
+        /// The temp dirs the tests use sit inside the real profile
+        /// (`%TEMP%`), so the checks above ran against the real boundary.
+        #[test]
+        fn temp_homes_are_inside_the_real_profile() {
+            let (_t, paths) = home();
+            private_fs::ensure_private_dir(paths.home()).unwrap();
+            private_fs::check_private_dir(paths.home()).unwrap();
+        }
     }
 }

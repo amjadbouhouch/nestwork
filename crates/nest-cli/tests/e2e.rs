@@ -13,6 +13,10 @@
 //! No Rayfish, no second machine, no sudo, no network beyond `::1` and
 //! `127.0.0.1`, no real clipboard (`MemoryClipboard`s).
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::net::Ipv4Addr;
 use std::process::{Output, Stdio};
 use std::sync::Arc;

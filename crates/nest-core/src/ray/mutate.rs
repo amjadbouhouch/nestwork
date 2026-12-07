@@ -9,6 +9,9 @@
 //! 3. checks the daemon socket: not a symlink, a real socket, owned by root
 //!    ([`check_socket`]); then, on the connected stream, that the process
 //!    serving it runs as root (peer credentials). Reads skip this.
+//!    Windows (X-W0): no transport yet, every request is `Unsupported`; X-W2
+//!    uses `ray_proto::ipc::connect`, which checks the pipe is owned by
+//!    LocalSystem.
 //!
 //! Peers go to Rayfish as full endpoint ids, never as names: Rayfish resolves
 //! a network-scoped peer by **exact hostname first**
@@ -20,13 +23,16 @@
 //! `Debug`, and errors about it use fixed texts. Nothing here logs one.
 
 use std::fmt;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+#[cfg(unix)]
 use std::path::Path;
 use std::time::Duration;
 
 use ray_proto::invite::{MAX_CODE_LEN, decode_invite_code};
 use ray_proto::ipc::{FirewallRuleView, IpcMessage, NodeStatus};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 use super::client::{RayClient, unexpected};
@@ -317,6 +323,7 @@ pub enum SocketOwner {
     CurrentUser,
 }
 
+#[cfg(unix)]
 impl SocketOwner {
     fn uid(self) -> Result<u32> {
         match self {
@@ -328,6 +335,7 @@ impl SocketOwner {
 
 /// The uid of this process, from the peer credentials of a socket pair
 /// (std + tokio only; no libc).
+#[cfg(unix)]
 fn current_uid() -> Result<u32> {
     let (a, _b) = UnixStream::pair()?;
     Ok(a.peer_cred()?.uid())
@@ -338,6 +346,7 @@ fn current_uid() -> Result<u32> {
 /// a symlink is seen as one. Parent directories may be symlinks (macOS
 /// `/var` → `/private/var`); the peer-credential check after connect covers
 /// a swap between this check and the connect.
+#[cfg(unix)]
 pub fn check_socket(path: &Path, uid: u32) -> Result<()> {
     let untrusted = |reason: String| NestError::RaySocketUntrusted {
         socket: path.to_owned(),
@@ -369,6 +378,7 @@ pub fn check_socket(path: &Path, uid: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn owner_name(uid: u32) -> String {
     if uid == 0 {
         "root".into()
@@ -378,6 +388,7 @@ fn owner_name(uid: u32) -> String {
 }
 
 /// The process serving the connected socket must run as `uid`.
+#[cfg(unix)]
 fn check_peer(stream: &UnixStream, socket: &Path, uid: u32) -> Result<()> {
     let cred = stream.peer_cred()?;
     if cred.uid() != uid {
@@ -704,6 +715,7 @@ impl RayAdmin {
 
     /// Send a change: socket check, then one request whose connection must be
     /// served by the expected uid.
+    #[cfg(unix)]
     async fn mutate(&self, op: &str, msg: IpcMessage, timeout: Duration) -> Result<IpcMessage> {
         let uid = self.owner.uid()?;
         let socket = self.client.socket().to_owned();
@@ -712,6 +724,15 @@ impl RayAdmin {
         self.client
             .request_verified(op, msg, timeout, move |s| check_peer(s, &socket, uid))
             .await
+    }
+
+    /// Windows (X-W0): the client has no transport and answers
+    /// `Unsupported`. X-W2 sends through `ray_proto::ipc::connect`, whose
+    /// LocalSystem owner check replaces the socket and peer checks.
+    #[cfg(windows)]
+    async fn mutate(&self, op: &str, msg: IpcMessage, timeout: Duration) -> Result<IpcMessage> {
+        tracing::debug!(op, "sending rayfish change");
+        self.client.request_with_timeout(op, msg, timeout).await
     }
 
     /// `Status`, plus a check that `network` is one of ours.

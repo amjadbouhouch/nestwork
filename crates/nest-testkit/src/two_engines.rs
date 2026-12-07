@@ -20,6 +20,10 @@
 //! own testkit SSH server, and dials peers over mesh SSH `direct-streamlocal`
 //! to their `run/link.sock` (S8 clipboard, S9 `services <peer>`, S10 e2e).
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// engines need the control and link sockets.
+#![cfg(unix)]
+
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::time::Duration;

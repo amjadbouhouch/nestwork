@@ -34,7 +34,12 @@ rand.workspace = true          # S5: handshake nonces, key generation
 sha2.workspace = true          # S5: identity fingerprints
 toml.workspace = true          # S3/S5/S6: config.toml, known_peers.toml, approvals.toml
 tracing.workspace = true       # S1+: logging (never secrets; see AGENTS.md)
+
+[target.'cfg(unix)'.dependencies]
 rustix.workspace = true        # S6: getuid() for the control boundary and owner checks
+
+[target.'cfg(windows)'.dependencies]
+same-file.workspace = true     # X-W0: identity::private_fs swap check (no (dev, ino) on Windows)
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true            # S8: clip/concealed.rs (autoreleasepool; approved in NW-11 r1)

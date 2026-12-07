@@ -6,6 +6,10 @@
 //! engines in this process, each reachable over its own testkit SSH server
 //! (`direct-streamlocal` to its link socket), as in nest-core/tests/clip.rs.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener as StdListener};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};

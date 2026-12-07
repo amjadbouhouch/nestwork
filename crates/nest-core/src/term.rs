@@ -580,16 +580,18 @@ pub enum LocalSignal {
 }
 
 impl LocalSignal {
-    /// This platform's signal number.
+    /// This platform's signal number. Windows has no such signals: the
+    /// number only builds the `128 + n` exit code, so Linux's table is used
+    /// (the shell convention most peers share).
     pub fn number(self) -> u8 {
         match self {
             LocalSignal::Hup => 1,
             LocalSignal::Int => 2,
             LocalSignal::Quit => 3,
             LocalSignal::Term => 15,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             LocalSignal::Tstp => 20,
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             LocalSignal::Tstp => 18,
         }
     }
@@ -672,7 +674,8 @@ impl Outcome {
 
 /// Local signal number for an SSH signal name (RFC 4254 §6.10 names, plus the
 /// extra names Rayfish sends, rf:src/ssh/session.rs:60-77; a bare number is
-/// Rayfish's fallback for others, rf:src/ssh/session.rs:119-125).
+/// Rayfish's fallback for others, rf:src/ssh/session.rs:119-125). Windows uses
+/// Linux's numbers, as [`LocalSignal::number`] does.
 pub fn signal_number(name: &str) -> Option<u8> {
     let n = match name {
         "HUP" => 1,
@@ -687,21 +690,21 @@ pub fn signal_number(name: &str) -> Option<u8> {
         "ALRM" => 14,
         "TERM" => 15,
         "WINCH" => 28,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         "USR1" => 10,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         "USR2" => 12,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         "CONT" => 18,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         "TSTP" => 20,
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         "USR1" => 30,
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         "USR2" => 31,
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         "CONT" => 19,
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         "TSTP" => 18,
         other => match other.parse::<u8>() {
             Ok(n @ 1..=64) => n,

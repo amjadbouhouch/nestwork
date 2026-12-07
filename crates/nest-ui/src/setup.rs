@@ -18,6 +18,7 @@
 //! | Rayfish.app present | `AppMode` | never install; `OpenRayfishApp` if its socket is missing |
 //! | nothing installed | `NotInstalled` | `Install` |
 
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -382,6 +383,7 @@ pub fn service_facts(paths: &ProbePaths) -> Option<ServiceFacts> {
 }
 
 /// The socket at `path`: missing, a socket owned by a trusted uid, or not.
+#[cfg(unix)]
 pub fn socket_fact(path: &Path, trusted_uids: &[u32]) -> SocketFact {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SocketFact::Missing,
@@ -393,6 +395,7 @@ pub fn socket_fact(path: &Path, trusted_uids: &[u32]) -> SocketFact {
 /// The same rule the root script applies: `path` is absolute with no `.`/`..`
 /// components, and it and every directory above it is no symlink, owned by a
 /// trusted uid and not group/other-writable.
+#[cfg(unix)]
 pub fn path_is_root_safe(path: &Path, trusted_uids: &[u32]) -> bool {
     use std::path::Component;
     if !path.is_absolute()
@@ -407,6 +410,22 @@ pub fn path_is_root_safe(path: &Path, trusted_uids: &[u32]) -> bool {
             !m.file_type().is_symlink() && trusted_uids.contains(&m.uid()) && m.mode() & 0o022 == 0
         })
     })
+}
+
+/// Windows (X-W0): no uids or Unix sockets; anything there is untrusted
+/// until the Windows setup facts land (X-WA2).
+#[cfg(windows)]
+pub fn socket_fact(path: &Path, _trusted_uids: &[u32]) -> SocketFact {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SocketFact::Missing,
+        _ => SocketFact::Untrusted,
+    }
+}
+
+/// Windows (X-W0): never safe; the Windows setup facts land with X-WA2.
+#[cfg(windows)]
+pub fn path_is_root_safe(_path: &Path, _trusted_uids: &[u32]) -> bool {
+    false
 }
 
 /// `ProgramArguments[0]` of the plist, via `plutil -extract ... raw`.
@@ -465,5 +484,7 @@ pub fn probe_error(err: &NestError) -> RayProbe {
     }
 }
 
-#[cfg(test)]
+// Unix only until the Windows app slices (plan-xplat X-WA*): these tests use
+// the fake Rayfish daemon (a Unix socket) or macOS paths and tools.
+#[cfg(all(test, unix))]
 mod tests;

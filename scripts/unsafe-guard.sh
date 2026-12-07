@@ -5,6 +5,8 @@
 #   3. root Cargo.toml sets unsafe_code = "deny" and nothing else touches it;
 #   4. .cargo/ (rustflags) does not mention unsafe_code.
 # Usage: scripts/unsafe-guard.sh [repo-root]   (default: this repo)
+# Portable: bash, grep, awk, tr (macOS, Linux, Git Bash on Windows); CRLF
+# files are read as LF.
 set -euo pipefail
 root=${1:-"$(dirname "$0")/.."}
 cd "$root"
@@ -28,6 +30,7 @@ fi
 # 2. Every member crate inherits workspace lints.
 for manifest in crates/*/Cargo.toml; do
   if ! awk '
+    { sub(/\r$/, "") }
     /^[[:space:]]*\[/ { in_lints = ($0 ~ /^[[:space:]]*\[lints\][[:space:]]*(#.*)?$/) ; next }
     in_lints && /^[[:space:]]*workspace[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$/ { ok = 1 }
     END { exit !ok }
@@ -37,7 +40,7 @@ for manifest in crates/*/Cargo.toml; do
 done
 
 # 3. Root manifest: exactly one non-comment mention, and it is the deny.
-root_hits=$(grep -iE "$pattern" Cargo.toml | grep -vE '^[[:space:]]*#' || true)
+root_hits=$(tr -d '\r' < Cargo.toml | grep -iE "$pattern" | grep -vE '^[[:space:]]*#' || true)
 if [ "$root_hits" != 'unsafe_code = "deny"' ]; then
   complain "root Cargo.toml must set exactly unsafe_code = \"deny\" in [workspace.lints.rust]; found:"
   echo "${root_hits:-<nothing>}" >&2

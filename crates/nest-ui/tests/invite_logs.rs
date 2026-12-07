@@ -5,6 +5,10 @@
 //! process-wide; see nest-core/tests/ray_mutate_logs.rs). Do not add tests
 //! here.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// the fake Rayfish daemon is Unix only.
+#![cfg(unix)]
+
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 

@@ -1,5 +1,9 @@
 //! The testkit SSH server's handlers, driven through `nest_core::ssh`.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// the test SSH server is Unix only.
+#![cfg(unix)]
+
 use std::time::Duration;
 
 use nest_core::ssh::{self, ConnectOptions, SshPeer, SshSession};

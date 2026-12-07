@@ -3,8 +3,10 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 
+#[cfg(unix)]
 use nest_core::NestError;
 use nest_core::services::{self, Bind};
+#[cfg(unix)]
 use nest_testkit::two_engines::TwoEngines;
 
 #[tokio::test]
@@ -42,6 +44,8 @@ async fn scan_classifies_loopback_v4_wildcard_and_v6_wildcard() {
     assert!(again.iter().all(|s| s.port != gone));
 }
 
+/// Unix only until nest-link runs on Windows (X-W3).
+#[cfg(unix)]
 #[tokio::test]
 async fn remote_services_list_via_link_refuses_unapproved_engine() {
     let two = TwoEngines::start().await;

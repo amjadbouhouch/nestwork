@@ -353,7 +353,8 @@ pub fn is_bundle_exe(exe: &Path) -> bool {
         && app.extension().is_some_and(|e| e == "app")
 }
 
-#[cfg(test)]
+// LaunchAgent plists hold macOS paths; Windows autostart comes with X-WA1.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

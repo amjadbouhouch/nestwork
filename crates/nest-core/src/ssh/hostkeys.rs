@@ -451,6 +451,7 @@ mod tests {
     use super::*;
     use russh::keys::PrivateKey;
     use russh::keys::ssh_key::private::Ed25519Keypair;
+    #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
     fn key(seed: u8) -> PublicKey {
@@ -496,10 +497,13 @@ mod tests {
         assert!(pinned.key.starts_with("ssh-ed25519 "));
 
         // Modes: dir 0700, file 0600, lock 0600.
-        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(h.paths.home()), 0o700);
-        assert_eq!(mode(&h.paths.known_peers()), 0o600);
-        assert_eq!(mode(&store.lock_file()), 0o600);
+        #[cfg(unix)]
+        {
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(h.paths.home()), 0o700);
+            assert_eq!(mode(&h.paths.known_peers()), 0o600);
+            assert_eq!(mode(&store.lock_file()), 0o600);
+        }
         // No temp file left behind: only the store and its lock.
         let mut names: Vec<String> = fs::read_dir(h.paths.home())
             .unwrap()
@@ -587,6 +591,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn loose_file_mode_is_refused_with_fix_hint() {
         let h = home();
         let store = KnownPeers::new(&h.paths);
@@ -600,6 +605,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn loose_dir_mode_is_refused_with_fix_hint() {
         let h = home();
         fs::DirBuilder::new()
@@ -617,6 +623,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlinked_home_dir_is_refused_with_fix_hint() {
         let h = home();
         let real = h.paths.home().with_file_name("real home");
@@ -639,6 +646,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlinked_file_is_refused() {
         let h = home();
         let store = KnownPeers::new(&h.paths);
@@ -654,6 +662,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlinked_lock_file_is_refused_and_not_followed() {
         let h = home();
         let store = KnownPeers::new(&h.paths);
@@ -680,12 +689,15 @@ mod tests {
         store.check_or_pin("peer1", "old", &key(1)).unwrap();
         store.check_or_pin("peer1", "new", &key(1)).unwrap();
         assert_eq!(store.get("peer1").unwrap().unwrap().name, "new");
-        let mode = fs::metadata(h.paths.known_peers())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(h.paths.known_peers())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]

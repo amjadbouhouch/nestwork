@@ -2,6 +2,10 @@
 //! Fake Rayfish (`FakeRay`) reached through a symlink in the temp home, so a
 //! test can take "Rayfish" away and bring it back; no network, no daemon.
 
+// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
+// fake Rayfish, test SSH server, engines or Unix sockets.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
