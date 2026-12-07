@@ -29,7 +29,9 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `crates/nest-app/tauri.conf.json` | CSP, local-only frontend |
 | `crates/nest-app/capabilities/**` | what each window may call |
 | `.github/workflows/**` | CI and release jobs: token permissions, what gets built and published |
-| `scripts/release.sh` | makes release tags; checks version, CHANGELOG and pins before a release |
+| `scripts/release.sh` | makes release tags; checks version and CHANGELOG before a release |
+| `scripts/release-steps.sh` | release.yml's verify checks (version, main, CHANGELOG, Rayfish pins vs sidecars, CI) and the draft-release replacement (runs with write token) |
+| `scripts/package-release.sh` | what goes into each release archive |
 | `scripts/install.sh.in` | install script users run on macOS/Linux (optional sudo); pinned hashes |
 | `scripts/install.ps1.in` | install script users run on Windows; pinned hashes |
 
