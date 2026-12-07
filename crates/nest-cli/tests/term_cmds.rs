@@ -15,7 +15,7 @@ use nest_testkit::fake_ray::{
     peer,
 };
 use nest_testkit::homes::TempHome;
-use nest_testkit::ssh_server::{TestSshServer, TestSshServerBuilder};
+use nest_testkit::ssh_server::{TestSshServer, TestSshServerBuilder, process_running};
 use tokio::io::AsyncWriteExt;
 
 const USER: &str = "alice";
@@ -465,13 +465,7 @@ async fn remote_pid(dir: &Path) -> u32 {
 async fn assert_gone(pid: u32) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let alive = std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success();
-        if !alive {
+        if !process_running(pid) {
             return;
         }
         assert!(

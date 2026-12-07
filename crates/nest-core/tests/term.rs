@@ -10,7 +10,7 @@ use nest_core::ssh::{self, ConnectOptions, PtySpec, SshPeer, SshSession};
 use nest_core::term::{self, Controls, LocalSignal, Outcome, RawMode, SessionIo, TermSize};
 use nest_testkit::fake_term::FakeTerm;
 use nest_testkit::homes::TempHome;
-use nest_testkit::ssh_server::{TestSshServer, TestSshServerBuilder};
+use nest_testkit::ssh_server::{TestSshServer, TestSshServerBuilder, process_running};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::sync::mpsc;
 
@@ -378,20 +378,11 @@ async fn remote_pid(dir: &Path) -> u32 {
     }
 }
 
-fn alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success()
-}
-
 /// The remote process must be gone soon after the session ended
 /// (the server hangs it up when our side closes the channel).
 async fn assert_gone(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while alive(pid) {
+    while process_running(pid) {
         assert!(
             Instant::now() < deadline,
             "remote process {pid} still runs after the session ended"

@@ -742,6 +742,38 @@ impl server::Handler for ConnHandler {
 /// Run `cmd` with stdin/stdout(/stderr) wired to the channel, then end the
 /// channel like Rayfish does (`rf:src/ssh.rs:695-710`): `exit-status` for a
 /// normal exit, `exit-signal` (no status) for a child killed by a signal.
+/// Whether `pid` is still running: exists and is not a zombie. A process the
+/// server hung up stays a zombie until its `run_piped` task reaps it, which
+/// can be late when that task is still blocked on channel output, so
+/// `kill -0` alone would call it alive. Reads `/proc` on Linux, `ps` elsewhere.
+pub fn process_running(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // /proc/<pid>/stat: "<pid> (<comm>) <state> ..."; comm may hold ')'.
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.trim_start().chars().next())
+                .is_some_and(|state| state != 'Z' && state != 'X'),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stderr(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let stat = String::from_utf8_lossy(&o.stdout);
+                stat.trim().chars().next().is_some_and(|c| c != 'Z')
+            }
+            _ => false,
+        }
+    }
+}
+
 async fn run_piped(
     channel: Channel<Msg>,
     mut cmd: Command,
