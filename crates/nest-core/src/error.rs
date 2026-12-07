@@ -34,6 +34,14 @@ pub enum NestError {
     #[error("Rayfish refused the request: permission denied. {hint}")]
     RayPermission { hint: String },
 
+    /// Rayfish runs as the Rayfish.app packet tunnel on this Mac, which
+    /// refuses `Up`/`Down` from anyone but the app
+    /// (rf:src/daemon/mesh/bootstrap.rs:1576-1586). Nothing changed.
+    #[error(
+        "the Rayfish app runs the network on this Mac. Use the Rayfish app to connect or disconnect"
+    )]
+    RayManagedByApp,
+
     /// No Nestwork engine (`nestwork daemon`) answers on the control socket.
     #[error(
         "the Nestwork engine is not running (no engine at {}); start it with `nestwork daemon`",
@@ -238,6 +246,12 @@ mod tests {
             socket: PathBuf::from("/h/.nestwork/run/control.sock"),
         };
         assert!(e.to_string().contains("nestwork daemon"));
+
+        assert!(
+            NestError::RayManagedByApp
+                .to_string()
+                .contains("Use the Rayfish app to connect or disconnect")
+        );
 
         let e = NestError::Timeout {
             op: "status".into(),
