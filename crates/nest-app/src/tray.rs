@@ -52,13 +52,15 @@ struct State {
     engine: EngineState,
     local: LocalFacts,
     /// Rayfish refused `Up`/`Down` as managed by Rayfish.app. Stays set
-    /// until the app restarts; S-M6's setup detection replaces it.
+    /// until the app restarts; fed to the setup detection as a refusal.
     app_refused: bool,
     toggle_error: Option<String>,
     /// Rayfish accepted this Connected change; no reading shows it yet.
     pending: Option<PendingToggle>,
     open_at_login: Option<bool>,
     login_error: Option<String>,
+    /// The last "Restart engine" failed; cleared once the engine answers.
+    engine_error: Option<String>,
 }
 
 /// Tauri-managed state of the tray.
@@ -66,6 +68,7 @@ pub struct Shared<R: Runtime> {
     state: Mutex<State>,
     toggle: InFlight,
     login: InFlight,
+    restart: InFlight,
     admin: RayAdmin,
     shown: Mutex<Shown<R>>,
 }
@@ -93,10 +96,11 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
         pending: None,
         open_at_login: None,
         login_error: None,
+        engine_error: None,
     };
     let toggle = InFlight::new();
     let login = InFlight::new();
-    let model = model_for(&mut state, false, false, Instant::now());
+    let model = model_for(&mut state, Busy::default(), Instant::now());
     let (menu, items) = build_menu(app, &model.rows)?;
 
     TrayIconBuilder::with_id(TRAY_ID)
@@ -108,11 +112,14 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
         .on_menu_event(|app, event| on_click(app, event.id().as_ref()))
         .build(app)?;
 
+    let admin = RayAdmin::from_env();
+    let owner = admin.socket_owner();
     app.manage(Shared {
         state: Mutex::new(state),
         toggle,
         login,
-        admin: RayAdmin::from_env(),
+        restart: InFlight::new(),
+        admin,
         shown: Mutex::new(Shown { model, items }),
     });
 
@@ -127,11 +134,14 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
 
     let handle = app.clone();
     tauri::async_runtime::spawn(live::run(
-        Sources::new(paths),
+        Sources::new(paths, owner),
         live::TIMING,
         move |snap: Snapshot| {
             if let Some(shared) = handle.try_state::<Shared<R>>() {
                 let mut s = lock(&shared.state);
+                if let EngineState::Reachable(_) = snap.engine {
+                    s.engine_error = None;
+                }
                 s.engine = snap.engine;
                 s.local = snap.local;
             }
@@ -145,20 +155,30 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Which in-flight slots are taken.
+#[derive(Debug, Clone, Copy, Default)]
+struct Busy {
+    toggle: bool,
+    login: bool,
+    restart: bool,
+}
+
 /// The model for `state` at `now`: first drops a pending Connected change
 /// that a reading confirmed or that is too old ([`PendingToggle::settle`]).
-fn model_for(state: &mut State, toggle_busy: bool, login_busy: bool, now: Instant) -> MenuModel {
+fn model_for(state: &mut State, busy: Busy, now: Instant) -> MenuModel {
     let active = state.engine.overview().map(|o| o.active);
     state.pending = PendingToggle::settle(state.pending, active, now);
     MenuModel::build(&MenuInput {
-        setup: Setup::detect(state.engine.overview(), state.local, state.app_refused),
+        setup: Setup::detect(state.engine.overview(), &state.local, state.app_refused),
         engine: state.engine.clone(),
-        toggle_busy,
+        toggle_busy: busy.toggle,
         toggle_error: state.toggle_error.clone(),
         pending_connected: state.pending.map(|p| p.wanted),
         open_at_login: state.open_at_login,
-        login_busy,
+        login_busy: busy.login,
         login_error: state.login_error.clone(),
+        engine_busy: busy.restart,
+        engine_error: state.engine_error.clone(),
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
     })
 }
@@ -175,8 +195,11 @@ fn refresh<R: Runtime>(app: &AppHandle<R>) {
             let mut state = lock(&shared.state);
             model_for(
                 &mut state,
-                shared.toggle.busy(),
-                shared.login.busy(),
+                Busy {
+                    toggle: shared.toggle.busy(),
+                    login: shared.login.busy(),
+                    restart: shared.restart.busy(),
+                },
                 Instant::now(),
             )
         };
@@ -380,6 +403,31 @@ fn toggle<R: Runtime>(app: &AppHandle<R>, shared: &Shared<R>, up: bool) {
     });
 }
 
+/// "Restart engine" (S-M6): one at a time; the row says "Restarting
+/// engine…" meanwhile and shows a failure under it. Success shows once the
+/// engine answers (the live loop).
+pub fn restart_engine<R: Runtime>(app: &AppHandle<R>) {
+    let Some(shared) = app.try_state::<Shared<R>>() else {
+        return;
+    };
+    let Some(slot) = shared.restart.try_start() else {
+        return;
+    };
+    lock(&shared.state).engine_error = None;
+    refresh(app);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = tokio::task::spawn_blocking(crate::commands::setup::restart_engine)
+            .await
+            .unwrap_or_else(|_| Err("the restart did not finish".to_owned()));
+        drop(slot);
+        if let Some(shared) = handle.try_state::<Shared<R>>() {
+            lock(&shared.state).engine_error = result.err();
+        }
+        refresh(&handle);
+    });
+}
+
 fn open_at_login<R: Runtime>(app: &AppHandle<R>, shared: &Shared<R>, on: bool) {
     let Some(slot) = shared.login.try_start() else {
         return;
@@ -431,14 +479,19 @@ mod tests {
                 ..EngineView::default()
             }),
             local: LocalFacts {
-                rayfish_app: false,
-                service_installed: true,
+                service: Some(nest_ui::setup::ServiceFacts {
+                    program: Some("/usr/local/bin/ray".into()),
+                    safe: true,
+                }),
+                socket: nest_ui::setup::SocketFact::Root,
+                ..LocalFacts::default()
             },
             app_refused: false,
             toggle_error: None,
             pending,
             open_at_login: None,
             login_error: None,
+            engine_error: None,
         }
     }
 
@@ -459,7 +512,7 @@ mod tests {
         });
 
         let mut s = state(true, pending);
-        let m = model_for(&mut s, false, false, t0 + Duration::from_secs(1));
+        let m = model_for(&mut s, Busy::default(), t0 + Duration::from_secs(1));
         assert_eq!(
             toggle_row(&m),
             ("Disconnecting…".into(), RowKind::Check(false), false)
@@ -468,7 +521,7 @@ mod tests {
 
         // The reading catches up.
         s.engine = state(false, None).engine;
-        let m = model_for(&mut s, false, false, t0 + Duration::from_secs(2));
+        let m = model_for(&mut s, Busy::default(), t0 + Duration::from_secs(2));
         assert_eq!(
             toggle_row(&m),
             ("Connected".into(), RowKind::Check(false), true)
@@ -477,7 +530,7 @@ mod tests {
 
         // Never catches up: after the limit the reading is shown as it is.
         let mut s = state(true, pending);
-        let m = model_for(&mut s, false, false, t0 + PENDING_TOGGLE_FOR);
+        let m = model_for(&mut s, Busy::default(), t0 + PENDING_TOGGLE_FOR);
         assert_eq!(
             toggle_row(&m),
             ("Connected".into(), RowKind::Check(true), true)

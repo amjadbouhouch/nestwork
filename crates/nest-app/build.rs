@@ -6,6 +6,14 @@
 /// refused (Tauri ACL). Keep in sync with `commands::handler`.
 #[cfg(target_os = "macos")]
 const APP_COMMANDS: &[&str] = &[
+    "setup_view",
+    "setup_check",
+    "setup_rayfish",
+    "setup_create",
+    "setup_join",
+    "setup_engine",
+    "setup_open_rayfish",
+    "setup_close",
     "invite_networks",
     "invite_list",
     "invite_create",

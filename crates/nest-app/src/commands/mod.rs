@@ -14,6 +14,14 @@ pub mod setup;
 pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static
 {
     tauri::generate_handler![
+        setup::setup_view,
+        setup::setup_check,
+        setup::setup_rayfish,
+        setup::setup_create,
+        setup::setup_join,
+        setup::setup_engine,
+        setup::setup_open_rayfish,
+        setup::setup_close,
         invite::invite_networks,
         invite::invite_list,
         invite::invite_create,

@@ -87,15 +87,20 @@ fn view(o: Option<Overview>) -> EngineView {
     }
 }
 
+/// The standalone service is installed (plist, safe program), socket root.
+fn installed() -> LocalFacts {
+    LocalFacts {
+        app_installed: false,
+        service: Some(crate::setup::ServiceFacts {
+            program: Some("/usr/local/bin/ray".into()),
+            safe: true,
+        }),
+        socket: crate::setup::SocketFact::Root,
+    }
+}
+
 fn input(engine: EngineState) -> MenuInput {
-    let setup = Setup::detect(
-        engine.overview(),
-        LocalFacts {
-            rayfish_app: false,
-            service_installed: true,
-        },
-        false,
-    );
+    let setup = Setup::detect(engine.overview(), &installed(), false);
     MenuInput {
         engine,
         setup,
@@ -105,6 +110,8 @@ fn input(engine: EngineState) -> MenuInput {
         open_at_login: None,
         login_busy: false,
         login_error: None,
+        engine_busy: false,
+        engine_error: None,
         app_version: "0.1.0".into(),
     }
 }
@@ -228,7 +235,7 @@ fn golden_rayfish_not_installed() {
     let mut v = view(None);
     v.ray_error = Some("Rayfish daemon is not running".into());
     let mut i = input(EngineState::Reachable(v));
-    i.setup = Setup::detect(None, LocalFacts::default(), false);
+    i.setup = Setup::detect(None, &LocalFacts::default(), false);
     assert_eq!(i.setup, Setup::NotInstalled);
     golden(
         &i,
@@ -321,9 +328,9 @@ fn golden_app_mode() {
     let mut i = reachable(home());
     i.setup = Setup::detect(
         i.engine.overview(),
-        LocalFacts {
-            rayfish_app: true,
-            service_installed: false,
+        &LocalFacts {
+            app_installed: true,
+            ..LocalFacts::default()
         },
         false,
     );
@@ -794,7 +801,7 @@ fn toggle_disabled_cases() {
 #[test]
 fn app_refusal_shows_app_mode_not_an_error() {
     let o = home();
-    let s = Setup::detect(Some(&o), LocalFacts::default(), true);
+    let s = Setup::detect(Some(&o), &LocalFacts::default(), true);
     assert_eq!(s, Setup::AppMode);
     let mut i = reachable(o);
     i.setup = s;
@@ -915,37 +922,75 @@ fn in_flight_guard_frees_on_panic() {
 
 // -- setup / versions -------------------------------------------------------
 
+/// The menu uses S-M3's detection: every `SetupState` maps onto a menu
+/// state, and the facts the menu has (local files + the overview) reach the
+/// same states the Setup window sees.
 #[test]
 fn detect_table() {
+    use crate::setup::{ServiceFacts, SocketFact};
     let mut o = home();
     let none = LocalFacts::default();
-    let installed = LocalFacts {
-        rayfish_app: false,
-        service_installed: true,
+    let installed = installed();
+    let unsafe_service = LocalFacts {
+        service: Some(ServiceFacts {
+            program: Some("/Users/x/ray".into()),
+            safe: false,
+        }),
+        socket: SocketFact::Missing,
+        ..LocalFacts::default()
     };
     let app = LocalFacts {
-        rayfish_app: true,
-        service_installed: true,
+        app_installed: true,
+        ..installed.clone()
     };
-    assert_eq!(Setup::detect(None, none, false), Setup::NotInstalled);
-    assert_eq!(Setup::detect(None, installed, false), Setup::NotRunning);
-    assert_eq!(Setup::detect(None, app, false), Setup::AppMode);
-    assert_eq!(Setup::detect(None, none, true), Setup::AppMode);
-    assert_eq!(Setup::detect(Some(&o), installed, false), Setup::Ready);
-    assert_eq!(Setup::detect(Some(&o), app, false), Setup::AppMode);
+    let untrusted = LocalFacts {
+        socket: SocketFact::Untrusted,
+        ..installed.clone()
+    };
+    assert_eq!(Setup::detect(None, &none, false), Setup::NotInstalled);
+    assert_eq!(Setup::detect(None, &installed, false), Setup::NotRunning);
+    assert_eq!(
+        Setup::detect(None, &unsafe_service, false),
+        Setup::UnsafeService
+    );
+    assert_eq!(Setup::detect(None, &app, false), Setup::AppMode);
+    assert_eq!(Setup::detect(None, &none, true), Setup::AppMode);
+    assert_eq!(Setup::detect(Some(&o), &installed, false), Setup::Ready);
+    assert_eq!(Setup::detect(Some(&o), &app, false), Setup::AppMode);
+    assert!(matches!(
+        Setup::detect(Some(&o), &untrusted, false),
+        Setup::Problem(_)
+    ));
     o.active = false;
-    assert_eq!(Setup::detect(Some(&o), installed, false), Setup::Standby);
+    assert_eq!(Setup::detect(Some(&o), &installed, false), Setup::Standby);
     o.daemon_version = "0.5.3".into();
     assert_eq!(
-        Setup::detect(Some(&o), installed, false),
+        Setup::detect(Some(&o), &installed, false),
         Setup::OtherVersion {
             side: VersionSide::Older,
             version: "0.5.3".into()
         }
     );
+    // S-M3 rule: a pre-release sorts before its release.
+    o.daemon_version = "0.5.21-dev".into();
+    assert!(matches!(
+        Setup::detect(Some(&o), &installed, false),
+        Setup::OtherVersion {
+            side: VersionSide::Older,
+            ..
+        }
+    ));
+    o.daemon_version = "0.6.0".into();
+    assert!(matches!(
+        Setup::detect(Some(&o), &installed, false),
+        Setup::OtherVersion {
+            side: VersionSide::Newer,
+            ..
+        }
+    ));
     o.daemon_version = "garbage\u{202E}".into();
     assert_eq!(
-        Setup::detect(Some(&o), installed, false),
+        Setup::detect(Some(&o), &installed, false),
         Setup::OtherVersion {
             side: VersionSide::Newer,
             version: "garbage?".into()
@@ -954,17 +999,140 @@ fn detect_table() {
 }
 
 #[test]
-fn version_compare() {
-    use std::cmp::Ordering::*;
-    assert_eq!(compare_versions("0.5.21", "0.5.21"), Some(Equal));
-    assert_eq!(compare_versions("v0.5.21", "0.5.21"), Some(Equal));
-    assert_eq!(compare_versions("0.5.21-dev", "0.5.21"), Some(Equal));
-    assert_eq!(compare_versions("0.5.9", "0.5.21"), Some(Less));
-    assert_eq!(compare_versions("0.10.0", "0.5.21"), Some(Greater));
-    assert_eq!(compare_versions("1.0", "0.5.21"), None);
-    assert_eq!(compare_versions("0.5.21.1", "0.5.21"), None);
-    assert_eq!(compare_versions("", "0.5.21"), None);
-    assert_eq!(compare_versions("a.b.c", "0.5.21"), None);
+fn every_setup_state_maps_to_a_menu_state() {
+    use crate::setup::SetupState as S;
+    let table = [
+        (S::NotInstalled, Setup::NotInstalled),
+        (
+            S::Ready {
+                active: true,
+                auto_update: true,
+                needs_operator: false,
+            },
+            Setup::Ready,
+        ),
+        (
+            S::Ready {
+                active: false,
+                auto_update: false,
+                needs_operator: true,
+            },
+            Setup::Standby,
+        ),
+        (
+            S::Outdated {
+                version: String::new(),
+                auto_update: false,
+            },
+            Setup::OtherVersion {
+                side: VersionSide::Older,
+                version: "(no version)".into(),
+            },
+        ),
+        (
+            S::TooNew {
+                version: "1.0.0".into(),
+                auto_update: false,
+            },
+            Setup::OtherVersion {
+                side: VersionSide::Newer,
+                version: "1.0.0".into(),
+            },
+        ),
+        (S::Stopped { safe: true }, Setup::NotRunning),
+        (S::Stopped { safe: false }, Setup::UnsafeService),
+        (S::AppMode { running: false }, Setup::AppMode),
+        (
+            S::Unreachable("timed\nout".into()),
+            Setup::Problem("Rayfish does not answer: timed?out".into()),
+        ),
+    ];
+    for (state, want) in table {
+        assert_eq!(Setup::of(&state), want, "{state:?}");
+    }
+    assert!(matches!(Setup::of(&S::UntrustedSocket), Setup::Problem(_)));
+    assert!(matches!(Setup::of(&S::Unsupported), Setup::Problem(_)));
+}
+
+#[test]
+fn golden_unsafe_service_offers_update() {
+    let mut v = view(None);
+    v.ray_error = Some("Rayfish daemon is not running".into());
+    let mut i = input(EngineState::Reachable(v));
+    i.setup = Setup::UnsafeService;
+    golden(
+        &i,
+        "\
+[ ] Connected  (disabled)  => up
+Rayfish's service is not owned by root; Nestwork will not start it  (disabled)
+Update Rayfish…  => open UpdateRayfish
+----
+[ ] Open at login  (disabled)  => open at login true
+Nestwork 0.1.0  (disabled)
+Quit Nestwork  => quit
+tooltip: Nestwork — Rayfish service not safe to start
+",
+    );
+}
+
+#[test]
+fn golden_problem_is_one_line_without_action() {
+    let mut i = reachable(home());
+    i.setup = Setup::of(&crate::setup::SetupState::UntrustedSocket);
+    let got = text(&i);
+    assert!(
+        got.starts_with(
+            "\
+[x] Connected  => down
+The Rayfish socket is not owned by root; Nestwork sends it no changes  (disabled)
+This Mac: mbp — fd00:1::1 >
+"
+        ),
+        "{got}"
+    );
+    assert!(got.ends_with("tooltip: Nestwork — Rayfish needs attention\n"));
+}
+
+/// "Restart engine" (S-M6): disabled with "Restarting engine…" while it
+/// runs, a failure shown as one line under it, same rows either way (the
+/// menu is updated in place).
+#[test]
+fn restart_engine_busy_and_error_rows() {
+    let base = input(EngineState::Unreachable {
+        fallback: Ok(home()),
+    });
+    let idle = MenuModel::build(&base);
+    let row = idle.find("engine-action").unwrap();
+    assert_eq!(row.label, "Restart engine");
+    assert!(row.enabled);
+    assert_eq!(
+        idle.action("engine-action"),
+        Some(&Action::Open(OpenKind::RestartEngine))
+    );
+
+    let mut busy = base.clone();
+    busy.engine_busy = true;
+    let m = MenuModel::build(&busy);
+    let row = m.find("engine-action").unwrap();
+    assert_eq!(row.label, "Restarting engine…");
+    assert!(!row.enabled);
+    assert_eq!(
+        m.action("engine-action"),
+        None,
+        "a click while busy does nothing"
+    );
+    assert!(m.same_shape(&idle), "updated in place");
+
+    let mut failed = base.clone();
+    failed.engine_error = Some("launchctl bootstrap failed (exit 5)\nmore".into());
+    let got = MenuModel::build(&failed).render_text();
+    assert!(
+        got.contains(
+            "Restart engine  => open RestartEngine\n\
+             Could not restart the engine: launchctl bootstrap failed (exit 5)?more  (disabled)\n"
+        ),
+        "{got}"
+    );
 }
 
 // -- rendering helpers ------------------------------------------------------

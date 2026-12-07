@@ -1,0 +1,109 @@
+/* Setup and Join windows (S-M6). System font, light/dark from the system. */
+:root {
+  color-scheme: light dark;
+  --bg: #f5f5f7;
+  --fg: #1d1d1f;
+  --muted: #6e6e73;
+  --line: #d2d2d7;
+  --field: #ffffff;
+  --accent: #0a66d8;
+  --accent-fg: #ffffff;
+  --error: #c4291c;
+  --warn-bg: #fff4d6;
+  --warn-fg: #6b4a00;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1e1e20;
+    --fg: #f2f2f7;
+    --muted: #a1a1a6;
+    --line: #3a3a3c;
+    --field: #2c2c2e;
+    --accent: #3b8cf0;
+    --accent-fg: #ffffff;
+    --error: #ff6961;
+    --warn-bg: #3a3000;
+    --warn-fg: #ffd66b;
+  }
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+main { padding: 20px 24px; max-width: 520px; }
+
+h1 { font-size: 17px; font-weight: 600; margin: 0 0 12px; }
+h2 { font-size: 14px; font-weight: 600; margin: 0 0 6px; }
+p { margin: 0 0 10px; }
+
+/* Texts people may copy (messages, addresses). */
+#rayfish-text, #blocked-text, #done-text, #message, #app-text, #engine-text {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: auto;
+}
+
+.note { padding: 8px 10px; border-radius: 6px; }
+.warning { background: var(--warn-bg); color: var(--warn-fg); }
+#message { border: 1px solid var(--line); margin-top: 14px; }
+#message.error { color: var(--error); border-color: currentColor; }
+
+.actions { display: flex; gap: 8px; margin-top: 14px; }
+
+button {
+  font: inherit;
+  padding: 5px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--field);
+  color: var(--fg);
+}
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+button:disabled { opacity: 0.5; }
+button:focus-visible, input:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.tabs { display: flex; gap: 4px; margin-bottom: 14px; }
+.tabs button { flex: 1; }
+.tabs button[aria-selected="true"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+
+label { display: block; font-weight: 600; margin-bottom: 4px; }
+input, textarea {
+  width: 100%;
+  font: 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--field);
+  color: var(--fg);
+  -webkit-user-select: text;
+  user-select: text;
+}
+textarea { resize: none; word-break: break-all; }
+.hint { color: var(--muted); font-size: 12px; margin-top: 4px; }
+
+.busy { display: flex; align-items: center; gap: 8px; color: var(--muted); margin-top: 14px; }
+.spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--line);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
+
+[hidden] { display: none !important; }
