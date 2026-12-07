@@ -329,7 +329,8 @@ Accepted the plan after checking §1 claims in `/tmp/rayfish-src` (v0.5.21). The
 2. Clipboard: on demand by default; `auto on` is opt-in.
 3. File tree: whole account (SSH rights are the boundary).
 4. Login user: same name as local by default, per-peer override in config.
-5. Windows: out of headless v1. Mac + Linux only. Code must compile on Linux too (cfg-gate macOS-only parts).
+5. ~~Windows: out of headless v1. Mac + Linux only. Code must compile on Linux too (cfg-gate macOS-only parts).~~
+   **Superseded by NW-31 (user, 2026-12-07): Windows is in scope; see plan-xplat.**
 6. Control boundary: other users blocked; same-user programs accepted in v1 (documented limit).
 7. **Binary name: `nestwork`** (not `nest`, clashes with NestJS CLI). Everywhere the plan writes `nest <cmd>`, read `nestwork <cmd>`. Crate names stay `nest-core`, `nest-cli`, `nest-testkit`. Env vars stay `NEST_HOME`, `NEST_RAY_SOCKET`.
 8. Rayfish pin: v0.5.21 until v1 works; bump on purpose later.

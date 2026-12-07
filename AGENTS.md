@@ -1,16 +1,19 @@
 # Nestwork
 Private mesh network app. This repo: headless engine (Rust) + `nestwork` CLI.
-UI: macOS menu bar app (`crates/nest-app`, Tauri v2); logic in `crates/nest-ui`. The engine runs as a LaunchAgent; the app is a control-socket client (docs/headless-core-plan.md §2).
+UI: tray/menu bar app on macOS, Windows and Linux (`crates/nest-app`, Tauri v2); logic in `crates/nest-ui`. Today only macOS has the app; Windows and Linux build a stub until their app slices land. On macOS the engine runs as a LaunchAgent; the app is a control-socket client (docs/headless-core-plan.md §2).
 Network base: Rayfish (pinned git tag in Cargo.toml). Never modify Rayfish; talk to it via ray-proto only.
-Plan: docs/headless-core-plan.md (§11 decisions are binding). Targets: macOS and Linux; Windows is out of scope, but code must compile on Linux (cfg-gate macOS-only parts).
+Plan: docs/headless-core-plan.md (§11 decisions are binding). Targets: macOS (arm64, x86_64), Linux (x86_64, aarch64), Windows (x86_64). Code must build and pass check.sh on all three (CI jobs `linux`, `macos`, `windows`; the `windows` job arrives with X-W0); cfg-gate OS-only parts; never leave an OS uncompilable.
 
 ## Build & test
 scripts/check.sh   # unsafe guard; cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace
 Aliases: `cargo t` (test --workspace), `cargo lint` (clippy -D warnings). Cold build ~1-3 min (iroh via ray-proto), +~1-2 min on macOS for Tauri (first build only).
 `cargo run -p nest-app` needs a GUI session (menu bar icon); tests never do.
 scripts/bundle-app.sh   # macOS: release build → <target>/bundle/Nestwork.app, ad-hoc signed; installs nothing (docs/app-install.md)
+CI runs check.sh on Linux, macOS and Windows (`.github/workflows/ci.yml`; until X1 it is `linux.yml`, Linux only; the windows job arrives with X-W0); do not build for other OSes locally.
+Releases (X2/X3): `scripts/release.sh X.Y.Z`, tag `vX.Y.Z`, `.github/workflows/release.yml` makes a draft release; install scripts are rendered from `scripts/install.{sh,ps1}.in`.
 Tests must not need: a Rayfish daemon, a second machine, sudo, network, or the real clipboard. Use nest-testkit.
 Tests needing a real clipboard/terminal are #[ignore] with a reason string.
+OS-specific tests are `cfg(unix)`/`cfg(windows)`; a Unix-only test needs a Windows twin when the code path exists on Windows.
 Never change env vars in-process (`set_var` is unsafe in edition 2024): set them on a child process.
 
 ## Layout
@@ -42,7 +45,7 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 - Test doubles (fake_ray, test SSH server) must be as strict as Rayfish for every field you use; cite the Rayfish source line.
 - Never put peer-supplied text (hostnames, network names, claimed ids) inside a command hint the user may paste; use endpoint ids or fingerprints.
 - See REVIEW.md "Checked every time" before you commit.
-- Conventional commits. Remote: `origin` (private GitHub). Only the orchestrator pushes, and only `main` after a proven merge; worker branches stay local.
+- Conventional commits. Remote: `origin` (public GitHub). Only the orchestrator pushes: `main` after a proven merge, worker branches for CI only (deleted after merge), and release tags made by `scripts/release.sh`.
 
 ## Security-critical paths (High review)
-ray/mutate.rs, ssh/, term.rs, forward.rs, identity.rs, approvals.rs, link/, control/, clip/concealed.rs, clip/sync.rs, nest-cli cmd/shell.rs, Cargo.toml pins, nest-ui/src/install.rs, nest-app/src/privileged.rs, nest-app/src/commands/, nest-app/tauri.conf.json, nest-app/capabilities/, nest-app/build.rs (APP_COMMANDS). See REVIEW.md.
+ray/mutate.rs, ssh/, term.rs, forward.rs, identity.rs, approvals.rs, link/, control/, clip/concealed.rs, clip/sync.rs, nest-cli cmd/shell.rs, Cargo.toml pins, nest-ui/src/install.rs, nest-app/src/privileged.rs, nest-app/src/commands/, nest-app/tauri.conf.json, nest-app/capabilities/, nest-app/build.rs (APP_COMMANDS), .github/workflows/**, scripts/release.sh, scripts/install.sh.in, scripts/install.ps1.in. See REVIEW.md.
