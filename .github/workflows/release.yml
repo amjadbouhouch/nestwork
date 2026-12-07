@@ -278,7 +278,7 @@ jobs:
           tar -xzf "dist/nestwork-v$VERSION-$PLATFORM.tar.gz" -C "$x"
           info=$(file "$x/bin/nestwork")
           echo "$info"
-          [[ "$info" =~ static(-pie)?\ linked ]]
+          [[ "$info" =~ (statically|static-pie)\ linked ]]
           out=$("$x/bin/nestwork" --version)
           echo "$out"
           [[ "$out" == "nestwork $VERSION" ]]
