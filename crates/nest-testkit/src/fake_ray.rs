@@ -498,6 +498,43 @@ impl FakeRay {
         self
     }
 
+    /// Add the rule a network's firewall suggestion `tcp:<port>` for any peer
+    /// becomes (rf:src/firewall.rs:1164-1173): inbound allow TCP `port`,
+    /// scoped to `network`, origin `Network(network)`; appended last.
+    pub fn add_suggested_rule(&self, network: &str, port: u16) -> &Self {
+        self.push_rule(FakeFwRule {
+            direction: Direction::In,
+            action: FwAction::Allow,
+            protocol: Protocol::Tcp,
+            port: Some((port, port)),
+            peer: None,
+            network: Some(network.to_owned()),
+            origin: Some(network.to_owned()),
+        })
+    }
+
+    /// Add the mesh SSH passthrough rule `ray firewall ssh on` installs
+    /// (rf:src/firewall.rs:186-199): inbound allow TCP `port`, any peer, any
+    /// network, origin `Ssh`; appended last.
+    pub fn add_ssh_passthrough_rule(&self, port: u16) -> &Self {
+        self.push_rule(FakeFwRule {
+            direction: Direction::In,
+            action: FwAction::Allow,
+            protocol: Protocol::Tcp,
+            port: Some((port, port)),
+            peer: None,
+            network: None,
+            origin: Some("ssh".to_owned()),
+        })
+    }
+
+    fn push_rule(&self, rule: FakeFwRule) -> &Self {
+        let mut script = self.shared.script.lock().unwrap();
+        script.state.firewall.rules.push(rule);
+        drop(script);
+        self
+    }
+
     /// The firewall rules now, as `FirewallShow` lists them.
     pub fn firewall_rules(&self) -> Vec<FirewallRuleView> {
         let script = self.shared.script.lock().unwrap();
@@ -762,6 +799,8 @@ impl Default for FakeSsh {
 
 /// One firewall rule, like Rayfish's `FirewallRule` (rf:src/firewall.rs):
 /// `port` None = any port; `peer` None = any peer, else a full id hex.
+/// `origin` is `RuleOrigin` as `rule_view` shows it: None = `Local`,
+/// `Some("ssh")` = `Ssh`, `Some(net)` = `Network(net)` (rf:src/firewall.rs:163-174).
 #[derive(Debug, Clone, PartialEq)]
 struct FakeFwRule {
     direction: Direction,
@@ -770,10 +809,11 @@ struct FakeFwRule {
     port: Option<(u16, u16)>,
     peer: Option<String>,
     network: Option<String>,
+    origin: Option<String>,
 }
 
 impl FakeFwRule {
-    /// `same_selector`: everything but the action (rf:src/firewall.rs:206-212).
+    /// `same_selector`: everything but the action and origin (rf:src/firewall.rs:206-212).
     fn same_selector(&self, other: &Self) -> bool {
         self.direction == other.direction
             && self.protocol == other.protocol
@@ -799,7 +839,7 @@ impl FakeFwRule {
                 .as_deref()
                 .map_or_else(|| "any".into(), |p| p[..10].to_owned()),
             network: self.network.clone().unwrap_or_else(|| "any".into()),
-            suggested_by: None,
+            suggested_by: self.origin.clone(),
         }
     }
 }
@@ -821,6 +861,7 @@ impl Default for FakeFirewall {
                 port: None,
                 peer: None,
                 network: None,
+                origin: None,
             }],
         }
     }
@@ -1371,6 +1412,7 @@ impl FakeState {
                         port: *port,
                         peer: peer.clone(),
                         network: network.clone(),
+                        origin: None,
                     };
                     self.firewall.rules.retain(|r| !r.same_selector(&rule));
                     self.firewall.rules.insert(0, rule);
