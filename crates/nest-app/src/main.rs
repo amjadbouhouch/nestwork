@@ -12,11 +12,15 @@
 //! webview or GTK dependency.
 
 #[cfg(target_os = "macos")]
+mod actions;
+#[cfg(target_os = "macos")]
 mod agents;
 #[cfg(target_os = "macos")]
 mod commands;
 #[cfg(target_os = "macos")]
 mod headless;
+#[cfg(target_os = "macos")]
+mod live;
 #[cfg(target_os = "macos")]
 mod privileged;
 #[cfg(target_os = "macos")]
@@ -103,9 +107,14 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Mode {
 
 #[cfg(target_os = "macos")]
 fn run_app() -> ExitCode {
-    let lock = match nest_core::Paths::from_env()
-        .and_then(|paths| nest_core::control::server::AppLock::try_acquire(&paths))
-    {
+    let paths = match nest_core::Paths::from_env() {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("Nestwork: {e}");
+            return ExitCode::from(exit::FAILURE);
+        }
+    };
+    let lock = match nest_core::control::server::AppLock::try_acquire(&paths) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             eprintln!("Nestwork is already running");
@@ -121,11 +130,11 @@ fn run_app() -> ExitCode {
 
     let app = match tauri::Builder::default()
         .invoke_handler(commands::handler())
-        .setup(|app| {
+        .setup(move |app| {
             // No Dock icon, also for `cargo run` (no bundle): LSUIElement in Info.plist
             // covers the built .app.
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-            tray::create(app.handle())?;
+            tray::create(app.handle(), &paths)?;
             Ok(())
         })
         .build(tauri::generate_context!())

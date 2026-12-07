@@ -3235,7 +3235,9 @@ dependencies = [
 name = "nest-app"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "nest-core",
+ "nest-testkit",
  "nest-ui",
  "rustix",
  "tauri",
@@ -3300,6 +3302,7 @@ dependencies = [
 name = "nest-ui"
 version = "0.1.0"
 dependencies = [
+ "nest-core",
  "qrcode",
 ]
 
