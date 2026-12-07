@@ -10,7 +10,7 @@ Aliases: `cargo t` (test --workspace), `cargo lint` (clippy -D warnings). Cold b
 `cargo run -p nest-app` needs a GUI session (menu bar icon); tests never do.
 scripts/bundle-app.sh [--target <triple>] [--out <dir>]   # macOS: release build → <target>/bundle/Nestwork.app, ad-hoc signed; installs nothing (docs/app-install.md)
 CI runs check.sh on Linux, macOS and Windows (`.github/workflows/ci.yml`; until X1 it is `linux.yml`, Linux only; the windows job arrives with X-W0); do not build for other OSes locally.
-Releases: `scripts/release.sh X.Y.Z` on a clean `main` (bumps the workspace version and CHANGELOG, commits, annotated tag `vX.Y.Z`; never pushes); pushing the tag runs `.github/workflows/release.yml` (verify → build → draft release; `workflow_dispatch` = dry run, never publishes). Its checks live in `scripts/release-steps.sh`, archives in `scripts/package-release.sh`, notices in `about.toml`. Install scripts (X3) are rendered from `scripts/install.{sh,ps1}.in`.
+Releases: `scripts/release.sh X.Y.Z` on a clean `main` (bumps the workspace version and CHANGELOG, commits, annotated tag `vX.Y.Z`; never pushes); pushing the tag runs `.github/workflows/release.yml` (verify → build → draft release; `workflow_dispatch` = dry run, never publishes). Its checks live in `scripts/release-steps.sh`, archives in `scripts/package-release.sh`, notices in `about.toml`. `install.sh` is rendered from `scripts/install.sh.in` (`release-steps.sh render-install`, in `assemble`; tests: `scripts/install-test.sh`, ~1 min, a ci.yml step, not in check.sh); `install.ps1` (X-W5) will come from `scripts/install.ps1.in`.
 Tests must not need: a Rayfish daemon, a second machine, sudo, network, or the real clipboard. Use nest-testkit.
 Tests needing a real clipboard/terminal are #[ignore] with a reason string.
 OS-specific tests are `cfg(unix)`/`cfg(windows)`; a Unix-only test needs a Windows twin when the code path exists on Windows.
@@ -37,7 +37,7 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 - lib.rs module list and main.rs subcommand list are fixed by S0; nest-ui `lib.rs` module list is fixed by S-M0; add files inside your module or cmd file only.
 - UI logic goes in nest-ui with tests; nest-app holds only Tauri glue.
 - Webview: local files only, CSP `default-src 'self'`, no npm, no remote URLs, no Tauri plugins; peer text via `textContent` only. A new command goes in `commands::handler`, `APP_COMMANDS` in build.rs, and only the capability of the window that needs it.
-- Root runs only the fixed script in nest-ui/src/install.rs via nest-app/src/privileged.rs; nothing user-controlled reaches it except the numeric uid.
+- Root runs only the fixed script in nest-ui/src/install.rs, via nest-app/src/privileged.rs or via `install.sh --with-rayfish` (one `sudo`; the release job renders the same text in, `examples/rayfish_root_script.rs`); nothing user-controlled reaches it except the numeric uid.
 - Pinned Rayfish binary hashes (`RAYFISH_ASSETS` in nest-ui/src/install.rs, every OS/arch/libc; `cargo run -q -p nest-ui --example rayfish_pins` prints them) live next to the ray-proto tag pin in spirit: bump together.
 - Errors: `nest_core::NestError` (thiserror) in the engine; `anyhow` only in nest-cli.
 - Dependencies: versions are pinned once in root `[workspace.dependencies]`; members use `x.workspace = true`. Ask before adding a crate not in the plan.

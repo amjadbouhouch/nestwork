@@ -15,6 +15,13 @@
 #   archives <dir> <version>         <dir> holds exactly the four release archives
 #   sums <dir>                       print SHA256SUMS for the files in <dir>
 #   prepare-publish <tag>            delete draft releases of <tag>; fail if one is published
+#   render-install <template> <out> <version> <rayfish-tag> <archives-dir> <pins-file> <root-script>
+#                                    write install.sh from scripts/install.sh.in: the version,
+#                                    the release URL, the SHA-256 of each archive in
+#                                    <archives-dir>, the Rayfish pins and the macOS root script
+#   render-install-test <file-url> <apps-dir> <tty> <template> <out> <version> ...
+#                                    the same for tests: archives from a file:// directory,
+#                                    the app folder and the confirmation tty replaced
 #
 # --or-unreleased (dry runs only): use the "## [Unreleased]" section when the
 # version has none yet. ci-green and prepare-publish need GITHUB_REPOSITORY
@@ -28,13 +35,16 @@ die() {
 }
 
 usage() {
-    sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '4,24p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
 semver='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 # Archive suffixes, one per build job (plan-xplat §2.1; Windows comes in X-W5).
 platforms=(macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64)
+# Where install.sh downloads archives from: <this>v<version>/<archive>. The
+# production render accepts nothing else.
+install_base='https://github.com/amjadbouhouch/nestwork/releases/download/'
 
 workspace_version() {
     local versions
@@ -92,6 +102,32 @@ notes() {
 
 ## Install
 
+macOS and Linux, for your user (no sudo):
+
+\`\`\`sh
+curl -fsSL https://github.com/$repo/releases/latest/download/install.sh | sh
+\`\`\`
+
+This version exactly (\`install.sh\` installs only v$version and checks each download against the
+SHA-256 it carries):
+
+\`\`\`sh
+curl -fsSL https://github.com/$repo/releases/download/v$version/install.sh | sh
+\`\`\`
+
+Options go after \`sh -s --\`: \`--cli-only\`, \`--modify-path\`, \`--with-rayfish\`, \`--no-start\`,
+\`--uninstall\` (add \`--purge\` to delete \`~/.nestwork\` too). Upgrade: run the one-liner again.
+Downgrade: the pinned one-liner of the older release. Details:
+[docs/install.md](https://github.com/$repo/blob/v$version/docs/install.md).
+
+Check a download before you run or unpack it (\`sha256sum\` instead of \`shasum -a 256\` on Linux):
+
+\`\`\`sh
+gh attestation verify install.sh --repo $repo
+gh attestation verify nestwork-v$version-<os>-<arch>.tar.gz --repo $repo
+shasum -a 256 -c SHA256SUMS --ignore-missing
+\`\`\`
+
 | Archive | For |
 |---|---|
 | \`nestwork-v$version-macos-arm64.tar.gz\` | macOS, Apple silicon: \`Nestwork.app\` + \`bin/nestwork\` |
@@ -99,19 +135,12 @@ notes() {
 | \`nestwork-v$version-linux-x86_64.tar.gz\` | Linux x86_64: \`bin/nestwork\` (static, command line and engine) |
 | \`nestwork-v$version-linux-aarch64.tar.gz\` | Linux aarch64: \`bin/nestwork\` (static, command line and engine) |
 
-Check and unpack (\`sha256sum\` instead of \`shasum -a 256\` on Linux):
+The app is signed ad hoc, not notarized. \`install.sh\` downloads with curl, which sets no
+quarantine flag; a tarball downloaded in a browser is quarantined, and Gatekeeper asks you to allow
+the app (System Settings → Privacy & Security).
 
-\`\`\`sh
-shasum -a 256 -c SHA256SUMS --ignore-missing
-gh attestation verify nestwork-v$version-<os>-<arch>.tar.gz --repo $repo
-tar -xzf nestwork-v$version-<os>-<arch>.tar.gz
-\`\`\`
-
-Put \`bin/nestwork\` on your PATH. macOS: move \`Nestwork.app\` to \`/Applications\`
-(docs/app-install.md). The app is signed ad hoc, not notarized: a browser download is
-quarantined and Gatekeeper asks you to allow it (System Settings → Privacy & Security).
-
-Nestwork needs Rayfish $rayfish (the menu bar app installs it on macOS).
+Nestwork needs Rayfish $rayfish. The menu bar app installs it on macOS, and so does
+\`install.sh --with-rayfish\` (one sudo prompt); on Linux \`--with-rayfish\` prints the pinned steps.
 Third-party licenses: \`THIRD-PARTY-LICENSES.html\` in every archive.
 EOF
 }
@@ -181,15 +210,92 @@ check_archives() {
     echo "$dir holds the four archives"
 }
 
+sha256_tool() {
+    if command -v sha256sum >/dev/null; then echo sha256sum; else echo shasum -a 256; fi
+}
+
 sums() {
     local dir=$1 f
     local -a tool
-    if command -v sha256sum >/dev/null; then tool=(sha256sum); else tool=(shasum -a 256); fi
+    read -r -a tool <<<"$(sha256_tool)"
     (
         cd "$dir"
         find . -mindepth 1 -maxdepth 1 -type f ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort \
             | while IFS= read -r f; do "${tool[@]}" -- "$f"; done
     )
+}
+
+# render_install <base-url> <curl --proto> <apps-dir> <tty> <template> <out>
+#   <version> <rayfish-tag> <archives-dir> <pins-file> <root-script>
+# Every value is checked before it goes between single quotes in install.sh;
+# the root script goes in verbatim, inside a quoted here-document.
+render_install() {
+    local base=$1 proto=$2 apps=$3 tty=$4 template=$5 out=$6 version=$7 rayfish=$8 dir=$9
+    local pins=${10} root=${11} marker=@MACOS_ROOT_SCRIPT@
+    local text script p f sum name sha extra want aarch64_pin='' x86_64_pin=''
+    local -a tool
+    read -r -a tool <<<"$(sha256_tool)"
+    [[ "$version" =~ ^$semver$ ]] || die "bad version '$version'"
+    [[ "$rayfish" =~ ^v$semver$ ]] || die "bad Rayfish tag '$rayfish'"
+    [[ -f "$template" ]] || die "no template $template"
+    [[ -f "$pins" ]] || die "no pins file $pins"
+    [[ -f "$root" ]] || die "no root script $root"
+    check_archives "$dir" "$version" >/dev/null
+    [[ "$(grep -cx -- "$marker" "$template")" == 1 ]] || die "$template needs exactly one $marker line"
+
+    # bash >= 5.2 expands & in a ${x//p/r} replacement; no value below holds
+    # one, and this keeps it literal anyway.
+    shopt -u patsub_replacement 2>/dev/null || true
+    text=$(<"$template")
+    text=${text//@VERSION@/$version}
+    text=${text//@BASE_URL@/$base}
+    text=${text//@PROTO@/$proto}
+    text=${text//@SYSTEM_APPS@/$apps}
+    text=${text//@TTY@/$tty}
+    text=${text//@RAYFISH_VERSION@/${rayfish#v}}
+    for p in "${platforms[@]}"; do
+        f="$dir/nestwork-v$version-$p.tar.gz"
+        sum=$("${tool[@]}" "$f") || die "cannot hash $f"
+        sum=${sum%% *}
+        [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || die "bad SHA-256 for $f"
+        p=$(tr '[:lower:]-' '[:upper:]_' <<<"$p")
+        text=${text//@SHA256_$p@/$sum}
+    done
+
+    while read -r name sha extra || [[ -n "${name:-}" ]]; do
+        [[ -z "$name" ]] && continue
+        [[ -z "$extra" && "$name" =~ ^ray-[a-z0-9_.-]+$ && "$sha" =~ ^[0-9a-f]{64}$ ]] \
+            || die "malformed pin line: $name $sha $extra"
+        case $name in
+            ray-macos-aarch64) aarch64_pin=$sha ;;
+            ray-macos-x86_64) x86_64_pin=$sha ;;
+        esac
+    done <"$pins"
+    for want in ray-macos-aarch64 ray-macos-x86_64 ray-linux-x86_64 ray-linux-aarch64 \
+        ray-linux-x86_64-musl ray-linux-aarch64-musl; do
+        grep -q "^$want " "$pins" || die "$pins has no pin for $want"
+    done
+    text=${text//@RAYFISH_PINS@/$(<"$pins")}
+    [[ "$(grep -o '@[A-Z0-9_]*@' <<<"$text" | sort -u)" == "$marker" ]] \
+        || die "$template: placeholders left after rendering: $(grep -o '@[A-Z0-9_]*@' <<<"$text" | sort -u | tr '\n' ' ')"
+
+    # The root script must be the app's script for these pins and this Rayfish.
+    script=$(<"$root")
+    [[ "$script" == '#!/bin/sh'$'\n'* ]] || die "$root does not start with #!/bin/sh"
+    grep -qx "RAY_VERSION='${rayfish#v}'" "$root" || die "$root is not for Rayfish $rayfish"
+    grep -qx "SHA256_AARCH64='$aarch64_pin'" "$root" || die "$root does not carry the ray-macos-aarch64 pin"
+    grep -qx "SHA256_X86_64='$x86_64_pin'" "$root" || die "$root does not carry the ray-macos-x86_64 pin"
+    ! grep -q NESTWORK_ROOT_SCRIPT_END "$root" || die "$root contains the here-document end marker"
+
+    f=$(mktemp "$out.XXXXXX")
+    printf '%s\n%s\n%s\n' "${text%%$'\n'"$marker"$'\n'*}" "$script" "${text#*$'\n'"$marker"$'\n'}" >"$f"
+    if ! sh -n "$f"; then
+        rm -f -- "$f"
+        die "the rendered install.sh does not parse"
+    fi
+    chmod 0644 "$f"
+    mv -f -- "$f" "$out"
+    echo "$out: install.sh for v$version"
 }
 
 prepare_publish() {
@@ -228,5 +334,16 @@ case "$cmd" in
     archives) (($# == 2)) || usage; check_archives "$1" "$2" ;;
     sums) (($# == 1)) || usage; sums "$1" ;;
     prepare-publish) (($# == 1)) || usage; prepare_publish "$1" ;;
+    render-install)
+        (($# == 7)) || usage
+        render_install "$install_base" '=https' /Applications /dev/tty "$@"
+        ;;
+    render-install-test)
+        (($# == 10)) || usage
+        # Tests only: archives from a local directory, never an http(s) URL.
+        [[ "$1" =~ ^file:///[A-Za-z0-9._/-]+/$ ]] || die "test base '$1' is not a file:/// directory URL ending in /"
+        [[ "$2" =~ ^/[A-Za-z0-9._/\ -]+$ && "$3" =~ ^/[A-Za-z0-9._/\ -]+$ ]] || die "bad test apps dir or tty path"
+        render_install "$1" '=file' "$2" "$3" "${@:4}"
+        ;;
     *) usage ;;
 esac

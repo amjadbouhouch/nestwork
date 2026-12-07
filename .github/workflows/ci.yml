@@ -42,7 +42,10 @@ jobs:
       - name: Test shells, sftp-server and shellcheck
         run: apt-get update -qq && apt-get install -y -qq openssh-sftp-server tcsh fish shellcheck
       - name: shellcheck scripts
-        run: shellcheck --version && shellcheck scripts/*.sh
+        run: shellcheck --version && shellcheck scripts/*.sh && shellcheck -s sh scripts/install.sh.in
+      # install.sh (X3): ~1 min for sh (dash here) and bash, so not in check.sh.
+      - name: scripts/install-test.sh
+        run: scripts/install-test.sh
       # Caches $CARGO_HOME (/usr/local/cargo in this image) and the
       # dependencies in target/, keyed by job id, rustc version and a hash of
       # Cargo.toml/Cargo.lock/rust-toolchain.toml. Saved from main only, so
@@ -80,6 +83,9 @@ jobs:
       # rust-toolchain.toml (rustup >= 1.28: no argument = the toolchain file).
       - name: Rust toolchain
         run: rustup toolchain install && rustc -vV
+      # install.sh (X3): ~1 min for sh (bash here) and dash if present, so not in check.sh.
+      - name: scripts/install-test.sh
+        run: scripts/install-test.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
