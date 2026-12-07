@@ -40,6 +40,9 @@ const LAUNCHCTL_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Most of `launchctl`'s stderr kept for an error message.
 const MAX_STDERR: u64 = 1024;
+/// How long `launchctl` gets to hand over its stderr after it exited or was
+/// killed (the pipe may outlive it in a leftover child process).
+const STDERR_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub enum AgentError {
@@ -300,15 +303,18 @@ impl Agents {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(io_err(&self.launchctl))?;
-        let stderr = child.stderr.take().map(|mut pipe| {
+        // The reader reports over a channel, never joined: a process the
+        // child left behind can hold the pipe open long after the deadline.
+        let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+        if let Some(mut pipe) = child.stderr.take() {
             std::thread::spawn(move || {
                 let mut kept = Vec::new();
                 let _ = (&mut pipe).take(MAX_STDERR).read_to_end(&mut kept);
+                let _ = stderr_tx.send(String::from_utf8_lossy(&kept).into_owned());
                 // Drain the rest so the child never blocks on a full pipe.
                 let _ = io::copy(&mut pipe, &mut io::sink());
-                String::from_utf8_lossy(&kept).into_owned()
-            })
-        });
+            });
+        }
         let end = Instant::now() + self.deadline;
         let status = loop {
             match child.try_wait().map_err(io_err(&self.launchctl))? {
@@ -321,7 +327,9 @@ impl Agents {
                 None => std::thread::sleep(Duration::from_millis(10)),
             }
         };
-        let text = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+        // Short wait for the text: the pipe closes with the child, unless a
+        // leftover grandchild keeps it open (then report without its text).
+        let text = stderr_rx.recv_timeout(STDERR_GRACE).unwrap_or_default();
         Ok((status.and_then(|s| s.code()), text))
     }
 }
