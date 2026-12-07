@@ -33,11 +33,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::{ArboardClipboard, Clipboard, Hasher, MAX_TEXT, Snapshot, TextHash, Unsendable};
-use crate::approvals::{Admission, ApprovalStore, PeerClaim, clean};
+use crate::approvals::{ApprovalStore, clean};
 use crate::config::Paths;
 use crate::error::{NestError, Result};
 use crate::identity::{Identity, PUBLIC_KEY_LEN, private_fs};
-use crate::link::dial::{DialOptions, Dialer, PeerLink};
+use crate::link::dial::{DialOptions, Dialer};
 use crate::link::handshake::LocalInfo;
 use crate::link::rpc::{ClipboardContent, ClipboardPush, ErrorCode, RpcError};
 use crate::link::server::LinkPeer;
@@ -282,16 +282,10 @@ pub const STALE_MSG: &str = "older than the last copy received";
 pub const SHARING_OFF_MSG: &str =
     "clipboard sharing is off on this machine (no password-manager check, auto mode off)";
 
-/// Upper bound of one `clip push` / `clip pull` inside the engine: two
-/// Rayfish calls (the peer lookup, and learning our own identity on first
-/// use), the whole dial, one request and its reply. The link is closed in
-/// the background after the answer ([`ClipSync::close_later`]), so the
-/// close is not part of it. The CLI waits a little longer than this.
+/// Upper bound of one `clip push` / `clip pull` inside the engine
+/// ([`DialOptions::call_timeout`]). The CLI waits a little longer than this.
 pub fn transfer_timeout(dial: &DialOptions) -> Duration {
-    crate::ray::client::DEFAULT_TIMEOUT * 2
-        + dial.deadline
-        + dial.link.write_timeout
-        + dial.link.read_timeout
+    dial.call_timeout()
 }
 
 impl ClipSync {
@@ -332,6 +326,12 @@ impl ClipSync {
 
     pub fn options(&self) -> &ClipOptions {
         &self.opts
+    }
+
+    /// The dialer this engine reaches peer engines with (also used by
+    /// `services <peer>`; it shares the remote-home cache and deadlines).
+    pub fn dialer(&self) -> &Dialer {
+        &self.dialer
     }
 
     pub fn clipboard(&self) -> &Arc<dyn Clipboard> {
@@ -501,44 +501,9 @@ impl ClipSync {
         }
     }
 
-    /// The engine that answered on `link` proved its key in the handshake:
-    /// it must be on our approved list (its claimed endpoint id does not
-    /// count). If not, it is listed as pending and the error names its
-    /// fingerprint, for `nestwork approve`.
-    async fn ensure_approved(
-        &self,
-        link: &PeerLink,
-        machine: &Machine,
-        outcome: &str,
-    ) -> Result<()> {
-        let server = link.server();
-        if self.approvals.approved(&server.key).await?.is_some() {
-            return Ok(());
-        }
-        let fp = server.key.fingerprint();
-        let label = link.label();
-        let admission = self
-            .approvals
-            .admit(PeerClaim {
-                key: server.key,
-                name: label.to_owned(),
-                endpoint_id: machine.endpoint_id.clone(),
-            })
-            .await;
-        Err(NestError::Clipboard(match admission {
-            Ok(Admission::Denied) => {
-                format!("the engine answering on {label:?} ({fp}) is denied here; {outcome}")
-            }
-            _ => format!(
-                "the engine answering on {label:?} ({fp}) is not approved here; {outcome}. \
-                 To trust it, run `nestwork approve {fp}`"
-            ),
-        }))
-    }
-
     /// Dial `machine`, push `msg`, close (in the background). `auto` = an
     /// auto-mode copy: the answering engine must be approved here
-    /// ([`ClipSync::ensure_approved`]) and the copy still current
+    /// ([`Dialer::ensure_approved`]) and the copy still current
     /// ([`ClipSync::is_current`]) right before the push. Returns the peer's
     /// label, or `None` when an auto copy was dropped.
     async fn push_link(
@@ -551,7 +516,9 @@ impl ClipSync {
         let mut link = self.dialer.dial(machine, local).await?;
         let res = async {
             if let Some(out) = auto {
-                self.ensure_approved(&link, machine, "not sent").await?;
+                self.dialer
+                    .ensure_approved(&link, machine, "not sent", NestError::Clipboard)
+                    .await?;
                 if !self.is_current(out) {
                     return Ok(false);
                 }
@@ -560,19 +527,8 @@ impl ClipSync {
         }
         .await;
         let label = link.label().to_owned();
-        self.close_later(link);
+        self.dialer.close_later(link);
         res.map(|sent| sent.then_some(label))
-    }
-
-    /// Close `link` on its own task, bounded: the answer (already in) does
-    /// not wait for the SSH close.
-    fn close_later(&self, link: PeerLink) {
-        let bound = self.opts.dial.link.write_timeout + self.opts.dial.ssh.op_timeout;
-        tokio::spawn(async move {
-            if tokio::time::timeout(bound, link.close()).await.is_err() {
-                tracing::debug!("link close timed out");
-            }
-        });
     }
 
     /// `nestwork clip push <peer>`: send this machine's clipboard text to the
@@ -611,12 +567,13 @@ impl ClipSync {
         let mut link = self.dialer.dial(machine, local).await?;
         let label = link.label().to_owned();
         let res = async {
-            self.ensure_approved(&link, machine, "nothing changed here")
+            self.dialer
+                .ensure_approved(&link, machine, "nothing changed here", NestError::Clipboard)
                 .await?;
             link.clipboard_get().await
         }
         .await;
-        self.close_later(link);
+        self.dialer.close_later(link);
         let text = match res?.text {
             Some(t) if !t.is_empty() => t,
             _ => {

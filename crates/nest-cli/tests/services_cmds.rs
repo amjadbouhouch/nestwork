@@ -2,21 +2,33 @@
 //! Slice S9. The strict fake Rayfish daemon answers `Status`,
 //! `FirewallShow/Add/Remove` and `FirewallSshShow`; the testkit SSH server
 //! on `::1` serves `direct-tcpip`. Listeners the tests bind in this process
-//! are what the child's scan sees.
+//! are what the child's scan sees. `services <peer>` runs against real
+//! engines in this process, each reachable over its own testkit SSH server
+//! (`direct-streamlocal` to its link socket), as in nest-core/tests/clip.rs.
 
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener as StdListener};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+use nest_core::approvals::PeerClaim;
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
+use nest_core::control::ControlResponse;
+use nest_core::files::FilesOptions;
+use nest_core::identity::PublicKey;
+use nest_core::link::rpc::ServiceInfo;
+use nest_core::link::{DialOptions, LinkConfig, LocalInfo, codec};
+use nest_core::ray::RayClient;
 use nest_core::ray::mutate::TRUST_USER_SOCKET_ENV;
+use nest_core::services::PeerServices;
+use nest_core::ssh::ConnectOptions;
 use nest_testkit::fake_ray::{
     Auth, FakeRay, FakeStatus, Kind, RayMessage, RayPeerState, RayRole, Reply, endpoint_hex,
     endpoint_id, network, peer, short_hex,
 };
 use nest_testkit::homes::TempHome;
-use nest_testkit::ssh_server::TestSshServer;
+use nest_testkit::ssh_server::{TestSshServer, sftp_server_path};
+use nest_testkit::two_engines::TestEngine;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const USER: &str = "alice";
@@ -657,15 +669,337 @@ fn services_without_rayfish_still_lists() {
     assert!(text.contains("Rayfish is not running"), "{text}");
 }
 
-#[test]
-fn services_peer_not_available_yet_exits_2() {
-    let ray = daemon(home_roster());
-    let out = run(&ray, &["services", "desktop"]);
-    assert_eq!(out.status.code(), Some(2));
+// ---------------------------------------------------------------------------
+// services <peer>: CLI → control socket → engine a → mesh SSH → engine b
+
+/// Missing `sftp-server` fails the test (it must not pass silently): the
+/// dial learns the remote home over SFTP.
+macro_rules! need_sftp_server {
+    () => {
+        assert!(
+            sftp_server_path().is_some(),
+            "OpenSSH sftp-server not found: install it (Debian/Ubuntu: \
+             `apt-get install openssh-sftp-server`; macOS ships /usr/libexec/sftp-server)"
+        );
+    };
+}
+
+/// `nestwork <args>` against the engine (or no engine) of `home`. Async:
+/// the engines run on this test's runtime and must keep answering.
+async fn run_home(home: &TempHome, args: &[&str]) -> Output {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_nestwork"));
+    cmd.args(args)
+        .env("HOME", home.root().join("user home"))
+        .env(NEST_HOME_ENV, home.paths().home())
+        .env(NEST_RAY_SOCKET_ENV, home.root().join("no-rayfish.sock"))
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(90), cmd.output())
+        .await
+        .expect("nestwork hung")
+        .expect("run nestwork")
+}
+
+/// A machine of the two-engine mesh: Rayfish seed and name.
+#[derive(Clone, Copy)]
+struct Spec {
+    seed: u8,
+    name: &'static str,
+}
+
+const A: Spec = Spec { seed: 1, name: "a" };
+const B: Spec = Spec { seed: 2, name: "b" };
+
+/// An engine reachable over mesh SSH: a testkit SSH server whose login home
+/// holds `.nestwork` (a symlink to the engine's home), so the dial finds
+/// `run/link.sock` as on a real peer; a fake Rayfish lists the other machine at `::1`.
+struct Node {
+    eng: TestEngine,
+    ssh: TestSshServer,
+    _ssh_home: TempHome,
+    _ray: FakeRay,
+}
+
+impl Node {
+    async fn start(me: Spec, other: Spec) -> Self {
+        let ray = FakeRay::start();
+        let mut p = peer(other.seed, Some(other.name), RayPeerState::Active);
+        p.ipv6 = Ipv6Addr::LOCALHOST;
+        ray.on(
+            Kind::status(),
+            Reply::status(FakeStatus::new(me.seed).network(network(
+                "home",
+                RayRole::Member,
+                vec![p],
+            ))),
+        );
+        let ray_socket = ray.socket().to_owned();
+        let eng = TestEngine::start_with(TempHome::new().unwrap(), me.name, move |cfg| {
+            cfg.ray = RayClient::new(ray_socket).with_timeout(Duration::from_secs(3));
+            cfg.local = Some(LocalInfo {
+                name: me.name.to_owned(),
+                endpoint_id: endpoint_hex(me.seed),
+            });
+            cfg.clip.dial = DialOptions {
+                ssh: ConnectOptions {
+                    user: Some(USER.into()),
+                    connect_timeout: Duration::from_secs(4),
+                    op_timeout: Duration::from_secs(4),
+                    ..ConnectOptions::default()
+                },
+                files: FilesOptions {
+                    request_timeout: Duration::from_secs(4),
+                    deadline: Duration::from_secs(5),
+                },
+                link: LinkConfig {
+                    handshake_timeout: Duration::from_secs(4),
+                    read_timeout: Duration::from_secs(5),
+                    write_timeout: Duration::from_secs(5),
+                    ..LinkConfig::default()
+                },
+                deadline: Duration::from_secs(10),
+            };
+        })
+        .await
+        .unwrap();
+        let ssh_home = TempHome::new().unwrap();
+        std::os::unix::fs::symlink(eng.paths().home(), ssh_home.root().join(".nestwork")).unwrap();
+        let ssh = TestSshServer::builder()
+            .allow_user(USER)
+            .home_dir(ssh_home.root())
+            .start()
+            .await
+            .unwrap();
+        Node {
+            eng,
+            ssh,
+            _ssh_home: ssh_home,
+            _ray: ray,
+        }
+    }
+
+    fn key(&self) -> PublicKey {
+        self.eng.engine().identity().public_key()
+    }
+
+    /// Approve `key` (claimed as `spec`) here, as `nestwork approve` would.
+    async fn approve(&self, key: PublicKey, spec: Spec) {
+        let claim = PeerClaim {
+            key,
+            name: spec.name.to_owned(),
+            endpoint_id: endpoint_hex(spec.seed),
+        };
+        self.eng
+            .engine()
+            .approvals()
+            .store()
+            .update(move |d, now| {
+                d.admit(&claim, now);
+                d.approve(&claim.key, None, now)?;
+                Ok(((), true))
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// a and b, each reaching the other's SSH server (`[ssh.ports]`); nobody approved.
+async fn mesh() -> (Node, Node) {
+    let a = Node::start(A, B).await;
+    let b = Node::start(B, A).await;
+    for (from, to, spec) in [(&a, &b, B), (&b, &a, A)] {
+        std::fs::write(
+            from.eng.paths().config_file(),
+            format!(
+                "[ssh.ports]\n{:?} = {}\n",
+                endpoint_hex(spec.seed),
+                to.ssh.port()
+            ),
+        )
+        .unwrap();
+    }
+    (a, b)
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+#[tokio::test]
+async fn services_peer_shows_a_port_listening_on_the_peer() {
+    need_sftp_server!();
+    let (a, b) = mesh().await;
+    a.approve(b.key(), B).await;
+    b.approve(a.key(), A).await;
+    // Engine b runs in this process: its scan sees this listener.
+    let lo = StdListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = lo.local_addr().unwrap().port();
+
+    let out = run_home(a.eng.home(), &["services", "b"]).await;
+    let (so, se) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{se}");
+    let header: Vec<&str> = so.lines().next().unwrap_or("").split_whitespace().collect();
+    assert_eq!(header, ["PORT", "BIND", "PROCESS"], "{so}");
+    let row = so
+        .lines()
+        .find(|l| l.starts_with(&format!("{port} ")))
+        .unwrap_or_else(|| panic!("no row for {port}:\n{so}"));
+    assert!(row.contains("loopback"), "{row}");
+    // It really went over mesh SSH to b's link socket.
+    let rec = b.ssh.recorded();
+    assert_eq!(rec.direct_streamlocal.len(), 1, "{rec:?}");
     assert!(
-        stderr(&out).contains("not available yet"),
-        "{}",
-        stderr(&out)
+        rec.direct_streamlocal[0].ends_with("/.nestwork/run/link.sock"),
+        "{rec:?}"
+    );
+}
+
+#[tokio::test]
+async fn services_peer_not_approving_us_names_our_fingerprint() {
+    need_sftp_server!();
+    let (a, b) = mesh().await;
+    a.approve(b.key(), B).await;
+    let out = run_home(a.eng.home(), &["services", "b"]).await;
+    let se = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{se}");
+    assert!(se.contains("not approved by \"b\""), "{se}");
+    assert!(
+        se.contains(&format!("run `nestwork approve {}`", a.eng.fingerprint())),
+        "{se}"
+    );
+    assert!(text(&out.stdout).is_empty(), "{}", text(&out.stdout));
+    // b lists a as pending, so the hint works.
+    let pending = b.eng.engine().pending().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].fingerprint, a.eng.fingerprint());
+}
+
+#[tokio::test]
+async fn services_peer_not_approved_here_lists_nothing() {
+    need_sftp_server!();
+    // b approved a (so b answers), but a never approved b.
+    let (a, b) = mesh().await;
+    b.approve(a.key(), A).await;
+    let out = run_home(a.eng.home(), &["services", "b"]).await;
+    let se = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{se}");
+    assert!(se.contains("not approved here; nothing was listed"), "{se}");
+    assert!(
+        se.contains(&format!("run `nestwork approve {}`", b.eng.fingerprint())),
+        "{se}"
+    );
+    assert!(text(&out.stdout).is_empty(), "{}", text(&out.stdout));
+    // b is now pending on a, so the hint works.
+    let pending = a.eng.engine().pending().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].fingerprint, b.eng.fingerprint());
+}
+
+#[tokio::test]
+async fn services_peer_needs_the_engine() {
+    let home = TempHome::new().unwrap();
+    let out = run_home(&home, &["services", "desktop"]).await;
+    let se = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{se}");
+    assert!(se.contains("nestwork daemon"), "{se}");
+    // Nothing was created by failing.
+    assert!(!home.paths().home().exists());
+}
+
+#[tokio::test]
+async fn services_peer_exits_3_when_the_engine_cannot_reach_rayfish() {
+    // TestEngine's Rayfish socket has nothing listening.
+    let eng = TestEngine::start("a").await.unwrap();
+    let out = run_home(eng.home(), &["services", "desktop"]).await;
+    let se = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{se}");
+    assert!(se.contains("Rayfish is not running"), "{se}");
+}
+
+/// A stand-in engine on `home`'s control socket (private `run/`, our uid)
+/// that answers each request with `reply`: text as a hostile peer could
+/// have made it reach the CLI.
+async fn fake_engine(home: &TempHome, reply: ControlResponse) -> tokio::task::JoinHandle<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home.paths().run_dir())
+        .unwrap();
+    let listener = tokio::net::UnixListener::bind(home.paths().control_socket()).unwrap();
+    let body = codec::encode(&reply).unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut len = [0u8; 4];
+            if s.read_exact(&mut len).await.is_err() {
+                continue;
+            }
+            let mut req = vec![0u8; u32::from_be_bytes(len) as usize];
+            if s.read_exact(&mut req).await.is_err() {
+                continue;
+            }
+            let _ = s.write_all(&(body.len() as u32).to_be_bytes()).await;
+            let _ = s.write_all(&body).await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn services_peer_output_has_no_peer_control_characters() {
+    let home = TempHome::new().unwrap();
+    let evil = "x\u{1b}]0;owned\u{7}\u{1b}[2J";
+    let task = fake_engine(
+        &home,
+        ControlResponse::Services(PeerServices {
+            peer: evil.into(),
+            services: vec![
+                ServiceInfo {
+                    port: 8080,
+                    bind: "wildcard".into(),
+                    process: Some(evil.into()),
+                },
+                // Dropped: port 0 is not a service.
+                ServiceInfo {
+                    port: 0,
+                    bind: "wildcard".into(),
+                    process: Some("ghost".into()),
+                },
+                ServiceInfo {
+                    port: 22,
+                    bind: "\u{1b}[31mweird".into(),
+                    process: None,
+                },
+            ],
+        }),
+    )
+    .await;
+    let out = run_home(&home, &["services", "b"]).await;
+    task.abort();
+    let so = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!so.contains(['\u{1b}', '\u{7}']), "{so:?}");
+    assert_eq!(
+        so,
+        "PORT  BIND      PROCESS\n22    ?         -\n8080  wildcard  x?]0;owned??[2J\n"
+    );
+
+    // An empty list prints the peer's label: cleaned and quoted.
+    let home = TempHome::new().unwrap();
+    let task = fake_engine(
+        &home,
+        ControlResponse::Services(PeerServices {
+            peer: evil.into(),
+            services: Vec::new(),
+        }),
+    )
+    .await;
+    let out = run_home(&home, &["services", "b"]).await;
+    task.abort();
+    let so = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        so,
+        "Nothing listens on TCP on \"x?]0;owned??[2J\" (that its user can see).\n"
     );
 }
 

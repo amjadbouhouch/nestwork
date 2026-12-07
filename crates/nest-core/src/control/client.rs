@@ -23,6 +23,7 @@ use crate::engine::{EngineEntry, EngineStatus};
 use crate::error::{NestError, Result};
 use crate::identity::private_fs;
 use crate::link::codec::decode;
+use crate::services::RemoteService;
 
 /// Connect timeout.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -162,8 +163,9 @@ impl ControlClient {
         }
     }
 
-    /// Wait up to `after` for each reply (clipboard push/pull dial a peer
-    /// first, which takes longer than [`REPLY_TIMEOUT`]).
+    /// Wait up to `after` for each reply (clipboard push/pull and
+    /// `services <peer>` dial a peer first, which takes longer than
+    /// [`REPLY_TIMEOUT`]).
     pub fn with_reply_timeout(mut self, after: Duration) -> Self {
         self.reply_timeout = after;
         self
@@ -191,6 +193,21 @@ impl ControlClient {
 
     pub async fn clip_status(&self) -> Result<ClipStatus> {
         self.clip_state(ControlRequest::ClipStatus).await
+    }
+
+    /// `peer`'s listening services, asked by the engine over nest-link.
+    /// Returns the peer's label and list, cleaned for display (both are
+    /// peer-supplied and crossed the socket).
+    pub async fn list_services(&self, peer: &str) -> Result<(String, Vec<RemoteService>)> {
+        match self
+            .call(&ControlRequest::ListServices {
+                peer: peer.to_owned(),
+            })
+            .await?
+        {
+            ControlResponse::Services(s) => Ok(s.cleaned()),
+            _ => Err(unexpected()),
+        }
     }
 
     async fn clip_done(&self, req: ControlRequest) -> Result<ClipReport> {

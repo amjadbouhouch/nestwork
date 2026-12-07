@@ -31,7 +31,7 @@ use std::time::Duration;
 use russh::ChannelStream;
 use russh::client::Msg;
 
-use crate::approvals::ApprovalStore;
+use crate::approvals::{Admission, ApprovalStore, PeerClaim};
 use crate::config::Paths;
 use crate::error::{NestError, Result};
 use crate::files::{FilesOptions, Sftp};
@@ -82,6 +82,21 @@ impl Default for DialOptions {
             },
             deadline: Duration::from_secs(30),
         }
+    }
+}
+
+impl DialOptions {
+    /// Upper bound of one dial-and-ask inside the engine (`clip push`/`pull`,
+    /// `services <peer>`): two Rayfish calls (the peer lookup, and learning
+    /// our own identity on first use), the whole dial, one request and its
+    /// reply. The link is closed in the background after the answer
+    /// ([`Dialer::close_later`]), so the close is not part of it. The CLI
+    /// waits a little longer than this.
+    pub fn call_timeout(&self) -> Duration {
+        crate::ray::client::DEFAULT_TIMEOUT * 2
+            + self.deadline
+            + self.link.write_timeout
+            + self.link.read_timeout
     }
 }
 
@@ -187,6 +202,55 @@ impl Dialer {
                 after: deadline,
             }),
         }
+    }
+
+    /// The engine that answered on `link` proved its key in the handshake:
+    /// it must be on our approved list (its claimed endpoint id does not
+    /// count). If not, it is listed as pending and the error, made by
+    /// `wrap`, names its fingerprint for `nestwork approve`. `outcome` says
+    /// what did not happen ("nothing was sent"). The label is a quoted
+    /// label only; the hint holds the locally computed fingerprint.
+    pub async fn ensure_approved(
+        &self,
+        link: &PeerLink,
+        machine: &Machine,
+        outcome: &str,
+        wrap: fn(String) -> NestError,
+    ) -> Result<()> {
+        let server = link.server();
+        if self.approvals.approved(&server.key).await?.is_some() {
+            return Ok(());
+        }
+        let fp = server.key.fingerprint();
+        let label = link.label();
+        let admission = self
+            .approvals
+            .admit(PeerClaim {
+                key: server.key,
+                name: label.to_owned(),
+                endpoint_id: machine.endpoint_id.clone(),
+            })
+            .await;
+        Err(wrap(match admission {
+            Ok(Admission::Denied) => {
+                format!("the engine answering on {label:?} ({fp}) is denied here; {outcome}")
+            }
+            _ => format!(
+                "the engine answering on {label:?} ({fp}) is not approved here; {outcome}. \
+                 To trust it, run `nestwork approve {fp}`"
+            ),
+        }))
+    }
+
+    /// Close `link` on its own task, bounded: an answer already in does not
+    /// wait for the SSH close.
+    pub fn close_later(&self, link: PeerLink) {
+        let bound = self.opts.link.write_timeout + self.opts.ssh.op_timeout;
+        tokio::spawn(async move {
+            if tokio::time::timeout(bound, link.close()).await.is_err() {
+                tracing::debug!("link close timed out");
+            }
+        });
     }
 
     /// The cached remote home of `endpoint_id` for login `user`, if any.

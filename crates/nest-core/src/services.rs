@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::error::{NestError, Result};
@@ -256,6 +257,47 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     Ok(from_wire(client.list_services().await?))
+}
+
+/// `nestwork services <peer>` over the control socket (msgpack named map):
+/// the peer's display label and its list. Both are peer-supplied; the
+/// engine has cleaned them, and the CLI cleans them again ([`PeerServices::cleaned`])
+/// because they crossed a socket.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerServices {
+    /// Display name of the peer (may be peer-chosen: a quoted label only).
+    #[serde(default)]
+    pub peer: String,
+    #[serde(default)]
+    pub services: Vec<ServiceInfo>,
+}
+
+impl PeerServices {
+    /// The wire form of a cleaned remote list.
+    pub fn new(peer: String, list: &[RemoteService]) -> Self {
+        Self {
+            peer,
+            services: list
+                .iter()
+                .map(|s| ServiceInfo {
+                    port: s.port,
+                    bind: s.bind.map_or_else(String::new, |b| b.as_str().to_owned()),
+                    process: s.process.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Label and list, safe to print: the label cleaned and cut like a
+    /// machine name, the list through [`from_wire`].
+    pub fn cleaned(self) -> (String, Vec<RemoteService>) {
+        (
+            clean_name(&self.peer),
+            from_wire(ServiceList {
+                services: self.services,
+            }),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
