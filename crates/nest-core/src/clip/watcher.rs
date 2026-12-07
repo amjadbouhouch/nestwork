@@ -20,9 +20,10 @@
 //! numbers, [`ClipSync::receive`]), so the last copy wins.
 //!
 //! Auto mode off, then on again, never sends a copy queued before: every
-//! [`ClipSync::set_auto`] starts a new generation, turning it off empties
-//! every peer slot, and a sender checks the generation before dialing and
-//! again right before the push ([`ClipSync::is_current`]).
+//! [`ClipSync::set_auto`] starts a new generation, a copy carries the
+//! generation loaded before the read that saw it, turning auto mode off
+//! empties every peer slot, and a sender checks the generation before
+//! dialing and again right before the push ([`ClipSync::is_current`]).
 //!
 //! Echo guard: texts this engine wrote after a receive or pull are recorded
 //! by hash ([`ClipSync::claim_new`]), so they are never sent back.
@@ -67,9 +68,11 @@ async fn poll_loop(
     let poll = sync.options().poll_interval;
     let debounce = sync.options().debounce;
     // What was on the clipboard at the last read (its change marker, the
-    // snapshot, its hash), since when, and whether it was dealt with.
+    // snapshot, the auto-mode generation loaded before that read, its
+    // hash), since when, and whether it was dealt with.
     let mut marker: Option<i64> = None;
     let mut snap: Option<Snapshot> = None;
+    let mut snap_generation = 0;
     let mut current: Option<TextHash> = None;
     let mut since = Instant::now();
     let mut decided = true;
@@ -92,6 +95,9 @@ async fn poll_loop(
             _ = tokio::time::sleep(poll) => {}
             _ = auto.changed() => continue,
         }
+        // Before the read: auto mode may change while we read, and a copy
+        // read before a change must never count as current after it.
+        let generation = sync.generation();
         let now_marker = change_marker(sync.clipboard()).await;
         let unchanged = now_marker.is_some() && now_marker == marker && snap.is_some();
         if unchanged && decided {
@@ -106,6 +112,7 @@ async fn poll_loop(
                     }
                     marker = now_marker;
                     snap = Some(s);
+                    snap_generation = generation;
                 }
                 Err(e) => {
                     // Once per failure streak: a missing clipboard must not fill the log.
@@ -143,7 +150,7 @@ async fn poll_loop(
             tracing::debug!(hash = %h, "clipboard: copy already handled; not sent");
             continue;
         }
-        if let Some(out) = sync.outgoing(s) {
+        if let Some(out) = sync.outgoing(s, snap_generation) {
             latest.send_replace(Some(out));
         }
     }
@@ -276,28 +283,93 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn stops_while_waiting_for_the_machine_list() {
+    /// A `ClipSync` on a memory clipboard, polled every 10 ms, auto mode off.
+    fn sync_with(debounce: Duration) -> (tempfile::TempDir, Arc<ClipSync>, MemoryClipboard) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::at(tmp.path().join("home")).unwrap();
         let clip = MemoryClipboard::new();
         let opts = ClipOptions {
             clipboard: Arc::new(clip.clone()),
             poll_interval: Duration::from_millis(10),
-            debounce: Duration::from_millis(10),
+            debounce,
             ..ClipOptions::default()
         };
-        let sync = Arc::new(
-            ClipSync::new(
-                paths.clone(),
-                RayClient::new(tmp.path().join("no-ray.sock")),
-                Arc::new(Identity::generate().unwrap()),
-                ApprovalStore::new(&paths),
-                opts,
-                false,
-            )
-            .unwrap(),
+        let sync = ClipSync::new(
+            paths.clone(),
+            RayClient::new(tmp.path().join("no-ray.sock")),
+            Arc::new(Identity::generate().unwrap()),
+            ApprovalStore::new(&paths),
+            opts,
+            false,
+        )
+        .unwrap();
+        (tmp, Arc::new(sync), clip)
+    }
+
+    async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Releases blocked clipboard reads when dropped (a failing test must
+    /// not leave a blocking thread, and the runtime, waiting forever).
+    struct ReleaseReads(MemoryClipboard);
+
+    impl Drop for ReleaseReads {
+        fn drop(&mut self) {
+            self.0.block_reads(false);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_read_before_auto_off_and_on_is_never_current() {
+        let (_tmp, sync, clip) = sync_with(Duration::ZERO);
+        sync.set_auto(true).await.unwrap();
+        let (tx, mut rx) = watch::channel::<Option<Outgoing>>(None);
+        let cancel = CancellationToken::new();
+        let poll = tokio::spawn(poll_loop(sync.clone(), tx, cancel.clone()));
+        let _release = ReleaseReads(clip.clone());
+        // The poll reads this copy, slowly...
+        clip.block_reads(true);
+        clip.copy("before");
+        wait_until("the poll's read", || clip.blocked_reads() == 1).await;
+        // ...while auto mode goes off, a new copy is made, and it comes back
+        // on (its baseline read waits too).
+        sync.set_auto(false).await.unwrap();
+        clip.copy("after");
+        let on = tokio::spawn({
+            let sync = sync.clone();
+            async move { sync.set_auto(true).await }
+        });
+        wait_until("the baseline read", || clip.blocked_reads() == 2).await;
+        clip.block_reads(false);
+        on.await.unwrap().unwrap();
+        // The poll hands "before" over, stamped with the generation it was
+        // read in: never current, so never sent.
+        tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|o| o.is_some()))
+            .await
+            .expect("the poll never handed the copy over")
+            .unwrap();
+        let out = rx.borrow().clone().unwrap();
+        assert!(
+            format!("{out:?}").contains(&sync.hash("before").to_string()),
+            "{out:?}"
         );
+        assert!(sync.auto());
+        assert!(
+            !sync.is_current(&out),
+            "read before auto mode went off: {out:?}"
+        );
+        cancel.cancel();
+        poll.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stops_while_waiting_for_the_machine_list() {
+        let (_tmp, sync, clip) = sync_with(Duration::from_millis(10));
         sync.set_auto(true).await.unwrap();
         let asked = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();

@@ -28,6 +28,10 @@ struct State {
     block_writes: bool,
     /// Writes waiting on `block_writes`.
     blocked_writes: usize,
+    /// Reads wait while this is set ([`MemoryClipboard::block_reads`]).
+    block_reads: bool,
+    /// Reads waiting on `block_reads`.
+    blocked_reads: usize,
 }
 
 #[derive(Clone)]
@@ -72,6 +76,8 @@ impl MemoryClipboard {
                     changes: 0,
                     block_writes: false,
                     blocked_writes: 0,
+                    block_reads: false,
+                    blocked_reads: 0,
                 }),
                 Condvar::new(),
             )),
@@ -107,6 +113,18 @@ impl MemoryClipboard {
     /// Writes waiting on [`MemoryClipboard::block_writes`].
     pub fn blocked_writes(&self) -> usize {
         self.lock().blocked_writes
+    }
+
+    /// Make reads wait (`true`) until released (`false`): a slow clipboard.
+    /// A waiting read returns what was on the clipboard when it started.
+    pub fn block_reads(&self, block: bool) {
+        self.lock().block_reads = block;
+        self.state.1.notify_all();
+    }
+
+    /// Reads waiting on [`MemoryClipboard::block_reads`].
+    pub fn blocked_reads(&self) -> usize {
+        self.lock().blocked_reads
     }
 
     /// The user copies `text`.
@@ -166,7 +184,15 @@ impl Clipboard for MemoryClipboard {
         if s.fail_reads {
             return Err(NestError::Clipboard("test clipboard is unavailable".into()));
         }
-        Ok(s.snapshot.clone())
+        let snapshot = s.snapshot.clone();
+        if s.block_reads {
+            s.blocked_reads += 1;
+            while s.block_reads {
+                s = self.state.1.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            s.blocked_reads -= 1;
+        }
+        Ok(snapshot)
     }
 
     fn write(&self, text: &str) -> Result<()> {
@@ -252,5 +278,22 @@ mod tests {
         c.block_writes(false);
         w.join().unwrap();
         assert_eq!(c.writes(), vec!["late"]);
+    }
+
+    #[test]
+    fn blocked_read_returns_what_was_there_when_it_started() {
+        let c = MemoryClipboard::new();
+        c.copy("first");
+        c.block_reads(true);
+        let r = {
+            let c = c.clone();
+            std::thread::spawn(move || c.read().unwrap())
+        };
+        while c.blocked_reads() == 0 {
+            std::thread::yield_now();
+        }
+        c.copy("second");
+        c.block_reads(false);
+        assert_eq!(r.join().unwrap().text(), Some("first"));
     }
 }
