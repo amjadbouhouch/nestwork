@@ -119,6 +119,10 @@ pub struct EngineView {
     pub version: u64,
     /// The last Rayfish `Status`. `None` when Rayfish could not be read
     /// (`ray_error` says why) or has not been asked yet.
+    ///
+    /// RTTs (`Machine::rtt_ms`) are as of the last change, not live: a
+    /// different RTT alone is not a change (it would wake every watcher on
+    /// every poll while a peer is connected). `nestwork peers` is the live view.
     #[serde(default)]
     pub overview: Option<Overview>,
     /// Why the last Rayfish `Status` failed; `None` when it worked.
@@ -197,6 +201,18 @@ impl EngineView {
         }
         self
     }
+}
+
+/// What decides whether a view changed: `view` without RTTs. Every other
+/// field counts (state, link type, networks, approvals, errors).
+fn compared(view: &EngineView) -> EngineView {
+    let mut v = view.clone();
+    if let Some(o) = v.overview.as_mut() {
+        for m in &mut o.machines {
+            m.rtt_ms = None;
+        }
+    }
+    v
 }
 
 /// Encoded size of `view` (as a frame body), or `usize::MAX` if it does not
@@ -553,7 +569,8 @@ struct Inner {
     /// The published view; `version` grows by one per change.
     view: watch::Sender<Arc<EngineView>>,
     /// Serializes [`Engine::update_view`]; holds the last full (not
-    /// truncated) view compared against, `None` until the first update.
+    /// truncated) view in its compared form ([`compared`]), `None` until the
+    /// first update.
     view_last: tokio::sync::Mutex<Option<EngineView>>,
     /// Cancelled when the engine stops (ends open long-polls at once).
     shutdown: CancellationToken,
@@ -999,6 +1016,7 @@ impl Engine {
     ///
     /// No poller of its own: the caller counts as engine activity, so the
     /// regular poll loop refreshes Rayfish every poll interval meanwhile.
+    /// RTTs in the answer are as of the last change (see [`EngineView::overview`]).
     pub async fn watch(&self, since: u64, wait: Duration) -> EngineView {
         let _active = self.activity();
         let cap = self.inner.watch_max_wait;
@@ -1021,11 +1039,13 @@ impl Engine {
     }
 
     /// Rebuild the view from the peer cache and the approvals file; publish
-    /// it with the next version only if it differs from the last one.
+    /// it with the next version only if it differs from the last one,
+    /// RTTs not counted ([`compared`]).
     async fn update_view(&self) {
         let mut last = self.inner.view_last.lock().await;
         let full = self.build_view().await;
-        if last.as_ref() == Some(&full) {
+        let key = compared(&full);
+        if last.as_ref() == Some(&key) {
             return;
         }
         let wire = fit_view(full.clone());
@@ -1039,7 +1059,7 @@ impl Engine {
             version = self.inner.view.borrow().version,
             "engine view changed"
         );
-        *last = Some(full);
+        *last = Some(key);
     }
 
     /// The view's content (version 0, not fitted to a frame).

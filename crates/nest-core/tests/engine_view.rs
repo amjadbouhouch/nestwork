@@ -12,7 +12,7 @@ use nest_core::control::{
 use nest_core::engine::{Engine, EngineView};
 use nest_core::link::codec::{decode, encode};
 use nest_testkit::fake_ray::{
-    FakeRay, FakeStatus, Kind, RayPeerState, RayRole, Reply, network, peer,
+    FakeRay, FakeStatus, Kind, RayConnType, RayPeerState, RayRole, Reply, connection, network, peer,
 };
 use nest_testkit::homes::TempHome;
 use nest_testkit::two_engines::{TestEngine, TwoEngines};
@@ -60,6 +60,16 @@ fn status_with(peers: &[(u8, &str)]) -> FakeStatus {
             .map(|(seed, name)| peer(*seed, Some(name), RayPeerState::Active))
             .collect(),
     ))
+}
+
+/// A status with one peer `desk` (seed 2) in `state`, linked over `conn`
+/// with `rtt_ms` (no link when `state` is not active).
+fn desk(state: RayPeerState, conn: RayConnType, rtt_ms: f64) -> FakeStatus {
+    let mut p = peer(2, Some("desk"), state);
+    if state == RayPeerState::Active {
+        p.connection = Some(connection(conn, Some(rtt_ms)));
+    }
+    FakeStatus::new(1).network(network("home", RayRole::Member, vec![p]))
 }
 
 /// An engine whose Rayfish socket is `<home>/ray.sock`, a symlink to `ray`.
@@ -182,6 +192,59 @@ async fn identical_status_does_not_bump_and_watch_returns_at_the_cap() {
         polls,
         rig.status_requests()
     );
+}
+
+#[tokio::test]
+async fn rtt_alone_is_no_change_but_link_type_or_state_is() {
+    use nest_core::ray::{Conn, Online};
+    let cap = Duration::from_millis(600);
+    let rig = Rig::start(desk(RayPeerState::Active, RayConnType::Direct, 4.0), cap).await;
+    let c = rig.client();
+    let v1 = c.overview().await.unwrap();
+    let m = |v: &EngineView| v.overview.as_ref().unwrap().machines[0].clone();
+    assert_eq!(m(&v1).rtt_ms, Some(4.0));
+
+    // Only the RTT moves, over several polls: no bump, the cap is reached,
+    // and the view keeps the RTT of the last change.
+    rig.ray.on(
+        Kind::status(),
+        Reply::status(desk(RayPeerState::Active, RayConnType::Direct, 37.5)),
+    );
+    let polls = rig.status_requests();
+    let t = Instant::now();
+    let v2 = c.watch(v1.version).await.unwrap();
+    assert!(
+        t.elapsed() >= cap - Duration::from_millis(100),
+        "{:?}",
+        t.elapsed()
+    );
+    assert!(
+        rig.status_requests() >= polls + 2,
+        "Rayfish not polled meanwhile"
+    );
+    assert_eq!(v2, v1);
+    assert_eq!(m(&v2).rtt_ms, Some(4.0), "RTT is as of the last change");
+
+    // Direct → relay on the same machine: a change (with the RTT of now).
+    rig.ray.on(
+        Kind::status(),
+        Reply::status(desk(RayPeerState::Active, RayConnType::Relay, 37.5)),
+    );
+    let v3 = c.watch_for(v2.version, PROMPT).await.unwrap();
+    assert_eq!(v3.version, v2.version + 1);
+    assert_eq!(
+        (m(&v3).conn, m(&v3).rtt_ms),
+        (Some(Conn::Relay), Some(37.5))
+    );
+
+    // Active → idle: a change.
+    rig.ray.on(
+        Kind::status(),
+        Reply::status(desk(RayPeerState::Idle, RayConnType::Relay, 0.0)),
+    );
+    let v4 = c.watch_for(v3.version, PROMPT).await.unwrap();
+    assert_eq!(v4.version, v3.version + 1);
+    assert_eq!((m(&v4).state, m(&v4).conn), (Online::Unknown, None));
 }
 
 #[tokio::test]
