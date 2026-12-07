@@ -12,7 +12,7 @@
 use std::fmt;
 use std::net::Ipv6Addr;
 
-use ray_proto::ipc::{ConnType, NetworkStatus, NodeStatus, PeerState, PeerStatus};
+use ray_proto::ipc::{ConnType, NetworkRole, NetworkStatus, NodeStatus, PeerState, PeerStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{NestError, Result};
@@ -120,11 +120,22 @@ pub struct Machine {
     pub is_coordinator: bool,
     /// Another device of the same Rayfish user.
     pub own_device: bool,
+    /// The Rayfish user identity (hex) this device is paired to, when it
+    /// differs from the device id (rf:src/daemon/mesh/diagnostics.rs:632-633).
+    /// Rayfish keys SSH grants and inbound firewall rules on it.
+    #[serde(default)]
+    pub user_identity: Option<String>,
     /// The last dial failed on a mesh protocol mismatch (`ray update` needed).
     pub incompatible: bool,
 }
 
 impl Machine {
+    /// `id` (hex) is this device or the Rayfish user it is paired to.
+    pub fn holds_identity(&self, id: &str) -> bool {
+        let id = id.to_ascii_lowercase();
+        self.endpoint_id == id || self.user_identity.as_deref() == Some(id.as_str())
+    }
+
     /// Hostname, or the short id when the peer has none.
     pub fn name(&self) -> &str {
         self.hostname.as_deref().unwrap_or(&self.short_id)
@@ -184,6 +195,13 @@ pub struct NetworkInfo {
     pub incompatible: Option<VersionMismatch>,
     /// Join requests waiting for this node (coordinator only).
     pub pending_requests: usize,
+}
+
+impl NetworkInfo {
+    /// This node coordinates the network (holds its key).
+    pub fn is_coordinator(&self) -> bool {
+        self.role == NetworkRole::Coordinator.to_string()
+    }
 }
 
 /// Everything `nestwork status` / `peers` show, built from one `Status` reply.
@@ -322,6 +340,7 @@ fn new_machine(endpoint_id: String, p: &PeerStatus, net: MachineNetwork) -> Mach
         rtt_ms,
         is_coordinator: p.is_coordinator,
         own_device: p.is_own_device,
+        user_identity: p.user_identity.map(|u| u.to_string()),
         incompatible: p.incompatible,
     }
 }
@@ -342,6 +361,9 @@ fn merge(m: &mut Machine, p: &PeerStatus, net: MachineNetwork) {
     }
     m.is_coordinator |= p.is_coordinator;
     m.own_device |= p.is_own_device;
+    if m.user_identity.is_none() {
+        m.user_identity = p.user_identity.map(|u| u.to_string());
+    }
     m.incompatible |= p.incompatible;
 }
 
@@ -517,6 +539,7 @@ mod tests {
             rtt_ms: None,
             is_coordinator: false,
             own_device: false,
+            user_identity: None,
             incompatible: false,
         };
         assert_eq!(m.ipv6(), None);
@@ -552,6 +575,7 @@ mod tests {
             rtt_ms: None,
             is_coordinator: false,
             own_device: false,
+            user_identity: None,
             incompatible: false,
         }
     }

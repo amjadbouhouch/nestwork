@@ -31,6 +31,18 @@
 //! daemon ([`Resolver`]). A name Rayfish could not resolve gets
 //! `Error{"unknown peer '<x>'"}` before any scripted reply, so a client that
 //! sends e.g. a mesh IPv6 in `Ping.peer` fails here as it would for real.
+//!
+//! **Change requests are checked like Rayfish checks them (slice S2).** In
+//! Rayfish's order: the caller check ([`FakeRay::set_auth`]: open reads always
+//! pass, anything else gets Rayfish's exact permission-denied text when the
+//! caller is not the operator); then each handler's own checks for
+//! `InviteCreate/List/Revoke`, `Requests`, `Accept/DenyRequest`, `Kick`,
+//! `FirewallSshAllow`, `FirewallAdd/Remove` and `Join` (network exists, coordinator role, peer
+//! resolved within the network by [`FakeStatus::resolve_in_network`],
+//! `reusable` + `hostname`, …); then a scripted reply if there is one; else
+//! the fake acts on its own state (invite ledger, pending requests, SSH
+//! grants, firewall rules) the way Rayfish does, e.g. a repeated `InviteRevoke` answers `Ok`
+//! again. Each rule cites its Rayfish source line.
 
 use std::collections::{HashMap, VecDeque};
 use std::mem::Discriminant;
@@ -43,9 +55,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ray_proto::ipc::{
-    self, ConnType, ConnectionInfo, ConnectionQuality, InactiveNetwork, IpcMessage,
-    MeshVersionMismatch, NetworkRole, NetworkStatus, NodeStatus, PeerState, PeerStatus,
+    self, ConnType, ConnectionInfo, ConnectionQuality, FirewallRuleView, InactiveNetwork,
+    InviteInfo, IpcMessage, KickTarget, MeshVersionMismatch, NetworkRole, NetworkStatus,
+    NodeStatus, PeerState, PeerStatus, PendingRequestInfo, SshAllowView,
 };
+use ray_proto::{Action as FwAction, Direction, GroupMode, Protocol};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
@@ -246,6 +260,8 @@ struct Script {
     queued: HashMap<Disc, VecDeque<Reply>>,
     roster: Option<FakeStatus>,
     peer_checks: HashMap<Disc, (Resolver, PeerField)>,
+    /// Network state the S2 mutations act on (see [`FakeState`]).
+    state: FakeState,
 }
 
 impl Default for Script {
@@ -257,6 +273,7 @@ impl Default for Script {
             queued: HashMap::new(),
             roster: None,
             peer_checks,
+            state: FakeState::default(),
         }
     }
 }
@@ -386,6 +403,133 @@ impl FakeRay {
         self
     }
 
+    /// How the fake treats the caller for change requests (default
+    /// [`Auth::Operator`]). Open reads always pass, like Rayfish.
+    pub fn set_auth(&self, auth: Auth) -> &Self {
+        self.shared.script.lock().unwrap().state.auth = auth;
+        self
+    }
+
+    /// Put an invite in `network`'s ledger (what `InviteList` reports and
+    /// `InviteRevoke` acts on).
+    pub fn add_invite(&self, network: &str, invite: FakeInvite) -> &Self {
+        self.shared
+            .script
+            .lock()
+            .unwrap()
+            .state
+            .invites
+            .entry(network.to_owned())
+            .or_default()
+            .push(invite);
+        self
+    }
+
+    /// The invite ledger of `network` now.
+    pub fn invites(&self, network: &str) -> Vec<FakeInvite> {
+        let script = self.shared.script.lock().unwrap();
+        script
+            .state
+            .invites
+            .get(network)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Pending join requests on `network`: `(seed, claimed hostname)`.
+    pub fn set_pending(&self, network: &str, pending: Vec<(u8, Option<&str>)>) -> &Self {
+        let list = pending
+            .into_iter()
+            .map(|(seed, hostname)| FakePending {
+                seed,
+                hostname: hostname.map(str::to_owned),
+                denied: false,
+            })
+            .collect();
+        self.shared
+            .script
+            .lock()
+            .unwrap()
+            .state
+            .pending
+            .insert(network.to_owned(), list);
+        self
+    }
+
+    /// Pending requests of `network` now (accepted ones are gone, denied
+    /// ones are flagged).
+    pub fn pending(&self, network: &str) -> Vec<FakePending> {
+        let script = self.shared.script.lock().unwrap();
+        script
+            .state
+            .pending
+            .get(network)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Mesh SSH server state (default: off, port 22, no grants).
+    pub fn set_ssh(&self, enabled: bool, port: u16) -> &Self {
+        let mut script = self.shared.script.lock().unwrap();
+        script.state.ssh.enabled = enabled;
+        script.state.ssh.port = port;
+        drop(script);
+        self
+    }
+
+    /// Store a mesh SSH grant as Rayfish would hold it in its config: `peer`
+    /// is the stored literal (a user identity hex, a device id or `*`).
+    pub fn add_ssh_grant(&self, network: &str, peer: &str, users: Vec<String>) -> &Self {
+        let mut script = self.shared.script.lock().unwrap();
+        let nets = &mut script.state.ssh.networks;
+        let idx = match nets.iter().position(|(n, _)| n == network) {
+            Some(i) => i,
+            None => {
+                nets.push((network.to_owned(), Vec::new()));
+                nets.len() - 1
+            }
+        };
+        nets[idx].1.retain(|r| r.peer != peer);
+        nets[idx].1.push(SshAllowView {
+            peer: peer.to_owned(),
+            users,
+        });
+        drop(script);
+        self
+    }
+
+    /// The firewall rules now, as `FirewallShow` lists them.
+    pub fn firewall_rules(&self) -> Vec<FirewallRuleView> {
+        let script = self.shared.script.lock().unwrap();
+        script
+            .state
+            .firewall
+            .rules
+            .iter()
+            .map(FakeFwRule::view)
+            .collect()
+    }
+
+    /// Mesh SSH grants now: `(network, [(peer, users)])`.
+    pub fn ssh_grants(&self) -> Vec<(String, Vec<SshRule>)> {
+        let script = self.shared.script.lock().unwrap();
+        script
+            .state
+            .ssh
+            .networks
+            .iter()
+            .map(|(n, rules)| {
+                (
+                    n.clone(),
+                    rules
+                        .iter()
+                        .map(|r| (r.peer.clone(), r.users.clone()))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
     /// Every request decoded so far, oldest first; clears the list.
     pub fn take_requests(&self) -> Vec<IpcMessage> {
         std::mem::take(&mut *self.shared.requests.lock().unwrap())
@@ -463,12 +607,22 @@ async fn handle(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
         }
         Err(_) => return,
     };
+    // Same order as Rayfish: caller check (rf:src/daemon/ipc_dispatch.rs:52),
+    // then the handler's own checks, then the scripted or stateful answer.
     let reply = {
         let mut script = shared.script.lock().unwrap();
-        match script.reject_peer(&request) {
-            Some(rejected) => Some(rejected),
-            None => script.next(&std::mem::discriminant(&request)),
-        }
+        let script = &mut *script;
+        script
+            .state
+            .reject_caller(&request)
+            .or_else(|| {
+                script
+                    .state
+                    .reject_like_rayfish(script.roster.as_ref(), &request)
+            })
+            .or_else(|| script.reject_peer(&request))
+            .or_else(|| script.next(&std::mem::discriminant(&request)))
+            .or_else(|| script.state.answer(script.roster.as_ref(), &request))
     };
     let kind = kind_name(&request);
     shared.requests.lock().unwrap().push(request);
@@ -505,6 +659,818 @@ pub fn stale_socket(dir: &Path) -> PathBuf {
     let path = dir.join("stale.sock");
     drop(std::os::unix::net::UnixListener::bind(&path).expect("bind stale socket"));
     path
+}
+
+// ---------------------------------------------------------------------------
+// S2: network state and Rayfish's checks for the change requests Nestwork
+// sends. Every refusal text below is copied from Rayfish v0.5.21; the line is
+// cited next to it.
+
+/// Rayfish's refusal for a non-operator on a standalone daemon
+/// (rf:src/daemon/ipc_dispatch.rs:126-131).
+pub const NOT_OPERATOR_MESSAGE: &str = "permission denied: this user is not authorized to control rayfish.\n\
+     Grant access with: sudo ray set-operator <user>";
+
+/// Rayfish's refusal in macOS app mode for a user other than the one who
+/// connected the app (rf:src/daemon/mesh/bootstrap.rs:990-992).
+pub const APP_MODE_MESSAGE: &str =
+    "permission denied: run ray as the macOS user who connected the Rayfish app";
+
+/// Who the fake daemon thinks is calling, for change requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Auth {
+    /// Root or the configured operator: everything allowed.
+    #[default]
+    Operator,
+    /// Standalone daemon, caller is not the operator: [`NOT_OPERATOR_MESSAGE`].
+    NotOperator,
+    /// macOS app mode, caller is not the user who connected the app:
+    /// [`APP_MODE_MESSAGE`].
+    AppOtherUser,
+}
+
+/// One invite in the fake coordinator's ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeInvite {
+    pub id: String,
+    /// `pending`, `redeemed`, `revoked`, `expired` (single-use) or
+    /// `active`, `revoked`, `expired` (reusable), as Rayfish lists them
+    /// (rf:src/invite.rs:476-500, rf:src/daemon/mesh/invite.rs:196-203).
+    pub status: String,
+    pub created: u64,
+    pub expires: u64,
+    pub redeemer: Option<String>,
+    pub hostname: Option<String>,
+    pub reusable: bool,
+}
+
+impl FakeInvite {
+    /// An unused single-use invite.
+    pub fn pending(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            status: "pending".into(),
+            created: 1_700_000_000,
+            expires: 1_700_604_800,
+            redeemer: None,
+            hostname: None,
+            reusable: false,
+        }
+    }
+
+    pub fn status(mut self, status: &str) -> Self {
+        self.status = status.to_owned();
+        self
+    }
+
+    pub fn reusable(mut self) -> Self {
+        self.reusable = true;
+        if self.status == "pending" {
+            self.status = "active".into();
+        }
+        self
+    }
+}
+
+/// One mesh SSH allow entry: `(peer, users)`.
+pub type SshRule = (String, Vec<String>);
+
+/// One pending join request in the fake coordinator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakePending {
+    pub seed: u8,
+    pub hostname: Option<String>,
+    pub denied: bool,
+}
+
+#[derive(Debug, Clone)]
+struct FakeSsh {
+    enabled: bool,
+    port: u16,
+    networks: Vec<(String, Vec<SshAllowView>)>,
+}
+
+impl Default for FakeSsh {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 22,
+            networks: Vec::new(),
+        }
+    }
+}
+
+/// One firewall rule, like Rayfish's `FirewallRule` (rf:src/firewall.rs):
+/// `port` None = any port; `peer` None = any peer, else a full id hex.
+#[derive(Debug, Clone, PartialEq)]
+struct FakeFwRule {
+    direction: Direction,
+    action: FwAction,
+    protocol: Protocol,
+    port: Option<(u16, u16)>,
+    peer: Option<String>,
+    network: Option<String>,
+}
+
+impl FakeFwRule {
+    /// `same_selector`: everything but the action (rf:src/firewall.rs:206-212).
+    fn same_selector(&self, other: &Self) -> bool {
+        self.direction == other.direction
+            && self.protocol == other.protocol
+            && self.port == other.port
+            && self.peer == other.peer
+            && self.network == other.network
+    }
+
+    /// `rule_view` (rf:src/firewall.rs:1196-1229): the peer as its short id
+    /// (`fmt_short`, 10 hex), the port as `*`, `443` or `8000-9000`.
+    fn view(&self) -> FirewallRuleView {
+        FirewallRuleView {
+            direction: self.direction,
+            action: self.action,
+            protocol: self.protocol,
+            port: match self.port {
+                None => "*".into(),
+                Some((a, b)) if a == b => a.to_string(),
+                Some((a, b)) => format!("{a}-{b}"),
+            },
+            peer: self
+                .peer
+                .as_deref()
+                .map_or_else(|| "any".into(), |p| p[..10].to_owned()),
+            network: self.network.clone().unwrap_or_else(|| "any".into()),
+            suggested_by: None,
+        }
+    }
+}
+
+/// A fresh Rayfish firewall: inbound deny, outbound allow, and the seeded
+/// "allow in icmp" rule (rf:src/firewall.rs:282-317).
+#[derive(Debug, Clone)]
+struct FakeFirewall {
+    rules: Vec<FakeFwRule>,
+}
+
+impl Default for FakeFirewall {
+    fn default() -> Self {
+        Self {
+            rules: vec![FakeFwRule {
+                direction: Direction::In,
+                action: FwAction::Allow,
+                protocol: Protocol::Icmp,
+                port: None,
+                peer: None,
+                network: None,
+            }],
+        }
+    }
+}
+
+/// `parse_port_list` / `parse_port_range` with their exact error texts
+/// (anyhow `to_string` shows the outer context only)
+/// (rf:src/firewall.rs:948-993).
+fn parse_port_list(spec: &str) -> Result<Vec<(u16, u16)>, String> {
+    let mut out = Vec::new();
+    for item in spec.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        if item == "*" {
+            out.push((0, u16::MAX));
+        } else if let Some((a, b)) = item.split_once('-') {
+            let a: u16 = a.parse().map_err(|_| "invalid start port".to_owned())?;
+            let b: u16 = b.parse().map_err(|_| "invalid end port".to_owned())?;
+            if a > b {
+                return Err(format!("start port ({a}) must be <= end port ({b})"));
+            }
+            out.push((a, b));
+        } else {
+            let p: u16 = item.parse().map_err(|_| "invalid port number".to_owned())?;
+            out.push((p, p));
+        }
+    }
+    if out.is_empty() {
+        return Err("no valid port given".into());
+    }
+    Ok(out)
+}
+
+/// What `firewall_add` builds from a `FirewallAdd` before it edits the
+/// config: one port range per list item, and the peer resolved flexibly then
+/// mapped by direction (rf:src/daemon/mesh/firewall.rs:21-67).
+type FwAddPlan = (Vec<Option<(u16, u16)>>, Option<String>);
+
+fn firewall_add_plan(
+    roster: Option<&FakeStatus>,
+    direction: Direction,
+    port: Option<&str>,
+    peer: Option<&str>,
+) -> Result<FwAddPlan, String> {
+    let ports = match port {
+        Some(spec) => parse_port_list(spec)?.into_iter().map(Some).collect(),
+        None => vec![None],
+    };
+    let peer = match peer {
+        None => None,
+        Some(sel) => {
+            let device = roster
+                .and_then(|r| r.resolve_flexible(sel))
+                .ok_or_else(|| {
+                    format!("unknown peer '{sel}' (try a hostname, mesh IP, short id, or identity)")
+                })?;
+            // Inbound matches the user identity, outbound the device
+            // (rf:src/daemon/mesh/firewall.rs:52-58).
+            Some(match direction {
+                Direction::In => roster.map_or(device.clone(), |r| r.user_of(&device)),
+                Direction::Out => device,
+            })
+        }
+    };
+    Ok((ports, peer))
+}
+
+/// Mutable network state behind the S2 requests.
+#[derive(Debug, Default)]
+struct FakeState {
+    auth: Auth,
+    invites: HashMap<String, Vec<FakeInvite>>,
+    pending: HashMap<String, Vec<FakePending>>,
+    ssh: FakeSsh,
+    firewall: FakeFirewall,
+    minted: u32,
+}
+
+/// Rayfish's open reads (rf:src/daemon/ipc_dispatch.rs:15-42).
+pub fn is_open_read(req: &IpcMessage) -> bool {
+    matches!(
+        req,
+        IpcMessage::Status
+            | IpcMessage::Report
+            | IpcMessage::Logs { .. }
+            | IpcMessage::FirewallShow
+            | IpcMessage::FirewallTest { .. }
+            | IpcMessage::FirewallSuggestions { .. }
+            | IpcMessage::FirewallPending { .. }
+            | IpcMessage::FirewallSshShow
+            | IpcMessage::ExitNodeStatus { .. }
+            | IpcMessage::ListFiles
+            | IpcMessage::Connections
+            | IpcMessage::Invitations
+            | IpcMessage::Requests { .. }
+            | IpcMessage::Ping { .. }
+            | IpcMessage::Netcheck
+            | IpcMessage::AliasList { .. }
+            | IpcMessage::GroupList
+            | IpcMessage::ListPairedDevices
+            | IpcMessage::MachineEnrollmentList
+            | IpcMessage::ControllerList
+            | IpcMessage::ManagedMachines { .. }
+            | IpcMessage::ListLanPeers
+            | IpcMessage::ConfigGet { .. }
+            | IpcMessage::NetConfigGet { .. }
+    )
+}
+
+/// `s` parsed as a Rayfish `EndpointId` (the type is not nameable from
+/// `ray_proto`, so it is taken from a `PeerStatus` field), in canonical hex.
+fn parse_endpoint(s: &str) -> Option<String> {
+    fn go<T: FromStr + ToString>(_like: &T, s: &str) -> Option<String> {
+        s.parse::<T>().ok().map(|t| t.to_string())
+    }
+    go(&peer(1, None, PeerState::Idle).endpoint_id, s)
+}
+
+fn err(message: impl Into<String>) -> Option<Reply> {
+    Some(Reply::error(message))
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A valid invite code for network key `endpoint_id(net_seed)`, minted by
+/// coordinator `endpoint_id(coord_seed)`, with a 16-byte secret of `secret`.
+pub fn invite_code(net_seed: u8, coord_seed: u8, secret: u8) -> String {
+    ray_proto::invite::encode_invite_code(
+        &endpoint_id(net_seed),
+        &endpoint_id(coord_seed),
+        &[secret; ray_proto::invite::SECRET_LEN],
+    )
+}
+
+impl FakeState {
+    /// Rayfish's caller check: open reads pass, everything else needs the
+    /// operator (rf:src/daemon/ipc_dispatch.rs:52-131; app mode
+    /// rf:src/daemon/mesh/bootstrap.rs:949-993).
+    fn reject_caller(&self, req: &IpcMessage) -> Option<Reply> {
+        if is_open_read(req) {
+            return None;
+        }
+        match self.auth {
+            Auth::Operator => None,
+            Auth::NotOperator => err(NOT_OPERATOR_MESSAGE),
+            Auth::AppOtherUser => err(APP_MODE_MESSAGE),
+        }
+    }
+
+    /// The handler checks Rayfish runs before acting, for every request S2
+    /// sends. `None` = Rayfish would go on.
+    fn reject_like_rayfish(&self, roster: Option<&FakeStatus>, req: &IpcMessage) -> Option<Reply> {
+        let net = |name: &str| roster.and_then(|r| r.networks.iter().find(|n| n.name == name));
+        let coord = |n: &NetworkStatus| n.role == NetworkRole::Coordinator;
+        match req {
+            IpcMessage::InviteCreate {
+                network,
+                hostname,
+                reusable,
+                ..
+            } => {
+                if *reusable {
+                    // rf:src/daemon/mesh/invite.rs:114-127
+                    if hostname.is_some() {
+                        return err(
+                            "a reusable key cannot bind a hostname (a multi-use key admits many \
+                             machines); drop --hostname or omit --reusable",
+                        );
+                    }
+                    let Some(n) = net(network) else {
+                        return err(format!("network '{network}' not active"));
+                    };
+                    if !coord(n) {
+                        return err(
+                            "only a coordinator (network key holder) can mint a reusable key",
+                        );
+                    }
+                    None
+                } else {
+                    coordinator_handle(net(network), network)
+                }
+            }
+            // rf:src/daemon/mesh/invite.rs:161-180
+            IpcMessage::InviteList { network } => match net(network) {
+                None => err(format!("network '{network}' not active")),
+                Some(n) if !coord(n) => err(format!(
+                    "only a coordinator (network key holder) can list invites for '{network}'"
+                )),
+                Some(_) => None,
+            },
+            // rf:src/daemon/mesh/invite.rs:220-236
+            IpcMessage::InviteRevoke { network, .. } => match net(network) {
+                None => err(format!("network '{network}' not active")),
+                Some(n) if !coord(n) => err(format!(
+                    "only a coordinator (network key holder) can revoke invites for '{network}'"
+                )),
+                Some(_) => None,
+            },
+            // rf:src/daemon/mesh/invite.rs:266-274
+            IpcMessage::Requests { network } => match net(network) {
+                None => err(format!("network '{network}' not active")),
+                Some(n) if !coord(n) => err(format!(
+                    "only the coordinator of '{network}' has join requests"
+                )),
+                Some(_) => None,
+            },
+            // rf:src/daemon/mesh/invite.rs:289-301, 344-357
+            IpcMessage::AcceptRequest { network, id } | IpcMessage::DenyRequest { network, id } => {
+                if let Some(r) = coordinator_handle(net(network), network) {
+                    return Some(r);
+                }
+                match self.pending_match(network, id) {
+                    Ok(Some(_)) => None,
+                    Ok(None) => err(format!("no pending request matching '{id}'")),
+                    Err(()) => err(format!("pending request '{id}' is ambiguous")),
+                }
+            }
+            // rf:src/daemon/mesh/runtime.rs:517-569
+            IpcMessage::Kick { network, peer, .. } => {
+                let Some(n) = net(network) else {
+                    return err(format!("network '{network}' not found"));
+                };
+                if !coord(n) {
+                    return err("only a coordinator (network key holder) can kick a member");
+                }
+                // rf:src/daemon/mesh/runtime.rs:535-540
+                if n.mode == Some(GroupMode::Open) {
+                    return err(format!(
+                        "'{network}' is an open network — a kicked peer can re-join immediately. \
+                         Kicking only takes effect on a closed network."
+                    ));
+                }
+                let roster = roster?;
+                let Some(id) = roster.resolve_in_network(network, peer) else {
+                    return err(format!("could not resolve peer '{peer}'"));
+                };
+                if id == endpoint_hex(roster.seed) {
+                    return err("cannot kick yourself — use `ray leave` or `ray nuke`");
+                }
+                let p = n.peers.iter().find(|p| p.endpoint_id.to_string() == id)?;
+                if p.is_coordinator {
+                    return err(format!(
+                        "'{}' is a coordinator (holds the network key); kicking can't remove \
+                         its access. Revoke the key instead.",
+                        kick_display(p)
+                    ));
+                }
+                None
+            }
+            // rf:src/daemon/mesh/firewall.rs:741-806
+            IpcMessage::FirewallSshAllow { network, peer, .. } => {
+                if self.ssh_entry(roster, network, peer).is_none() {
+                    return err(format!("could not resolve peer: {peer}"));
+                }
+                if net(network).is_none() {
+                    return err(format!("no such network: {network}"));
+                }
+                None
+            }
+            // rf:src/daemon/mesh/firewall.rs:21-67 (checks before the edit)
+            IpcMessage::FirewallAdd {
+                direction,
+                port,
+                peer,
+                ..
+            } => firewall_add_plan(roster, *direction, port.as_deref(), peer.as_deref())
+                .err()
+                .and_then(err),
+            // rf:src/daemon/mesh/firewall.rs:111-126
+            IpcMessage::FirewallRemove { index } => {
+                let len = self.firewall.rules.len();
+                if *index >= len {
+                    return err(format!("index {index} out of range (have {len} rules)"));
+                }
+                None
+            }
+            // What `ray join <code>` sends (rf:src/cli/network.rs:88-112):
+            // a key that parses, the 16-byte secret and the coordinator.
+            IpcMessage::Join {
+                network_key,
+                invite,
+                coordinator,
+                ..
+            } => {
+                let key_ok = parse_endpoint(network_key).is_some();
+                let invite_ok = invite
+                    .as_ref()
+                    .is_some_and(|s| s.len() == ray_proto::invite::SECRET_LEN);
+                if !key_ok || !invite_ok || coordinator.is_none() {
+                    return err(
+                        "fake ray: Join without a decoded invite (network key, secret, coordinator)",
+                    );
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// `resolve_named_identity` over the undenied pending requests: exact
+    /// hostname first, then a full or short id prefix
+    /// (rf:src/daemon/mod.rs:522-551, rf:src/daemon/mesh/invite.rs:7-17).
+    fn pending_match(&self, network: &str, selector: &str) -> Result<Option<u8>, ()> {
+        let list: Vec<&FakePending> = self
+            .pending
+            .get(network)
+            .map(|l| l.iter().filter(|p| !p.denied).collect())
+            .unwrap_or_default();
+        let named: Vec<u8> = list
+            .iter()
+            .filter(|p| p.hostname.as_deref() == Some(selector))
+            .map(|p| p.seed)
+            .collect();
+        match named.as_slice() {
+            [one] => return Ok(Some(*one)),
+            [] => {}
+            _ => return Err(()),
+        }
+        let ids: Vec<u8> = list
+            .iter()
+            .filter(|p| {
+                endpoint_hex(p.seed).starts_with(selector)
+                    || short_hex(p.seed).starts_with(selector)
+            })
+            .map(|p| p.seed)
+            .collect();
+        match ids.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(*one)),
+            _ => Err(()),
+        }
+    }
+
+    /// The allow-list entry Rayfish would store for `peer`: `*` or an
+    /// existing rule's literal, else the peer resolved in the network or a
+    /// parsable endpoint id, stored as that device's user identity
+    /// (rf:src/daemon/mesh/firewall.rs:754-796).
+    fn ssh_entry(&self, roster: Option<&FakeStatus>, network: &str, peer: &str) -> Option<String> {
+        let existing = self
+            .ssh
+            .networks
+            .iter()
+            .any(|(n, rules)| n == network && rules.iter().any(|r| r.peer == peer));
+        if peer == "*" || existing {
+            return Some(peer.to_owned());
+        }
+        // Stored as the device's **user identity**: device_user_map.resolve
+        // (rf:src/daemon/mesh/firewall.rs:784-791,
+        // rf:src/peers/device_user_map.rs:31-36).
+        let device = roster
+            .and_then(|r| r.resolve_in_network(network, peer))
+            .or_else(|| parse_endpoint(peer))?;
+        Some(roster.map_or(device.clone(), |r| r.user_of(&device)))
+    }
+
+    /// The answer when nothing was scripted: act on the state like Rayfish.
+    fn answer(&mut self, roster: Option<&FakeStatus>, req: &IpcMessage) -> Option<Reply> {
+        match req {
+            // rf:src/daemon/mesh/invite.rs:49-160
+            IpcMessage::InviteCreate {
+                network,
+                expires_secs,
+                hostname,
+                reusable,
+            } => {
+                self.minted += 1;
+                let n = self.minted;
+                let id = format!("{:08x}", 0xa000_0000u32 + n);
+                let created = now_secs();
+                self.invites
+                    .entry(network.clone())
+                    .or_default()
+                    .push(FakeInvite {
+                        id: id.clone(),
+                        status: if *reusable { "active" } else { "pending" }.into(),
+                        created,
+                        expires: created.saturating_add(*expires_secs),
+                        redeemer: None,
+                        hostname: hostname.clone(),
+                        reusable: *reusable,
+                    });
+                let coord = roster.map_or(1, |r| r.seed);
+                let code = invite_code(200, coord, n as u8);
+                let expires_secs = *expires_secs;
+                Some(Reply::with(move || IpcMessage::InviteCreated {
+                    code: code.clone(),
+                    id: id.clone(),
+                    expires_secs,
+                }))
+            }
+            IpcMessage::InviteList { network } => {
+                let list = self.invites.get(network).cloned().unwrap_or_default();
+                Some(Reply::with(move || IpcMessage::InviteListResponse {
+                    invites: list
+                        .iter()
+                        .map(|i| InviteInfo {
+                            id: i.id.clone(),
+                            status: i.status.clone(),
+                            created: i.created,
+                            expires: i.expires,
+                            redeemer: i.redeemer.clone(),
+                            hostname: i.hostname.clone(),
+                            reusable: i.reusable,
+                        })
+                        .collect(),
+                }))
+            }
+            // Reusable keys first, then the single-use ledger; a repeated
+            // revoke answers Ok again (rf:src/daemon/mesh/invite.rs:237-263,
+            // rf:src/membership.rs:604-621, rf:src/invite.rs:408-427).
+            IpcMessage::InviteRevoke { network, id } => {
+                let list = self.invites.entry(network.clone()).or_default();
+                let reusable: Vec<usize> = (0..list.len())
+                    .filter(|&i| list[i].reusable && list[i].id.starts_with(id.as_str()))
+                    .collect();
+                if let [one] = reusable.as_slice() {
+                    list[*one].status = "revoked".into();
+                    return Some(Reply::ok(format!(
+                        "revoked reusable key '{id}' (propagating to all admins)"
+                    )));
+                }
+                let single: Vec<usize> = (0..list.len())
+                    .filter(|&i| !list[i].reusable && list[i].id.starts_with(id.as_str()))
+                    .collect();
+                match single.as_slice() {
+                    [] => err(format!("no invite matching '{id}'")),
+                    [one] if list[*one].status == "redeemed" => {
+                        err("cannot revoke an already-used invite")
+                    }
+                    [one] => {
+                        list[*one].status = "revoked".into();
+                        Some(Reply::ok(format!("revoked invite '{id}'")))
+                    }
+                    _ => err(format!("ambiguous invite id '{id}'")),
+                }
+            }
+            IpcMessage::Requests { network } => {
+                let list: Vec<FakePending> = self
+                    .pending
+                    .get(network)
+                    .map(|l| l.iter().filter(|p| !p.denied).cloned().collect())
+                    .unwrap_or_default();
+                Some(Reply::with(move || IpcMessage::PendingRequests {
+                    requests: list
+                        .iter()
+                        .map(|p| PendingRequestInfo {
+                            short_id: short_hex(p.seed),
+                            hostname: p.hostname.clone(),
+                            waiting_secs: 42,
+                        })
+                        .collect(),
+                }))
+            }
+            IpcMessage::AcceptRequest { network, id } => {
+                let seed = self.pending_match(network, id).ok()??;
+                if let Some(l) = self.pending.get_mut(network) {
+                    l.retain(|p| p.seed != seed);
+                }
+                Some(Reply::ok(format!(
+                    "accepted {} — they'll join shortly",
+                    short_hex(seed)
+                )))
+            }
+            IpcMessage::DenyRequest { network, id } => {
+                let seed = self.pending_match(network, id).ok()??;
+                if let Some(p) = self
+                    .pending
+                    .get_mut(network)
+                    .and_then(|l| l.iter_mut().find(|p| p.seed == seed && !p.denied))
+                {
+                    p.denied = true;
+                }
+                Some(Reply::ok(format!("denied {}", short_hex(seed))))
+            }
+            IpcMessage::Kick { network, peer, .. } => {
+                let roster = roster?;
+                let id = roster.resolve_in_network(network, peer)?;
+                let p = roster
+                    .networks
+                    .iter()
+                    .filter(|n| &n.name == network)
+                    .flat_map(|n| n.peers.iter())
+                    .find(|p| p.endpoint_id.to_string() == id)?;
+                Some(Reply::ok(format!(
+                    "kicked '{}' from '{network}'",
+                    kick_display(p)
+                )))
+            }
+            // rf:src/daemon/mesh/firewall.rs:797-846
+            IpcMessage::FirewallSshAllow {
+                network,
+                peer,
+                users,
+                allow,
+            } => {
+                let entry = self.ssh_entry(roster, network, peer)?;
+                let idx = match self.ssh.networks.iter().position(|(n, _)| n == network) {
+                    Some(i) => i,
+                    None => {
+                        self.ssh.networks.push((network.clone(), Vec::new()));
+                        self.ssh.networks.len() - 1
+                    }
+                };
+                let rules = &mut self.ssh.networks[idx].1;
+                rules.retain(|r| r.peer != entry);
+                let mut message = if *allow {
+                    rules.push(SshAllowView {
+                        peer: entry,
+                        users: users.clone(),
+                    });
+                    let as_users = match users.as_slice() {
+                        [] => " as any non-root user".to_owned(),
+                        u if u.iter().any(|x| x == "*") => " as any user".to_owned(),
+                        u => format!(" as {}", u.join(",")),
+                    };
+                    format!("ssh allow {peer} on {network}{as_users}")
+                } else {
+                    format!("ssh deny {peer} on {network}")
+                };
+                self.ssh.networks.retain(|(_, r)| !r.is_empty());
+                if *allow && !self.ssh.enabled {
+                    message.push_str(
+                        "\n\nmesh SSH is off, so this rule is not in effect yet. \
+                         Start the server with `ray firewall ssh on`.",
+                    );
+                }
+                Some(Reply::ok(message))
+            }
+            // rf:src/daemon/mesh/firewall.rs:68-109
+            IpcMessage::FirewallAdd {
+                direction,
+                action,
+                protocol,
+                port,
+                peer,
+                network,
+            } => {
+                let (ports, peer) =
+                    firewall_add_plan(roster, *direction, port.as_deref(), peer.as_deref()).ok()?;
+                for port in &ports {
+                    let rule = FakeFwRule {
+                        direction: *direction,
+                        action: *action,
+                        protocol: *protocol,
+                        port: *port,
+                        peer: peer.clone(),
+                        network: network.clone(),
+                    };
+                    self.firewall.rules.retain(|r| !r.same_selector(&rule));
+                    self.firewall.rules.insert(0, rule);
+                }
+                let count = ports.len();
+                let plural = if count == 1 { "rule" } else { "rules" };
+                let unknown = network
+                    .as_deref()
+                    .filter(|n| !roster.is_some_and(|r| r.networks.iter().any(|x| &x.name == n)));
+                Some(Reply::ok(match unknown {
+                    Some(n) => {
+                        format!("{count} {plural} added (note: not currently on network '{n}')")
+                    }
+                    None => format!("{count} {plural} added"),
+                }))
+            }
+            // rf:src/daemon/mesh/firewall.rs:111-126
+            IpcMessage::FirewallRemove { index } => {
+                if *index >= self.firewall.rules.len() {
+                    return None;
+                }
+                self.firewall.rules.remove(*index);
+                Some(Reply::ok("rule removed"))
+            }
+            // rf:src/daemon/mesh/firewall.rs:128-137, ray-proto/src/ipc.rs:637-651
+            IpcMessage::FirewallShow => {
+                let rules: Vec<FirewallRuleView> =
+                    self.firewall.rules.iter().map(FakeFwRule::view).collect();
+                Some(Reply::with(move || IpcMessage::FirewallState {
+                    default_inbound: FwAction::Deny,
+                    default_outbound: FwAction::Allow,
+                    reject: false,
+                    disabled: false,
+                    rules: rules.clone(),
+                }))
+            }
+            IpcMessage::FirewallSshShow => {
+                let ssh = self.ssh.clone();
+                Some(Reply::with(move || IpcMessage::FirewallSshState {
+                    enabled: ssh.enabled,
+                    port: ssh.port,
+                    networks: ssh.networks.clone(),
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `coordinator_handle` (rf:src/daemon/network_registry.rs:1245-1258).
+fn coordinator_handle(net: Option<&NetworkStatus>, network: &str) -> Option<Reply> {
+    match net {
+        None => err(format!("network '{network}' not active")),
+        Some(n) if n.role != NetworkRole::Coordinator => err(format!(
+            "only the coordinator of '{network}' can manage invites/requests"
+        )),
+        Some(_) => None,
+    }
+}
+
+/// The name a kick message uses: hostname, else short id
+/// (rf:src/daemon/mesh/runtime.rs:71-74).
+fn kick_display(p: &PeerStatus) -> String {
+    p.hostname
+        .clone()
+        .unwrap_or_else(|| p.endpoint_id.fmt_short().to_string())
+}
+
+impl Reply {
+    /// `KickConfirm` listing `(hostname, seed)` rows: the user holds several
+    /// devices and nothing was removed (rf:ray-proto/src/ipc.rs:579-587).
+    pub fn kick_confirm(network: &str, rows: Vec<(Option<&str>, u8)>) -> Self {
+        let network = network.to_owned();
+        let rows: Vec<(Option<String>, u8)> = rows
+            .into_iter()
+            .map(|(h, s)| (h.map(str::to_owned), s))
+            .collect();
+        Self::with(move || IpcMessage::KickConfirm {
+            network: network.clone(),
+            display: rows[0].0.clone().unwrap_or_else(|| short_hex(rows[0].1)),
+            targets: rows
+                .iter()
+                .enumerate()
+                .map(|(i, (h, s))| KickTarget {
+                    hostname: h.clone(),
+                    short_id: short_hex(*s),
+                    primary: i == 0,
+                })
+                .collect(),
+        })
+    }
+
+    /// `Joined { name, my_ipv6 }`.
+    pub fn joined(name: &str, my_ipv6: Ipv6Addr) -> Self {
+        let name = name.to_owned();
+        Self::with(move || IpcMessage::Joined {
+            name: name.clone(),
+            my_ipv6,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -573,10 +1539,14 @@ pub fn connection(conn_type: ConnType, rtt_ms: Option<f64>) -> ConnectionInfo {
 
 /// A network with these peers; our address is `fd00::<n>:1`.
 pub fn network(name: &str, role: NetworkRole, peers: Vec<PeerStatus>) -> NetworkStatus {
+    let key_holder = role == NetworkRole::Coordinator;
     NetworkStatus {
         name: name.to_owned(),
         role,
-        mode: None,
+        // Rayfish reports the admission mode only to a key holder
+        // (rf:src/daemon/mesh/diagnostics.rs:573-575, 600); GroupMode's
+        // default is Restricted (rf:ray-proto/src/types.rs:28-32).
+        mode: key_holder.then_some(GroupMode::Restricted),
         my_ipv6: ipv6(1, 1),
         my_hostname: Some("laptop".into()),
         network_key: None,
@@ -592,6 +1562,13 @@ pub fn network(name: &str, role: NetworkRole, peers: Vec<PeerStatus>) -> Network
         group: None,
         created_at: None,
     }
+}
+
+/// Mark a (coordinated) network as open: anyone with the key joins without
+/// approval, and Rayfish refuses to kick on it.
+pub fn open(mut net: NetworkStatus) -> NetworkStatus {
+    net.mode = Some(GroupMode::Open);
+    net
 }
 
 /// Mark a network as speaking another mesh protocol version.
@@ -627,6 +1604,137 @@ impl FakeStatus {
     pub fn network(mut self, net: NetworkStatus) -> Self {
         self.networks.push(net);
         self
+    }
+
+    /// The endpoint id (hex) Rayfish would resolve `selector` to within one
+    /// network's roster, as network-scoped requests (`Kick`,
+    /// `FirewallSshAllow`) do: `resolve_peer_in_network`
+    /// (rf:src/daemon/network_registry.rs:1767-1810). Order: strip
+    /// `.<network>.ray` / `.ray`; `self`; **exact, case-sensitive hostname**
+    /// naming one member; a literal mesh IPv6 or full endpoint id; then an
+    /// endpoint-id prefix naming one member (rf:src/membership.rs:255-325).
+    /// The fake has no aliases or paired user identities.
+    pub fn resolve_in_network(&self, network: &str, selector: &str) -> Option<String> {
+        // rf:src/daemon/network_registry.rs:344-353
+        let selector = match selector.strip_suffix(&format!(".{network}.ray")) {
+            Some(host) => host,
+            None => match selector.strip_suffix(".ray") {
+                Some(name) if !name.contains('.') => name,
+                Some(_) => return None,
+                None => selector,
+            },
+        };
+        let net = self.networks.iter().find(|n| n.name == network)?;
+        if selector == "self" {
+            return Some(endpoint_hex(self.seed));
+        }
+        let named: Vec<&PeerStatus> = net
+            .peers
+            .iter()
+            .filter(|p| p.hostname.as_deref() == Some(selector))
+            .collect();
+        match named.as_slice() {
+            [one] => return Some(one.endpoint_id.to_string()),
+            [] => {
+                if let Ok(ip) = selector.parse::<Ipv6Addr>()
+                    && let Some(p) = net.peers.iter().find(|p| p.ipv6 == ip)
+                {
+                    return Some(p.endpoint_id.to_string());
+                }
+                // A full id names a member by device id or paired user
+                // identity (rf:src/membership.rs:264-268, `matches_identity`).
+                if let Some(id) = parse_endpoint(selector)
+                    && let Some(p) = net.peers.iter().find(|p| {
+                        p.endpoint_id.to_string() == id
+                            || p.user_identity.is_some_and(|u| u.to_string() == id)
+                    })
+                {
+                    return Some(p.endpoint_id.to_string());
+                }
+            }
+            // Ambiguous hostname: resolve_peer_exact gives up, prefix scan next.
+            _ => {}
+        }
+        if selector.is_empty() {
+            return None;
+        }
+        // Device or paired user identity prefix (rf:src/membership.rs:306-325).
+        let hits: Vec<String> = net
+            .peers
+            .iter()
+            .filter(|p| {
+                p.endpoint_id.to_string().starts_with(selector)
+                    || p.user_identity
+                        .is_some_and(|u| u.to_string().starts_with(selector))
+            })
+            .map(|p| p.endpoint_id.to_string())
+            .collect();
+        match hits.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        }
+    }
+
+    /// `resolve_peer_flexible`, what `FirewallAdd` uses: Magic DNS name on
+    /// any network first (rf:src/daemon/network_registry.rs:1714-1738), then
+    /// a unique short-id prefix on any network (…:1815-1838), then a live
+    /// peer's mesh IPv6 (…:1748-1752), then a literal IPv6 or full device or
+    /// user identity (…:1753-1758, rf:src/membership.rs:255-270).
+    pub fn resolve_flexible(&self, selector: &str) -> Option<String> {
+        let peers = || self.networks.iter().flat_map(|n| n.peers.iter());
+        let name = selector.strip_suffix(".ray").unwrap_or(selector);
+        if let Some(p) = peers().find(|p| {
+            p.hostname
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(name))
+        }) {
+            return Some(p.endpoint_id.to_string());
+        }
+        if !selector.is_empty() {
+            let mut found: Option<String> = None;
+            for p in peers() {
+                let id = p.endpoint_id.to_string();
+                if !id.starts_with(selector) {
+                    continue;
+                }
+                match &found {
+                    None => found = Some(id),
+                    Some(f) if *f == id => {}
+                    Some(_) => {
+                        found = None;
+                        break;
+                    }
+                }
+            }
+            if found.is_some() {
+                return found;
+            }
+        }
+        if let Ok(v6) = selector.parse::<Ipv6Addr>()
+            && let Some(p) = peers().find(|p| p.ipv6 == v6)
+        {
+            return Some(p.endpoint_id.to_string());
+        }
+        let id = parse_endpoint(selector)?;
+        peers()
+            .find(|p| {
+                p.endpoint_id.to_string() == id
+                    || p.user_identity.is_some_and(|u| u.to_string() == id)
+            })
+            .map(|p| p.endpoint_id.to_string())
+    }
+
+    /// Rayfish's `device_user_map.resolve`: the user identity a device is
+    /// paired to, else the device itself (rf:src/peers/device_user_map.rs:31-36;
+    /// Status reports `user_identity` only when it differs,
+    /// rf:src/daemon/mesh/diagnostics.rs:632-633).
+    pub fn user_of(&self, device: &str) -> String {
+        self.networks
+            .iter()
+            .flat_map(|n| n.peers.iter())
+            .find(|p| p.endpoint_id.to_string() == device)
+            .and_then(|p| p.user_identity)
+            .map_or_else(|| device.to_owned(), |u| u.to_string())
     }
 
     /// The endpoint id (hex) Rayfish would resolve `name` to, or `None`.
@@ -856,26 +1964,186 @@ mod tests {
     async fn check_peer_extends_to_other_requests() {
         let ray = FakeRay::start();
         ray.set_roster(roster());
-        let kick = |peer: &str| IpcMessage::Kick {
+        let exit = |peer: &str| IpcMessage::ExitNodeAllow {
             network: "home".into(),
             peer: peer.into(),
-            confirm: false,
+            allow: true,
         };
-        let k = Kind::of(&kick(""));
-        assert_eq!(k.name(), "Kick");
-        ray.on(k.clone(), Reply::ok("kicked"));
+        let k = Kind::of(&exit(""));
+        assert_eq!(k.name(), "ExitNodeAllow");
+        ray.on(k.clone(), Reply::ok("allowed"));
         ray.check_peer(k, Resolver::Flexible, |m| match m {
-            IpcMessage::Kick { peer, .. } => Some(peer),
+            IpcMessage::ExitNodeAllow { peer, .. } => Some(peer),
             _ => None,
         });
         assert!(matches!(
-            ask(&ray, kick("nas")).await.unwrap(),
+            ask(&ray, exit("nas")).await.unwrap(),
             IpcMessage::Error { .. }
         ));
         assert!(matches!(
-            ask(&ray, kick(&ipv6(1, 3).to_string())).await.unwrap(),
+            ask(&ray, exit(&ipv6(1, 3).to_string())).await.unwrap(),
             IpcMessage::Ok { .. }
         ));
+    }
+
+    fn kick(network: &str, peer: &str) -> IpcMessage {
+        IpcMessage::Kick {
+            network: network.into(),
+            peer: peer.into(),
+            confirm: false,
+        }
+    }
+
+    async fn error_of(ray: &FakeRay, msg: IpcMessage) -> String {
+        match ask(ray, msg).await.unwrap() {
+            IpcMessage::Error { message } => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn kick_resolves_within_the_network_like_rayfish() {
+        let ray = FakeRay::start();
+        let mut r = roster();
+        r.networks[0].role = NetworkRole::Coordinator;
+        r.networks[0].peers.push({
+            let mut b = peer(4, Some("boss"), PeerState::Idle);
+            b.is_coordinator = true;
+            b
+        });
+        ray.set_roster(r);
+        // Seed 3 is only on "work": not resolvable in "home".
+        assert_eq!(
+            error_of(&ray, kick("home", &endpoint_hex(3))).await,
+            format!("could not resolve peer '{}'", endpoint_hex(3))
+        );
+        assert_eq!(
+            error_of(&ray, kick("home", "boss")).await,
+            "'boss' is a coordinator (holds the network key); kicking can't remove its \
+             access. Revoke the key instead."
+        );
+        assert_eq!(
+            error_of(&ray, kick("work", "desktop")).await,
+            "only a coordinator (network key holder) can kick a member"
+        );
+        assert_eq!(
+            error_of(&ray, kick("lab", "desktop")).await,
+            "network 'lab' not found"
+        );
+        assert_eq!(
+            error_of(&ray, kick("home", "self")).await,
+            "cannot kick yourself — use `ray leave` or `ray nuke`"
+        );
+        assert!(matches!(
+            ask(&ray, kick("home", "desktop.home.ray")).await.unwrap(),
+            IpcMessage::Ok { message } if message == "kicked 'desktop' from 'home'"
+        ));
+    }
+
+    #[tokio::test]
+    async fn kick_on_open_network_is_refused_like_rayfish() {
+        let ray = FakeRay::start();
+        let mut r = roster();
+        r.networks[0] = open(network(
+            "home",
+            NetworkRole::Coordinator,
+            r.networks[0].peers.clone(),
+        ));
+        ray.set_roster(r);
+        assert_eq!(
+            error_of(&ray, kick("home", "desktop")).await,
+            "'home' is an open network — a kicked peer can re-join immediately. \
+             Kicking only takes effect on a closed network."
+        );
+        // Builders: key holders see the mode (Restricted by default), members not.
+        assert_eq!(
+            network("x", NetworkRole::Coordinator, vec![]).mode,
+            Some(GroupMode::Restricted)
+        );
+        assert_eq!(network("x", NetworkRole::Member, vec![]).mode, None);
+    }
+
+    #[tokio::test]
+    async fn non_operator_is_refused_changes_but_not_reads() {
+        let ray = FakeRay::start();
+        ray.set_roster(roster());
+        ray.on(Kind::status(), Reply::status(roster()));
+        ray.set_auth(Auth::NotOperator);
+        assert_eq!(
+            error_of(&ray, kick("home", "desktop")).await,
+            NOT_OPERATOR_MESSAGE
+        );
+        assert!(matches!(
+            ask(&ray, IpcMessage::Status).await.unwrap(),
+            IpcMessage::StatusResponse(_)
+        ));
+        assert!(matches!(
+            ask(&ray, IpcMessage::FirewallSshShow).await.unwrap(),
+            IpcMessage::FirewallSshState { .. }
+        ));
+        ray.set_auth(Auth::AppOtherUser);
+        assert_eq!(
+            error_of(
+                &ray,
+                IpcMessage::InviteList {
+                    network: "home".into()
+                }
+            )
+            .await,
+            APP_MODE_MESSAGE
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_revoke_answers_ok_like_rayfish() {
+        let ray = FakeRay::start();
+        let mut r = roster();
+        r.networks[0].role = NetworkRole::Coordinator;
+        ray.set_roster(r);
+        ray.add_invite("home", FakeInvite::pending("a1b2c3d4"));
+        ray.add_invite("home", FakeInvite::pending("a1ffffff"));
+        let revoke = |id: &str| IpcMessage::InviteRevoke {
+            network: "home".into(),
+            id: id.into(),
+        };
+        assert_eq!(
+            error_of(&ray, revoke("a1")).await,
+            "ambiguous invite id 'a1'"
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                ask(&ray, revoke("a1b2")).await.unwrap(),
+                IpcMessage::Ok { message } if message == "revoked invite 'a1b2'"
+            ));
+        }
+        assert_eq!(
+            error_of(&ray, revoke("zz")).await,
+            "no invite matching 'zz'"
+        );
+    }
+
+    #[test]
+    fn pending_selector_prefers_exact_hostname() {
+        let mut st = FakeState::default();
+        st.pending.insert(
+            "home".into(),
+            vec![
+                FakePending {
+                    seed: 5,
+                    hostname: None,
+                    denied: false,
+                },
+                FakePending {
+                    seed: 7,
+                    hostname: Some(short_hex(5)),
+                    denied: false,
+                },
+            ],
+        );
+        // Rayfish picks the request *named* like seed 5's id: seed 7.
+        assert_eq!(st.pending_match("home", &short_hex(5)), Ok(Some(7)));
+        assert_eq!(st.pending_match("home", &short_hex(7)), Ok(Some(7)));
+        assert_eq!(st.pending_match("home", "zz"), Ok(None));
     }
 
     #[test]
@@ -897,5 +2165,158 @@ mod tests {
         assert!(path.exists());
         let err = std::os::unix::net::UnixStream::connect(&path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    fn fw_add(port: Option<&str>, peer: Option<&str>, network: Option<&str>) -> IpcMessage {
+        IpcMessage::FirewallAdd {
+            direction: Direction::In,
+            action: FwAction::Allow,
+            protocol: Protocol::Tcp,
+            port: port.map(str::to_owned),
+            peer: peer.map(str::to_owned),
+            network: network.map(str::to_owned),
+        }
+    }
+
+    fn ok_of(r: IpcMessage) -> String {
+        match r {
+            IpcMessage::Ok { message } => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn firewall_add_checks_ports_and_peers_like_rayfish() {
+        let ray = FakeRay::start();
+        ray.set_roster(roster());
+        for (spec, want) in [
+            ("http", "invalid port number"),
+            ("70000", "invalid port number"),
+            ("x-80", "invalid start port"),
+            ("80-y", "invalid end port"),
+            ("90-80", "start port (90) must be <= end port (80)"),
+            (" , ", "no valid port given"),
+        ] {
+            assert_eq!(error_of(&ray, fw_add(Some(spec), None, None)).await, want);
+        }
+        assert_eq!(
+            error_of(&ray, fw_add(Some("22"), Some("nobody"), None)).await,
+            "unknown peer 'nobody' (try a hostname, mesh IP, short id, or identity)"
+        );
+        // Comma list: one rule per item, each inserted first.
+        let r = ask(&ray, fw_add(Some("80,443"), Some("desktop"), Some("home"))).await;
+        assert_eq!(ok_of(r.unwrap()), "2 rules added");
+        let r = ask(&ray, fw_add(Some("22"), None, Some("elsewhere"))).await;
+        assert_eq!(
+            ok_of(r.unwrap()),
+            "1 rule added (note: not currently on network 'elsewhere')"
+        );
+        let ports: Vec<(String, String, String)> = ray
+            .firewall_rules()
+            .into_iter()
+            .map(|v| (v.port, v.peer, v.network))
+            .collect();
+        assert_eq!(
+            ports,
+            [
+                ("22".into(), "any".into(), "elsewhere".into()),
+                ("443".into(), short_hex(2), "home".into()),
+                ("80".into(), short_hex(2), "home".into()),
+                ("*".into(), "any".into(), "any".into()),
+            ]
+        );
+        // Same selector, other action: replaces, moves to the front.
+        let deny = IpcMessage::FirewallAdd {
+            direction: Direction::In,
+            action: FwAction::Deny,
+            protocol: Protocol::Tcp,
+            port: Some("80".into()),
+            peer: Some(endpoint_hex(2)),
+            network: Some("home".into()),
+        };
+        ok_of(ask(&ray, deny).await.unwrap());
+        let rules = ray.firewall_rules();
+        assert_eq!(rules.len(), 4);
+        assert_eq!(
+            (rules[0].action, rules[0].port.as_str()),
+            (FwAction::Deny, "80")
+        );
+    }
+
+    #[tokio::test]
+    async fn firewall_add_resolves_peers_flexibly_and_maps_inbound_to_user() {
+        let mut r = roster();
+        r.networks[1].peers[1].user_identity = Some(endpoint_id(9));
+        let ray = FakeRay::start();
+        ray.set_roster(r.clone());
+        // Name on any network, short id, mesh IPv6, user identity.
+        assert_eq!(r.resolve_flexible("desktop.ray"), Some(endpoint_hex(2)));
+        assert_eq!(r.resolve_flexible(&short_hex(3)), Some(endpoint_hex(3)));
+        assert_eq!(
+            r.resolve_flexible(&ipv6(1, 3).to_string()),
+            Some(endpoint_hex(3))
+        );
+        assert_eq!(r.resolve_flexible(&endpoint_hex(9)), Some(endpoint_hex(3)));
+        assert_eq!(r.resolve_flexible(&endpoint_hex(8)), None);
+        // Inbound keeps the user identity, outbound the device.
+        ok_of(
+            ask(&ray, fw_add(Some("22"), Some(&short_hex(3)), None))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(ray.firewall_rules()[0].peer, short_hex(9));
+        let out = IpcMessage::FirewallAdd {
+            direction: Direction::Out,
+            action: FwAction::Allow,
+            protocol: Protocol::Tcp,
+            port: Some("22".into()),
+            peer: Some(short_hex(3)),
+            network: None,
+        };
+        ok_of(ask(&ray, out).await.unwrap());
+        assert_eq!(ray.firewall_rules()[0].peer, short_hex(3));
+    }
+
+    #[tokio::test]
+    async fn firewall_remove_and_show_like_rayfish() {
+        let ray = FakeRay::start();
+        ray.set_roster(roster());
+        match ask(&ray, IpcMessage::FirewallShow).await.unwrap() {
+            IpcMessage::FirewallState {
+                default_inbound,
+                default_outbound,
+                reject,
+                disabled,
+                rules,
+            } => {
+                assert_eq!(default_inbound, FwAction::Deny);
+                assert_eq!(default_outbound, FwAction::Allow);
+                assert!(!reject && !disabled);
+                assert_eq!(rules.len(), 1);
+                assert_eq!(rules[0].protocol, Protocol::Icmp);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            error_of(&ray, IpcMessage::FirewallRemove { index: 1 }).await,
+            "index 1 out of range (have 1 rules)"
+        );
+        let r = ask(&ray, IpcMessage::FirewallRemove { index: 0 }).await;
+        assert_eq!(ok_of(r.unwrap()), "rule removed");
+        assert!(ray.firewall_rules().is_empty());
+        // Show is an open read; Add and Remove need the operator.
+        ray.set_auth(Auth::NotOperator);
+        assert!(matches!(
+            ask(&ray, IpcMessage::FirewallShow).await.unwrap(),
+            IpcMessage::FirewallState { .. }
+        ));
+        assert_eq!(
+            error_of(&ray, fw_add(Some("22"), None, None)).await,
+            NOT_OPERATOR_MESSAGE
+        );
+        assert_eq!(
+            error_of(&ray, IpcMessage::FirewallRemove { index: 0 }).await,
+            NOT_OPERATOR_MESSAGE
+        );
     }
 }

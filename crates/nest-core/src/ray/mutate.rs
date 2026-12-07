@@ -1,1 +1,1314 @@
-//! Invites, join, requests, SSH grants, firewall rules (operator rights). Slice S2. High review.
+//! Changes to the Rayfish network with operator rights: invites, join, join
+//! requests, mesh SSH grants, firewall port rules, kick. Slice S2. **High review.**
+//!
+//! Every change goes through [`RayAdmin`], which, before it sends anything:
+//! 1. checks arguments locally (invite code decode and length, `reusable` with
+//!    `hostname`, ids, user names); a failure sends nothing;
+//! 2. checks the network name against `Status` (an open read);
+//! 3. checks the daemon socket: not a symlink, a real socket, owned by root
+//!    ([`check_socket`]); then, on the connected stream, that the process
+//!    serving it runs as root (peer credentials). Reads skip this.
+//!
+//! Peers go to Rayfish as full endpoint ids, never as names: Rayfish resolves
+//! a network-scoped peer by **exact hostname first**
+//! (rf:src/daemon/network_registry.rs:1767-1800, rf:src/membership.rs:283),
+//! so a peer could name itself after another's id. [`RayAdmin`] refuses to
+//! send an id that some roster entry uses as its hostname.
+//!
+//! Invite codes are secrets: [`InviteCode`] has no `Display`, a redacted
+//! `Debug`, and errors about it use fixed texts. Nothing here logs one.
+
+use std::fmt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::Path;
+use std::time::Duration;
+
+use ray_proto::invite::{MAX_CODE_LEN, decode_invite_code};
+use ray_proto::ipc::{FirewallRuleView, IpcMessage, NodeStatus};
+use serde::{Deserialize, Serialize};
+use tokio::net::UnixStream;
+
+use super::client::{RayClient, unexpected};
+use super::model::{Machine, Overview, clean_message, clean_name, clean_text};
+use crate::error::{NestError, Result};
+
+/// Client-side timeout for `Join`: the daemon dials the coordinator and runs
+/// the admission handshake before it answers (plan §2).
+pub const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default lifetime of a single-use invite (Rayfish's own default,
+/// rf:src/cli/invite.rs:123-129).
+pub const DEFAULT_INVITE_EXPIRY: Duration = Duration::from_secs(7 * 86_400);
+/// Default lifetime of a reusable key (same source).
+pub const DEFAULT_REUSABLE_EXPIRY: Duration = Duration::from_secs(30 * 86_400);
+/// Longest invite lifetime Nestwork asks for.
+pub const MAX_INVITE_EXPIRY: Duration = Duration::from_secs(365 * 86_400);
+
+/// Test-only: when set to `1` in a **debug** build, [`RayAdmin::from_env`]
+/// accepts a daemon socket owned by the current user instead of root (the
+/// fake daemon in tests). Release builds ignore it.
+pub const TRUST_USER_SOCKET_ENV: &str = "NEST_TEST_TRUST_USER_RAY_SOCKET";
+
+/// Printed to stderr whenever [`TRUST_USER_SOCKET_ENV`] takes effect.
+pub const TRUST_USER_SOCKET_WARNING: &str = "nestwork: warning: NEST_TEST_TRUST_USER_RAY_SOCKET=1 \
+     (debug build): trusting a Rayfish socket owned by this user instead of root";
+
+/// Longest login user name accepted for an SSH grant.
+const MAX_USER_CHARS: usize = 32;
+/// Most login users in one grant.
+const MAX_USERS: usize = 16;
+
+// ---------------------------------------------------------------------------
+// Invite codes
+
+/// A decoded invite code. Holds the secret: no `Display`, redacted `Debug`.
+pub struct InviteCode {
+    network_key: String,
+    coordinator: String,
+    secret: Vec<u8>,
+    len: usize,
+}
+
+impl fmt::Debug for InviteCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InviteCode([redacted])")
+    }
+}
+
+impl InviteCode {
+    /// Check and decode a code locally (length cap, base58, checksum, keys)
+    /// with `ray_proto::invite::decode_invite_code`. Errors never contain any
+    /// part of `code`.
+    pub fn parse(code: &str) -> Result<Self> {
+        let code = code.trim();
+        if code.is_empty() {
+            return Err(NestError::InvalidInvite { reason: "empty" });
+        }
+        // Checked here too (decode does it as well) so the message is ours.
+        if code.chars().count() > MAX_CODE_LEN {
+            return Err(NestError::InvalidInvite {
+                reason: "too long (an invite code has at most 120 characters)",
+            });
+        }
+        let decoded = decode_invite_code(code).map_err(|e| {
+            // The decoder's text can quote a character of the code (bs58
+            // errors); map it to a fixed reason and drop the original.
+            let text = e.to_string();
+            let reason = if text.contains("checksum") {
+                "checksum mismatch (was it copied in full?)"
+            } else if text.contains("expected") {
+                "wrong length (was it copied in full?)"
+            } else if text.contains("key in invite") {
+                "it does not contain valid Rayfish keys"
+            } else {
+                "it is not a Rayfish invite code (unexpected characters)"
+            };
+            NestError::InvalidInvite { reason }
+        })?;
+        Ok(Self {
+            network_key: decoded.network_key.to_string(),
+            coordinator: decoded.coordinator.to_string(),
+            secret: decoded.secret,
+            len: code.len(),
+        })
+    }
+
+    /// Network public key (hex). Public, safe to show.
+    pub fn network_key(&self) -> &str {
+        &self.network_key
+    }
+
+    /// Endpoint id (hex) of the coordinator that minted it. Public.
+    pub fn coordinator(&self) -> &str {
+        &self.coordinator
+    }
+
+    /// Length of the code in characters (for logs: sizes only).
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Results
+
+/// A freshly minted invite. `code` is the secret: show it once, never log it.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct CreatedInvite {
+    pub code: String,
+    pub id: String,
+    pub expires_secs: u64,
+    pub reusable: bool,
+    pub hostname: Option<String>,
+}
+
+impl fmt::Debug for CreatedInvite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedInvite")
+            .field("code", &"[redacted]")
+            .field("id", &self.id)
+            .field("expires_secs", &self.expires_secs)
+            .field("reusable", &self.reusable)
+            .field("hostname", &self.hostname)
+            .finish()
+    }
+}
+
+/// Options for [`RayAdmin::invite_create`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InviteOptions {
+    /// `None` = Rayfish's default (7 d single-use, 30 d reusable).
+    pub expires: Option<Duration>,
+    /// Hostname the coordinator assigns on redemption (single-use only).
+    pub hostname: Option<String>,
+    /// Multi-use, expiring key.
+    pub reusable: bool,
+}
+
+/// One invite of a network, as `InviteList` reports it (cleaned).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteEntry {
+    pub id: String,
+    /// `pending`, `active`, `redeemed`, `revoked`, `expired` or `refused: …`.
+    pub status: String,
+    pub created: u64,
+    pub expires: u64,
+    /// Short id of the machine that used it.
+    pub redeemer: Option<String>,
+    pub hostname: Option<String>,
+    pub reusable: bool,
+}
+
+/// What [`RayAdmin::invite_revoke`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevokeOutcome {
+    /// Revoked now; the daemon's message.
+    Revoked { id: String, message: String },
+    /// It was revoked before; nothing was sent.
+    AlreadyRevoked { id: String },
+}
+
+/// Options for [`RayAdmin::join`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JoinOptions {
+    /// Local name for the network on this machine.
+    pub name: Option<String>,
+    /// Hostname to ask for (a single-use invite may bind its own).
+    pub hostname: Option<String>,
+}
+
+/// Result of a join.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum JoinOutcome {
+    /// Admitted now.
+    Joined { network: String, my_ipv6: String },
+    /// Queued for the coordinator's approval; the daemon's message.
+    Queued { message: String },
+}
+
+/// One pending join request on a network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinRequest {
+    /// Short id as Rayfish prints it (hex). What Nestwork sends back.
+    pub short_id: String,
+    /// Hostname the joiner claims (peer-supplied; cleaned, display only).
+    pub hostname: Option<String>,
+    pub waiting_secs: u64,
+}
+
+/// The pending request [`RayAdmin::accept_request`] / `deny_request` acted
+/// on, and the daemon's message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RequestDecision {
+    pub request: JoinRequest,
+    pub message: String,
+}
+
+/// Mesh SSH state from `FirewallSshShow` (open read).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshAccess {
+    /// The embedded SSH server runs. When false, grants have no effect.
+    pub enabled: bool,
+    pub port: u16,
+    /// Networks with at least one grant; `*` = grants for every shared network.
+    pub networks: Vec<SshNetworkGrants>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshNetworkGrants {
+    pub network: String,
+    pub grants: Vec<SshGrant>,
+}
+
+/// One allow entry. `peer` is `*` (any peer) or an identity in hex.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshGrant {
+    pub peer: String,
+    /// Empty = any non-root user; `*` = any user including root.
+    pub users: Vec<String>,
+}
+
+/// One row a multi-device kick would remove.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KickRow {
+    pub hostname: Option<String>,
+    pub short_id: String,
+}
+
+/// What [`RayAdmin::kick`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum KickOutcome {
+    /// Removed; the daemon's message.
+    Kicked { message: String },
+    /// The machine's user holds several devices on the network; nothing was
+    /// removed. Call again with `confirm = true` to remove them all.
+    NeedsConfirm { rows: Vec<KickRow> },
+}
+
+// ---------------------------------------------------------------------------
+// Socket check
+
+/// Who must own the daemon socket before a change is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketOwner {
+    /// uid 0. Always, outside tests.
+    Root,
+    /// The uid running Nestwork. Test-only (fake daemon).
+    CurrentUser,
+}
+
+impl SocketOwner {
+    fn uid(self) -> Result<u32> {
+        match self {
+            SocketOwner::Root => Ok(0),
+            SocketOwner::CurrentUser => current_uid(),
+        }
+    }
+}
+
+/// The uid of this process, from the peer credentials of a socket pair
+/// (std + tokio only; no libc).
+fn current_uid() -> Result<u32> {
+    let (a, _b) = UnixStream::pair()?;
+    Ok(a.peer_cred()?.uid())
+}
+
+/// Check the daemon socket path before a change: the path itself must not be
+/// a symlink, must be a socket, and must be owned by `uid`. Uses `lstat`, so
+/// a symlink is seen as one. Parent directories may be symlinks (macOS
+/// `/var` → `/private/var`); the peer-credential check after connect covers
+/// a swap between this check and the connect.
+pub fn check_socket(path: &Path, uid: u32) -> Result<()> {
+    let untrusted = |reason: String| NestError::RaySocketUntrusted {
+        socket: path.to_owned(),
+        reason,
+    };
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NestError::RayUnavailable {
+                socket: path.to_owned(),
+            });
+        }
+        Err(e) => return Err(untrusted(format!("cannot be checked ({})", e.kind()))),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Err(untrusted("is a symbolic link".into()));
+    }
+    if !ft.is_socket() {
+        return Err(untrusted("is not a socket".into()));
+    }
+    if meta.uid() != uid {
+        return Err(untrusted(format!(
+            "is owned by uid {}, not {}",
+            meta.uid(),
+            owner_name(uid)
+        )));
+    }
+    Ok(())
+}
+
+fn owner_name(uid: u32) -> String {
+    if uid == 0 {
+        "root".into()
+    } else {
+        format!("uid {uid}")
+    }
+}
+
+/// The process serving the connected socket must run as `uid`.
+fn check_peer(stream: &UnixStream, socket: &Path, uid: u32) -> Result<()> {
+    let cred = stream.peer_cred()?;
+    if cred.uid() != uid {
+        return Err(NestError::RaySocketUntrusted {
+            socket: socket.to_owned(),
+            reason: format!(
+                "is served by a process of uid {}, not {}",
+                cred.uid(),
+                owner_name(uid)
+            ),
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Local argument checks
+
+/// Parse an invite lifetime: a number with `s`, `m`, `h` or `d` (`7d`, `12h`,
+/// `30m`). Must be at least one minute and at most 365 days.
+pub fn parse_expiry(s: &str) -> Result<Duration> {
+    let s = s.trim();
+    let bad = || {
+        NestError::Usage(format!(
+            "invalid expiry {:?}: use a number with s, m, h or d (e.g. 30m, 24h, 7d)",
+            clean_name(s)
+        ))
+    };
+    let (num, mult) = match s.char_indices().last() {
+        Some((i, 's')) => (&s[..i], 1u64),
+        Some((i, 'm')) => (&s[..i], 60),
+        Some((i, 'h')) => (&s[..i], 3_600),
+        Some((i, 'd')) => (&s[..i], 86_400),
+        _ => return Err(bad()),
+    };
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let secs = num
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .ok_or_else(bad)?;
+    let d = Duration::from_secs(secs);
+    check_expiry(d)?;
+    Ok(d)
+}
+
+/// An invite lifetime must be at least one minute and at most
+/// [`MAX_INVITE_EXPIRY`].
+fn check_expiry(d: Duration) -> Result<()> {
+    if d < Duration::from_secs(60) || d > MAX_INVITE_EXPIRY {
+        return Err(NestError::Usage(
+            "invite expiry must be between 1 minute and 365 days".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A hostname we pass to Rayfish: one DNS label.
+fn check_hostname(h: &str) -> Result<()> {
+    let ok = !h.is_empty()
+        && h.len() <= 63
+        && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !h.starts_with('-')
+        && !h.ends_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err(NestError::Usage(format!(
+            "invalid hostname {:?}: use 1-63 letters, digits or '-'",
+            clean_name(h)
+        )))
+    }
+}
+
+/// A local network name: what the user typed, cleaned for messages.
+fn check_network_arg(n: &str) -> Result<()> {
+    if n.trim().is_empty() || n == "*" {
+        return Err(NestError::Usage("give a network name".into()));
+    }
+    Ok(())
+}
+
+fn check_users(users: &[String]) -> Result<()> {
+    if users.len() > MAX_USERS {
+        return Err(NestError::Usage(format!(
+            "at most {MAX_USERS} login users per grant"
+        )));
+    }
+    for u in users {
+        let ok = u == "*"
+            || (!u.is_empty()
+                && u.chars().count() <= MAX_USER_CHARS
+                && u.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                && !u.starts_with('-'));
+        if !ok {
+            return Err(NestError::Usage(format!(
+                "invalid login user {:?}: use letters, digits, '_', '-', '.' or '*' for any user",
+                clean_name(u)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_hex(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Transport of a port rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortProtocol {
+    Tcp,
+    Udp,
+}
+
+/// One firewall rule as `FirewallShow` lists it. `index` is its place in the
+/// whole list (what `FirewallRemove` takes). Text fields are Rayfish's, with
+/// control characters removed: `direction` `in`/`out`, `action`
+/// `allow`/`deny`, `protocol` `tcp`/`udp`/`icmp`/`any`, `port` `*`, `443` or
+/// `8000-9000`, `peer` `any` or a short id, `network` `any` or a name.
+///
+/// For an inbound rule, `peer` is the short id of the peer's Rayfish *user
+/// identity*, not of the device (rf:src/daemon/mesh/firewall.rs:52-58): match
+/// it against `Machine.user_identity`. `firewall_allow_port` replaces a rule
+/// with the same selector, including a deny rule, as Rayfish does. A network
+/// literally named `any` cannot be told apart from the any-network scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallRule {
+    pub index: usize,
+    pub direction: String,
+    pub action: String,
+    pub protocol: String,
+    pub port: String,
+    pub peer: String,
+    pub network: String,
+    /// The network that suggested it (or `ssh`); None = added locally.
+    pub suggested_by: Option<String>,
+}
+
+impl FirewallRule {
+    fn from_view(index: usize, v: &FirewallRuleView) -> Self {
+        Self {
+            index,
+            direction: v.direction.to_string(),
+            action: v.action.to_string(),
+            protocol: v.protocol.to_string(),
+            port: clean_text(&v.port),
+            peer: clean_text(&v.peer),
+            network: clean_text(&v.network),
+            suggested_by: v.suggested_by.as_deref().map(clean_text),
+        }
+    }
+}
+
+/// This machine's firewall (`FirewallShow`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallList {
+    /// `allow` or `deny` for traffic no rule matches.
+    pub default_inbound: String,
+    pub default_outbound: String,
+    /// Denied packets get a reset or unreachable reply instead of a drop.
+    pub reject: bool,
+    /// The firewall is off: every packet is allowed.
+    pub disabled: bool,
+    /// First match wins, in this order.
+    pub rules: Vec<FirewallRule>,
+}
+
+/// Resolve `name` to a machine on `network`. The roster entry (its id) is
+/// what goes to Rayfish.
+fn machine_on<'a>(overview: &'a Overview, network: &str, name: &str) -> Result<&'a Machine> {
+    let m = overview.find(name)?;
+    if !m.networks.iter().any(|n| n.name == network) {
+        return Err(NestError::NoMatch(format!(
+            "{} is not on network {:?}",
+            m.label(),
+            clean_name(network)
+        )));
+    }
+    Ok(m)
+}
+
+/// Refuse to send `id` when a peer uses it as its hostname: Rayfish would
+/// pick that peer instead (a name match comes first). `network` = Some: the
+/// peers of that network (network-scoped resolvers); None: every network
+/// (`FirewallAdd` resolves by Magic DNS name on any network,
+/// rf:src/daemon/network_registry.rs:1714-1738). Compared without case, as
+/// DNS names are.
+fn refuse_id_spoof(status: &NodeStatus, network: Option<&str>, id: &str) -> Result<()> {
+    let spoof = status
+        .networks
+        .iter()
+        .filter(|n| network.is_none_or(|w| n.name == w))
+        .flat_map(|n| n.peers.iter())
+        .any(|p| {
+            p.hostname
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(id))
+                && p.endpoint_id.to_string() != id
+        });
+    if spoof {
+        return Err(NestError::Protocol(
+            "another machine on one of your networks uses this machine's id as its hostname, so \
+             Rayfish could pick the wrong machine; nothing was sent"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// RayAdmin
+
+/// Sends changes to the Rayfish daemon. Cheap to clone; holds no connection.
+#[derive(Debug, Clone)]
+pub struct RayAdmin {
+    client: RayClient,
+    owner: SocketOwner,
+    join_timeout: Duration,
+}
+
+impl RayAdmin {
+    /// Changes over `client`; the socket must be owned by root.
+    pub fn new(client: RayClient) -> Self {
+        Self {
+            client,
+            owner: SocketOwner::Root,
+            join_timeout: JOIN_TIMEOUT,
+        }
+    }
+
+    /// [`RayClient::from_env`]; in debug builds [`TRUST_USER_SOCKET_ENV`]=1
+    /// accepts a socket owned by the current user (tests only).
+    pub fn from_env() -> Self {
+        let admin = Self::new(RayClient::from_env());
+        if cfg!(debug_assertions)
+            && std::env::var_os(TRUST_USER_SOCKET_ENV).is_some_and(|v| v == "1")
+        {
+            // Loud on purpose: a leftover export must not silently turn the
+            // root check off.
+            eprintln!("{TRUST_USER_SOCKET_WARNING}");
+            return admin.with_socket_owner(SocketOwner::CurrentUser);
+        }
+        admin
+    }
+
+    /// Test hook: who must own the socket. Shipped code uses `Root`.
+    #[doc(hidden)]
+    pub fn with_socket_owner(mut self, owner: SocketOwner) -> Self {
+        self.owner = owner;
+        self
+    }
+
+    /// Test hook: a shorter join timeout than [`JOIN_TIMEOUT`].
+    #[doc(hidden)]
+    pub fn with_join_timeout(mut self, timeout: Duration) -> Self {
+        self.join_timeout = timeout;
+        self
+    }
+
+    pub fn client(&self) -> &RayClient {
+        &self.client
+    }
+
+    pub fn join_timeout(&self) -> Duration {
+        self.join_timeout
+    }
+
+    pub fn socket_owner(&self) -> SocketOwner {
+        self.owner
+    }
+
+    /// Send a change: socket check, then one request whose connection must be
+    /// served by the expected uid.
+    async fn mutate(&self, op: &str, msg: IpcMessage, timeout: Duration) -> Result<IpcMessage> {
+        let uid = self.owner.uid()?;
+        let socket = self.client.socket().to_owned();
+        check_socket(&socket, uid)?;
+        tracing::debug!(op, "sending rayfish change");
+        self.client
+            .request_verified(op, msg, timeout, move |s| check_peer(s, &socket, uid))
+            .await
+    }
+
+    /// `Status`, plus a check that `network` is one of ours.
+    async fn status_with(&self, network: &str) -> Result<NodeStatus> {
+        check_network_arg(network)?;
+        let status = self.client.status().await?;
+        if !status.networks.iter().any(|n| n.name == network) {
+            return Err(NestError::UnknownNetwork {
+                name: clean_name(network),
+                known: status
+                    .networks
+                    .iter()
+                    .map(|n| clean_name(&n.name))
+                    .collect(),
+            });
+        }
+        Ok(status)
+    }
+
+    // -- invites -----------------------------------------------------------
+
+    /// Mint an invite (`InviteCreate`). The returned code is checked to be a
+    /// valid invite before it is handed back.
+    pub async fn invite_create(&self, network: &str, opts: InviteOptions) -> Result<CreatedInvite> {
+        if opts.reusable && opts.hostname.is_some() {
+            // Rayfish refuses this too (rf:src/daemon/mesh/invite.rs:114-119).
+            return Err(NestError::Usage(
+                "a reusable invite cannot bind a hostname (it admits many machines); \
+                 drop the hostname or the reusable flag"
+                    .into(),
+            ));
+        }
+        if let Some(h) = &opts.hostname {
+            check_hostname(h)?;
+        }
+        let expires = opts.expires.unwrap_or(if opts.reusable {
+            DEFAULT_REUSABLE_EXPIRY
+        } else {
+            DEFAULT_INVITE_EXPIRY
+        });
+        check_expiry(expires)?;
+        self.status_with(network).await?;
+        let msg = IpcMessage::InviteCreate {
+            network: network.to_owned(),
+            expires_secs: expires.as_secs(),
+            hostname: opts.hostname.clone(),
+            reusable: opts.reusable,
+        };
+        match self
+            .mutate("invite create", msg, self.client.timeout())
+            .await?
+        {
+            IpcMessage::InviteCreated {
+                code,
+                id,
+                expires_secs,
+            } => {
+                // Only hand back what decodes as an invite, trimmed: what is
+                // printed is exactly what was checked, so no `\r`, escape code
+                // or line separator reaches the terminal. The code itself is
+                // never in an error.
+                let code = code.trim().to_owned();
+                if InviteCode::parse(&code).is_err() {
+                    return Err(NestError::Protocol(
+                        "Rayfish returned an invite code that does not decode".into(),
+                    ));
+                }
+                tracing::debug!(code_len = code.len(), id_len = id.len(), "invite created");
+                Ok(CreatedInvite {
+                    code,
+                    id: clean_name(&id),
+                    expires_secs,
+                    reusable: opts.reusable,
+                    hostname: opts.hostname,
+                })
+            }
+            _ => Err(unexpected("invite create")),
+        }
+    }
+
+    /// List a network's invites (`InviteList`, coordinator only; a change
+    /// request in Rayfish's eyes, so it needs operator rights).
+    pub async fn invite_list(&self, network: &str) -> Result<Vec<InviteEntry>> {
+        self.status_with(network).await?;
+        self.invite_list_unchecked(network).await
+    }
+
+    async fn invite_list_unchecked(&self, network: &str) -> Result<Vec<InviteEntry>> {
+        let msg = IpcMessage::InviteList {
+            network: network.to_owned(),
+        };
+        match self
+            .mutate("invite list", msg, self.client.timeout())
+            .await?
+        {
+            IpcMessage::InviteListResponse { invites } => Ok(invites
+                .into_iter()
+                .take(10_000)
+                .map(|i| InviteEntry {
+                    id: clean_name(&i.id),
+                    status: clean_name(&i.status),
+                    created: i.created,
+                    expires: i.expires,
+                    redeemer: i.redeemer.as_deref().map(clean_name),
+                    hostname: i.hostname.as_deref().map(clean_name),
+                    reusable: i.reusable,
+                })
+                .collect()),
+            _ => Err(unexpected("invite list")),
+        }
+    }
+
+    /// Revoke an invite by id (or unique id prefix). Looks the id up in
+    /// `InviteList` first, because Rayfish answers `Ok` to a repeated revoke
+    /// (rf:src/invite.rs:408-427): an already revoked invite is reported as
+    /// such and nothing is sent; an unknown id is an error. The full id is
+    /// sent, so a prefix can never hit a different invite.
+    pub async fn invite_revoke(&self, network: &str, id: &str) -> Result<RevokeOutcome> {
+        let wanted = id.trim().to_ascii_lowercase();
+        if !is_hex(&wanted) || wanted.len() > 64 {
+            return Err(NestError::Usage(format!(
+                "invalid invite id {:?}: ids are hex, as `nestwork invite list` shows them",
+                clean_name(id)
+            )));
+        }
+        self.status_with(network).await?;
+        let invites = self.invite_list_unchecked(network).await?;
+        let exact: Vec<&InviteEntry> = invites.iter().filter(|i| i.id == wanted).collect();
+        let hits: Vec<&InviteEntry> = if exact.is_empty() {
+            invites
+                .iter()
+                .filter(|i| i.id.starts_with(&wanted))
+                .collect()
+        } else {
+            exact
+        };
+        let invite = match hits.as_slice() {
+            [] => {
+                return Err(NestError::NoMatch(format!(
+                    "no invite {:?} on {:?} (already removed, or never existed)",
+                    clean_name(&wanted),
+                    clean_name(network)
+                )));
+            }
+            [one] => *one,
+            _ => {
+                return Err(NestError::NoMatch(format!(
+                    "invite id {:?} matches {} invites; give more characters",
+                    clean_name(&wanted),
+                    hits.len()
+                )));
+            }
+        };
+        if invite.status == "revoked" {
+            return Ok(RevokeOutcome::AlreadyRevoked {
+                id: invite.id.clone(),
+            });
+        }
+        let msg = IpcMessage::InviteRevoke {
+            network: network.to_owned(),
+            id: invite.id.clone(),
+        };
+        match self
+            .mutate("invite revoke", msg, self.client.timeout())
+            .await?
+        {
+            IpcMessage::Ok { message } => Ok(RevokeOutcome::Revoked {
+                id: invite.id.clone(),
+                message: clean_message(&message),
+            }),
+            _ => Err(unexpected("invite revoke")),
+        }
+    }
+
+    // -- join --------------------------------------------------------------
+
+    /// Join with an invite code (already decoded with [`InviteCode::parse`]),
+    /// exactly as `ray join <code>` does (rf:src/cli/network.rs:88-112).
+    /// Timeout: [`JOIN_TIMEOUT`].
+    pub async fn join(&self, code: &InviteCode, opts: JoinOptions) -> Result<JoinOutcome> {
+        if let Some(h) = &opts.hostname {
+            check_hostname(h)?;
+        }
+        if let Some(n) = &opts.name {
+            check_network_arg(n)?;
+        }
+        let coordinator = code
+            .coordinator
+            .parse()
+            .map_err(|_| NestError::InvalidInvite {
+                reason: "it does not contain valid Rayfish keys",
+            })?;
+        let msg = IpcMessage::Join {
+            network_key: code.network_key.clone(),
+            name: opts.name,
+            hostname: opts.hostname,
+            transport: None,
+            invite: Some(code.secret.clone()),
+            coordinator: Some(coordinator),
+            auto_accept_firewall: false,
+            auto_accept_files: false,
+        };
+        tracing::debug!(code_len = code.len(), "joining with invite");
+        match self.mutate("join", msg, self.join_timeout).await? {
+            IpcMessage::Joined { name, my_ipv6 } => Ok(JoinOutcome::Joined {
+                network: clean_name(&name),
+                my_ipv6: my_ipv6.to_string(),
+            }),
+            IpcMessage::Ok { message } => Ok(JoinOutcome::Queued {
+                message: clean_message(&message),
+            }),
+            _ => Err(unexpected("join")),
+        }
+    }
+
+    // -- join requests -----------------------------------------------------
+
+    /// Pending join requests on `network` (`Requests`, an open read).
+    pub async fn requests(&self, network: &str) -> Result<Vec<JoinRequest>> {
+        self.status_with(network).await?;
+        self.requests_unchecked(network).await
+    }
+
+    async fn requests_unchecked(&self, network: &str) -> Result<Vec<JoinRequest>> {
+        let msg = IpcMessage::Requests {
+            network: network.to_owned(),
+        };
+        match self.client.request("requests", msg).await? {
+            IpcMessage::PendingRequests { requests } => Ok(requests
+                .into_iter()
+                .take(10_000)
+                .filter(|r| is_hex(&r.short_id) && r.short_id.len() <= 64)
+                .map(|r| JoinRequest {
+                    short_id: r.short_id.to_ascii_lowercase(),
+                    hostname: r
+                        .hostname
+                        .as_deref()
+                        .map(clean_text)
+                        .filter(|h| !h.trim().is_empty()),
+                    waiting_secs: r.waiting_secs,
+                })
+                .collect()),
+            _ => Err(unexpected("requests")),
+        }
+    }
+
+    /// Admit a pending joiner. `selector` is its short id (or a prefix) or
+    /// the hostname it **claims** (anyone can claim any name); Rayfish always
+    /// gets the short id. The result names the request that was admitted.
+    pub async fn accept_request(&self, network: &str, selector: &str) -> Result<RequestDecision> {
+        let request = self.pending_request(network, selector).await?;
+        let msg = IpcMessage::AcceptRequest {
+            network: network.to_owned(),
+            id: request.short_id.clone(),
+        };
+        let message = self.ok_message("accept request", msg).await?;
+        Ok(RequestDecision { request, message })
+    }
+
+    /// Drop a pending join request (see [`RayAdmin::accept_request`]).
+    pub async fn deny_request(&self, network: &str, selector: &str) -> Result<RequestDecision> {
+        let request = self.pending_request(network, selector).await?;
+        let msg = IpcMessage::DenyRequest {
+            network: network.to_owned(),
+            id: request.short_id.clone(),
+        };
+        let message = self.ok_message("deny request", msg).await?;
+        Ok(RequestDecision { request, message })
+    }
+
+    /// Find one pending request and return the short id to send. Rayfish's
+    /// selector matches an exact hostname **before** an id prefix
+    /// (rf:src/daemon/mod.rs:522-551), so a joiner could claim another
+    /// joiner's short id as its hostname; that case is refused.
+    async fn pending_request(&self, network: &str, selector: &str) -> Result<JoinRequest> {
+        let wanted = selector.trim();
+        if wanted.is_empty() {
+            return Err(NestError::Usage("give a request id".into()));
+        }
+        let requests = self.requests(network).await?;
+        let lower = wanted.to_ascii_lowercase();
+        let by_id: Vec<&JoinRequest> = if is_hex(&lower) {
+            requests
+                .iter()
+                .filter(|r| r.short_id.starts_with(&lower))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let hits = if by_id.is_empty() {
+            requests
+                .iter()
+                .filter(|r| r.hostname.as_deref() == Some(wanted))
+                .collect()
+        } else {
+            by_id
+        };
+        let found = match hits.as_slice() {
+            [] => {
+                return Err(NestError::NoMatch(format!(
+                    "no pending join request {:?} on {:?}",
+                    clean_name(wanted),
+                    clean_name(network)
+                )));
+            }
+            [one] => *one,
+            _ => {
+                return Err(NestError::NoMatch(format!(
+                    "{:?} matches {} pending requests; use the full short id",
+                    clean_name(wanted),
+                    hits.len()
+                )));
+            }
+        };
+        if requests
+            .iter()
+            .any(|r| r.hostname.as_deref() == Some(found.short_id.as_str()))
+        {
+            return Err(NestError::Protocol(
+                "a pending request uses this request's id as its hostname, so Rayfish could \
+                 pick the wrong one; nothing was sent. Deny the impostor first"
+                    .into(),
+            ));
+        }
+        Ok(found.clone())
+    }
+
+    async fn ok_message(&self, op: &str, msg: IpcMessage) -> Result<String> {
+        match self.mutate(op, msg, self.client.timeout()).await? {
+            IpcMessage::Ok { message } => Ok(clean_message(&message)),
+            _ => Err(unexpected(op)),
+        }
+    }
+
+    // -- mesh SSH ----------------------------------------------------------
+
+    /// Mesh SSH server state and grants (`FirewallSshShow`, an open read).
+    pub async fn ssh_status(&self) -> Result<SshAccess> {
+        match self
+            .client
+            .request("ssh status", IpcMessage::FirewallSshShow)
+            .await?
+        {
+            IpcMessage::FirewallSshState {
+                enabled,
+                port,
+                networks,
+            } => Ok(SshAccess {
+                enabled,
+                port,
+                networks: networks
+                    .into_iter()
+                    .take(10_000)
+                    .map(|(network, grants)| SshNetworkGrants {
+                        network: clean_text(&network),
+                        grants: grants
+                            .into_iter()
+                            .take(10_000)
+                            .map(|g| SshGrant {
+                                peer: clean_text(&g.peer),
+                                users: g.users.iter().take(64).map(|u| clean_name(u)).collect(),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            }),
+            _ => Err(unexpected("ssh status")),
+        }
+    }
+
+    /// Let `peer` (any name `nestwork peers` shows) log in over mesh SSH on
+    /// `network` as `users` (empty = any non-root user, `*` = any incl.
+    /// root). Sends `FirewallSshAllow{allow: true}` with the full endpoint id.
+    pub async fn ssh_grant(&self, network: &str, peer: &str, users: Vec<String>) -> Result<String> {
+        check_users(&users)?;
+        self.ssh_rule(network, peer, users, true).await
+    }
+
+    /// Remove `peer`'s SSH grant on `network` (`FirewallSshAllow{allow: false}`).
+    ///
+    /// Rayfish stores a grant under the **user identity** of the device it
+    /// was given for, so a grant can outlive every device that shows it. A
+    /// full 64-hex id equal to a stored grant on `network` is sent as that
+    /// literal, even when no machine shows it: Rayfish matches a stored
+    /// literal before it resolves any name (rf:src/daemon/mesh/firewall.rs:755-773),
+    /// so no hostname can capture it. Anything else must name a machine on
+    /// the network.
+    pub async fn ssh_remove(&self, network: &str, peer: &str) -> Result<String> {
+        if peer.len() == 64 && is_hex(peer) {
+            self.status_with(network).await?;
+            let id = peer.to_ascii_lowercase();
+            let stored = self
+                .ssh_status()
+                .await?
+                .networks
+                .iter()
+                .any(|n| n.network == network && n.grants.iter().any(|g| g.peer == id));
+            if stored {
+                let msg = IpcMessage::FirewallSshAllow {
+                    network: network.to_owned(),
+                    peer: id,
+                    users: Vec::new(),
+                    allow: false,
+                };
+                return self.ok_message("ssh remove", msg).await;
+            }
+        }
+        self.ssh_rule(network, peer, Vec::new(), false).await
+    }
+
+    async fn ssh_rule(
+        &self,
+        network: &str,
+        peer: &str,
+        users: Vec<String>,
+        allow: bool,
+    ) -> Result<String> {
+        let status = self.status_with(network).await?;
+        let overview = Overview::from_status(&status);
+        let machine = machine_on(&overview, network, peer)?;
+        refuse_id_spoof(&status, Some(network), &machine.endpoint_id)?;
+        let msg = IpcMessage::FirewallSshAllow {
+            network: network.to_owned(),
+            peer: machine.endpoint_id.clone(),
+            users,
+            allow,
+        };
+        self.ok_message(if allow { "ssh grant" } else { "ssh remove" }, msg)
+            .await
+    }
+
+    // -- firewall ----------------------------------------------------------
+
+    /// This machine's firewall (`FirewallShow`, an open read). With
+    /// `network`, only the rules that apply there: scoped to it or to any
+    /// network. Each rule keeps its index in the whole list.
+    pub async fn firewall_list(&self, network: Option<&str>) -> Result<FirewallList> {
+        match self
+            .client
+            .request("firewall show", IpcMessage::FirewallShow)
+            .await?
+        {
+            IpcMessage::FirewallState {
+                default_inbound,
+                default_outbound,
+                reject,
+                disabled,
+                rules,
+            } => Ok(FirewallList {
+                default_inbound: default_inbound.to_string(),
+                default_outbound: default_outbound.to_string(),
+                reject,
+                disabled,
+                rules: rules
+                    .iter()
+                    .take(10_000)
+                    .enumerate()
+                    .map(|(i, v)| FirewallRule::from_view(i, v))
+                    .filter(|r| network.is_none_or(|n| r.network == "any" || r.network == n))
+                    .collect(),
+            }),
+            _ => Err(unexpected("firewall show")),
+        }
+    }
+
+    /// Allow inbound `protocol` traffic to `port` on `network`, from `peer`
+    /// (any name `nestwork peers` shows, on that network) or from any peer.
+    /// Sends `FirewallAdd{direction: in, action: allow}` with the peer as its
+    /// full endpoint id. Rayfish keys an inbound peer rule on the peer's
+    /// Rayfish user identity, so every device of that user matches it
+    /// (rf:src/daemon/mesh/firewall.rs:44-58). Returns Rayfish's message.
+    pub async fn firewall_allow_port(
+        &self,
+        network: &str,
+        port: u16,
+        protocol: PortProtocol,
+        peer: Option<&str>,
+    ) -> Result<String> {
+        if port == 0 {
+            return Err(NestError::Usage("port must be 1 to 65535".into()));
+        }
+        let status = self.status_with(network).await?;
+        let peer = match peer {
+            None => None,
+            Some(name) => {
+                let overview = Overview::from_status(&status);
+                let machine = machine_on(&overview, network, name)?;
+                refuse_id_spoof(&status, None, &machine.endpoint_id)?;
+                Some(machine.endpoint_id.clone())
+            }
+        };
+        let msg = IpcMessage::FirewallAdd {
+            direction: ray_proto::Direction::In,
+            action: ray_proto::Action::Allow,
+            protocol: match protocol {
+                PortProtocol::Tcp => ray_proto::Protocol::Tcp,
+                PortProtocol::Udp => ray_proto::Protocol::Udp,
+            },
+            port: Some(port.to_string()),
+            peer,
+            network: Some(network.to_owned()),
+        };
+        self.ok_message("firewall add", msg).await
+    }
+
+    /// Remove `rule`, as [`Self::firewall_list`] gave it. Rayfish removes by
+    /// index only, so this reads `FirewallShow` again right before sending
+    /// and refuses with [`NestError::Changed`] (nothing sent) when the rule at
+    /// `rule.index` is not `rule` any more.
+    ///
+    /// A small race window remains: a change made between that read and
+    /// Rayfish acting on `FirewallRemove` is not caught, and the rule then at
+    /// that index is removed.
+    pub async fn firewall_remove(&self, rule: &FirewallRule) -> Result<String> {
+        let now = self.firewall_list(None).await?;
+        if now.rules.get(rule.index) != Some(rule) {
+            return Err(NestError::Changed(format!(
+                "the firewall rule at index {} is not the one you chose any more",
+                rule.index
+            )));
+        }
+        let msg = IpcMessage::FirewallRemove { index: rule.index };
+        self.ok_message("firewall remove", msg).await
+    }
+
+    // -- kick --------------------------------------------------------------
+
+    /// Remove a member from a closed network (`Kick`). A coordinator cannot
+    /// be kicked (decision A): [`NestError::CoordinatorKick`] without sending.
+    /// On an open network Rayfish refuses (a kicked peer re-joins at once):
+    /// [`NestError::OpenNetworkKick`], from `Status` or the daemon's reply.
+    /// When the machine's user holds several devices on the network, Rayfish
+    /// answers `KickConfirm` and nothing is removed until `confirm` is true.
+    pub async fn kick(&self, network: &str, peer: &str, confirm: bool) -> Result<KickOutcome> {
+        let status = self.status_with(network).await?;
+        let open_error = || NestError::OpenNetworkKick {
+            network: clean_name(network),
+        };
+        // Status carries the mode for key holders, the only ones who may kick
+        // (rf:src/daemon/mesh/diagnostics.rs:573-575).
+        if status
+            .networks
+            .iter()
+            .any(|n| n.name == network && n.mode == Some(ray_proto::GroupMode::Open))
+        {
+            return Err(open_error());
+        }
+        let overview = Overview::from_status(&status);
+        let machine = machine_on(&overview, network, peer)?;
+        let coordinator_here = machine
+            .networks
+            .iter()
+            .any(|n| n.name == network && n.is_coordinator);
+        let coordinator_error = || NestError::CoordinatorKick {
+            machine: format!("{:?} ({})", machine.display_name(), machine.short_id),
+            network: clean_name(network),
+        };
+        if coordinator_here {
+            return Err(coordinator_error());
+        }
+        refuse_id_spoof(&status, Some(network), &machine.endpoint_id)?;
+        let msg = IpcMessage::Kick {
+            network: network.to_owned(),
+            peer: machine.endpoint_id.clone(),
+            confirm,
+        };
+        let reply = match self.mutate("kick", msg, self.client.timeout()).await {
+            // Status was stale: Rayfish says it is a coordinator
+            // (rf:src/daemon/mesh/runtime.rs:563-568).
+            Err(NestError::Ray { message }) if message.contains("is a coordinator") => {
+                return Err(coordinator_error());
+            }
+            // rf:src/daemon/mesh/runtime.rs:535-540
+            Err(NestError::Ray { message }) if message.contains("is an open network") => {
+                return Err(open_error());
+            }
+            other => other?,
+        };
+        match reply {
+            IpcMessage::Ok { message } => Ok(KickOutcome::Kicked {
+                message: clean_message(&message),
+            }),
+            IpcMessage::KickConfirm { targets, .. } => Ok(KickOutcome::NeedsConfirm {
+                rows: targets
+                    .into_iter()
+                    .take(1_000)
+                    .map(|t| KickRow {
+                        hostname: t.hostname.as_deref().map(clean_name),
+                        short_id: clean_name(&t.short_id),
+                    })
+                    .collect(),
+            }),
+            _ => Err(unexpected("kick")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_timeout_default_is_30s() {
+        assert_eq!(JOIN_TIMEOUT, Duration::from_secs(30));
+        let admin = RayAdmin::new(RayClient::new("/nonexistent.sock"));
+        assert_eq!(admin.join_timeout(), Duration::from_secs(30));
+        assert_eq!(admin.socket_owner(), SocketOwner::Root);
+    }
+
+    #[test]
+    fn expiry_parses_units_and_bounds() {
+        assert_eq!(parse_expiry("7d").unwrap(), Duration::from_secs(7 * 86_400));
+        assert_eq!(parse_expiry("12h").unwrap(), Duration::from_secs(43_200));
+        assert_eq!(parse_expiry("30m").unwrap(), Duration::from_secs(1_800));
+        assert_eq!(parse_expiry("90s").unwrap(), Duration::from_secs(90));
+        for bad in [
+            "",
+            "d",
+            "7",
+            "7w",
+            "-1d",
+            "1.5h",
+            "30s",
+            "366d",
+            "99999999999999999999d",
+        ] {
+            assert!(parse_expiry(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn invite_code_debug_is_redacted() {
+        let code = InviteCode {
+            network_key: "n".into(),
+            coordinator: "c".into(),
+            secret: vec![7; 16],
+            len: 110,
+        };
+        assert_eq!(format!("{code:?}"), "InviteCode([redacted])");
+        let created = CreatedInvite {
+            code: "SECRETCODE".into(),
+            id: "ab12".into(),
+            expires_secs: 60,
+            reusable: false,
+            hostname: None,
+        };
+        assert!(!format!("{created:?}").contains("SECRETCODE"));
+    }
+
+    #[test]
+    fn users_are_checked() {
+        assert!(check_users(&[]).is_ok());
+        assert!(check_users(&["alice".into(), "*".into(), "svc_1.x".into()]).is_ok());
+        for bad in ["", "-oProxy", "a b", "a;b", "é"] {
+            assert!(check_users(&[bad.into()]).is_err(), "{bad:?}");
+        }
+        assert!(check_users(&vec!["a".to_owned(); MAX_USERS + 1]).is_err());
+    }
+
+    #[test]
+    fn hostnames_are_one_dns_label() {
+        assert!(check_hostname("build-01").is_ok());
+        for bad in ["", "-a", "a-", "a.b", "a b", &"x".repeat(64)] {
+            assert!(check_hostname(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn permission_fixes_name_the_command() {
+        use super::super::client::{APP_MODE_FIX, OPERATOR_FIX, permission_fix};
+        assert_eq!(
+            permission_fix(
+                "permission denied: this user is not authorized to control rayfish.?\
+                 Grant access with: sudo ray set-operator <user>"
+            ),
+            OPERATOR_FIX
+        );
+        assert_eq!(
+            permission_fix(
+                "permission denied: run ray as the macOS user who connected the Rayfish app"
+            ),
+            APP_MODE_FIX
+        );
+    }
+}
