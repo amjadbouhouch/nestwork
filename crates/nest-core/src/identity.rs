@@ -7,9 +7,8 @@
 //! The helpers in `private_fs` (private dir, private file read, atomic write) are
 //! shared with `approvals` (crate-private; merged with S3's helpers later).
 //!
-//! Known limit: file and dir owners are not compared to our uid (std has no
-//! `getuid` without `unsafe`/`libc`). Mode bits and symlink checks still apply,
-//! and a 0600/0700 path owned by another uid is not readable by us anyway.
+//! Owners: every private dir and file must be owned by our uid (`rustix`'s
+//! safe `getuid`, slice S6), besides the mode and symlink checks.
 
 use std::fmt;
 use std::path::Path;
@@ -340,6 +339,18 @@ pub(crate) mod private_fs {
         }
     }
 
+    /// Our real uid (safe wrapper; no `unsafe` in our code).
+    pub(crate) fn current_uid() -> u32 {
+        rustix::process::getuid().as_raw()
+    }
+
+    fn not_owned(path: &Path, owner: u32, uid: u32) -> NestError {
+        NestError::Config(format!(
+            "{} is owned by uid {owner}, not by you (uid {uid}); Nestwork refuses to use it",
+            path.display()
+        ))
+    }
+
     /// Identity of a file system object.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct FileId {
@@ -391,6 +402,11 @@ pub(crate) mod private_fs {
 
     /// Create `dir` 0700 if missing (missing parents too, also 0700), then check it.
     pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+        ensure_private_dir_owned(dir, current_uid())
+    }
+
+    /// [`ensure_private_dir`] with the owner uid given (tests simulate another uid).
+    pub(crate) fn ensure_private_dir_owned(dir: &Path, uid: u32) -> Result<()> {
         match fs::symlink_metadata(dir) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -406,12 +422,17 @@ pub(crate) mod private_fs {
             }
             Err(e) => return Err(e.into()),
         }
-        check_private_dir(dir).map(|_| ())
+        check_private_dir_owned(dir, uid).map(|_| ())
     }
 
-    /// `dir` must be a real directory (not a symlink) with no group/other bits.
-    /// Returns its identity for a later "still the same dir" check.
+    /// `dir` must be a real directory (not a symlink) owned by us with no
+    /// group/other bits. Returns its identity for a later "still the same dir" check.
     pub(crate) fn check_private_dir(dir: &Path) -> Result<FileId> {
+        check_private_dir_owned(dir, current_uid())
+    }
+
+    /// [`check_private_dir`] with the owner uid given (tests simulate another uid).
+    pub(crate) fn check_private_dir_owned(dir: &Path, uid: u32) -> Result<FileId> {
         let meta = match fs::symlink_metadata(dir) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -429,6 +450,9 @@ pub(crate) mod private_fs {
                 "{} is not a directory",
                 dir.display()
             )));
+        }
+        if meta.uid() != uid {
+            return Err(not_owned(dir, meta.uid(), uid));
         }
         let mode = meta.mode() & 0o777;
         if mode & 0o077 != 0 {
@@ -480,6 +504,9 @@ pub(crate) mod private_fs {
                 "{} is not a regular file",
                 path.display()
             )));
+        }
+        if meta.uid() != current_uid() {
+            return Err(not_owned(path, meta.uid(), current_uid()));
         }
         let mode = meta.mode() & 0o777;
         if mode & 0o077 != 0 {
@@ -579,6 +606,77 @@ pub(crate) mod private_fs {
         Ok(meta)
     }
 
+    /// Open (creating if missing) a 0600 lock file that holds no data. Refuses
+    /// a symlink (`O_NOFOLLOW`), anything but a regular file (checked before
+    /// opening, so a FIFO cannot block us), and a file owned by another uid.
+    /// The parent must already be a private dir.
+    pub(crate) fn open_lock_file(path: &Path) -> Result<File> {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() => return Err(symlink_refused(path)),
+            Ok(m) if !m.is_file() => {
+                return Err(NestError::Config(format!(
+                    "{} is not a regular file; remove it",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(o_nofollow())
+            .open(path)
+            .map_err(|e| match fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_symlink() => symlink_refused(path),
+                _ => NestError::Io(e),
+            })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(NestError::Config(format!(
+                "{} is not a regular file; remove it",
+                path.display()
+            )));
+        }
+        let uid = current_uid();
+        if meta.uid() != uid {
+            return Err(not_owned(path, meta.uid(), uid));
+        }
+        if meta.mode() & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(file)
+    }
+
+    /// Take an exclusive lock on `file`, waiting at most `timeout`
+    /// (`NestError::Timeout` after). Blocking: call from `spawn_blocking`.
+    pub(crate) fn lock_exclusive(
+        file: &File,
+        what: &str,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(NestError::Timeout {
+                        op: format!("waiting for {what}"),
+                        after: timeout,
+                    });
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+    }
+
     /// Create `path` with `bytes` only if nothing exists there. The content
     /// appears all at once (temp file + hard link). `AlreadyExists` → Io error.
     pub(crate) fn create_private_file_once(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -594,7 +692,7 @@ pub(crate) mod private_fs {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::*;
 
@@ -823,6 +921,51 @@ mod tests {
                 .open(&link)
                 .is_err()
         );
+    }
+
+    /// Tests cannot chown, so the expected owner is changed instead.
+    #[test]
+    fn private_dir_owned_by_another_uid_is_refused() {
+        let (_t, paths) = home();
+        Identity::load_or_create(&paths).unwrap();
+        let me = private_fs::current_uid();
+        assert_eq!(std::fs::metadata(paths.home()).unwrap().uid(), me);
+        private_fs::check_private_dir_owned(paths.home(), me).unwrap();
+        let msg = private_fs::check_private_dir_owned(paths.home(), me + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains(&format!("owned by uid {me}")), "{msg}");
+        assert!(msg.contains(&format!("uid {}", me + 1)), "{msg}");
+    }
+
+    #[test]
+    fn lock_file_is_0600_and_refuses_symlink_and_fifo_like_paths() {
+        let (t, paths) = home();
+        private_fs::ensure_private_dir(paths.home()).unwrap();
+        let lock = paths.home().join("x.lock");
+        let f = private_fs::open_lock_file(&lock).unwrap();
+        assert_eq!(mode(&lock), 0o600);
+        private_fs::lock_exclusive(&f, "x", std::time::Duration::from_secs(1)).unwrap();
+        // A second handle (as another process would) times out.
+        let g = private_fs::open_lock_file(&lock).unwrap();
+        let err =
+            private_fs::lock_exclusive(&g, "x", std::time::Duration::from_millis(50)).unwrap_err();
+        assert!(matches!(err, NestError::Timeout { .. }), "{err}");
+        drop(f);
+        private_fs::lock_exclusive(&g, "x", std::time::Duration::from_secs(1)).unwrap();
+        // A symlink or a directory at the path is refused.
+        let link = paths.home().join("l.lock");
+        std::os::unix::fs::symlink(t.path().join("target"), &link).unwrap();
+        assert!(
+            private_fs::open_lock_file(&link)
+                .unwrap_err()
+                .to_string()
+                .contains("symlink")
+        );
+        assert!(!t.path().join("target").exists());
+        let dir = paths.home().join("d.lock");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(private_fs::open_lock_file(&dir).is_err());
     }
 
     #[test]

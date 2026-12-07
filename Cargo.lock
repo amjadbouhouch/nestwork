@@ -2143,6 +2143,7 @@ dependencies = [
  "rmp-serde",
  "russh",
  "russh-sftp",
+ "rustix",
  "serde",
  "sha2",
  "tempfile",

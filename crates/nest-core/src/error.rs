@@ -15,6 +15,20 @@ pub enum NestError {
     #[error("Rayfish is not running (no daemon at {})", socket.display())]
     RayUnavailable { socket: PathBuf },
 
+    /// Another `nestwork daemon` holds the single-instance lock of this home (S6).
+    #[error(
+        "a Nestwork engine is already running for this home (lock {} is held; control socket {})",
+        lock.display(),
+        socket.display()
+    )]
+    EngineAlreadyRunning { lock: PathBuf, socket: PathBuf },
+
+    /// The engine answered a control request with an error that has no
+    /// variant of its own (S6). `0` is the engine's message, control
+    /// characters removed.
+    #[error("engine: {0}")]
+    Engine(String),
+
     /// The daemon refused a mutation; `hint` says how to fix it
     /// (e.g. `sudo ray set-operator $USER`).
     #[error("Rayfish refused the request: permission denied. {hint}")]
@@ -146,9 +160,17 @@ pub enum NestError {
     )]
     UnknownEngine { fingerprint: String },
 
-    /// A fingerprint prefix matches more than one engine (S5).
-    #[error("fingerprint {prefix} matches {count} engines; give more characters")]
-    AmbiguousEngine { prefix: String, count: usize },
+    /// A fingerprint prefix matches more than one engine (S5). `candidates`
+    /// are the full fingerprints of every match (never peer-supplied text).
+    #[error(
+        "fingerprint {prefix} matches {} engines: {}; give the full fingerprint",
+        candidates.len(),
+        candidates.join(", ")
+    )]
+    AmbiguousEngine {
+        prefix: String,
+        candidates: Vec<String>,
+    },
 
     /// The other engine does not have this machine on its approved list.
     #[error("not approved by {peer}; run `nestwork approve` on {peer}")]

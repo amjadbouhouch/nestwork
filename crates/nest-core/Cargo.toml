@@ -10,6 +10,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Lets tests replace the control boundary's uid checks (Boundary setters).
+# Only nest-testkit enables it; shipped builds never do.
+test-boundary = []
+
 [dependencies]
 thiserror.workspace = true
 
@@ -29,6 +34,7 @@ rand.workspace = true          # S5: handshake nonces, key generation
 sha2.workspace = true          # S5: identity fingerprints
 toml.workspace = true          # S3/S5/S6: config.toml, known_peers.toml, approvals.toml
 tracing.workspace = true       # S1+: logging (never secrets; see AGENTS.md)
+rustix.workspace = true        # S6: getuid() for the control boundary and owner checks
 
 [dev-dependencies]
 tempfile.workspace = true
