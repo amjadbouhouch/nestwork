@@ -76,7 +76,7 @@ Run 2026-12-07, win1 = WSL2 Ubuntu (Path B, kernel 5.15.167.4-microsoft-standard
 | 1 | pass | | PEERS 1, ONLINE 1 |
 | 2 | pass | | `online direct 179.2ms` (Rayfish showed packet loss) |
 | 3 | pass | | 3/3, rtt 70–356 ms |
-| 4–5 | | | interactive: user runs `nestwork shell win1` |
+| 4–5 | pass | | interactive shell checked by user |
 | 6 | pass | | first connection printed `new host key SHA256:… (pinned)` |
 | 7 | pass | | `hello from win1` |
 | 8 | pass | | `win1:/home` (WSL) |
