@@ -397,8 +397,10 @@ writers=$(job_lines | grep -E ':[[:space:]]*write' | awk '{ print $1 }' | sort -
 [[ "$writers" == publish ]] || fail "jobs with write permissions: ${writers:-none}"
 [[ "$(job_lines | grep -c -E '^publish +(contents|id-token|attestations): write')" == 3 ]] \
     || fail "publish permissions are not contents/id-token/attestations: write"
-grep -qE '^permissions:$' "$wf" && [[ "$(awk '/^permissions:$/ { getline; print; exit }' "$wf")" == "  contents: read" ]] \
-    || fail "workflow default permissions are not contents: read"
+if ! grep -qE '^permissions:$' "$wf" \
+    || [[ "$(awk '/^permissions:$/ { getline; print; exit }' "$wf")" != "  contents: read" ]]; then
+    fail "workflow default permissions are not contents: read"
+fi
 ! grep -qE 'write-all|permissions: write' "$wf" || fail "blanket write permission"
 ok workflow_only_publish_writes
 
