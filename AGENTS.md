@@ -23,7 +23,7 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 - crates/nest-ui: menu bar app logic, pure Rust, no Tauri; built and tested on macOS and Linux (view, setup, install, agents, qr).
 - crates/nest-app: binary `nestwork-app` (`Nestwork` in the .app bundle; never name a bin `Nestwork`: on case-insensitive APFS it overwrites `nestwork`), Tauri glue only. Every Tauri dep under `cfg(target_os = "macos")`; other OSes build a stub (exit 2). `src/main.rs`: `--engine` runs the engine as the LaunchAgent (S-M4); else the tray app (one instance: `Paths::app_lock`). Commands in `src/commands/<window>.rs`; pages in `ui/`.
 - Home dir: `~/.nestwork`, or `$NEST_HOME` (absolute). All paths come from `nest_core::Paths`; never build them by hand.
-- Exit codes: 0 ok, 1 error, 2 usage or not yet implemented, 3 Rayfish daemon or engine not running. Mapping in `cmd/mod.rs`. Exception: `exec` and `shell` exit 255 for every failure after argument parsing (like OpenSSH; usage stays 2), so a remote `exit 1` stays distinguishable; remote exit status and 128+n for signals pass through.
+- Exit codes: 0 ok, 1 error, 2 usage or not yet implemented, 3 Rayfish daemon or engine not running. Mapping in `cmd/mod.rs`. Exception: `exec` and `shell` exit 255 for every failure after argument parsing (like OpenSSH; usage stays 2), so a remote `exit 1` stays distinguishable; remote exit status and 128+n for signals pass through. Windows: `exec`/`shell` keep 255; signal exits (128+n) use the remote's (Linux) numbering, and console events stand for signals (Ctrl-C INT, Ctrl-Break QUIT, window closed HUP, logoff/shutdown TERM; `cmd/session.rs`).
 
 ## Rules
 - Async = tokio. No blocking calls on runtime threads (use spawn_blocking for arboard/listeners).

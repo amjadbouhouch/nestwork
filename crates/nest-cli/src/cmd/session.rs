@@ -71,15 +71,49 @@ fn listen(sig: LocalSignal, tx: mpsc::Sender<LocalSignal>) -> io::Result<()> {
     Ok(())
 }
 
-/// Windows console events standing in for the signals (X-W4 refines this):
-/// Ctrl-C → INT, Ctrl-Break → QUIT, console closed → HUP, logoff or
-/// shutdown → TERM. TSTP has no counterpart and is not caught.
+/// A Windows console event (`HandlerRoutine` control types).
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleEvent {
+    CtrlC,
+    CtrlBreak,
+    /// The console window is closing (the process has ~5 s, then is killed).
+    Close,
+    Logoff,
+    Shutdown,
+}
+
+/// The console events that stand for `sig` on Windows, chosen so a session
+/// ends with the code its Unix counterpart gives: Ctrl-C → INT (130, like
+/// Ctrl-C on Unix), Ctrl-Break → QUIT (131, the other keyboard signal),
+/// console window closed → HUP (129, as when a Unix terminal window
+/// closes), logoff or shutdown → TERM (143). TSTP has no counterpart.
+///
+/// In a raw-mode `shell`, Ctrl-C is a key (sent to the peer as 0x03), never
+/// this event; Ctrl-Break stays a console event in every mode, so it is the
+/// local way to end a stuck session besides `~.`.
+#[cfg(any(windows, test))]
+pub fn console_events_for(sig: LocalSignal) -> &'static [ConsoleEvent] {
+    match sig {
+        LocalSignal::Int => &[ConsoleEvent::CtrlC],
+        LocalSignal::Quit => &[ConsoleEvent::CtrlBreak],
+        LocalSignal::Hup => &[ConsoleEvent::Close],
+        LocalSignal::Term => &[ConsoleEvent::Logoff, ConsoleEvent::Shutdown],
+        LocalSignal::Tstp => &[],
+    }
+}
+
+/// Spawn a task per console event of `sig` ([`console_events_for`]) that
+/// sends `sig` to `tx` each time it arrives. tokio's handler keeps the
+/// process alive after a close, logoff or shutdown event until we exit, so
+/// the session is closed before the console goes.
 #[cfg(windows)]
 fn listen(sig: LocalSignal, tx: mpsc::Sender<LocalSignal>) -> io::Result<()> {
     use tokio::signal::windows;
     macro_rules! forward {
         ($stream:expr) => {{
             let mut stream = $stream?;
+            let tx = tx.clone();
             tokio::spawn(async move {
                 while stream.recv().await.is_some() {
                     if tx.send(sig).await.is_err() {
@@ -89,12 +123,14 @@ fn listen(sig: LocalSignal, tx: mpsc::Sender<LocalSignal>) -> io::Result<()> {
             });
         }};
     }
-    match sig {
-        LocalSignal::Int => forward!(windows::ctrl_c()),
-        LocalSignal::Quit => forward!(windows::ctrl_break()),
-        LocalSignal::Hup => forward!(windows::ctrl_close()),
-        LocalSignal::Term => forward!(windows::ctrl_shutdown()),
-        LocalSignal::Tstp => {}
+    for event in console_events_for(sig) {
+        match event {
+            ConsoleEvent::CtrlC => forward!(windows::ctrl_c()),
+            ConsoleEvent::CtrlBreak => forward!(windows::ctrl_break()),
+            ConsoleEvent::Close => forward!(windows::ctrl_close()),
+            ConsoleEvent::Logoff => forward!(windows::ctrl_logoff()),
+            ConsoleEvent::Shutdown => forward!(windows::ctrl_shutdown()),
+        }
     }
     Ok(())
 }
@@ -122,8 +158,8 @@ pub fn stop_signals(
                 r.restore();
             }
             say(&format!(
-                "SIG{} again; not waiting for the session to close",
-                again.name()
+                "{} again; not waiting for the session to close",
+                again.label()
             ));
             end(128 + again.number());
         }
@@ -144,4 +180,36 @@ pub async fn finish(session: SshSession, result: nest_core::Result<Outcome>) -> 
         say(&msg);
     }
     Ok(outcome.exit_code())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each console event stands for one signal, and ends a session with the
+    /// code that signal gives on Unix.
+    #[test]
+    fn console_events_end_sessions_with_the_unix_codes() {
+        let all = [
+            LocalSignal::Int,
+            LocalSignal::Quit,
+            LocalSignal::Hup,
+            LocalSignal::Term,
+            LocalSignal::Tstp,
+        ];
+        let code = |event: ConsoleEvent| {
+            let sigs: Vec<_> = all
+                .into_iter()
+                .filter(|s| console_events_for(*s).contains(&event))
+                .collect();
+            assert_eq!(sigs.len(), 1, "{event:?} → {sigs:?}");
+            Outcome::Interrupted(sigs[0]).exit_code()
+        };
+        assert_eq!(code(ConsoleEvent::CtrlC), 130);
+        assert_eq!(code(ConsoleEvent::CtrlBreak), 131);
+        assert_eq!(code(ConsoleEvent::Close), 129);
+        assert_eq!(code(ConsoleEvent::Logoff), 143);
+        assert_eq!(code(ConsoleEvent::Shutdown), 143);
+        assert!(console_events_for(LocalSignal::Tstp).is_empty());
+    }
 }
