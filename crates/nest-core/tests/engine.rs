@@ -68,7 +68,7 @@ async fn sockets_and_run_dir_are_private_and_status_round_trips() {
     let st = ControlClient::new(p).status().await.unwrap();
     assert_eq!(st.fingerprint, e.fingerprint());
     assert_eq!(st.control_socket, p.control_socket());
-    assert_eq!(st.link_socket, p.link_socket());
+    assert_eq!(st.link_socket, Some(p.link_socket()));
     assert!(!st.rayfish.reachable, "no Rayfish in tests");
     assert!(
         st.rayfish.detail.contains("not running"),

@@ -33,6 +33,7 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 - Never log invite codes, keys, clipboard text, or file contents. Log sizes and ids only.
 - Files with secrets (identity.key, approvals.toml, known_peers.toml) are created 0600 in a 0700 dir; refuse symlinks. Windows: an explicit protected DACL (owner = the user; only the user and SYSTEM) set at creation and checked on the open handle; home inside `%USERPROFILE%`; refuse reparse points (symlinks, junctions).
 - Every socket/frame reader has a max frame size and a read timeout.
+- Windows control socket = named pipe (`control/transport/pipe.rs`): random name per engine start, first-instance flag, DACL for the current user and SYSTEM only, remote clients rejected; name + engine pid + 32-byte proof (OS RNG, per start) in `run/control.pipe`; the engine sends the proof first on every connection (busy too); the client opens the pipe at identification level (`security_qos_flags`) and sends nothing until the server pid equals the record's and the first 32 bytes equal its proof (constant-time compare; never log the proof). Windows nest-link = loopback TCP + token in `run/link.port` (X-W3).
 - New wire structs: msgpack named maps (rmp_serde::to_vec_named); add fields with #[serde(default)].
 - lib.rs module list and main.rs subcommand list are fixed by S0; nest-ui `lib.rs` module list is fixed by S-M0; add files inside your module or cmd file only.
 - UI logic goes in nest-ui with tests; nest-app holds only Tauri glue.

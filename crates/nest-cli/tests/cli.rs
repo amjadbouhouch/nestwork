@@ -182,24 +182,20 @@ fn status_without_rayfish_exits_3() {
     );
 }
 
-/// Windows (X-W0): what needs the engine says it is not there yet and
-/// exits 2, without creating anything.
+/// Windows (X-W1): with no engine, `engine status` says it is not running
+/// and exits 3, without creating anything. The daemon itself:
+/// `tests/engine_pipe.rs`.
 #[cfg(windows)]
 #[test]
-fn daemon_is_not_yet_on_windows() {
+fn engine_status_without_an_engine_exits_3() {
     let home = TempHome::new().unwrap();
     let ray_socket = home.root().join("ray.sock");
     let before = tree(home.root());
-    for (args, what) in [
-        (&["daemon"][..], "the Nestwork engine"),
-        (&["machines"][..], "the Nestwork engine"),
-    ] {
-        let out = run(nestwork(&home, &ray_socket, args));
-        let err = stderr(&out);
-        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
-        assert!(err.contains("not yet on Windows"), "{args:?}: {err}");
-        assert!(err.contains(what), "{args:?}: {err}");
-    }
+    let out = run(nestwork(&home, &ray_socket, &["engine", "status"]));
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(err.contains("not running"), "{err}");
+    assert!(err.contains("nestwork daemon"), "{err}");
     assert_eq!(
         tree(home.root()),
         before,
