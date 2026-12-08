@@ -10,6 +10,15 @@
 //! session (restore, exit 128+n) rather than suspending it with the terminal
 //! raw; Ctrl-Z itself is sent to the peer. Without a terminal (no raw mode)
 //! SIGTSTP keeps its default and stops nestwork like any other program.
+//!
+//! Windows (X-W4): the console gives key events, not bytes, so input comes
+//! from [`console::ConsoleInput`], which encodes each key as xterm sends it
+//! ([`keys::encode_key`]); the `~.` escape and the rest of the session see
+//! the same bytes as on Unix. Raw mode makes Ctrl-C a key (0x03 to the
+//! peer). Ctrl-Break, closing the console window, logoff and shutdown end
+//! the session (`session::console_events_for`); a panic, an error, `~.` and
+//! a lost connection restore the console as on Unix. Resizes are read from
+//! the window ([`console::watch_sizes`]). Unix keeps reading raw stdin bytes.
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -17,10 +26,14 @@ use std::process::ExitCode;
 use nest_core::term::{self, Controls, LocalSignal, RawMode, SessionIo, TermSize, Terminal};
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
-#[cfg(unix)]
 use tokio::sync::mpsc;
 
 use super::{remote, session};
+
+#[cfg(any(windows, test))]
+pub(crate) mod console;
+#[cfg(any(windows, test))]
+mod keys;
 
 /// Open an interactive shell on a peer
 ///
@@ -86,9 +99,17 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         let (_machine, peer) = remote::resolve_peer(&args.peer).await?;
         let ssh = remote::connect(&peer, args.user.as_deref()).await?;
         let interactive = std::io::stdin().is_terminal();
+        let size = terminal_size();
         let pty = interactive.then(|| {
+            #[cfg(unix)]
             let term_env = std::env::var("TERM").ok();
-            term::pty_spec(term_env.as_deref(), terminal_size())
+            #[cfg(windows)]
+            let term_env = windows_term(
+                std::env::var("TERM").ok(),
+                crossterm::ansi_support::supports_ansi(),
+                peer.label(),
+            );
+            term::pty_spec(term_env.as_deref(), size)
         });
         if !interactive {
             session::say(&format!(
@@ -100,7 +121,6 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         if let Some(raw) = &raw {
             term::install_panic_hook(raw.restorer());
         }
-        // Windows: no SIGWINCH; resizes come with X-W4 (crossterm events).
         #[cfg(unix)]
         let resize = if interactive {
             Some(resize_events()?)
@@ -108,7 +128,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             None
         };
         #[cfg(windows)]
-        let resize = None;
+        let (stdin, stdout, stderr, resize) = windows_io(interactive, size)?;
         let controls = Controls {
             resize,
             stop: Some(session::stop_signals(
@@ -117,10 +137,17 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             )?),
             deadline: None,
         };
+        #[cfg(unix)]
         let io = SessionIo {
             stdin: term::detached_stdin()?,
             stdout: tokio::io::stdout(),
             stderr: tokio::io::stderr(),
+        };
+        #[cfg(windows)]
+        let io = SessionIo {
+            stdin,
+            stdout,
+            stderr,
         };
         let result = term::open_shell(&ssh, pty.as_ref(), raw.as_ref(), io, controls).await;
         // Already restored by open_shell; dropping makes sure before any message.
@@ -128,6 +155,87 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         session::finish(ssh, result).await
     })
     .await
+}
+
+/// `TERM` on Windows, where consoles set none (an explicit `TERM` wins).
+#[cfg(any(windows, test))]
+const WINDOWS_TERM: &str = "xterm-256color";
+
+/// The `TERM` for the peer's PTY on Windows: `$TERM` if set; else, with VT
+/// output (Windows Terminal, the console of Windows 10 and later),
+/// [`WINDOWS_TERM`], which is what they emulate and what [`keys`] encodes;
+/// else none, so the peer gets `dumb` and its programs send plain text an
+/// old console can show (`vt_output` false: VT processing could not be
+/// switched on, e.g. Windows before 10 or the "legacy console" option).
+#[cfg(any(windows, test))]
+fn windows_term(
+    env: Option<String>,
+    vt_output: bool,
+    peer: impl std::fmt::Debug,
+) -> Option<String> {
+    if let Some(t) = env.filter(|t| !t.is_empty()) {
+        return Some(t);
+    }
+    if vt_output {
+        return Some(WINDOWS_TERM.to_owned());
+    }
+    session::say(&format!(
+        "this console cannot show colors or cursor movement; the shell on {peer:?} \
+         gets TERM=dumb (Windows Terminal shows everything)"
+    ));
+    None
+}
+
+/// Boxed session ends, as the Windows input and output differ by console.
+#[cfg(windows)]
+type Input = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+#[cfg(windows)]
+pub(crate) type Output = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+
+/// `w` for session output on Windows: through [`console::ConsoleOut`] when
+/// it is a console (whose writer refuses bytes that are not UTF-8), as is
+/// when it is a file or pipe. `shell` and `exec` both use it.
+#[cfg(windows)]
+pub(crate) fn windows_output<W>(w: W, is_console: bool) -> Output
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    if is_console {
+        Box::new(console::ConsoleOut::new(w))
+    } else {
+        Box::new(w)
+    }
+}
+
+/// Windows session ends. With a console: input from console key events
+/// ([`console::ConsoleInput`]), resizes from [`console::watch_sizes`],
+/// output through [`console::ConsoleOut`], which follows the peer's
+/// cursor-key mode. Without (stdin redirected): stdin bytes as on Unix.
+/// Output to a console is made valid UTF-8 (the console writer refuses
+/// anything else); output to a file or pipe passes unchanged.
+#[cfg(windows)]
+fn windows_io(
+    interactive: bool,
+    size: Option<TermSize>,
+) -> std::io::Result<(Input, Output, Output, Option<mpsc::Receiver<TermSize>>)> {
+    let cursor = console::CursorMode::default();
+    let stdout_console = std::io::stdout().is_terminal();
+    let stdout: Output = if stdout_console && interactive {
+        Box::new(console::ConsoleOut::tracking(
+            tokio::io::stdout(),
+            cursor.clone(),
+        ))
+    } else {
+        windows_output(tokio::io::stdout(), stdout_console)
+    };
+    let stderr = windows_output(tokio::io::stderr(), std::io::stderr().is_terminal());
+    if !interactive {
+        return Ok((Box::new(term::detached_stdin()?), stdout, stderr, None));
+    }
+    let (resized_tx, resized_rx) = mpsc::channel(1);
+    let stdin = console::ConsoleInput::new(console::console_events()?, cursor, resized_tx);
+    let resize = console::watch_sizes(size, terminal_size, resized_rx, console::RESIZE_POLL);
+    Ok((Box::new(stdin), stdout, stderr, Some(resize)))
 }
 
 /// SIGWINCH → the new terminal size.
@@ -156,6 +264,30 @@ mod tests {
         assert!(stop_signals_for(true).contains(&LocalSignal::Tstp));
         assert!(!stop_signals_for(false).contains(&LocalSignal::Tstp));
         assert!(stop_signals_for(false).contains(&LocalSignal::Quit));
+    }
+
+    #[test]
+    fn windows_term_is_xterm_with_vt_output_and_dumb_without() {
+        assert_eq!(
+            windows_term(None, true, "desk").as_deref(),
+            Some(WINDOWS_TERM)
+        );
+        // No VT output (old console): no TERM, so the PTY gets `dumb`.
+        let none = windows_term(None, false, "desk");
+        assert_eq!(none, None);
+        assert_eq!(
+            term::pty_spec(none.as_deref(), None).term,
+            term::FALLBACK_TERM
+        );
+        // An explicit TERM wins either way.
+        for vt in [true, false] {
+            let t = windows_term(Some("screen-256color".into()), vt, "desk");
+            assert_eq!(t.as_deref(), Some("screen-256color"));
+        }
+        assert_eq!(
+            windows_term(Some(String::new()), true, "desk").as_deref(),
+            Some(WINDOWS_TERM)
+        );
     }
 
     #[test]

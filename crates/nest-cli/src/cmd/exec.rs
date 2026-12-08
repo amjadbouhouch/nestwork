@@ -93,10 +93,22 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             stop: Some(session::stop_signals(STOP, None)?),
             deadline: args.timeout.map(Duration::from_secs),
         };
+        #[cfg(unix)]
         let io = SessionIo {
             stdin: term::detached_stdin()?,
             stdout: tokio::io::stdout(),
             stderr: tokio::io::stderr(),
+        };
+        // Windows: a console refuses output that is not UTF-8 (X-W4).
+        #[cfg(windows)]
+        let io = {
+            use super::shell::windows_output;
+            use std::io::IsTerminal;
+            SessionIo {
+                stdin: term::detached_stdin()?,
+                stdout: windows_output(tokio::io::stdout(), std::io::stdout().is_terminal()),
+                stderr: windows_output(tokio::io::stderr(), std::io::stderr().is_terminal()),
+            }
         };
         let result = term::exec(&ssh, shell, &argv, io, controls).await;
         session::finish(ssh, result).await
