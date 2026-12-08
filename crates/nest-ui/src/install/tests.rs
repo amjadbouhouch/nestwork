@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+use nest_core::services::host_fw::{WINDOWS_RULE_REMOVE, WINDOWS_RULE_SCRIPT};
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -452,6 +454,145 @@ fn detail_is_a_short_clean_tail() {
         panic!()
     };
     assert!(detail.chars().count() <= DETAIL_CHARS + 1);
+}
+
+// ---------------------------------------------------------------------------
+// WINDOWS_SCRIPT (the elevated Windows script; run by scripts/install-test.ps1)
+
+/// The one line of `WINDOWS_SCRIPT` that starts with `prefix`.
+fn ps_line<'a>(prefix: &str) -> &'a str {
+    let lines: Vec<&str> = WINDOWS_SCRIPT
+        .lines()
+        .filter(|l| l.starts_with(prefix))
+        .collect();
+    assert_eq!(lines.len(), 1, "{prefix}: {lines:?}");
+    lines[0]
+}
+
+#[test]
+fn windows_script_carries_the_pinned_msi_and_this_rayfish() {
+    let msi = rayfish_asset("windows", "x86_64", "").expect("windows pin");
+    assert_eq!(
+        ps_line("$RayVersion = "),
+        format!("$RayVersion = '{RAYFISH_VERSION}'")
+    );
+    assert_eq!(
+        ps_line("$MsiUrl = "),
+        format!(
+            "$MsiUrl = 'https://github.com/rayfish/rayfish/releases/download/v{RAYFISH_VERSION}/{}'",
+            msi.name
+        )
+    );
+    assert_eq!(
+        ps_line("$MsiSha256 = "),
+        format!("$MsiSha256 = '{}'", msi.sha256)
+    );
+    assert!(WINDOWS_SCRIPT.starts_with(&format!(
+        "# Nestwork: install, update or start Rayfish {RAYFISH_VERSION} on Windows x64"
+    )));
+}
+
+/// Golden: plain text, nothing to substitute, safe inside install.ps1's
+/// single-quoted here-string and in `irm | iex` (ASCII, LF).
+#[test]
+fn windows_script_is_plain_text_with_no_placeholder() {
+    let s = WINDOWS_SCRIPT;
+    assert!(s.is_ascii() && !s.contains('\r') && s.ends_with("exit 0\n"));
+    assert!(!s.contains("{}"), "format placeholder");
+    assert!(
+        !s.split('@').skip(1).step_by(2).any(|w| !w.is_empty()
+            && w.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')),
+        "@PLACEHOLDER@"
+    );
+    // install.ps1 holds it in @' ... '@: a line starting with '@ would end it.
+    assert!(!s.lines().any(|l| l.starts_with("'@")));
+    assert_eq!(
+        s.lines()
+            .filter(|l| *l == "# -- end of constants --")
+            .count(),
+        1
+    );
+    assert!(
+        s.lines()
+            .any(|l| l == "param([string]$Sid, [string]$Mode, [scriptblock]$Rule)")
+    );
+    // The modes the script accepts are WINDOWS_MODES, and only those.
+    let words: Vec<String> = WINDOWS_MODES.iter().map(|w| format!("'{w}'")).collect();
+    assert!(
+        s.contains(&format!("if (@({}) -cnotcontains $Mode)", words.join(", "))),
+        "mode check"
+    );
+    for (mode, word) in Mode::ALL.iter().zip(WINDOWS_MODES) {
+        assert_eq!(mode.word(), word);
+    }
+    // Programs only by absolute path from fixed folders.
+    for line in [
+        "$Msiexec = Join-Path -Path ([Environment]::SystemDirectory) -ChildPath 'msiexec.exe'",
+        "$RayExe = Join-Path -Path ([Environment]::GetFolderPath('ProgramFiles')) -ChildPath 'Rayfish\\ray.exe'",
+        "$SetupParent = Join-Path -Path ([Environment]::GetFolderPath('CommonApplicationData')) -ChildPath 'Nestwork'",
+    ] {
+        assert!(s.lines().any(|l| l == line), "{line}");
+    }
+    // Nothing comes from the environment (a user variable can shadow a system
+    // one); the only `$env:` lines are the two that close it.
+    let env_lines: Vec<&str> = s
+        .lines()
+        .filter(|l| l.to_ascii_lowercase().contains("$env:"))
+        .collect();
+    assert_eq!(env_lines, WINDOWS_LOCKDOWN);
+}
+
+/// The two lines that keep the calling account's modules and programs out
+/// of the elevated process (a module or a `Join-Path.ps1` the user can write
+/// would otherwise run as administrator).
+const WINDOWS_LOCKDOWN: [&str; 2] = [
+    "$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')",
+    "$env:Path = [Environment]::SystemDirectory + ';' + $PSHOME",
+];
+
+/// They come first: right after `param`, before anything that could look up
+/// a command (scripts/install-test.ps1 runs the script with a hostile module
+/// folder and PATH to prove it).
+#[test]
+fn windows_script_closes_module_path_and_path_first() {
+    let code: Vec<&str> = WINDOWS_SCRIPT
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .collect();
+    assert_eq!(
+        code[0],
+        "param([string]$Sid, [string]$Mode, [scriptblock]$Rule)"
+    );
+    assert_eq!(code[1..3], WINDOWS_LOCKDOWN);
+}
+
+/// The rule scripts as `scripts/release-test.sh` and `scripts/install-test.ps1`
+/// read them from host_fw.rs (they run without cargo): the lines between
+/// `pub const NAME: &str = "\` and `";`. That reading gives the constants
+/// exactly, and they fit where install.ps1 puts them (a single-quoted
+/// here-string; the add script as one block argument).
+#[test]
+fn windows_rule_scripts_read_from_source_equal_the_constants() {
+    let source = include_str!("../../../nest-core/src/services/host_fw.rs");
+    let read = |name: &str| {
+        let start = format!("pub const {name}: &str = \"\\");
+        source
+            .lines()
+            .skip_while(|l| *l != start)
+            .skip(1)
+            .take_while(|l| *l != "\";")
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+    };
+    assert_eq!(read("WINDOWS_RULE_SCRIPT"), WINDOWS_RULE_SCRIPT);
+    assert_eq!(read("WINDOWS_RULE_REMOVE"), WINDOWS_RULE_REMOVE);
+    for text in [WINDOWS_RULE_SCRIPT, WINDOWS_RULE_REMOVE] {
+        assert!(text.is_ascii() && !text.contains(['\\', '"']), "{text}");
+        assert!(!text.lines().any(|l| l.starts_with("'@")), "{text}");
+    }
+    assert!(WINDOWS_RULE_SCRIPT.starts_with("& {\n") && WINDOWS_RULE_SCRIPT.ends_with("\n}\n"));
+    assert_eq!(WINDOWS_RULE_REMOVE.lines().count(), 1);
 }
 
 /// Production header, test assignments, production body.

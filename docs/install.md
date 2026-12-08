@@ -1,14 +1,16 @@
-# Install Nestwork (macOS and Linux)
+# Install Nestwork
 
-Every release has an `install.sh` next to its archives. It installs **that release only**, for
-your user, without sudo, and checks what it downloads against the SHA-256 of each archive written
-into it when the release was built. Windows gets `install.ps1` later.
+Every release has an `install.sh` (macOS, Linux) and an `install.ps1` (Windows) next to its
+archives. Each installs **that release only**, for your user, without sudo or administrator
+rights, and checks what it downloads against the SHA-256 of each archive written into it when
+the release was built. Sections 1 to 8 are about `install.sh`; Windows is section 9.
 
 | OS | What | Where |
 |---|---|---|
 | macOS (Apple silicon, Intel) | `Nestwork.app` (menu bar app and engine) | `/Applications` if your account may write there (admin accounts, the default), else `~/Applications` |
 | macOS | `nestwork` command | `~/.local/bin/nestwork` |
 | Linux (x86_64, aarch64) | `nestwork` command and engine (static, any distro) | `~/.local/bin/nestwork` |
+| Windows (x64; ARM64 runs the x64 build) | `nestwork.exe` command and engine; no app yet | `%LOCALAPPDATA%\Programs\Nestwork\nestwork.exe` (section 9) |
 
 It needs `curl` (or `wget`), `tar` and `sha256sum` (or `shasum`). It never changes `~/.nestwork`
 (your engine key, approvals, known peers; it only looks for a running engine's socket there),
@@ -157,4 +159,156 @@ Privacy & Security → **Open Anyway**); see [app-install.md](app-install.md) §
 
 Each release lists `nestwork-vX.Y.Z-<os>-<arch>.tar.gz` (`macos-arm64`, `macos-x86_64`,
 `linux-x86_64`, `linux-aarch64`). Unpack it, put `bin/nestwork` on your `PATH`, and on macOS
-move `Nestwork.app` to `/Applications`.
+move `Nestwork.app` to `/Applications`. Windows: `nestwork-vX.Y.Z-windows-x86_64.zip` holds
+`nestwork.exe` and the license files; unpack it and put its folder on your `PATH`.
+
+## 9. Windows (`install.ps1`)
+
+Windows 10 or 11 on x64. Windows on ARM64 gets the x64 build (Windows runs it by emulation;
+the installer says so); other processors are refused before anything is written. It runs in
+Windows PowerShell 5.1 (built in) and PowerShell 7. Use a **normal** PowerShell window: in a
+window opened with "Run as administrator" it stops and changes nothing, because Nestwork
+installs for your own account. It never asks for administrator rights, except with
+`-WithRayfish`, which asks once (below).
+
+```powershell
+irm https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.ps1 | iex
+```
+
+This version only (the URL is the pin, as in section 2):
+
+```powershell
+irm https://github.com/amjadbouhouch/nestwork/releases/download/v0.2.0/install.ps1 | iex
+```
+
+What it does:
+
+- Downloads `nestwork-vX.Y.Z-windows-x86_64.zip` into a new folder in `%TEMP%`, checks its
+  SHA-256 (a mismatch installs nothing), unpacks it and deletes the temp folder.
+- Puts `nestwork.exe`, `LICENSE-MIT`, `LICENSE-APACHE` and `THIRD-PARTY-LICENSES.html` into
+  `%LOCALAPPDATA%\Programs\Nestwork\`.
+- Adds that folder to your **user** `PATH` once (an entry already there is not added again), and
+  to the current window. New terminals find `nestwork`. If another `nestwork.exe` comes first on
+  `PATH`, it warns.
+- No Start menu entry, no autostart and no app yet: start the engine with `nestwork daemon`.
+- Windows Firewall: your machines reach this computer through one rule, `Nestwork-Mesh-In`
+  (inbound, from and to mesh addresses `200::/7` only, every port, no edge traversal). The
+  installer never changes the firewall without administrator rights. With `-WithRayfish`, when
+  Rayfish needs the administrator prompt, that same prompt adds the rule too (below). When
+  Rayfish is already right there is no prompt; then, as without `-WithRayfish`, the installer
+  checks read only whether the rule is there and, if it is not (or it cannot tell), prints the
+  fixed script to run once in PowerShell opened as Administrator. `nestwork status` and
+  `nestwork open` print the same script when the firewall may block your machines.
+
+Same version already installed: it says so and does not replace `nestwork.exe`; it only deletes
+old copies left by an earlier upgrade (below) and puts the `PATH` entry back if it is missing.
+Upgrade: it stops your own programs that run from `%LOCALAPPDATA%\Programs\Nestwork` (the
+engine, a `nestwork shell`), by process id, and replaces `nestwork.exe`. If it stopped the
+engine, it tells you to start it again with `nestwork daemon`; for other programs it says how
+many it stopped. If such a program cannot be stopped, the running file is renamed
+`nestwork.exe.old` (or `nestwork-<random>.old` when that name is taken), the new one takes its
+place, and the old file is deleted the next time the installer runs. Downgrade works and warns,
+as in section 3.
+
+Options are switches, or environment variables set before the one-liner (`iex` passes no
+arguments). A variable must be `1` or unset; anything else stops the installer (exit 2):
+
+| Switch | Variable | Does |
+|---|---|---|
+| `-WithRayfish` | `$env:NESTWORK_WITH_RAYFISH = '1'` | also installs Rayfish and the firewall rule (below) |
+| `-Uninstall` | `$env:NESTWORK_UNINSTALL = '1'` | removes Nestwork |
+| `-Purge` | `$env:NESTWORK_PURGE = '1'` | with `-Uninstall`: also deletes `%USERPROFILE%\.nestwork`, after asking |
+| `-Yes` | `$env:NESTWORK_YES = '1'` | with `-Purge`: deletes without asking |
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.ps1))) -WithRayfish
+```
+
+A variable stays set in that window; `Remove-Item Env:NESTWORK_UNINSTALL` clears it. The
+one-liner never closes the window: its exit code (0 done, 1 error, 2 usage) is in
+`$LASTEXITCODE`. Saved as a file and run with `-File`, it exits with that code.
+
+**Uninstall** (`-Uninstall`): stops your programs that run from the install folder, by process
+id, removes `%LOCALAPPDATA%\Programs\Nestwork` and its `PATH` entry. `%USERPROFILE%\.nestwork`
+stays (engine key, approvals). With `-Purge` it asks first (`[y/N]`; only `y`, `Y`, `yes` or `YES` deletes)
+and removes nothing unless you say yes; where it cannot ask (no console, as in a scheduled
+task), it stops unless you add `-Yes` (or `NESTWORK_YES=1`). A link inside that folder is removed
+without touching what it points to. With `NEST_HOME` set, that folder is not deleted. Running
+it again is harmless. Rayfish stays installed; remove it with Settings > Apps > Installed apps >
+Rayfish > Uninstall. The firewall rule `Nestwork-Mesh-In` stays too: unless the installer finds
+it gone, it prints the fixed line that removes it (only a rule of that name in group `Nestwork`),
+to run once in PowerShell opened as Administrator; running it twice is harmless. When it cannot
+check (for example, a standard account may not read firewall rules), it prints that line too.
+
+**Rayfish** (`-WithRayfish`, x64 only): first, without administrator rights, it looks at
+`%ProgramFiles%\Rayfish\ray.exe` and the `rayfish` service.
+
+- The version this release names (or a newer one), running, and your account may control it
+  (checked with a read-only `ray invite … list`): nothing to do, no prompt.
+- Running, but Rayfish says your account may not control it: the prompt below only runs
+  `ray set-operator <your account>`.
+- Running, but the check gets no clear answer: no prompt; it prints how to run
+  `ray set-operator` yourself.
+- An older version: it updates it. A newer version: it warns and leaves it alone (never a
+  downgrade).
+- The version this release names or a newer one, installed but stopped: the prompt below only
+  starts the service (at most 30 seconds to ask, then at most 30 seconds to wait for it). If your account still may not control it afterwards, it
+  says so; run the installer again with `-WithRayfish` to give it access.
+- `ray.exe` is there but `ray --version` cannot be read: it stops (exit 1) and changes nothing.
+
+Otherwise Windows asks **once** for administrator permission (the prompt names Windows
+PowerShell). The elevated part is a fixed script built into `install.ps1` at release time; it
+gets only your account's SID (local, domain or Microsoft Entra ID; checked before and inside
+it) and one fixed word for what to do. No file of yours is run. To install or update, it:
+
+1. Makes `%ProgramData%\Nestwork\setup\<random>`, which only SYSTEM and Administrators can
+   change. If `%ProgramData%\Nestwork` or its `setup` folder already exists as a link, or is
+   owned by anyone else, it stops.
+2. Downloads Rayfish's `ray-windows-x86_64.msi` there (at most 5 minutes for the whole
+   download) and checks its pinned SHA-256 (a mismatch installs nothing).
+3. Runs `msiexec /i … /qn /norestart` (at most 15 minutes; a "restart needed" result counts as
+   done). Its log is `%ProgramData%\Nestwork\setup\msiexec.log`: kept, and named in the error,
+   when the install fails or runs out of time; deleted after a good install.
+4. Runs `ray set-operator <your account>`, so your account may control Rayfish, and waits up to
+   30 seconds for the service to run. Rayfish has one operator account: this replaces any other
+   account that controlled it (the same holds for the prompt that only gives access).
+5. Deletes the download folder.
+
+In every case, once Rayfish is set up (installed, updated, started or given to your account),
+the same run adds the firewall rule `Nestwork-Mesh-In`, or updates it in place when an earlier
+run made it (never a second copy). If a rule of that name that Nestwork did not make (another
+group) is in the way, it changes nothing and says so; the installer still reports Rayfish's
+result, then the rule's error and the script to run as Administrator to see why (exit 1). When
+the elevated part fails before Rayfish is set up, the rule is not touched.
+
+The installer waits up to 30 minutes for the elevated part. If you close the prompt or answer
+No, it says so and exits 1; Nestwork itself stays installed. Run the installer again with
+`-WithRayfish` to retry. When something fails, the message says which step (download, checksum,
+msiexec, set-operator, service start; for a service that does not start, look in Event Viewer
+under Windows Logs, System).
+
+What the elevated part protects against, and what it cannot: it runs Windows PowerShell with no
+profile, and before anything else it points its module path at the built-in modules only and
+its program path at `System32` and PowerShell's own folder, so commands or modules placed in
+your own folders cannot run with administrator rights. It cannot protect against a program that
+already runs as your account and waits for the prompt: Windows does not treat the "Yes" prompt
+of an administrator account as a security boundary, and such a program can also reach the
+elevated PowerShell in other ways (for example the `COR_PROFILER` environment variables). If
+you do not trust what runs in your account, do not use `-WithRayfish`; install Rayfish yourself
+as below.
+
+Without `-WithRayfish`, install Rayfish yourself from its release (`ray-windows-x86_64.msi`, the
+version the release notes name), then in PowerShell opened as Administrator:
+`& "$env:ProgramFiles\Rayfish\ray.exe" set-operator <account>`, where `<account>` is what
+`whoami` prints in your normal window.
+
+**Verify before you run** (as in section 5):
+
+```powershell
+irm https://github.com/amjadbouhouch/nestwork/releases/download/v0.2.0/install.ps1 -OutFile install.ps1
+gh attestation verify install.ps1 --repo amjadbouhouch/nestwork
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`-ExecutionPolicy Bypass` applies to that one `powershell` process. A download cut off midway
+runs nothing: the whole script is one function, called on its last line.

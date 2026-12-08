@@ -55,7 +55,9 @@ fail() {
 fx="$tmp/fx"
 mkdir -p "$fx"
 echo '<html></html>' >"$fx/notices.html"
-# make_release <version>: the four archives under $tmp/srv/v<version>.
+# make_release <version>: the four Unix archives under $tmp/srv/v<version>,
+# and a stand-in for the Windows zip (install.sh never fetches it; rendering
+# needs all five, scripts/install-test.ps1 tests the real one).
 make_release() {
     local v=$1 d="$fx/$1" app
     mkdir -p "$d/app/Nestwork.app/Contents/MacOS" "$d/app/Nestwork.app/Contents/Resources" \
@@ -87,6 +89,7 @@ EOF
         "$root/scripts/package-release.sh" --platform "$p" --version "$v" --cli "$d/nestwork" \
             ${with_app[@]+"${with_app[@]}"} --notices "$fx/notices.html" --out "$tmp/srv/v$v" >/dev/null
     done
+    echo "windows stand-in $v" >"$tmp/srv/v$v/nestwork-v$v-windows-x86_64.zip"
 }
 for v in "$OLD" "$V" "$NEW"; do make_release "$v"; done
 

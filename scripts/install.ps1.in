@@ -1,0 +1,866 @@
+# Nestwork @VERSION@ installer for Windows (docs/install.md).
+#
+#   irm https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.ps1 | iex
+#   irm https://github.com/amjadbouhouch/nestwork/releases/download/v@VERSION@/install.ps1 | iex
+#
+# Options, as environment variables (iex takes no arguments) or as switches:
+#   $env:NESTWORK_WITH_RAYFISH = '1'   -WithRayfish   also install Rayfish and the firewall rule (x64; one UAC prompt)
+#   $env:NESTWORK_UNINSTALL = '1'      -Uninstall     remove Nestwork; keeps %USERPROFILE%\.nestwork
+#   $env:NESTWORK_PURGE = '1'          -Purge         with -Uninstall: delete %USERPROFILE%\.nestwork too (asks first)
+#   $env:NESTWORK_YES = '1'            -Yes           with -Uninstall -Purge: do not ask
+#   & ([scriptblock]::Create((irm <url of install.ps1>))) -Uninstall
+#
+# Rendered by `scripts/release-steps.sh render-install-ps1` from
+# scripts/install.ps1.in: the version, the download URL, the SHA-256 of the
+# Windows archive, the elevated Rayfish script and the Windows Firewall rule
+# scripts are baked in, so this file installs exactly one version and checks
+# its download against that hash. It installs for the current user, without
+# administrator rights, into %LOCALAPPDATA%\Programs\Nestwork; only
+# -WithRayfish asks Windows for administrator permission, once. Without it,
+# it prints the firewall rule script to run once as Administrator.
+#
+# Everything is inside one function; the last line calls it, so a download
+# cut short runs nothing.
+# The switches are read by Invoke-NestworkInstaller, from this scope.
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Read by Invoke-NestworkInstaller.')]
+[CmdletBinding()]
+param(
+    [switch]$Uninstall,
+    [switch]$Purge,
+    [switch]$Yes,
+    [switch]$WithRayfish
+)
+
+function Invoke-NestworkInstaller {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'The installer talks to the person running it.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidGlobalVars', '', Justification = 'Under iex the exit code goes to $global:LASTEXITCODE; exit would close the window.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'An installer: changing this account''s files and PATH is the job; there is no -WhatIf.')]
+    param()
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+
+    $NestworkVersion = '@VERSION@'
+    # Release downloads: <BaseUrl>v<version>/<archive>.
+    $BaseUrl = '@BASE_URL@'
+    $ArchiveSha256 = '@SHA256_WINDOWS_X86_64@'
+    $RayfishVersion = '@RAYFISH_VERSION@'
+    # The fixed script -WithRayfish runs elevated: WINDOWS_SCRIPT of
+    # crates/nest-ui/src/install.rs, copied in at render time.
+    $ElevatedScript = @'
+@WINDOWS_ELEVATED_SCRIPT@
+'@
+    # The Windows Firewall rule Nestwork-Mesh-In that lets your machines in,
+    # and its removal: WINDOWS_RULE_SCRIPT and WINDOWS_RULE_REMOVE of
+    # crates/nest-core/src/services/host_fw.rs, copied in at render time. The
+    # elevated run gets the first as its rule; otherwise both are printed for
+    # the person to run as Administrator.
+    $RuleScript = @'
+@WINDOWS_RULE_SCRIPT@
+'@
+    $RuleRemove = @'
+@WINDOWS_RULE_REMOVE@
+'@
+    # Whether the rule is there, read only, in a child Windows PowerShell
+    # (Get-MeshRuleState gives it a deadline): one line, `nestwork-rule`
+    # and present (group Nestwork, on), disabled, missing or unknown. Not
+    # found is told from every other error (access denied, firewall service
+    # stopped) by its error id, as nest-core's host_fw check does.
+    $MeshRuleCheck = @'
+$ErrorActionPreference = 'Stop'
+$state = 'unknown'
+try {
+    $r = @(Get-NetFirewallRule -Name 'Nestwork-Mesh-In' -PolicyStore PersistentStore)
+    if ($r.Count -eq 1 -and [string]$r[0].Group -ceq 'Nestwork') {
+        $state = 'disabled'
+        if ([string]$r[0].Enabled -eq 'True') {
+            $state = 'present'
+        }
+    }
+} catch {
+    if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') {
+        $state = 'missing'
+    }
+}
+'nestwork-rule ' + $state
+'@
+    # How long to wait for the elevated script: longer than the sum of its
+    # own limits ($DownloadSeconds + $MsiSeconds + $OperatorSeconds +
+    # $ServiceSeconds there; scripts/install-test.ps1 checks the margin).
+    $ElevatedWaitSeconds = 1800
+    # A local, domain or Microsoft Entra ID user; the elevated script checks
+    # the same pattern (scripts/install-test.ps1 compares the two).
+    $SidPattern = '^S-1-(5-21|12-1)-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}\z'
+    $VersionPattern = '(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})'
+    $Files = @('nestwork.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-LICENSES.html')
+    # Where the elevated script keeps msiexec's log after a failed install.
+    $MsiLog = Join-Path -Path ([Environment]::GetFolderPath('CommonApplicationData')) -ChildPath 'Nestwork\setup\msiexec.log'
+    # Tmp: this run's download folder; Stopped: pids this run stopped;
+    # Engines: how many of them were `nestwork daemon`; RuleDone: the
+    # elevated run took care of the firewall rule (added it, or said why not).
+    $State = @{ Tmp = ''; Stopped = @(); Engines = 0; RuleDone = $false }
+
+    function Show-Line([string]$Text) {
+        Write-Host "nestwork-install: $Text"
+    }
+    function Show-Warning([string]$Text) {
+        Write-Host "nestwork-install: warning: $Text" -ForegroundColor Yellow
+    }
+    function Show-Error([string]$Text) {
+        Write-Host "nestwork-install: error: $Text" -ForegroundColor Red
+    }
+
+    # Ends the run with Code, after printing Text as an error.
+    function Exit-Installer([int]$Code, [string]$Text) {
+        $e = New-Object -TypeName System.Exception -ArgumentList $Text
+        $e.Data['NestworkExit'] = $Code
+        throw $e
+    }
+
+    # >>> system calls: the reads and writes of machine state that a test
+    # cannot point at a temp folder. scripts/install-test.ps1 swaps this block
+    # in its own copies; the release file carries it as written here.
+    function Get-OsArch {
+        try {
+            return [string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+        } catch {
+            $a = $env:PROCESSOR_ARCHITEW6432
+            if (-not $a) {
+                $a = $env:PROCESSOR_ARCHITECTURE
+            }
+            switch ($a) {
+                'AMD64' { return 'X64' }
+                'ARM64' { return 'Arm64' }
+                default { return [string]$a }
+            }
+        }
+    }
+    function Test-Elevated {
+        ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    function Get-UserSid {
+        [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    }
+    # The user PATH as stored (unexpanded, so %VAR% entries stay), or $null.
+    function Read-UserPath {
+        if (-not (Test-Path -LiteralPath 'HKCU:\Environment')) {
+            return $null
+        }
+        $key = Get-Item -LiteralPath 'HKCU:\Environment'
+        $value = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+        if ($null -eq $value) {
+            return $null
+        }
+        [pscustomobject]@{ Value = [string]$value; Kind = [string]$key.GetValueKind('Path') }
+    }
+    function Write-UserPath([string]$Value, [string]$Kind) {
+        if (-not (Test-Path -LiteralPath 'HKCU:\Environment')) {
+            $null = New-Item -Path 'HKCU:\Environment'
+        }
+        $null = New-ItemProperty -LiteralPath 'HKCU:\Environment' -Name 'Path' -Value $Value -PropertyType $Kind -Force
+        # Tell running programs (Explorer, so new terminals) that the user
+        # environment changed: .NET broadcasts WM_SETTINGCHANGE after any user
+        # variable write, and deleting one that does not exist changes nothing.
+        [Environment]::SetEnvironmentVariable('NESTWORK_INSTALLER_NO_SUCH_VARIABLE', $null, 'User')
+    }
+    # Starts FilePath elevated (the UAC prompt) and waits at most
+    # $ElevatedWaitSeconds. Returns its exit code, 1223 when the prompt was
+    # cancelled or refused, -1 when it was still running at the deadline.
+    function Invoke-ElevatedPowerShell([string]$FilePath, [string[]]$ArgumentList) {
+        $psi = New-Object -TypeName System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $FilePath
+        $psi.Arguments = $ArgumentList -join ' '
+        $psi.Verb = 'runas'
+        $psi.UseShellExecute = $true
+        try {
+            $p = [Diagnostics.Process]::Start($psi)
+        } catch {
+            for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) {
+                if ($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) {
+                    return 1223
+                }
+            }
+            throw
+        }
+        if (-not $p.WaitForExit($ElevatedWaitSeconds * 1000)) {
+            return -1
+        }
+        $p.ExitCode
+    }
+    # True when the person running this can answer a question: a console
+    # whose input is not redirected (`irm | iex` keeps the console's).
+    function Test-CanAsk {
+        if (-not [Environment]::UserInteractive) {
+            return $false
+        }
+        try {
+            return -not [Console]::IsInputRedirected
+        } catch {
+            return $false
+        }
+    }
+    # The answer typed, or $null when this host cannot read one
+    # (-NonInteractive).
+    function Read-Answer([string]$Prompt) {
+        try {
+            return [string](Read-Host -Prompt $Prompt)
+        } catch {
+            return $null
+        }
+    }
+    # The firewall rule Nestwork-Mesh-In, read only (no administrator rights
+    # needed): $MeshRuleCheck in Windows PowerShell, within 10 seconds.
+    # 'present', 'disabled', 'missing' or 'unknown' (also on no answer).
+    function Get-MeshRuleState {
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($MeshRuleCheck))
+        $r = Invoke-Captured -FilePath (Get-WindowsPowerShell) -Arguments "-NoProfile -NonInteractive -EncodedCommand $encoded" -Seconds 10
+        $m = [regex]::Match($r.Out, '(?m)^nestwork-rule (present|disabled|missing|unknown)\r?$')
+        if ($r.Code -eq 0 -and $m.Success) {
+            return $m.Groups[1].Value
+        }
+        'unknown'
+    }
+    # <<< system calls
+
+    # True when the environment variable Name is 1, false when unset or empty.
+    function Read-Flag([string]$Name) {
+        $v = [Environment]::GetEnvironmentVariable($Name)
+        if ([string]::IsNullOrEmpty($v)) {
+            return $false
+        }
+        if ($v -ceq '1') {
+            return $true
+        }
+        Exit-Installer 2 "$Name must be 1 or unset"
+    }
+
+    # A drive-absolute folder from the environment variable Name.
+    function Read-Folder([string]$Name) {
+        $v = [Environment]::GetEnvironmentVariable($Name)
+        if ([string]::IsNullOrEmpty($v) -or $v -notmatch '^[A-Za-z]:\\' -or -not (Test-Path -LiteralPath $v -PathType Container)) {
+            Exit-Installer 1 "$Name is not set to a folder; nothing was changed"
+        }
+        $v.TrimEnd('\')
+    }
+
+    # -1, 0 or 1 as version A is lower than, equal to or higher than B (X.Y.Z).
+    function Compare-Version([string]$A, [string]$B) {
+        $x = $A.Split('.')
+        $y = $B.Split('.')
+        for ($i = 0; $i -lt 3; $i++) {
+            if ([int]$x[$i] -lt [int]$y[$i]) {
+                return -1
+            }
+            if ([int]$x[$i] -gt [int]$y[$i]) {
+                return 1
+            }
+        }
+        0
+    }
+
+    # Runs FilePath Arguments for at most Seconds (then it is stopped).
+    # Returns Code (-1: did not start or did not finish), Out and Err.
+    function Invoke-Captured([string]$FilePath, [string]$Arguments, [int]$Seconds) {
+        $r = [pscustomobject]@{ Code = -1; Out = ''; Err = '' }
+        $psi = New-Object -TypeName System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $FilePath
+        $psi.Arguments = $Arguments
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        try {
+            $p = [Diagnostics.Process]::Start($psi)
+        } catch {
+            return $r
+        }
+        $out = $p.StandardOutput.ReadToEndAsync()
+        $err = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($Seconds * 1000)) {
+            try {
+                $p.Kill()
+            } catch {
+                Show-Warning "could not stop $FilePath (pid $($p.Id))"
+            }
+            return $r
+        }
+        if ($out.Wait(5000)) {
+            $r.Out = $out.Result
+        }
+        if ($err.Wait(5000)) {
+            $r.Err = $err.Result
+        }
+        $r.Code = $p.ExitCode
+        $r
+    }
+
+    # The version nestwork.exe at Path reports, or ''.
+    function Get-CliVersion([string]$Path) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+            return ''
+        }
+        $r = Invoke-Captured -FilePath $Path -Arguments '--version' -Seconds 10
+        if ($r.Code -eq 0 -and $r.Out -cmatch "^nestwork ($VersionPattern)\r?\n?$") {
+            return $Matches[1]
+        }
+        ''
+    }
+
+    # Paths equal after expanding %VAR% and dropping a trailing backslash.
+    function Test-SamePath([string]$A, [string]$B) {
+        $a2 = [Environment]::ExpandEnvironmentVariables($A).Trim().TrimEnd('\')
+        $b2 = [Environment]::ExpandEnvironmentVariables($B).Trim().TrimEnd('\')
+        [string]::Equals($a2, $b2, [StringComparison]::OrdinalIgnoreCase)
+    }
+
+    function Add-UserPathEntry([string]$InstallDir, [string]$Exe) {
+        $cur = Read-UserPath
+        $value = ''
+        $kind = 'ExpandString'
+        if ($null -ne $cur) {
+            $value = $cur.Value
+            $kind = $cur.Kind
+        }
+        $found = @($value.Split(';') | Where-Object { $_ -ne '' -and (Test-SamePath $_ $InstallDir) })
+        if ($found.Count -eq 0) {
+            $base = $value.TrimEnd(';')
+            if ($base -eq '') {
+                Write-UserPath -Value $InstallDir -Kind $kind
+            } else {
+                Write-UserPath -Value "$base;$InstallDir" -Kind $kind
+            }
+            Show-Line "added $InstallDir to your user PATH; new terminals find nestwork"
+        }
+        $here = @($env:Path.Split(';') | Where-Object { $_ -ne '' -and (Test-SamePath $_ $InstallDir) })
+        if ($here.Count -eq 0) {
+            $env:Path = $env:Path.TrimEnd(';') + ";$InstallDir"
+        }
+        $first = @(Get-Command -Name 'nestwork.exe' -CommandType Application -ErrorAction SilentlyContinue)
+        if ($first.Count -gt 0 -and -not (Test-SamePath $first[0].Source $Exe)) {
+            Show-Warning "another nestwork comes first on your PATH: $($first[0].Source)"
+        }
+    }
+
+    # True when an entry was removed.
+    function Remove-UserPathEntry([string]$InstallDir) {
+        $cur = Read-UserPath
+        if ($null -eq $cur) {
+            return $false
+        }
+        $parts = $cur.Value.Split(';')
+        $keep = @($parts | Where-Object { -not ($_ -ne '' -and (Test-SamePath $_ $InstallDir)) })
+        if ($keep.Count -eq $parts.Count) {
+            return $false
+        }
+        Write-UserPath -Value ($keep -join ';') -Kind $cur.Kind
+        $true
+    }
+
+    # Deletes Path and what is inside it. A link (symlink, junction) is
+    # removed itself; what it points at is never touched.
+    function Remove-Tree([string]$Path) {
+        $item = Get-Item -LiteralPath $Path -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            if ($item.PSIsContainer) {
+                [IO.Directory]::Delete($item.FullName, $false)
+            } else {
+                [IO.File]::Delete($item.FullName)
+            }
+            return
+        }
+        if ($item.PSIsContainer) {
+            foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force)) {
+                Remove-Tree $child.FullName
+            }
+            [IO.Directory]::Delete($item.FullName, $false)
+        } else {
+            Remove-Item -LiteralPath $item.FullName -Force
+        }
+    }
+
+    # Stops this user's processes started from InstallDir (the engine, a
+    # shell), by pid, and counts the engines (`nestwork daemon`) among them.
+    # A process of another account is left alone.
+    function Stop-InstalledProgram([string]$InstallDir) {
+        $prefix = $InstallDir + '\'
+        $sid = Get-UserSid
+        foreach ($p in @(Get-Process)) {
+            $path = $null
+            try {
+                $path = $p.Path
+            } catch {
+                continue
+            }
+            if (-not $path -or -not $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                continue
+            }
+            $owner = ''
+            $words = @()
+            try {
+                $cim = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($p.Id)"
+                $owner = [string](Invoke-CimMethod -InputObject $cim -MethodName GetOwnerSid).Sid
+                $words = @(([string]$cim.CommandLine).Split([char[]]" `t", [StringSplitOptions]::RemoveEmptyEntries))
+            } catch {
+                $owner = ''
+            }
+            if ($owner -cne $sid) {
+                continue
+            }
+            Show-Line "stopping $path (pid $($p.Id))"
+            try {
+                Stop-Process -Id $p.Id -Force
+                $State.Stopped += $p.Id
+                if ($words -ccontains 'daemon') {
+                    $State.Engines++
+                }
+            } catch {
+                Show-Warning "could not stop pid $($p.Id): $($_.Exception.Message)"
+            }
+        }
+        if ($State.Stopped.Count -gt 0) {
+            Wait-Process -Id $State.Stopped -Timeout 10 -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Old copies of nestwork.exe a running program kept in use last time.
+    function Remove-Leftover([string]$InstallDir) {
+        if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
+            return
+        }
+        foreach ($f in @(Get-ChildItem -LiteralPath $InstallDir -Force -File | Where-Object { $_.Name -like '*.old' -or $_.Name -eq 'nestwork.exe.new' })) {
+            try {
+                Remove-Item -LiteralPath $f.FullName -Force
+            } catch {
+                Show-Warning "$($f.FullName) is still in use; it is removed the next time the installer runs"
+            }
+        }
+    }
+
+    # Download, check, unpack; then stop running copies and swap the files.
+    function Install-Archive([string]$InstallDir, [string]$Exe) {
+        $archive = "nestwork-v$NestworkVersion-windows-x86_64.zip"
+        $State.Tmp = Join-Path -Path (Read-Folder 'TEMP') -ChildPath ('nestwork-' + [Guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $State.Tmp
+        $zip = Join-Path -Path $State.Tmp -ChildPath $archive
+        $unpacked = Join-Path -Path $State.Tmp -ChildPath 'x'
+        Show-Line "downloading $archive"
+        try {
+            # -TimeoutSec bounds the connection and each read, not the whole
+            # download; this part runs unelevated in the person's own window,
+            # where Ctrl+C stops it.
+            Invoke-WebRequest -Uri "$($BaseUrl)v$NestworkVersion/$archive" -OutFile $zip -UseBasicParsing -TimeoutSec 300
+        } catch {
+            Exit-Installer 1 "downloading $archive failed; nothing was installed ($($_.Exception.Message))"
+        }
+        $sum = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($sum -cne $ArchiveSha256) {
+            Exit-Installer 1 "$archive does not match the SHA-256 in this installer; nothing was installed"
+        }
+        try {
+            Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
+        } catch {
+            Exit-Installer 1 "cannot unpack $archive; nothing was installed"
+        }
+        foreach ($f in $Files) {
+            if (-not (Test-Path -LiteralPath (Join-Path -Path $unpacked -ChildPath $f) -PathType Leaf)) {
+                Exit-Installer 1 "$archive has no $f; nothing was installed"
+            }
+        }
+
+        Stop-InstalledProgram $InstallDir
+        if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
+            $null = New-Item -ItemType Directory -Path $InstallDir -Force
+        }
+        foreach ($f in $Files) {
+            if ($f -ne 'nestwork.exe') {
+                Copy-Item -LiteralPath (Join-Path -Path $unpacked -ChildPath $f) -Destination (Join-Path -Path $InstallDir -ChildPath $f) -Force
+            }
+        }
+        # Windows lets a running program's file be renamed, not replaced: the
+        # old one moves aside, the new one takes its name.
+        $new = "$Exe.new"
+        Copy-Item -LiteralPath (Join-Path -Path $unpacked -ChildPath 'nestwork.exe') -Destination $new -Force
+        $old = ''
+        if (Test-Path -LiteralPath $Exe) {
+            $old = "$Exe.old"
+            if (Test-Path -LiteralPath $old) {
+                $old = Join-Path -Path $InstallDir -ChildPath ('nestwork-' + [Guid]::NewGuid().ToString('N') + '.old')
+            }
+            Move-Item -LiteralPath $Exe -Destination $old
+        }
+        try {
+            Move-Item -LiteralPath $new -Destination $Exe
+        } catch {
+            if ($old) {
+                Move-Item -LiteralPath $old -Destination $Exe
+            }
+            throw
+        }
+        if ($old) {
+            try {
+                Remove-Item -LiteralPath $old -Force
+            } catch {
+                Show-Warning "the old nestwork.exe is still in use; it stays as $old until the next time the installer runs"
+            }
+        }
+        Show-Line "installed $Exe"
+        if ((Get-CliVersion $Exe) -cne $NestworkVersion) {
+            Show-Warning "$Exe --version does not report $NestworkVersion"
+        }
+        if ($State.Engines -gt 0) {
+            Show-Line 'the Nestwork engine was stopped; start it again with: nestwork daemon'
+        }
+        $others = $State.Stopped.Count - $State.Engines
+        if ($others -gt 0) {
+            Show-Line "stopped $others other Nestwork program(s) that ran from $InstallDir"
+        }
+    }
+
+    # The 64-bit Windows PowerShell 5.1 (from 32-bit PowerShell: Sysnative).
+    function Get-WindowsPowerShell {
+        $sys = 'System32'
+        if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+            $sys = 'Sysnative'
+        }
+        Join-Path -Path ([Environment]::GetFolderPath('Windows')) -ChildPath "$sys\WindowsPowerShell\v1.0\powershell.exe"
+    }
+
+    # What a non-zero exit of the elevated script means; every code the
+    # elevated script uses has a sentence (scripts/install-test.ps1 checks).
+    function Get-RayfishFailure([int]$Code) {
+        switch ($Code) {
+            10 { return 'the Rayfish download does not match the SHA-256 in this installer; Rayfish was not installed' }
+            11 { return "$env:ProgramData\Nestwork or its setup folder is a link or is not owned by Administrators or SYSTEM; delete it (as administrator) and run the installer again" }
+            12 { return 'downloading Rayfish failed or took more than 5 minutes; check the network connection and run the installer again' }
+            13 { return 'Rayfish was installed but its service did not start; see Event Viewer, Windows Logs, System' }
+            14 { return 'giving your account access to Rayfish (ray set-operator) failed' }
+            15 { return 'the Rayfish setup stopped on an unexpected error' }
+            16 { return 'Rayfish is not installed' }
+            17 { return 'the Rayfish setup refused its arguments (a bug in this installer)' }
+            18 { return 'Rayfish for Windows installs only on 64-bit Windows x64' }
+            19 { return "the Rayfish installer (msiexec) was still running after 15 minutes; its log is $MsiLog" }
+            20 { return "the Rayfish installer (msiexec) failed; its log is $MsiLog" }
+            21 { return 'the Rayfish setup did not run as administrator' }
+            22 { return 'Windows could not find your account by its SID' }
+            23 { return 'the Windows Firewall rule Nestwork-Mesh-In was not added (most often a rule of that name that Nestwork did not make is in the way)' }
+            default { return "the Rayfish setup failed (exit $Code)" }
+        }
+    }
+
+    # Whether this account may control Rayfish, asked without changing
+    # anything: listing a network's invites is not an open read
+    # (rf:src/daemon/ipc_dispatch.rs:15-42), so Rayfish answers anyone but its
+    # operator (and administrators) with "not authorized to control rayfish"
+    # (:136-145) before it looks at the network; its operator gets "network
+    # 'nestwork-operator-check' not active" (rf:src/daemon/mesh/invite.rs:161-166),
+    # or the list should such a network exist. 'yes' and 'no' only on those
+    # answers; anything else (no answer in 10 s, another error) is 'unknown'.
+    function Get-RayfishOperator([string]$RayExe) {
+        $r = Invoke-Captured -FilePath $RayExe -Arguments 'invite nestwork-operator-check list' -Seconds 10
+        $text = $r.Out + $r.Err
+        if ($r.Code -eq 0 -or ($r.Code -eq 1 -and $text.Contains("network 'nestwork-operator-check' not active"))) {
+            return 'yes'
+        }
+        if ($r.Code -eq 1 -and $text.Contains('not authorized to control rayfish')) {
+            return 'no'
+        }
+        'unknown'
+    }
+
+    # When the check could not tell: how to give access by hand, no prompt.
+    function Show-OperatorHint([string]$RayExe) {
+        Show-Line "could not tell whether your account may control Rayfish. If ray says this user is not authorized, run this once in PowerShell opened as Administrator, with your account as whoami prints it: & `"$RayExe`" set-operator <account> (it replaces any other account that controlled Rayfish)"
+    }
+
+    # The elevated script as it goes on the command line: without comment
+    # lines, blank lines and indentation (the command line holds it as UTF-16
+    # in base64, 2.7 characters per character, under Windows' 32767). It
+    # changes no code: scripts/install-test.ps1 runs this function and
+    # compares the parser tokens of the script before and after (the one
+    # compactor; X-WA2 must do the same or call a copy that test checks).
+    function Get-CompactScript([string]$Text) {
+        $lines = foreach ($l in $Text.Replace("`r`n", "`n").Split("`n")) {
+            $t = $l.TrimStart()
+            if ($t -ne '' -and -not $t.StartsWith('#')) {
+                $t
+            }
+        }
+        $lines -join "`n"
+    }
+
+    # Prints a fixed script for the person to run once as Administrator.
+    function Show-AdminBlock([string]$Text) {
+        Show-Line 'Run this once in PowerShell opened as Administrator:'
+        Write-Host ''
+        Write-Host $Text
+        Write-Host ''
+    }
+
+    # The rule that lets your machines in, when this run did not add it.
+    function Show-RuleHint {
+        $rule = Get-MeshRuleState
+        if ($rule -ceq 'present') {
+            return
+        }
+        Show-Line 'Windows Firewall may stop your machines from reaching this computer; the rule Nestwork-Mesh-In lets them in (inbound, mesh addresses 200::/7 only).'
+        if ($rule -ceq 'unknown') {
+            Show-Line 'the installer could not check whether that rule is already there; if it is, running this changes nothing.'
+        }
+        Show-AdminBlock $RuleScript
+    }
+
+    # -WithRayfish: one UAC prompt, or none when Rayfish is already right.
+    # Returns this run's exit code.
+    function Install-RayfishElevated([string]$Arch) {
+        if ($Arch -ne 'X64') {
+            Show-Error "Rayfish has no Windows installer for $Arch; Rayfish was not installed. Nestwork itself is installed."
+            return 1
+        }
+        $sid = [string](Get-UserSid)
+        if ($sid -cnotmatch $SidPattern) {
+            Show-Error 'your Windows account is not a local, domain or Microsoft Entra ID user account, which Rayfish needs as its operator; Rayfish was not installed. Nestwork itself is installed.'
+            return 1
+        }
+        $pf = $env:ProgramW6432
+        if (-not $pf) {
+            $pf = $env:ProgramFiles
+        }
+        $rayExe = Join-Path -Path $pf -ChildPath 'Rayfish\ray.exe'
+        $svc = Get-Service -Name 'rayfish' -ErrorAction SilentlyContinue
+        $haveExe = Test-Path -LiteralPath $rayExe -PathType Leaf
+        $mode = 'install'
+        if ($haveExe -and $null -ne $svc) {
+            $r = Invoke-Captured -FilePath $rayExe -Arguments '--version' -Seconds 10
+            if ($r.Code -ne 0 -or $r.Out -notmatch "^ray ($VersionPattern)[ \r\n]") {
+                Show-Error "cannot read the version of $rayExe; Rayfish was not changed. Nestwork itself is installed."
+                return 1
+            }
+            $have = $Matches[1]
+            $cmp = Compare-Version $have $RayfishVersion
+            if ($cmp -lt 0) {
+                Show-Line "Rayfish $have is installed; updating it to $RayfishVersion"
+                $mode = 'update'
+            } else {
+                if ($cmp -gt 0) {
+                    Show-Warning "Rayfish $have is newer than $RayfishVersion, the version this installer knows; it is not changed"
+                }
+                if ([string]$svc.Status -ne 'Running') {
+                    Show-Line "Rayfish $have is installed but not running; starting it"
+                    $mode = 'start'
+                } else {
+                    $operator = Get-RayfishOperator $rayExe
+                    if ($operator -ceq 'no') {
+                        Show-Line "Rayfish $have is running, but your account may not control it yet"
+                        $mode = 'grant'
+                    } else {
+                        Show-Line "Rayfish $have is installed and running"
+                        if ($operator -ceq 'unknown') {
+                            Show-OperatorHint $rayExe
+                        }
+                        return 0
+                    }
+                }
+            }
+        } elseif ($haveExe -or $null -ne $svc) {
+            Show-Line "Rayfish is installed only in part; installing Rayfish $RayfishVersion again"
+        }
+
+        $psExe = Get-WindowsPowerShell
+        $command = "& {`n" + (Get-CompactScript $ElevatedScript) + "`n} '" + $sid + "' '" + $mode + "' {`n" + $RuleScript + "`n}"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $psArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+        if (("`"$psExe`" " + ($psArgs -join ' ')).Length -ge 32767) {
+            Show-Error 'the Rayfish setup command is too long for Windows (a bug in this installer); Rayfish was not installed'
+            return 1
+        }
+        switch ($mode) {
+            'start' { Show-Line 'Windows asks once for administrator permission to start Rayfish and add the firewall rule (the prompt names Windows PowerShell)' }
+            'grant' { Show-Line 'Windows asks once for administrator permission to make your account the one that controls Rayfish (this replaces any other account that did) and add the firewall rule (the prompt names Windows PowerShell)' }
+            default { Show-Line "installing Rayfish $RayfishVersion, making your account the one that controls it (this replaces any other account that did) and adding the firewall rule; Windows asks once for administrator permission (the prompt names Windows PowerShell)" }
+        }
+        $rc = Invoke-ElevatedPowerShell -FilePath $psExe -ArgumentList $psArgs
+        # The rule runs only after Rayfish is set up (exit 0 or 23): its
+        # result is reported after Rayfish's.
+        if ($rc -eq 0 -or $rc -eq 23) {
+            switch ($mode) {
+                'start' {
+                    Show-Line 'Rayfish is running'
+                    $operator = Get-RayfishOperator $rayExe
+                    if ($operator -ceq 'no') {
+                        Show-Line 'your account may not control Rayfish yet; to give it access, run the installer again with -WithRayfish'
+                    } elseif ($operator -ceq 'unknown') {
+                        Show-OperatorHint $rayExe
+                    }
+                }
+                'grant' { Show-Line 'your account may now control Rayfish' }
+                default { Show-Line "Rayfish $RayfishVersion is installed and your account may control it" }
+            }
+            $State.RuleDone = $true
+            if ($rc -eq 0) {
+                Show-Line 'Windows Firewall lets your machines in (rule Nestwork-Mesh-In)'
+                return 0
+            }
+            Show-Error "$(Get-RayfishFailure 23). To see why, or to try again:"
+            Show-AdminBlock $RuleScript
+            return 1
+        }
+        # Rayfish was not set up: running the installer again with
+        # -WithRayfish does both.
+        $State.RuleDone = $true
+        if ($rc -eq 1223) {
+            Show-Error 'Windows did not get administrator permission (the prompt was closed or answered No); Rayfish was not changed. Nestwork itself is installed. To try again, run the installer again with -WithRayfish.'
+        } elseif ($rc -eq -1) {
+            Show-Error "the Rayfish setup did not finish within $($ElevatedWaitSeconds / 60) minutes; it may still be running. Nestwork itself is installed."
+        } else {
+            Show-Error "$(Get-RayfishFailure $rc). Nestwork itself is installed."
+        }
+        1
+    }
+
+    # -Purge deletes the engine's identity: asked like install.sh --purge,
+    # before anything is removed.
+    function Confirm-Purge([string]$Data, [bool]$DoYes) {
+        if ($DoYes) {
+            return
+        }
+        $no = "-Purge deletes $Data and cannot ask here (no console); add -Yes (or NESTWORK_YES=1) to confirm"
+        if (-not (Test-CanAsk)) {
+            Exit-Installer 1 $no
+        }
+        $answer = Read-Answer "nestwork-install: delete $Data (this machine's engine key, approvals, known peers)? [y/N]"
+        if ($null -eq $answer) {
+            Exit-Installer 1 $no
+        }
+        if (@('y', 'Y', 'yes', 'YES') -cnotcontains $answer.Trim()) {
+            Exit-Installer 1 'not confirmed; nothing was removed'
+        }
+    }
+
+    function Invoke-Uninstall([string]$InstallDir, [bool]$DoPurge, [bool]$DoYes) {
+        $data = Join-Path -Path (Read-Folder 'USERPROFILE') -ChildPath '.nestwork'
+        if ($DoPurge) {
+            Confirm-Purge $data $DoYes
+        }
+        Stop-InstalledProgram $InstallDir
+        $removed = $false
+        if (Test-Path -LiteralPath $InstallDir) {
+            try {
+                Remove-Tree $InstallDir
+            } catch {
+                Exit-Installer 1 "cannot remove $InstallDir ($($_.Exception.Message)); is a program from it still running?"
+            }
+            Show-Line "removed $InstallDir"
+            $removed = $true
+        }
+        if (Remove-UserPathEntry $InstallDir) {
+            Show-Line "removed $InstallDir from your user PATH"
+            $removed = $true
+        }
+        if ($DoPurge) {
+            if (Test-Path -LiteralPath $data) {
+                Remove-Tree $data
+                Show-Line "deleted $data"
+            }
+            $nestHome = [Environment]::GetEnvironmentVariable('NEST_HOME')
+            if ($nestHome -and -not (Test-SamePath $nestHome $data)) {
+                Show-Line "NEST_HOME is set; $nestHome was not deleted"
+            }
+        } elseif (Test-Path -LiteralPath $data) {
+            Show-Line "kept $data (engine key, approvals); -Purge deletes it"
+        }
+        if (-not $removed) {
+            Show-Line 'Nestwork was not installed here'
+        }
+        Show-Line 'Rayfish stays installed. To remove it: Settings > Apps > Installed apps > Rayfish > Uninstall'
+        $rule = Get-MeshRuleState
+        if ($rule -ceq 'unknown') {
+            Show-Line 'the Windows Firewall rule Nestwork-Mesh-In may still be there (the installer could not check). To remove it if it is:'
+            Show-AdminBlock $RuleRemove
+        } elseif ($rule -cne 'missing') {
+            Show-Line 'the Windows Firewall rule Nestwork-Mesh-In stays. To remove it:'
+            Show-AdminBlock $RuleRemove
+        }
+    }
+
+    function Invoke-Main {
+        $DoUninstall = $Uninstall.IsPresent -or (Read-Flag 'NESTWORK_UNINSTALL')
+        $DoPurge = $Purge.IsPresent -or (Read-Flag 'NESTWORK_PURGE')
+        $DoYes = $Yes.IsPresent -or (Read-Flag 'NESTWORK_YES')
+        $DoRayfish = $WithRayfish.IsPresent -or (Read-Flag 'NESTWORK_WITH_RAYFISH')
+        if ($DoUninstall -and $DoRayfish) {
+            Exit-Installer 2 '-Uninstall (NESTWORK_UNINSTALL) does not go with -WithRayfish (NESTWORK_WITH_RAYFISH)'
+        }
+        if (($DoPurge -or $DoYes) -and -not $DoUninstall) {
+            Exit-Installer 2 '-Purge (NESTWORK_PURGE) and -Yes (NESTWORK_YES) go with -Uninstall (NESTWORK_UNINSTALL)'
+        }
+        $arch = Get-OsArch
+        if ($arch -ne 'X64' -and $arch -ne 'Arm64') {
+            Exit-Installer 1 "this processor ($arch) is not supported: Nestwork for Windows is built for x64, and Windows on ARM64 runs that build"
+        }
+        if (Test-Elevated) {
+            Exit-Installer 1 'this PowerShell runs as administrator, and Nestwork installs for your own account. Open a normal PowerShell window (not "Run as administrator") and run the installer there. Nothing was changed.'
+        }
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        }
+        $installDir = Join-Path -Path (Read-Folder 'LOCALAPPDATA') -ChildPath 'Programs\Nestwork'
+        $exe = Join-Path -Path $installDir -ChildPath 'nestwork.exe'
+
+        if ($DoUninstall) {
+            Invoke-Uninstall -InstallDir $installDir -DoPurge $DoPurge -DoYes $DoYes
+            return 0
+        }
+        if ($arch -eq 'Arm64') {
+            Show-Line 'Windows on ARM: installing the x64 build, which Windows runs by emulation'
+        }
+        Remove-Leftover $installDir
+        $installed = $false
+        $current = Get-CliVersion $exe
+        if ($current -ceq $NestworkVersion) {
+            Show-Line "Nestwork $NestworkVersion is already installed"
+        } else {
+            if ($current -and (Compare-Version $NestworkVersion $current) -lt 0) {
+                Show-Warning "Nestwork $current is installed; going back to $NestworkVersion. Settings that only $current knows are dropped when $NestworkVersion rewrites them."
+            }
+            Install-Archive -InstallDir $installDir -Exe $exe
+            $installed = $true
+        }
+        Add-UserPathEntry -InstallDir $installDir -Exe $exe
+        $code = 0
+        if ($DoRayfish) {
+            $code = Install-RayfishElevated -Arch $arch
+        }
+        if (-not $State.RuleDone) {
+            Show-RuleHint
+        }
+        if ($installed -and $code -eq 0) {
+            Show-Line "Nestwork $NestworkVersion is installed. Next: docs/install.md (https://github.com/amjadbouhouch/nestwork/blob/main/docs/install.md)"
+        }
+        $code
+    }
+
+    $code = 1
+    try {
+        $code = Invoke-Main
+    } catch {
+        $err = $_.Exception
+        if ($err.Data.Contains('NestworkExit')) {
+            $code = [int]$err.Data['NestworkExit']
+        }
+        Show-Error $err.Message
+    } finally {
+        if ($State.Tmp -and (Test-Path -LiteralPath $State.Tmp)) {
+            Remove-Item -LiteralPath $State.Tmp -Recurse -Force
+        }
+    }
+    # A saved copy run as a script file ends with the code. Text run by iex or
+    # [scriptblock]::Create has no file, and there exit would close the
+    # window (or end the caller's script): the code goes to $LASTEXITCODE.
+    $fromFile = [bool]$MyInvocation.MyCommand.ScriptBlock.File
+    if ($fromFile -and (Get-Variable -Name MyInvocation -Scope 1 -ValueOnly).MyCommand.CommandType -eq 'ExternalScript') {
+        exit $code
+    }
+    $global:LASTEXITCODE = $code
+}
+
+Invoke-NestworkInstaller

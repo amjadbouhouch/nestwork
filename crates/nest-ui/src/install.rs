@@ -543,6 +543,53 @@ pub fn root_script() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// The Windows elevated script (plan-xplat §2.6)
+
+/// The fixed PowerShell script that installs, updates or starts Rayfish on
+/// Windows x64, or gives an account control of it, run elevated after one UAC
+/// prompt; then it adds the Windows Firewall rule `Nestwork-Mesh-In`.
+/// `install.ps1 -WithRayfish` carries this exact text (the release job
+/// renders it in from `examples/rayfish_windows_script.rs`); the Windows app
+/// will run the same text.
+///
+/// It is started as `powershell.exe -NoProfile -NonInteractive
+/// -ExecutionPolicy Bypass -EncodedCommand <base64>`, the base64 holding
+/// exactly `& {\n<compact script>\n} '<SID>' '<mode>' {\n<rule>\n}`. The
+/// compact script is this text without comment lines, blank lines and
+/// indentation: `install.ps1`'s `Get-CompactScript`, the one compactor
+/// (`scripts/install-test.ps1` checks that the parser tokens stay the same and
+/// that the command line fits Windows' 32 767 characters). The caller's SID is
+/// checked against `^S-1-(5-21|12-1)-[0-9]{1,10}(-[0-9]{1,10}){3}\z` (local,
+/// domain or Entra ID user) before and inside the script; `<mode>` is one of
+/// [`WINDOWS_MODES`]; `<rule>` is the fixed text of
+/// `nest_core::services::host_fw::WINDOWS_RULE_SCRIPT` (rendered into
+/// `install.ps1` from `nest-core/examples/windows_rule_script.rs`). The rule
+/// runs only after Rayfish is set up; its failure is exit 23, after the
+/// Rayfish result was printed.
+/// No temp file holds the script, so nothing can change it between the prompt
+/// and the run. Its first lines set `PSModulePath` to `$PSHOME\Modules` and
+/// `PATH` to System32 and `$PSHOME`, so no module or program of the calling
+/// account's runs elevated.
+///
+/// Its steps (install/update): a download folder
+/// `%ProgramData%\Nestwork\setup\<random>` that only SYSTEM and Administrators
+/// can change (the two parent folders too; an existing parent that is a link,
+/// or is owned by anyone else, stops it), the pinned MSI downloaded there
+/// (one deadline for the whole download) and checked against
+/// [`RAYFISH_ASSETS`]' SHA-256, `msiexec /i … /qn /norestart` (0 and 3010
+/// succeed; its log `setup\msiexec.log` is kept when it fails),
+/// `ray.exe set-operator "<DOMAIN\user>"` with the SID translated inside the
+/// script, then a wait for the `rayfish` service. `grant`: set-operator only;
+/// `start`: `sc.exe start rayfish` (bounded) and the wait. set-operator
+/// replaces any other operator account (Rayfish keeps one). Plain text: no `{}` or
+/// `@…@` placeholder, nothing substituted at build or render time (a test
+/// checks the pin and the version in it).
+pub const WINDOWS_SCRIPT: &str = include_str!("install/rayfish_windows.ps1");
+
+/// The mode words [`WINDOWS_SCRIPT`] takes (as [`Mode::word`]).
+pub const WINDOWS_MODES: [&str; 4] = ["install", "update", "grant", "start"];
+
+// ---------------------------------------------------------------------------
 // The AppleScript wrapper and osascript argv
 
 /// `text` as an AppleScript string literal body: `\` and `"` escaped, line

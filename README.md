@@ -34,9 +34,17 @@ macOS and Linux, for your user (no sudo):
 curl -fsSL https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.sh | sh
 ```
 
+Windows x64, for your user (no administrator rights), in a normal PowerShell window:
+
+```powershell
+irm https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.ps1 | iex
+```
+
 macOS gets `Nestwork.app` and the `nestwork` command (`~/.local/bin`); Linux gets the `nestwork`
-command and engine. Pinning a version, upgrade, uninstall, verifying downloads and installing
-Rayfish (`--with-rayfish`): [docs/install.md](docs/install.md). Windows: planned.
+command and engine; Windows gets `nestwork.exe` (command and engine, no app yet) in
+`%LOCALAPPDATA%\Programs\Nestwork`, added to your user `PATH`. Pinning a version, upgrade,
+uninstall, verifying downloads and installing Rayfish (`--with-rayfish`, `-WithRayfish`):
+[docs/install.md](docs/install.md).
 
 From source, with Rust (the version in `rust-toolchain.toml`):
 

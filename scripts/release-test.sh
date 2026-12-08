@@ -340,12 +340,17 @@ ok rerun_never_replaces_published_release
 files="$tmp/files"
 mkdir -p "$files"
 for p in macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64; do echo "$p" >"$files/nestwork-v1.2.3-$p.tar.gz"; done
-"$steps" archives "$files" 1.2.3 >/dev/null || fail "archives: the four"
+echo win >"$files/nestwork-v1.2.3-windows-x86_64.zip"
+"$steps" archives "$files" 1.2.3 >/dev/null || fail "archives: the five"
+mv "$files/nestwork-v1.2.3-windows-x86_64.zip" "$files/nestwork-v1.2.3-windows-x86_64.tar.gz"
+expect_fail release_archives_exact_set 'want' "$steps" archives "$files" 1.2.3
+mv "$files/nestwork-v1.2.3-windows-x86_64.tar.gz" "$files/nestwork-v1.2.3-windows-x86_64.zip"
 expect_fail release_archives_exact_set 'want' "$steps" archives "$files" 1.2.4
 echo x >"$files/extra.txt"
 expect_fail release_archives_exact_set 'want' "$steps" archives "$files" 1.2.3
 rm "$files/extra.txt" "$files/nestwork-v1.2.3-linux-aarch64.tar.gz"
 expect_fail release_archives_exact_set 'want' "$steps" archives "$files" 1.2.3
+echo linux-aarch64 >"$files/nestwork-v1.2.3-linux-aarch64.tar.gz"
 ok release_archives_exact_set
 
 mkdir -p "$tmp/sums" && printf 'abc\n' >"$tmp/sums/b.tar.gz" && : >"$tmp/sums/a.tar.gz" && echo old >"$tmp/sums/SHA256SUMS"
@@ -353,6 +358,97 @@ want="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  a.tar.gz
 edeaaff3f1774ad2888673770c6d64097e391bc362d7d6fb34982ddf0efd18cb  b.tar.gz"
 [[ "$("$steps" sums "$tmp/sums")" == "$want" ]] || fail "SHA256SUMS: $("$steps" sums "$tmp/sums")"
 ok sha256sums_sorted_and_checkable
+
+# --- release-steps.sh render-install-ps1 ------------------------------------------
+# The real template, the real elevated script (nest-ui WINDOWS_SCRIPT) and
+# L5's real firewall rule scripts; archives are the five fixture files above.
+ps_template="$root/scripts/install.ps1.in"
+elev="$root/crates/nest-ui/src/install/rayfish_windows.ps1"
+msi_pin=$(sed -n "s/^\$MsiSha256 = '\([0-9a-f]*\)'\$/\1/p" "$elev")
+ray_ver=$(sed -n "s/^\$RayVersion = '\([0-9.]*\)'\$/\1/p" "$elev")
+[[ "$msi_pin" =~ ^[0-9a-f]{64}$ && "$ray_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "cannot read the elevated script's pin and version"
+printf 'ray-macos-aarch64 %s\nray-windows-x86_64.msi %s\n' "$h1" "$msi_pin" >"$tmp/pins-win.txt"
+# WINDOWS_RULE_SCRIPT and WINDOWS_RULE_REMOVE as the nest-core examples print
+# them: the lines between `pub const NAME: &str = "\` and `";` (no escapes;
+# crates/nest-ui/src/install/tests.rs checks this reading against the consts).
+rule_const() {
+    awk -v name="$1" '$0 == "pub const " name ": &str = \"\\" { inside = 1; next } inside && $0 == "\";" { exit } inside { print }' \
+        "$root/crates/nest-core/src/services/host_fw.rs"
+}
+rule_const WINDOWS_RULE_SCRIPT >"$tmp/rule-add.ps1"
+rule_const WINDOWS_RULE_REMOVE >"$tmp/rule-remove.ps1"
+[[ "$(head -n 1 "$tmp/rule-add.ps1")" == '& {' && "$(wc -l <"$tmp/rule-remove.ps1")" -eq 1 ]] || fail "cannot read L5's rule scripts"
+rules=("$tmp/rule-add.ps1" "$tmp/rule-remove.ps1")
+win_sum=$(cd "$files" && { sha256sum nestwork-v1.2.3-windows-x86_64.zip 2>/dev/null || shasum -a 256 nestwork-v1.2.3-windows-x86_64.zip; })
+win_sum=${win_sum%% *}
+ps1="$tmp/install.ps1"
+"$steps" render-install-ps1 "$ps_template" "$ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "${rules[@]}" >/dev/null \
+    || fail "render-install-ps1 failed"
+for line in "    \$NestworkVersion = '1.2.3'" \
+    "    \$BaseUrl = 'https://github.com/amjadbouhouch/nestwork/releases/download/'" \
+    "    \$ArchiveSha256 = '$win_sum'" "    \$RayfishVersion = '$ray_ver'"; do
+    grep -qxF "$line" "$ps1" || fail "install.ps1 constant missing: $line"
+done
+! grep -q '@[A-Z0-9_]*@' "$ps1" || fail "install.ps1 placeholder left: $(grep -o '@[A-Z0-9_]*@' "$ps1")"
+[[ "$(tail -n 1 "$ps1")" == Invoke-NestworkInstaller ]] || fail "install.ps1: the call is not the last line"
+! LC_ALL=C grep -q $'[^\t -~]' "$ps1" || fail "install.ps1 is not ASCII with LF"
+# Golden: the here-string holds the elevated script byte for byte.
+awk '/^    \$ElevatedScript = @'"'"'$/ { inside = 1; next } inside && /^'"'"'@$/ { exit } inside { print }' "$ps1" >"$tmp/elev-out.ps1"
+cmp -s "$tmp/elev-out.ps1" "$elev" || fail "install.ps1 does not carry the elevated script unchanged"
+here() { awk -v start="    \$$1 = @'" '$0 == start { inside = 1; next } inside && /^'"'"'@$/ { exit } inside { print }' "$ps1"; }
+here RuleScript >"$tmp/rule-add-out.ps1"
+here RuleRemove >"$tmp/rule-remove-out.ps1"
+if ! cmp -s "$tmp/rule-add-out.ps1" "$tmp/rule-add.ps1" || ! cmp -s "$tmp/rule-remove-out.ps1" "$tmp/rule-remove.ps1"; then
+    fail "install.ps1 does not carry the firewall rule scripts unchanged"
+fi
+# No test seam: the system-calls block is the template's, no file: base.
+block() { awk '/# >>> system calls/ { inside = 1 } inside { print } /# <<< system calls/ { exit }' "$1"; }
+[[ -n "$(block "$ps_template")" && "$(block "$ps1")" == "$(block "$ps_template")" ]] || fail "install.ps1 system-calls block differs from the template"
+! grep -qiE 'file:|NWT_' "$ps1" || fail "install.ps1 has a test seam: $(grep -iE 'file:|NWT_' "$ps1")"
+ok render_install_ps1_production_constants
+ok render_install_ps1_carries_the_elevated_script_unchanged
+ok render_install_ps1_carries_the_firewall_rule_scripts_unchanged
+
+"$steps" render-install-ps1-test "file:///C:/nw test/srv/" "$ps_template" "$tmp/t.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "${rules[@]}" >/dev/null \
+    || fail "render-install-ps1-test with a Windows file base"
+grep -qxF "    \$BaseUrl = 'file:///C:/nw test/srv/'" "$tmp/t.ps1" || fail "test base not rendered"
+for base in "https://example.com/x/" "file:///C:/it's/" "file:///C:/x" "http://x/"; do
+    expect_fail render_install_ps1_test_base_only_file "not a file:/// directory URL" \
+        "$steps" render-install-ps1-test "$base" "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "${rules[@]}"
+done
+sed "s/^\$MsiSha256 = .*/\$MsiSha256 = '$h2'/" "$elev" >"$tmp/elev-pin.ps1"
+expect_fail render_install_ps1_needs_the_pin 'does not carry the ray-windows-x86_64.msi pin' \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$tmp/elev-pin.ps1" "${rules[@]}"
+expect_fail render_install_ps1_needs_this_rayfish 'is not the elevated Rayfish' \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 v9.9.9 "$files" "$tmp/pins-win.txt" "$elev" "${rules[@]}"
+{ cat "$elev"; echo "'@"; } >"$tmp/elev-end.ps1"
+expect_fail render_install_ps1_here_string_end "would end the here-string" \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$tmp/elev-end.ps1" "${rules[@]}"
+{ cat "$elev"; printf '# caf\xc3\xa9\n'; } >"$tmp/elev-utf8.ps1"
+expect_fail render_install_ps1_ascii_only "other than printable ASCII" \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$tmp/elev-utf8.ps1" "${rules[@]}"
+grep -v '^ray-windows' "$tmp/pins-win.txt" >"$tmp/pins-nowin.txt"
+expect_fail render_install_ps1_needs_msi_pin 'no pin for ray-windows-x86_64.msi' \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-nowin.txt" "$elev" "${rules[@]}"
+# The rule scripts must be L5's, whole.
+sed '$d' "$tmp/rule-add.ps1" >"$tmp/rule-cut.ps1"
+expect_fail render_install_ps1_rule_whole_block 'is not one & ' \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "$tmp/rule-cut.ps1" "$tmp/rule-remove.ps1"
+sed 's/Nestwork-Mesh-In/Other-Rule/' "$tmp/rule-add.ps1" >"$tmp/rule-other.ps1"
+expect_fail render_install_ps1_rule_is_l5s 'does not add the firewall rule Nestwork-Mesh-In' \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "$tmp/rule-other.ps1" "$tmp/rule-remove.ps1"
+{ cat "$tmp/rule-remove.ps1"; echo 'Remove-NetFirewallRule -All'; } >"$tmp/unrule-two.ps1"
+expect_fail render_install_ps1_unrule_one_line 'does not remove the firewall rule Nestwork-Mesh-In' \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "$tmp/rule-add.ps1" "$tmp/unrule-two.ps1"
+{ sed '$d' "$tmp/rule-add.ps1"; echo "'@"; echo '}'; } >"$tmp/rule-end.ps1"
+expect_fail render_install_ps1_rule_here_string_end "would end the here-string" \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "$tmp/rule-end.ps1" "$tmp/rule-remove.ps1"
+mv "$files/nestwork-v1.2.3-windows-x86_64.zip" "$tmp/"
+expect_fail render_install_ps1_needs_the_windows_archive 'want' \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "${rules[@]}"
+mv "$tmp/nestwork-v1.2.3-windows-x86_64.zip" "$files/"
+[[ ! -e "$tmp/x.ps1" ]] || fail "a refused render left a file"
+ok render_install_ps1_refuses_bad_inputs
 
 # --- package-release.sh: archive layout -----------------------------------------
 pk="$root/scripts/package-release.sh"
@@ -399,8 +495,30 @@ expect_fail archive_macos_needs_app 'needs --app' \
 expect_fail archive_linux_has_no_app 'no app yet' \
     "$pk" --platform linux-aarch64 --version 1.2.3 --cli "$tmp/nestwork" --app "$app" --notices "$tmp/notices.html" --out "$tmp/out"
 expect_fail archive_unknown_platform 'unknown platform' \
-    "$pk" --platform windows-x86_64 --version 1.2.3 --cli "$tmp/nestwork" --notices "$tmp/notices.html" --out "$tmp/out"
+    "$pk" --platform windows-aarch64 --version 1.2.3 --cli "$tmp/nestwork" --notices "$tmp/notices.html" --out "$tmp/out"
+expect_fail archive_windows_has_no_app 'no app yet' \
+    "$pk" --platform windows-x86_64 --version 1.2.3 --cli "$tmp/nestwork" --app "$app" --notices "$tmp/notices.html" --out "$tmp/out"
 ok archive_layout_change_fails
+
+# The Windows zip: bsdtar writes and lists it (CI installs it on Linux).
+bsdtar=''
+for t in bsdtar tar; do
+    if command -v "$t" >/dev/null && "$t" --version 2>/dev/null | grep bsdtar >/dev/null; then bsdtar=$(command -v "$t") && break; fi
+done
+if [[ -n "$bsdtar" ]]; then
+    a=$("$pk" --platform windows-x86_64 --version 1.2.3 --cli "$tmp/nestwork" --notices "$tmp/notices.html" --out "$tmp/out")
+    [[ "$a" == "$tmp/out/nestwork-v1.2.3-windows-x86_64.zip" ]] || fail "windows archive path $a"
+    [[ "$("$bsdtar" -tf "$a" | LC_ALL=C sort | tr '\n' ' ')" == "LICENSE-APACHE LICENSE-MIT THIRD-PARTY-LICENSES.html nestwork.exe " ]] \
+        || fail "windows layout: $("$bsdtar" -tf "$a" | tr '\n' ' ')"
+    mkdir "$tmp/xw" && "$bsdtar" -xf "$a" -C "$tmp/xw"
+    cmp -s "$tmp/xw/nestwork.exe" "$tmp/nestwork" || fail "nestwork.exe not packed"
+    cmp -s "$tmp/xw/LICENSE-APACHE" "$root/LICENSE-APACHE" || fail "LICENSE-APACHE not packed"
+    ok archive_layout_windows
+elif [[ "${NW_REQUIRE_BSDTAR:-}" == 1 ]]; then
+    fail "archive_layout_windows: no bsdtar (NW_REQUIRE_BSDTAR=1)"
+else
+    echo "skip - archive_layout_windows: no bsdtar here (apt install libarchive-tools)"
+fi
 
 # --- .github/workflows/release.yml shape ------------------------------------------
 wf="$root/.github/workflows/release.yml"
@@ -433,9 +551,12 @@ ok workflow_no_cache
 ! grep -qE 'always\(\)|failure\(\)|cancelled\(\)|continue-on-error' "$wf" \
     || fail "a job runs after a failure (no draft may follow a failed build)"
 [[ "$(job_lines | grep -E '^publish +needs:')" == "publish     needs: [verify, assemble]" ]] || fail "publish needs"
-[[ "$(job_lines | grep -E '^assemble +needs:')" == "assemble     needs: [verify, build-macos, build-linux]" ]] || fail "assemble needs"
-for j in notices build-macos build-linux; do
-    job_lines | grep -qE "^$j +needs: \[?verify" || fail "$j does not wait for verify"
+[[ "$(job_lines | grep -E '^assemble +needs:')" == "assemble     needs: [verify, build-macos, build-linux, build-windows]" ]] || fail "assemble needs"
+# Captured once: `job_lines | grep -q` under pipefail fails when grep stops
+# reading early and macOS awk reports the closed pipe.
+jobs=$(job_lines)
+for j in notices build-macos build-linux build-windows; do
+    grep -qE "^$j +needs: \[?verify" <<<"$jobs" || fail "$j does not wait for verify"
 done
 [[ "$(job_lines | grep -E '^publish +if:')" == "publish     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" ]] \
     || fail "publish runs on more than tag pushes"

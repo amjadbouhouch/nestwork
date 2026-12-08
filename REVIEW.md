@@ -37,7 +37,8 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `scripts/release-steps.sh` | release.yml's verify checks (version, main, CHANGELOG, Rayfish pins vs sidecars, CI) and the draft-release replacement (runs with write token) |
 | `scripts/package-release.sh` | what goes into each release archive |
 | `scripts/install.sh.in` | install script users run on macOS/Linux (optional sudo); pinned hashes |
-| `scripts/install.ps1.in` | install script users run on Windows; pinned hashes |
+| `scripts/install.ps1.in` | install script users run on Windows; pinned hashes; launches the elevated script |
+| `crates/nest-ui/src/install/rayfish_windows.ps1` | the script an Administrator runs on Windows (`install.ps1 -WithRayfish`); pinned MSI hash |
 
 ## What broken means here
 - A peer, local user or program gets access it was not granted: a shell, files, clipboard text, a port, or engine control without approval or the right uid.
@@ -45,7 +46,7 @@ A change to any of these is reviewed as High, whatever the slice tier.
 - Trust is skipped: a changed host key or unknown engine key is accepted, or a symlinked path is followed into a secret file.
 - Hostile input (daemon reply, link frame, SFTP name) causes a panic, a hang without timeout, or unbounded memory.
 - The terminal is left in raw mode, or a command reports success when it failed.
-- Root runs anything not verified against the pinned hash, or anything user-controlled besides the numeric uid.
+- Root runs anything not verified against the pinned hash, or anything user-controlled besides the numeric uid. On Windows: the elevated `rayfish_windows.ps1` gets anything besides a validated SID, one fixed mode word and nest-core's fixed `WINDOWS_RULE_SCRIPT`, loads a module or command from a user-writable folder (its first lines after `param` pin `PSModulePath` and `Path`), or runs anything not verified against the pinned MSI hash.
 - The webview can call more than the typed commands granted to its window, or loads remote content.
 
 ## Checked every time

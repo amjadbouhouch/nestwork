@@ -12,7 +12,7 @@
 #   rayfish-tag                      read `cargo metadata` JSON on stdin; print ray-proto's tag
 #   pins <pins-file> <base-url>      every "name sha256" line equals <base-url>/<name>.sha256
 #   ci-green <sha>                   wait until a ci.yml run for <sha> succeeded (gh api)
-#   archives <dir> <version>         <dir> holds exactly the four release archives
+#   archives <dir> <version>         <dir> holds exactly the five release archives
 #   sums <dir>                       print SHA256SUMS for the files in <dir>
 #   prepare-publish <tag>            delete draft releases of <tag>; fail if one is published
 #   render-install <template> <out> <version> <rayfish-tag> <archives-dir> <pins-file> <root-script>
@@ -22,6 +22,14 @@
 #   render-install-test <file-url> <apps-dir> <tty> <template> <out> <version> ...
 #                                    the same for tests: archives from a file:// directory,
 #                                    the app folder and the confirmation tty replaced
+#   render-install-ps1 <template> <out> <version> <rayfish-tag> <archives-dir> <pins-file> <elevated-script>
+#                      <rule-script> <rule-remove>
+#                                    write install.ps1 from scripts/install.ps1.in: the version,
+#                                    the release URL, the SHA-256 of the Windows archive, the
+#                                    elevated Rayfish script (checked against the pins) and the
+#                                    Windows Firewall rule scripts (nest-core host_fw)
+#   render-install-ps1-test <file-url> <template> <out> <version> ...
+#                                    the same for tests: archives from a file:/// directory
 #
 # --or-unreleased (dry runs only): use the "## [Unreleased]" section when the
 # version has none yet. ci-green and prepare-publish need GITHUB_REPOSITORY
@@ -35,16 +43,25 @@ die() {
 }
 
 usage() {
-    sed -n '4,24p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '4,30p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
 semver='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
-# Archive suffixes, one per build job (plan-xplat §2.1; Windows comes in X-W5).
-platforms=(macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64)
+# Archive suffixes, one per build job (plan-xplat §2.1); archive_name adds
+# the extension (.zip on Windows, else .tar.gz).
+platforms=(macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64 windows-x86_64)
 # Where install.sh downloads archives from: <this>v<version>/<archive>. The
 # production render accepts nothing else.
 install_base='https://github.com/amjadbouhouch/nestwork/releases/download/'
+
+# archive_name <version> <platform>
+archive_name() {
+    case $2 in
+        windows-*) echo "nestwork-v$1-$2.zip" ;;
+        *) echo "nestwork-v$1-$2.tar.gz" ;;
+    esac
+}
 
 workspace_version() {
     local versions
@@ -120,10 +137,26 @@ Options go after \`sh -s --\`: \`--cli-only\`, \`--modify-path\`, \`--with-rayfi
 Downgrade: the pinned one-liner of the older release. Details:
 [docs/install.md](https://github.com/$repo/blob/v$version/docs/install.md).
 
+Windows x64 (Windows on ARM64 runs the x64 build), for your user (no administrator rights), in
+PowerShell:
+
+\`\`\`powershell
+irm https://github.com/$repo/releases/latest/download/install.ps1 | iex
+\`\`\`
+
+This version exactly: \`irm https://github.com/$repo/releases/download/v$version/install.ps1 | iex\`.
+It installs \`nestwork.exe\` into \`%LOCALAPPDATA%\Programs\Nestwork\` and adds that folder to your user
+PATH. Options are switches, \`& ([scriptblock]::Create((irm <url>))) -WithRayfish\`, or environment
+variables set before the one-liner: \`-WithRayfish\` (\`\$env:NESTWORK_WITH_RAYFISH='1'\`, x64 only)
+also installs Rayfish after one Windows administrator prompt, \`-Uninstall\` (\`\$env:NESTWORK_UNINSTALL='1'\`)
+removes Nestwork, and \`-Purge\` (\`\$env:NESTWORK_PURGE='1'\`) with it also deletes
+\`%USERPROFILE%\.nestwork\` after asking (\`-Yes\`, \`\$env:NESTWORK_YES='1'\`, skips the question).
+
 Check a download before you run or unpack it (\`sha256sum\` instead of \`shasum -a 256\` on Linux):
 
 \`\`\`sh
 gh attestation verify install.sh --repo $repo
+gh attestation verify install.ps1 --repo $repo
 gh attestation verify nestwork-v$version-<os>-<arch>.tar.gz --repo $repo
 shasum -a 256 -c SHA256SUMS --ignore-missing
 \`\`\`
@@ -134,13 +167,15 @@ shasum -a 256 -c SHA256SUMS --ignore-missing
 | \`nestwork-v$version-macos-x86_64.tar.gz\` | macOS, Intel: \`Nestwork.app\` + \`bin/nestwork\` |
 | \`nestwork-v$version-linux-x86_64.tar.gz\` | Linux x86_64: \`bin/nestwork\` (static, command line and engine) |
 | \`nestwork-v$version-linux-aarch64.tar.gz\` | Linux aarch64: \`bin/nestwork\` (static, command line and engine) |
+| \`nestwork-v$version-windows-x86_64.zip\` | Windows x64: \`nestwork.exe\` (command line and engine) |
 
 The app is signed ad hoc, not notarized. \`install.sh\` downloads with curl, which sets no
 quarantine flag; a tarball downloaded in a browser is quarantined, and Gatekeeper asks you to allow
 the app (System Settings → Privacy & Security).
 
 Nestwork needs Rayfish $rayfish. The menu bar app installs it on macOS, and so does
-\`install.sh --with-rayfish\` (one sudo prompt); on Linux \`--with-rayfish\` prints the pinned steps.
+\`install.sh --with-rayfish\` (one sudo prompt); on Linux \`--with-rayfish\` prints the pinned steps;
+on Windows x64 \`install.ps1 -WithRayfish\` installs it (one Windows administrator prompt).
 Third-party licenses: \`THIRD-PARTY-LICENSES.html\` in every archive.
 EOF
 }
@@ -204,10 +239,10 @@ ci_green() {
 check_archives() {
     local dir=$1 version=$2 want got p
     [[ "$version" =~ ^$semver$ ]] || die "bad version '$version'"
-    want=$(for p in "${platforms[@]}"; do echo "nestwork-v$version-$p.tar.gz"; done | LC_ALL=C sort)
+    want=$(for p in "${platforms[@]}"; do archive_name "$version" "$p"; done | LC_ALL=C sort)
     got=$(cd "$dir" && find . -mindepth 1 -maxdepth 1 | sed 's|^\./||' | LC_ALL=C sort)
     [[ "$got" == "$want" ]] || die "$dir holds $(echo "$got" | tr '\n' ' '), want $(echo "$want" | tr '\n' ' ')"
-    echo "$dir holds the four archives"
+    echo "$dir holds the five archives"
 }
 
 sha256_tool() {
@@ -254,7 +289,8 @@ render_install() {
     text=${text//@TTY@/$tty}
     text=${text//@RAYFISH_VERSION@/${rayfish#v}}
     for p in "${platforms[@]}"; do
-        f="$dir/nestwork-v$version-$p.tar.gz"
+        [[ "$p" != windows-* ]] || continue
+        f="$dir/$(archive_name "$version" "$p")"
         sum=$("${tool[@]}" "$f") || die "cannot hash $f"
         sum=${sum%% *}
         [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || die "bad SHA-256 for $f"
@@ -296,6 +332,98 @@ render_install() {
     chmod 0644 "$f"
     mv -f -- "$f" "$out"
     echo "$out: install.sh for v$version"
+}
+
+# render_install_ps1 <base-url> <template> <out> <version> <rayfish-tag>
+#   <archives-dir> <pins-file> <elevated-script> <rule-script> <rule-remove>
+# Every value is checked before it goes between single quotes in install.ps1;
+# the elevated script (nest-ui WINDOWS_SCRIPT) and the firewall rule scripts
+# (nest-core host_fw::WINDOWS_RULE_SCRIPT, WINDOWS_RULE_REMOVE) go in
+# verbatim, each inside a single-quoted here-string; the elevated script must
+# carry this Rayfish and its MSI pin.
+render_install_ps1() {
+    local base=$1 template=$2 out=$3 version=$4 rayfish=$5 dir=$6 pins=$7 script=$8 rule=$9 unrule=${10}
+    local text body f sum name sha extra msi_pin='' left m
+    local -a tool markers=(@WINDOWS_ELEVATED_SCRIPT@ @WINDOWS_RULE_SCRIPT@ @WINDOWS_RULE_REMOVE@)
+    read -r -a tool <<<"$(sha256_tool)"
+    [[ "$version" =~ ^$semver$ ]] || die "bad version '$version'"
+    [[ "$rayfish" =~ ^v$semver$ ]] || die "bad Rayfish tag '$rayfish'"
+    [[ -f "$template" ]] || die "no template $template"
+    [[ -f "$pins" ]] || die "no pins file $pins"
+    [[ -f "$script" ]] || die "no elevated script $script"
+    [[ -f "$rule" ]] || die "no firewall rule script $rule"
+    [[ -f "$unrule" ]] || die "no firewall rule removal script $unrule"
+    check_archives "$dir" "$version" >/dev/null
+    for m in "${markers[@]}"; do
+        [[ "$(grep -cx -- "$m" "$template")" == 1 ]] || die "$template needs exactly one $m line"
+    done
+    # Windows PowerShell reads a file without a BOM, and irm a download without
+    # a charset, as ANSI: ASCII only, and LF (no CR) as in the repository.
+    for f in "$template" "$script" "$rule" "$unrule"; do
+        ! LC_ALL=C grep -q $'[^\t -~]' "$f" || die "$f has a character other than printable ASCII, tab and LF"
+    done
+    for f in "$script" "$rule" "$unrule"; do
+        ! grep -q "^'@" "$f" || die "$f has a line starting with '@ (it would end the here-string)"
+    done
+
+    shopt -u patsub_replacement 2>/dev/null || true
+    text=$(<"$template")
+    text=${text//@VERSION@/$version}
+    text=${text//@BASE_URL@/$base}
+    text=${text//@RAYFISH_VERSION@/${rayfish#v}}
+    f="$dir/$(archive_name "$version" windows-x86_64)"
+    sum=$("${tool[@]}" "$f") || die "cannot hash $f"
+    sum=${sum%% *}
+    [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || die "bad SHA-256 for $f"
+    text=${text//@SHA256_WINDOWS_X86_64@/$sum}
+    while read -r name sha extra || [[ -n "${name:-}" ]]; do
+        [[ -z "$name" ]] && continue
+        [[ -z "$extra" && "$name" =~ ^ray-[a-z0-9_.-]+$ && "$sha" =~ ^[0-9a-f]{64}$ ]] \
+            || die "malformed pin line: $name $sha $extra"
+        [[ "$name" != ray-windows-x86_64.msi ]] || msi_pin=$sha
+    done <"$pins"
+    [[ -n "$msi_pin" ]] || die "$pins has no pin for ray-windows-x86_64.msi"
+    left=$(grep -o '@[A-Z0-9_]*@' <<<"$text" | sort -u || true)
+    [[ "$left" == "$(printf '%s\n' "${markers[@]}" | sort -u)" ]] \
+        || die "$template: placeholders left after rendering: $(tr '\n' ' ' <<<"$left")"
+
+    # The elevated script must be nest-ui's for this Rayfish and this pin.
+    body=$(<"$script")
+    [[ "$body" == "# Nestwork: install, update or start Rayfish ${rayfish#v} on Windows x64,"* ]] \
+        || die "$script is not the elevated Rayfish $rayfish script"
+    grep -qxF "\$RayVersion = '${rayfish#v}'" "$script" || die "$script is not for Rayfish $rayfish"
+    grep -qxF "\$MsiUrl = 'https://github.com/rayfish/rayfish/releases/download/$rayfish/ray-windows-x86_64.msi'" "$script" \
+        || die "$script does not download the $rayfish MSI"
+    grep -qxF "\$MsiSha256 = '$msi_pin'" "$script" || die "$script does not carry the ray-windows-x86_64.msi pin"
+    # The rule scripts must be L5's: one `& { ... }` block that adds the rule
+    # Nestwork-Mesh-In, and one line that removes it.
+    [[ "$(head -n 1 "$rule")" == '& {' && "$(tail -n 1 "$rule")" == '}' ]] \
+        || die "$rule is not one & { ... } block"
+    # shellcheck disable=SC2016 # $name is PowerShell text, matched literally
+    if ! grep -qF "\$name = 'Nestwork-Mesh-In'" "$rule" || ! grep -qF 'New-NetFirewallRule -Name $name' "$rule"; then
+        die "$rule does not add the firewall rule Nestwork-Mesh-In"
+    fi
+    if [[ "$(wc -l <"$unrule")" -ne 1 ]] \
+        || ! grep -qE "^Get-NetFirewallRule -Name 'Nestwork-Mesh-In' .*\| Remove-NetFirewallRule\$" "$unrule"; then
+        die "$unrule does not remove the firewall rule Nestwork-Mesh-In"
+    fi
+    for f in "$script" "$rule" "$unrule"; do
+        ! grep -q '@[A-Z0-9_]*@' "$f" || die "$f holds a placeholder"
+    done
+
+    for m in "${markers[@]}"; do
+        case "$m" in
+            @WINDOWS_ELEVATED_SCRIPT@) body=$(<"$script") ;;
+            @WINDOWS_RULE_SCRIPT@) body=$(<"$rule") ;;
+            *) body=$(<"$unrule") ;;
+        esac
+        text="${text%%$'\n'"$m"$'\n'*}"$'\n'"$body"$'\n'"${text#*$'\n'"$m"$'\n'}"
+    done
+    f=$(mktemp "$out.XXXXXX")
+    printf '%s\n' "$text" >"$f"
+    chmod 0644 "$f"
+    mv -f -- "$f" "$out"
+    echo "$out: install.ps1 for v$version"
 }
 
 prepare_publish() {
@@ -344,6 +472,17 @@ case "$cmd" in
         [[ "$1" =~ ^file:///[A-Za-z0-9._/-]+/$ ]] || die "test base '$1' is not a file:/// directory URL ending in /"
         [[ "$2" =~ ^/[A-Za-z0-9._/\ -]+$ && "$3" =~ ^/[A-Za-z0-9._/\ -]+$ ]] || die "bad test apps dir or tty path"
         render_install "$1" '=file' "$2" "$3" "${@:4}"
+        ;;
+    render-install-ps1)
+        (($# == 9)) || usage
+        render_install_ps1 "$install_base" "$@"
+        ;;
+    render-install-ps1-test)
+        (($# == 10)) || usage
+        # Tests only: archives from a local directory (a Windows drive path
+        # or a Unix path), never an http(s) URL; no quote can reach the file.
+        [[ "$1" =~ ^file:///([A-Za-z]:/)?[A-Za-z0-9._/~\ -]+/$ ]] || die "test base '$1' is not a file:/// directory URL ending in /"
+        render_install_ps1 "$@"
         ;;
     *) usage ;;
 esac
