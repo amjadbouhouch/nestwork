@@ -17,6 +17,12 @@
 //!   rules Nestwork could have made for a port, [`unshare_plan`] picks the
 //!   rules to remove and never picks a default or a suggested rule, and
 //!   [`still_open`] lists what still lets the port in afterwards.
+//! - Open networks (every port open to a network's machines, like a home
+//!   LAN): [`is_open_rule`] is the one rule `RayAdmin::open_network` sends,
+//!   [`network_access`] says whether a network is open and why,
+//!   [`rules_still_allowing`] lists what still lets its machines in after a
+//!   close, and [`stale_open_rules`] finds open rules left for networks this
+//!   machine is no longer on.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -29,7 +35,7 @@ use crate::error::{NestError, Result};
 use crate::link::LinkClient;
 use crate::link::rpc::{ErrorCode, RpcError, ServiceInfo, ServiceList};
 use crate::ray::model::clean_name;
-use crate::ray::mutate::{FirewallList, FirewallRule};
+use crate::ray::mutate::{FirewallList, FirewallRule, RESERVED_NETWORK_NAME};
 use crate::ray::{Machine, Overview};
 
 /// Most services kept from one remote answer. Chosen so the worst case
@@ -645,6 +651,239 @@ pub fn same_selector<'a>(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Open networks: one allow-all inbound rule per network (plan-lan-access §2)
+
+/// Port text of a rule with no port limit: `*` (no port filter, what
+/// [`RayAdmin::open_network`](crate::ray::mutate::RayAdmin::open_network)
+/// sends) or `0-65535` (`--port '*'`, rf:src/firewall.rs:948-956;
+/// view rf:src/firewall.rs:1209-1213).
+fn all_ports(port: &str) -> bool {
+    port == "*" || port == "0-65535"
+}
+
+/// In, `action`, protocol `any` (every IP protocol,
+/// rf:src/firewall.rs:896-902), every port, any peer. Network and origin not
+/// checked.
+fn whole_traffic(rule: &FirewallRule, action: &str) -> bool {
+    rule.direction == "in"
+        && rule.action == action
+        && rule.protocol == "any"
+        && all_ports(&rule.port)
+        && rule.peer == "any"
+}
+
+/// `rule` is **the open rule** for `network`, exactly as
+/// [`RayAdmin::open_network`](crate::ray::mutate::RayAdmin::open_network)
+/// sends it and `close_network` removes it: `FirewallShow` lists
+/// `FirewallAdd { in, allow, any, port None, peer None, network <network> }`
+/// as `in allow any * any <network>`, added locally
+/// (rf:src/firewall.rs:1196-1229). Never true for network `any`, which
+/// `FirewallShow` cannot tell apart from the any-network scope
+/// (rf:src/firewall.rs:1214).
+pub fn is_open_rule(rule: &FirewallRule, network: &str) -> bool {
+    network != RESERVED_NETWORK_NAME
+        && rule.network == network
+        && rule.suggested_by.is_none()
+        && rule.port == "*"
+        && whole_traffic(rule, "allow")
+}
+
+/// `rule` is an open rule for whichever network it names: [`is_open_rule`]
+/// with the rule's own network, so only the shape (and "not `any`") is
+/// checked.
+fn has_open_shape(rule: &FirewallRule) -> bool {
+    is_open_rule(rule, &rule.network)
+}
+
+/// `rule` has the open rule's selector for `network` (direction, protocol,
+/// port, peer, network; action and origin ignored): `FirewallAdd` of the
+/// open rule **deletes** it (`same_selector`, rf:src/firewall.rs:206-212;
+/// rf:src/daemon/mesh/firewall.rs:97-98). A deny rule of this shape
+/// (`deny in any --network <network>`, no port) is gone after an open, and
+/// closing does not bring it back.
+pub fn has_open_rule_selector(rule: &FirewallRule, network: &str) -> bool {
+    network != RESERVED_NETWORK_NAME
+        && rule.direction == "in"
+        && rule.protocol == "any"
+        && rule.port == "*"
+        && rule.peer == "any"
+        && rule.network == network
+}
+
+/// How the machines on a network reach this machine's services
+/// ([`network_access`]). Everything but [`Access::Closed`] means every port
+/// is open to them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Access {
+    /// `ray firewall off`: every packet is allowed (rf:src/firewall.rs:644-649).
+    FirewallOff,
+    /// A local allow-all rule for this network: the open rule
+    /// ([`is_open_rule`]) or the same with port `0-65535`.
+    Open { rule: FirewallRule },
+    /// An allow-all rule the network's coordinator suggested and this machine
+    /// accepted (origin `Network(net)`, rf:src/firewall.rs:1166-1174).
+    /// `close_network` does not remove it: Rayfish installs it again
+    /// (rf:src/daemon/mesh/reconverge.rs:72-118).
+    OpenBySuggestion { rule: FirewallRule },
+    /// An allow-all rule for every network (shown on network `any`).
+    AllNetworksRule { rule: FirewallRule },
+    /// The inbound default is `allow` and no deny-all rule covers this network.
+    DefaultAllow,
+    /// Only ports with their own allow rule are reachable.
+    ///
+    /// `blocking_denies`: every inbound deny rule (any protocol, port, peer
+    /// or origin, in list order) that applies to some machine on the
+    /// network today: scoped to the network itself, to `any`, or to another
+    /// network a current member also shares with this machine
+    /// ([`networks_in_reach`]; Rayfish matches a rule's network against
+    /// every network the sending peer shares, rf:src/firewall.rs:577-583).
+    /// `FirewallAdd` inserts the open rule at index 0
+    /// (rf:src/daemon/mesh/firewall.rs:89-100) and the first match wins
+    /// (rf:src/firewall.rs:653-666), so opening would override each of them
+    /// for those machines, and delete one with the open rule's own selector
+    /// ([`has_open_rule_selector`]). A deny on a network that only machines
+    /// joining later will share cannot be known and is not listed.
+    Closed { blocking_denies: Vec<FirewallRule> },
+}
+
+impl Access {
+    /// Every port is open to the network's machines.
+    pub fn is_open(&self) -> bool {
+        !matches!(self, Access::Closed { .. })
+    }
+}
+
+/// Is `network` open to the machines on it ([`Access`])? Rules are read in
+/// order, first match wins, as Rayfish does: an allow-all rule that applies
+/// to `network` makes it open; a deny-all rule before it (on `network`, or
+/// on `any`) makes it closed. A deny rule that stops only some traffic
+/// (one port, one protocol, one peer, or a deny-all on another network some
+/// members share) does not: the network stays open except for it.
+///
+/// `overview` (this machine's `Status`) gives two things:
+/// - the networks whose deny rules count as blocking ([`Access::Closed`]):
+///   `network` plus every network a current member shares with this
+///   machine ([`networks_in_reach`]);
+/// - whether this machine has a network literally named `any`
+///   ([`has_network_named_any`]). A rule shown on `any` may then cover only
+///   that network (rf:src/firewall.rs:1214): an allow-all rule there does
+///   not prove another network open, and a deny-all rule there does not
+///   prove it closed. Asking about `any` itself, such a rule covers it
+///   either way. `blocking_denies` lists a deny on `any` either way.
+///
+/// For a network this machine is not on, no member is known: only rules on
+/// `network` and `any` count.
+pub fn network_access(list: &FirewallList, network: &str, overview: &Overview) -> Access {
+    if list.disabled {
+        return Access::FirewallOff;
+    }
+    let any_is_a_network = has_network_named_any(overview);
+    let mut denied = false;
+    for rule in &list.rules {
+        let on_any = rule.network == RESERVED_NETWORK_NAME;
+        if !(on_any || rule.network == network) {
+            continue;
+        }
+        let ambiguous = on_any && any_is_a_network && network != RESERVED_NETWORK_NAME;
+        if whole_traffic(rule, "allow") {
+            if on_any {
+                if ambiguous {
+                    continue;
+                }
+                return Access::AllNetworksRule { rule: rule.clone() };
+            }
+            return match rule.suggested_by {
+                None => Access::Open { rule: rule.clone() },
+                Some(_) => Access::OpenBySuggestion { rule: rule.clone() },
+            };
+        }
+        if whole_traffic(rule, "deny") && !ambiguous {
+            denied = true;
+            break;
+        }
+    }
+    if !denied && list.default_inbound == "allow" {
+        return Access::DefaultAllow;
+    }
+    let reach = networks_in_reach(&overview.machines, network, None);
+    Access::Closed {
+        blocking_denies: list
+            .rules
+            .iter()
+            .filter(|r| {
+                r.direction == "in"
+                    && r.action == "deny"
+                    && (r.network == RESERVED_NETWORK_NAME || reach.contains(&r.network))
+            })
+            .cloned()
+            .collect(),
+    }
+}
+
+/// Inbound allow rules that still let some machine on `network` in, in list
+/// order, after a close: any protocol, port, peer or origin, scoped to
+/// `network`, to `any`, or to another network a current member shares with
+/// this machine ([`networks_in_reach`]). The same scope `unshare` checks
+/// ([`still_open`] with `reach_networks`), for every port instead of one.
+///
+/// Left out, like `unshare` leaves out what is not TCP to its port: rules for
+/// ICMP only (the seeded `allow in icmp`, rf:src/firewall.rs:294-317), which
+/// let pings in but no service. Rules are first-match: a deny-all
+/// ([`Access::Closed`] shape, every protocol and port, any peer) on
+/// `network` or `any` ends the search, unless it is on `any` and this
+/// machine has a network named `any` (then it may cover only that one).
+/// Whole-network causes (firewall off, default allow) are in
+/// [`network_access`], not here.
+pub fn rules_still_allowing(
+    list: &FirewallList,
+    network: &str,
+    overview: &Overview,
+) -> Vec<FirewallRule> {
+    let any_is_a_network = has_network_named_any(overview);
+    let reach = networks_in_reach(&overview.machines, network, None);
+    let mut out = Vec::new();
+    for rule in &list.rules {
+        let on_any = rule.network == RESERVED_NETWORK_NAME;
+        if rule.direction != "in" || !(on_any || reach.contains(&rule.network)) {
+            continue;
+        }
+        if rule.action == "deny" {
+            let covers = whole_traffic(rule, "deny") && (on_any || rule.network == network);
+            let ambiguous = on_any && any_is_a_network && network != RESERVED_NETWORK_NAME;
+            if covers && !ambiguous {
+                break;
+            }
+            continue;
+        }
+        if rule.action == "allow" && rule.protocol != "icmp" {
+            out.push(rule.clone());
+        }
+    }
+    out
+}
+
+/// Open rules left for a network this machine is not on: not joined, not
+/// waiting to be admitted, not saved (`Overview.networks`,
+/// `pending_networks`, `inactive_networks`). Rayfish keeps a network's
+/// rules when the machine leaves it
+/// (rf:src/daemon/network_registry.rs:958-970, 1048-1062), and a joined
+/// network takes its coordinator's name (rf:src/daemon/mesh/create_join.rs:665-674),
+/// so the next network of that name would be open at once. The names were
+/// chosen by other machines: quote them, never put one in a command.
+pub fn stale_open_rules(list: &FirewallList, overview: &Overview) -> Vec<FirewallRule> {
+    let known = |n: &str| {
+        overview.networks.iter().any(|x| x.name == n)
+            || overview.pending_networks.iter().any(|x| x == n)
+            || overview.inactive_networks.iter().any(|(x, _)| x == n)
+    };
+    list.rules
+        .iter()
+        .filter(|r| has_open_shape(r) && !known(&r.network))
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,6 +1353,466 @@ mod tests {
         m.user_identity = Some("CD".repeat(32));
         assert_eq!(firewall_peer_id(&m), "cdcdcdcdcd");
     }
+
+    // -- open networks -------------------------------------------------------
+
+    /// `in <action> any <port> any <network>`, local.
+    fn all(index: usize, action: &str, port: &str, network: &str) -> FirewallRule {
+        FirewallRule {
+            action: action.into(),
+            protocol: "any".into(),
+            ..rule(index, port, "any", network)
+        }
+    }
+
+    fn suggested(r: FirewallRule, by: &str) -> FirewallRule {
+        FirewallRule {
+            suggested_by: Some(by.into()),
+            ..r
+        }
+    }
+
+    fn deny(r: FirewallRule) -> FirewallRule {
+        FirewallRule {
+            action: "deny".into(),
+            ..r
+        }
+    }
+
+    /// A machine (seed `seed`) on `networks`.
+    fn member(seed: u8, networks: &[&str]) -> Machine {
+        use crate::ray::{MachineNetwork, Online};
+        let id = format!("{seed:02x}").repeat(32);
+        Machine {
+            short_id: id[..10].into(),
+            endpoint_id: id,
+            hostname: None,
+            networks: networks
+                .iter()
+                .map(|n| MachineNetwork {
+                    name: (*n).into(),
+                    ipv6: Ipv6Addr::LOCALHOST,
+                    is_coordinator: false,
+                })
+                .collect(),
+            state: Online::Online,
+            conn: None,
+            rtt_ms: None,
+            is_coordinator: false,
+            own_device: false,
+            user_identity: None,
+            incompatible: false,
+        }
+    }
+
+    /// This machine on `home` and `work` (and `any` when asked), with
+    /// `machines` as the roster.
+    fn roster(any: bool, machines: Vec<Machine>) -> Overview {
+        let joined: &[&str] = if any {
+            &["home", "work", "any"]
+        } else {
+            &["home", "work"]
+        };
+        Overview {
+            machines,
+            ..overview(joined, &[], &[])
+        }
+    }
+
+    /// [`network_access`] with no roster.
+    fn acc(fw: &FirewallList, network: &str, any_is_a_network: bool) -> Access {
+        network_access(fw, network, &roster(any_is_a_network, vec![]))
+    }
+
+    /// I1: Rayfish matches a rule's network against every network the peer
+    /// shares (rf:src/firewall.rs:577-583): a deny on `work` stops a machine
+    /// on both `home` and `work`, so opening `home` would override it.
+    #[test]
+    fn deny_on_a_network_a_member_shares_blocks() {
+        let deny_ssh_work = deny(rule(0, "22", "any", "work"));
+        let deny_lab = deny(rule(1, "*", "any", "lab"));
+        let fw = list(vec![deny_ssh_work.clone(), deny_lab.clone(), icmp(2)]);
+        let rows: Vec<(&str, Vec<Machine>, Vec<FirewallRule>)> = vec![
+            ("no members known", vec![], vec![]),
+            ("a member on home only", vec![member(2, &["home"])], vec![]),
+            ("a member on work only", vec![member(3, &["work"])], vec![]),
+            (
+                "desktop on home and work",
+                vec![member(2, &["home", "work"]), member(3, &["home"])],
+                vec![deny_ssh_work.clone()],
+            ),
+            (
+                "members on home+work and home+lab",
+                vec![member(2, &["home", "work"]), member(3, &["home", "lab"])],
+                vec![deny_ssh_work.clone(), deny_lab.clone()],
+            ),
+        ];
+        for (what, machines, want) in rows {
+            assert_eq!(
+                network_access(&fw, "home", &roster(false, machines)),
+                Access::Closed {
+                    blocking_denies: want
+                },
+                "{what}"
+            );
+        }
+        // A deny-all on work does not make home closed for its other
+        // members: an open rule after it still counts as open.
+        let open = all(1, "allow", "*", "home");
+        let fw = list(vec![all(0, "deny", "*", "work"), open.clone()]);
+        assert_eq!(
+            network_access(
+                &fw,
+                "home",
+                &roster(false, vec![member(2, &["home", "work"])])
+            ),
+            Access::Open { rule: open }
+        );
+    }
+
+    #[test]
+    fn open_rule_selector_is_what_rayfish_replaces() {
+        // Same selector: every field but action and origin
+        // (rf:src/firewall.rs:206-212).
+        assert!(has_open_rule_selector(&all(0, "deny", "*", "home"), "home"));
+        assert!(has_open_rule_selector(
+            &all(0, "allow", "*", "home"),
+            "home"
+        ));
+        assert!(has_open_rule_selector(
+            &suggested(all(0, "deny", "*", "home"), "home"),
+            "home"
+        ));
+        for other in [
+            all(0, "deny", "0-65535", "home"), // a port range is a selector
+            all(0, "deny", "*", "any"),
+            all(0, "deny", "*", "work"),
+            deny(rule(0, "*", "any", "home")), // tcp
+            FirewallRule {
+                peer: "0a1b2c3d4e".into(),
+                ..all(0, "deny", "*", "home")
+            },
+            FirewallRule {
+                direction: "out".into(),
+                ..all(0, "deny", "*", "home")
+            },
+        ] {
+            assert!(!has_open_rule_selector(&other, "home"), "{other:?}");
+        }
+        assert!(!has_open_rule_selector(&all(0, "deny", "*", "any"), "any"));
+    }
+
+    #[test]
+    fn rules_still_allowing_follow_reach_and_first_match() {
+        let share = rule(0, "3000", "any", "home");
+        let udp_any = FirewallRule {
+            protocol: "udp".into(),
+            ..rule(1, "53", "any", "any")
+        };
+        let on_work = rule(2, "8080", "any", "work");
+        let on_lab = rule(3, "9000", "any", "lab");
+        let by_net = suggested(all(4, "allow", "*", "home"), "home");
+        let fw = list(vec![
+            share.clone(),
+            udp_any.clone(),
+            on_work.clone(),
+            on_lab.clone(),
+            by_net.clone(),
+            icmp(5),
+            deny(rule(6, "22", "any", "home")), // not a deny-all: search goes on
+            rule(7, "4000", "0a1b2c3d4e", "home"),
+            all(8, "deny", "*", "home"), // deny-all: ends the search
+            rule(9, "5000", "any", "home"),
+        ]);
+        let idx = |o: &Overview| -> Vec<usize> {
+            rules_still_allowing(&fw, "home", o)
+                .iter()
+                .map(|r| r.index)
+                .collect()
+        };
+        // No member on work: its rule does not reach home's machines; ICMP
+        // left out; nothing after the deny-all.
+        assert_eq!(idx(&roster(false, vec![])), [0, 1, 4, 7]);
+        // Desktop on home and work: the work rule lets it in.
+        assert_eq!(
+            idx(&roster(false, vec![member(2, &["home", "work"])])),
+            [0, 1, 2, 4, 7]
+        );
+        // A deny-all on `any` ends the search, unless a network is named
+        // `any` (it may cover only that one).
+        let after_deny = rule(1, "3000", "any", "home");
+        let fw = list(vec![all(0, "deny", "*", "any"), after_deny.clone()]);
+        assert!(rules_still_allowing(&fw, "home", &roster(false, vec![])).is_empty());
+        assert_eq!(
+            rules_still_allowing(&fw, "home", &roster(true, vec![])),
+            [after_deny]
+        );
+    }
+
+    #[test]
+    fn open_rule_is_exactly_the_sent_shape() {
+        let open = all(0, "allow", "*", "home");
+        assert!(is_open_rule(&open, "home"));
+        assert!(!is_open_rule(&open, "work"));
+        let not_ours = [
+            all(0, "allow", "0-65535", "home"), // --port '*'
+            suggested(open.clone(), "home"),    // a suggestion
+            all(0, "deny", "*", "home"),        // deny
+            FirewallRule {
+                direction: "out".into(),
+                ..open.clone()
+            },
+            FirewallRule {
+                protocol: "tcp".into(),
+                ..open.clone()
+            },
+            FirewallRule {
+                peer: "0a1b2c3d4e".into(),
+                ..open.clone()
+            },
+            all(0, "allow", "1-65535", "home"),
+            all(0, "allow", "*", "any"),
+        ];
+        for r in &not_ours {
+            assert!(!is_open_rule(r, "home"), "{r:?}");
+        }
+        // Network `any`: never, whatever the rule says.
+        assert!(!is_open_rule(&all(0, "allow", "*", "any"), "any"));
+    }
+
+    /// One row per `Access` variant, then the edge rows.
+    #[test]
+    fn network_access_table() {
+        let icmp0 = icmp(0);
+        let open = all(1, "allow", "*", "home");
+        let wide = all(1, "allow", "0-65535", "home");
+        let by_net = suggested(all(1, "allow", "*", "home"), "home");
+        let by_net_wide = suggested(all(1, "allow", "0-65535", "home"), "home");
+        let every = all(1, "allow", "*", "any");
+        let deny_ssh_home = deny(rule(0, "22", "any", "home"));
+        let deny_ssh_any = deny(rule(0, "22", "any", "any"));
+        let deny_all_home = all(0, "deny", "*", "home");
+        let deny_ssh_work = deny(rule(0, "22", "any", "work"));
+        let off = FirewallList {
+            disabled: true,
+            ..list(vec![deny_all_home.clone()])
+        };
+        let allow_default = |rules| FirewallList {
+            default_inbound: "allow".into(),
+            ..list(rules)
+        };
+        let closed = |d: &[&FirewallRule]| Access::Closed {
+            blocking_denies: d.iter().map(|r| (*r).clone()).collect(),
+        };
+        let rows: Vec<(&str, FirewallList, Access)> = vec![
+            // One row per variant.
+            ("firewall off", off, Access::FirewallOff),
+            (
+                "open rule",
+                list(vec![icmp0.clone(), open.clone()]),
+                Access::Open { rule: open.clone() },
+            ),
+            (
+                "suggested allow-all",
+                list(vec![icmp0.clone(), by_net.clone()]),
+                Access::OpenBySuggestion {
+                    rule: by_net.clone(),
+                },
+            ),
+            (
+                "allow-all on every network",
+                list(vec![icmp0.clone(), every.clone()]),
+                Access::AllNetworksRule {
+                    rule: every.clone(),
+                },
+            ),
+            (
+                "default allow",
+                allow_default(vec![icmp0.clone()]),
+                Access::DefaultAllow,
+            ),
+            ("fresh firewall", list(vec![icmp0.clone()]), closed(&[])),
+            // Edge rows.
+            (
+                "port 0-65535 counts",
+                list(vec![wide.clone()]),
+                Access::Open { rule: wide.clone() },
+            ),
+            (
+                "suggested 0-65535 counts",
+                list(vec![by_net_wide.clone()]),
+                Access::OpenBySuggestion { rule: by_net_wide },
+            ),
+            (
+                "a deny for one port before it: open except that port",
+                list(vec![deny_ssh_home.clone(), open.clone()]),
+                Access::Open { rule: open.clone() },
+            ),
+            (
+                "a deny-all before it: closed",
+                list(vec![deny_all_home.clone(), open.clone()]),
+                closed(&[&deny_all_home]),
+            ),
+            (
+                "a deny-all after it: still open (first match)",
+                list(vec![
+                    open.clone(),
+                    FirewallRule {
+                        index: 2,
+                        ..deny_all_home.clone()
+                    },
+                ]),
+                Access::Open { rule: open.clone() },
+            ),
+            (
+                "denies on home and on any block; one on work does not",
+                list(vec![
+                    deny_ssh_home.clone(),
+                    deny_ssh_any.clone(),
+                    deny_ssh_work.clone(),
+                    icmp0.clone(),
+                ]),
+                closed(&[&deny_ssh_home, &deny_ssh_any]),
+            ),
+            (
+                "a deny on work only: nothing blocks",
+                list(vec![deny_ssh_work.clone(), icmp0.clone()]),
+                closed(&[]),
+            ),
+            (
+                "default allow behind a deny-all on home: closed",
+                allow_default(vec![deny_all_home.clone()]),
+                closed(&[&deny_all_home]),
+            ),
+            (
+                "default allow behind a one-port deny: open",
+                allow_default(vec![deny_ssh_home.clone()]),
+                Access::DefaultAllow,
+            ),
+            (
+                "an open rule for work only",
+                list(vec![all(0, "allow", "*", "work")]),
+                closed(&[]),
+            ),
+            (
+                "allow-all for one peer is not open",
+                list(vec![FirewallRule {
+                    peer: "0a1b2c3d4e".into(),
+                    ..open.clone()
+                }]),
+                closed(&[]),
+            ),
+            (
+                "allow tcp every port is not open (udp, icmp stay shut)",
+                list(vec![rule(0, "*", "any", "home")]),
+                closed(&[]),
+            ),
+            (
+                "outbound allow-all is not open",
+                list(vec![FirewallRule {
+                    direction: "out".into(),
+                    ..open.clone()
+                }]),
+                closed(&[]),
+            ),
+            (
+                "an outbound deny does not block",
+                list(vec![FirewallRule {
+                    direction: "out".into(),
+                    ..deny_all_home.clone()
+                }]),
+                closed(&[]),
+            ),
+        ];
+        for (what, fw, want) in rows {
+            let got = acc(&fw, "home", false);
+            assert_eq!(got, want, "{what}");
+            assert_eq!(got.is_open(), !matches!(want, Access::Closed { .. }));
+        }
+    }
+
+    /// A rule with network `None` and a rule for a network named `any` both
+    /// show `any` (rf:src/firewall.rs:1214): the same view, so the same
+    /// answer; only `any_is_a_network` changes how far it is trusted.
+    #[test]
+    fn rule_on_any_with_and_without_a_network_named_any() {
+        // Built from Rayfish's view of `network: None` and of `Some("any")`:
+        // identical.
+        let every = all(0, "allow", "*", "any");
+        let fw = list(vec![every.clone()]);
+        assert_eq!(
+            acc(&fw, "home", false),
+            Access::AllNetworksRule {
+                rule: every.clone()
+            }
+        );
+        // A network named `any` exists: the rule may be that network's only.
+        assert_eq!(
+            acc(&fw, "home", true),
+            Access::Closed {
+                blocking_denies: vec![]
+            }
+        );
+        // Asked about `any` itself: covered either way.
+        for flag in [false, true] {
+            assert_eq!(
+                acc(&fw, "any", flag),
+                Access::AllNetworksRule {
+                    rule: every.clone()
+                }
+            );
+        }
+        // A deny-all shown on `any`: proves home closed only without a
+        // network named `any`; listed as blocking either way.
+        let deny_every = all(0, "deny", "*", "any");
+        let open = all(1, "allow", "*", "home");
+        let fw = list(vec![deny_every.clone(), open.clone()]);
+        assert_eq!(
+            acc(&fw, "home", false),
+            Access::Closed {
+                blocking_denies: vec![deny_every.clone()]
+            }
+        );
+        assert_eq!(acc(&fw, "home", true), Access::Open { rule: open.clone() });
+        let fw = FirewallList {
+            default_inbound: "allow".into(),
+            ..list(vec![deny_every.clone()])
+        };
+        assert_eq!(acc(&fw, "home", true), Access::DefaultAllow);
+        assert!(!acc(&fw, "home", false).is_open());
+        // The open rule is never recognised for network `any`.
+        assert!(stale_open_rules(&list(vec![every]), &overview(&[], &[], &[])).is_empty());
+    }
+
+    #[test]
+    fn stale_open_rules_skip_joined_pending_and_saved_networks() {
+        let fw = list(vec![
+            all(0, "allow", "*", "home"),                  // joined
+            all(1, "allow", "*", "asked"),                 // pending
+            all(2, "allow", "*", "saved"),                 // saved, not active
+            all(3, "allow", "*", "left"),                  // left: stale
+            all(4, "allow", "0-65535", "gone"),            // not our shape
+            suggested(all(5, "allow", "*", "old"), "old"), // suggested
+            all(6, "deny", "*", "old"),                    // deny
+            all(7, "allow", "*", "any"),                   // every network
+            icmp(8),
+            rule(9, "3000", "any", "old"),   // a port share
+            all(10, "allow", "*", "left-2"), // stale
+        ]);
+        let o = overview(&["home"], &["asked"], &["saved"]);
+        let stale: Vec<(usize, String)> = stale_open_rules(&fw, &o)
+            .into_iter()
+            .map(|r| (r.index, r.network))
+            .collect();
+        assert_eq!(stale, vec![(3, "left".into()), (10, "left-2".into())]);
+        // Nothing joined at all: every open rule is left over.
+        assert_eq!(
+            stale_open_rules(&fw, &overview(&[], &[], &[])).len(),
+            5,
+            "home, asked, saved, left, left-2"
+        );
+    }
+
     #[test]
     fn worst_case_remote_list_fits_one_control_response() {
         let hostile = ServiceList {

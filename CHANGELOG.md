@@ -26,6 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own window (mintty) may not pass key presses to it. Copies a password manager marks private are
   not synced, and text Nestwork puts on the clipboard (received clipboard text) stays out of
   Windows clipboard history, cloud sync and clipboard monitors.
+- Core for opening a network to your machines (no command uses it yet): one Rayfish rule per
+  network lets the machines on it reach every service here, as on a home network. Before adding
+  it, Nestwork reads the firewall once; if an inbound deny rule applies to a machine on that
+  network today (on the network, on every network, or on another network one of its machines
+  also shares with this one), it adds nothing unless asked to. A deny rule added after that read,
+  or one on a network that a machine joining later shares, is not seen. When asked to go ahead,
+  a deny rule on that same network for every protocol, with no port and no peer given, is deleted
+  by Rayfish (it has the new rule's selector), and closing does not bring it back; other deny
+  rules stay, after the new rule. Closing removes only rules of exactly the shape Nestwork adds,
+  also for a network this machine has left.
 
 ## [0.1.0] - 2026-12-07
 
