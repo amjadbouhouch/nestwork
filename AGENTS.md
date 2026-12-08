@@ -28,7 +28,7 @@ Never change env vars in-process (`set_var` is unsafe in edition 2024): set them
 ## Rules
 - Async = tokio. No blocking calls on runtime threads (use spawn_blocking for arboard/listeners).
 - unsafe_code is denied everywhere; only crates/nest-core/src/clip/concealed.rs may `#![allow(unsafe_code)]` (scripts/unsafe-guard.sh enforces; every member Cargo.toml keeps `[lints] workspace = true`).
-- One ray-proto connection per request; always with a timeout. Never call ray_proto::ipc::connect/set_socket_path.
+- One ray-proto connection per request; always with a timeout. Never call `ray_proto::ipc::set_socket_path`; never call `ray_proto::ipc::connect` on Unix. On Windows, production Rayfish connections use `ipc::connect()` inside a timeout (it checks the LocalSystem pipe owner); tests use the `test-boundary` fake pipe.
 - Dial peers by PeerStatus.ipv6, never DNS names.
 - Never log invite codes, keys, clipboard text, or file contents. Log sizes and ids only.
 - Files with secrets (identity.key, approvals.toml, known_peers.toml) are created 0600 in a 0700 dir; refuse symlinks.
