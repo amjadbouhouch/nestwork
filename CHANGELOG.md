@@ -36,6 +36,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by Rayfish (it has the new rule's selector), and closing does not bring it back; other deny
   rules stay, after the new rule. Closing removes only rules of exactly the shape Nestwork adds,
   also for a network this machine has left.
+- `nestwork status` has an ACCESS column: `open` when a rule of this machine for that network
+  lets its machines reach every service here, `open (...)` when something else does (a rule for
+  all networks, the firewall off, an inbound default of allow, a rule the network suggested),
+  `closed` when they reach only the ports you share. Under the table it names up to three closed networks and gives
+  `nestwork open <network>`, and it points out an open rule left for a network this machine is
+  not on (a new network with that name would be open at once), with `nestwork close <network>`.
+  If Rayfish's firewall cannot be read, ACCESS shows `?`, these lines are left out and the rest
+  prints as before.
+- `nestwork services` shows a port that a network's allow-all rule lets in as
+  `yes (open to "home")`, and its hint gives both `nestwork share <port>` (one port) and
+  `nestwork open <network>` (every port of a network).
 
 ## [0.1.0] - 2026-12-07
 

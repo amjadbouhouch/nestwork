@@ -1,0 +1,21 @@
+This machine: laptop (8a88e3dd74)
+Rayfish:      active, daemon 0.5.21
+
+NETWORK  ROLE         ADDRESS    PEERS  ONLINE  ACCESS                           NOTES
+home     coordinator  fd00::1:1  3      1       open                             2 join request(s) waiting
+work     member       fd00::2:1  2      0       closed
+lab      member       fd00::3:1  0      0       open (suggested by the network)  INCOMPATIBLE: network speaks mesh v4, this daemon v3; run `ray update`
+
+4 machine(s) on your networks; `nestwork peers` lists them.
+
+Machines on a closed network reach only the ports you share ("work").
+Open a network to every port with `nestwork open <network>`.
+
+Left-over open rule for "gone", a network this machine is not on.
+A new network with that name would be open at once.
+Remove the rule with `nestwork close <network>`.
+
+Waiting for approval to join: club
+
+Not restored yet:
+  old: coordinator unreachable

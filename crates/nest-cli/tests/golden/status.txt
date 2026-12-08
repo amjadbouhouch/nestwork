@@ -1,12 +1,15 @@
 This machine: laptop (8a88e3dd74)
 Rayfish:      active, daemon 0.5.21
 
-NETWORK  ROLE         ADDRESS    PEERS  ONLINE  NOTES
-home     coordinator  fd00::1:1  3      1       2 join request(s) waiting
-work     member       fd00::2:1  2      0
-lab      member       fd00::3:1  0      0       INCOMPATIBLE: network speaks mesh v4, this daemon v3; run `ray update`
+NETWORK  ROLE         ADDRESS    PEERS  ONLINE  ACCESS  NOTES
+home     coordinator  fd00::1:1  3      1       closed  2 join request(s) waiting
+work     member       fd00::2:1  2      0       closed
+lab      member       fd00::3:1  0      0       closed  INCOMPATIBLE: network speaks mesh v4, this daemon v3; run `ray update`
 
 4 machine(s) on your networks; `nestwork peers` lists them.
+
+Machines on a closed network reach only the ports you share ("home", "work", "lab").
+Open a network to every port with `nestwork open <network>`.
 
 Waiting for approval to join: club
 

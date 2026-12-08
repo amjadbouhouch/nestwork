@@ -14,8 +14,8 @@ use std::process::{Command, Output, Stdio};
 
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
 use nest_testkit::fake_ray::{
-    FakeRay, FakeStatus, Kind, Reply, endpoint_hex, incompatible, ipv6, network, peer, short_hex,
-    stale_socket,
+    FakeRay, FakeRule, FakeStatus, Kind, Reply, endpoint_hex, incompatible, ipv6, network, peer,
+    short_hex, stale_socket,
 };
 use nest_testkit::fake_ray::{
     RayMessage as IpcMessage, RayPeerState as PeerState, RayRole as NetworkRole,
@@ -115,6 +115,78 @@ fn status_golden() {
     let out = nestwork(ray.socket(), &["status"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_golden("status.txt", &stdout(&out));
+}
+
+/// Slice L3: the ACCESS column, the closed-network hint and the left-over
+/// rule note, from the fake's `FirewallShow`.
+#[test]
+fn status_shows_which_networks_are_open() {
+    let ray = daemon(full_status());
+    ray.add_rule(FakeRule::open("home"));
+    ray.add_rule(FakeRule::open("lab").suggested_by("lab"));
+    // Left from a network this machine is not on.
+    ray.add_rule(FakeRule::open("gone"));
+    let out = nestwork(ray.socket(), &["status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert_golden("status-access.txt", &text);
+    // Spot checks, so a bad golden update cannot hide them.
+    let row = |n: &str| {
+        text.lines()
+            .find(|l| l.starts_with(&format!("{n} ")))
+            .unwrap_or_else(|| panic!("no row for {n}:\n{text}"))
+            .to_owned()
+    };
+    assert!(row("home").contains(" open "), "{text}");
+    assert!(row("work").contains(" closed"), "{text}");
+    assert!(
+        row("lab").contains(" open (suggested by the network) "),
+        "{text}"
+    );
+    assert!(
+        text.contains("reach only the ports you share (\"work\").\n"),
+        "{text}"
+    );
+    assert!(text.contains("Left-over open rule for \"gone\""), "{text}");
+    for (i, span) in text.split('`').enumerate() {
+        if i % 2 == 1 {
+            for n in ["home", "work", "lab", "gone", "club", "old"] {
+                assert!(
+                    !span.split(' ').any(|w| w == n),
+                    "{n} inside `{span}`:\n{text}"
+                );
+            }
+        }
+    }
+}
+
+/// `status` never fails because of the firewall read: a broken or hanging
+/// `FirewallShow` gives `?` and no hint; everything else prints as before.
+#[test]
+fn status_survives_a_failed_firewall_read() {
+    for reply in [Reply::garbage(), Reply::close(), Reply::hang()] {
+        let ray = daemon(full_status());
+        ray.on(Kind::of(&IpcMessage::FirewallShow), reply);
+        let out = nestwork(ray.socket(), &["status"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        for n in ["home", "work", "lab"] {
+            let row = text.lines().find(|l| l.starts_with(n)).unwrap();
+            // NETWORK ROLE ADDRESS PEERS ONLINE ACCESS
+            assert_eq!(row.split_whitespace().nth(5), Some("?"), "{row}\n{text}");
+        }
+        assert!(
+            text.contains("Cannot tell which networks are open (ACCESS ?): "),
+            "{text}"
+        );
+        assert!(!text.contains("nestwork open"), "{text}");
+        assert!(!text.contains("closed network"), "{text}");
+        assert!(!text.contains("Left-over"), "{text}");
+        assert!(text.contains("Waiting for approval to join: club"));
+        assert!(text.contains("  old: coordinator unreachable"));
+        assert!(text.contains("4 machine(s) on your networks"), "{text}");
+        assert!(text.contains("2 join request(s) waiting"), "{text}");
+    }
 }
 
 #[test]

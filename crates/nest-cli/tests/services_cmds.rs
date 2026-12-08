@@ -22,8 +22,8 @@ use nest_core::link::rpc::ServiceInfo;
 use nest_core::ray::mutate::TRUST_USER_SOCKET_ENV;
 use nest_core::services::PeerServices;
 use nest_testkit::fake_ray::{
-    Auth, FakeRay, FakeStatus, Kind, RayMessage, RayPeerState, RayRole, Reply, endpoint_hex,
-    endpoint_id, network, peer, short_hex,
+    Auth, FakeRay, FakeRule, FakeStatus, Kind, RayMessage, RayPeerState, RayRole, Reply,
+    endpoint_hex, endpoint_id, network, peer, short_hex,
 };
 use nest_testkit::homes::TempHome;
 use nest_testkit::ssh_server::{TestSshServer, sftp_server_path};
@@ -702,6 +702,38 @@ fn services_with_a_network_named_any_does_not_say_not_shared() {
 
 // ---------------------------------------------------------------------------
 // services
+
+/// Slice L3: a port reachable because its network is open shows
+/// `yes (open to "home")`; loopback rows keep their own text and hint.
+#[test]
+fn services_shows_an_open_network() {
+    let ray = daemon(home_roster());
+    ray.add_rule(FakeRule::open("home"));
+    let (_w, wport) = wildcard_listener();
+    let lo = StdListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let lport = lo.local_addr().unwrap().port();
+    let out = run(&ray, &["services"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    let row = |p: u16| {
+        text.lines()
+            .find(|l| l.starts_with(&format!("{p} ")))
+            .unwrap_or_else(|| panic!("no row for {p}:\n{text}"))
+            .to_owned()
+    };
+    eprintln!("sample services rows:\n{}\n{}", row(wport), row(lport));
+    assert!(
+        row(wport).ends_with("yes (open to \"home\")"),
+        "{}",
+        row(wport)
+    );
+    assert!(row(lport).ends_with("no (loopback only)"), "{}", row(lport));
+    assert!(
+        text.contains(&format!("nestwork forward {}:<port>", short_hex(1))),
+        "{text}"
+    );
+    assert!(!text.contains("home`"), "{text}");
+}
 
 #[test]
 fn services_lists_ports_with_bind_and_mesh_reach() {
