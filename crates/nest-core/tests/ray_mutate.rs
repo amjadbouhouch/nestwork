@@ -14,7 +14,7 @@ use nest_core::NestError;
 use nest_core::ray::RayClient;
 use nest_core::ray::client::{APP_MODE_FIX, OPERATOR_FIX};
 use nest_core::ray::mutate::{
-    CloseOutcome, FirewallRule, InviteCode, InviteOptions, JoinOptions, JoinOutcome, KickOutcome,
+    AfterClose, FirewallRule, InviteCode, InviteOptions, JoinOptions, JoinOutcome, KickOutcome,
     OpenOutcome, PortProtocol, RayAdmin, RevokeOutcome, SocketOwner,
 };
 use nest_core::services::{self, Access};
@@ -1305,6 +1305,8 @@ async fn kick_on_open_network_is_refused() {
 
 // ---------------------------------------------------------------------------
 // open / close a network (slice L1)
+//
+// `roster()`: desktop (seed 2) is on both `home` and `work`.
 
 /// The one `FirewallAdd` `open_network` sends (plan-lan-access §2.1).
 fn assert_open_rule_sent(sent: &[IpcMessage], net: &str) {
@@ -1344,18 +1346,20 @@ fn fw_state(rules: Vec<FirewallRuleView>) -> Reply {
     })
 }
 
+fn opened(replaced: Vec<FirewallRule>, overridden: Vec<FirewallRule>) -> OpenOutcome {
+    OpenOutcome::Opened {
+        message: "1 rule added".into(),
+        replaced,
+        overridden,
+    }
+}
+
 #[tokio::test]
 async fn open_network_sends_exactly_the_open_rule() {
     let ray = fake();
     let a = admin(&ray);
     let out = a.open_network("home", false).await.unwrap();
-    assert_eq!(
-        out,
-        OpenOutcome::Opened {
-            message: "1 rule added".into(),
-            overridden: vec![],
-        }
-    );
+    assert_eq!(out, opened(vec![], vec![]));
     assert_eq!(
         ray.request_kinds(),
         ["Status", "FirewallShow", "FirewallAdd"],
@@ -1483,11 +1487,16 @@ async fn open_network_refuses_to_override_deny_rules_unless_asked() {
         assert!(fw_changes(&ray).is_empty(), "{what}: something was sent");
         assert_eq!(ray.firewall_rules(), before, "{what}");
 
-        // Asked to override: sent, and the deny it now goes before is named.
-        match a.open_network("home", true).await.unwrap() {
-            OpenOutcome::Opened { overridden, .. } => assert_eq!(overridden, denies, "{what}"),
-            other => panic!("{what}: {other:?}"),
-        }
+        // Asked to override: sent. Rayfish deletes a rule with the same
+        // selector, whatever its action (rf:src/daemon/mesh/firewall.rs:97-98):
+        // that one is `replaced`; any other deny stays, after the open rule.
+        let same_selector = what.starts_with("deny-all on home");
+        let want = if same_selector {
+            opened(denies.clone(), vec![])
+        } else {
+            opened(vec![], denies.clone())
+        };
+        assert_eq!(a.open_network("home", true).await.unwrap(), want, "{what}");
         assert_open_rule_sent(&fw_changes(&ray), "home");
         let now = a.firewall_list(None).await.unwrap().rules;
         assert_eq!(
@@ -1495,9 +1504,6 @@ async fn open_network_refuses_to_override_deny_rules_unless_asked() {
             open_rule(0, "home"),
             "{what}: the open rule goes first"
         );
-        // Rayfish drops a rule with the same selector, whatever its action
-        // (rf:src/daemon/mesh/firewall.rs:98-99); any other deny stays.
-        let same_selector = what.starts_with("deny-all on home");
         assert_eq!(now.len(), if same_selector { 2 } else { 3 }, "{what}");
         assert_eq!(
             now.iter().any(|r| r.action == "deny"),
@@ -1507,25 +1513,105 @@ async fn open_network_refuses_to_override_deny_rules_unless_asked() {
     }
 }
 
+/// I1: desktop is on `home` and `work`. Rayfish matches a rule's network
+/// against every network the peer shares (rf:src/firewall.rs:577-583), so a
+/// deny on `work` stops desktop, and opening `home` would override it.
 #[tokio::test]
-async fn open_network_ignores_deny_rules_of_other_networks_and_outbound() {
-    use ray_proto::{Action::Deny, Direction, Protocol};
+async fn deny_on_a_network_a_member_shares_blocks_open() {
+    use ray_proto::{Action::Deny, Direction::In, Protocol::Tcp};
     let ray = fake();
+    ray.add_rule(FakeRule::new(In, Deny, Tcp).ports(22, 22).network("work"));
+    let deny_work = rule(0, "tcp", "22", "any", "work");
+    let deny_work = FirewallRule {
+        action: "deny".into(),
+        ..deny_work
+    };
+    let a = admin(&ray);
+    assert_eq!(
+        a.open_network("home", false).await.unwrap(),
+        OpenOutcome::BlockedByDeny(vec![deny_work.clone()])
+    );
+    assert!(fw_changes(&ray).is_empty(), "nothing sent");
+    assert_eq!(
+        a.open_network("home", true).await.unwrap(),
+        opened(vec![], vec![deny_work])
+    );
+    assert_open_rule_sent(&fw_changes(&ray), "home");
+    let now = a.firewall_list(None).await.unwrap().rules;
+    assert_eq!(now[0], open_rule(0, "home"));
+    assert_eq!(
+        (now[1].action.as_str(), now[1].network.as_str()),
+        ("deny", "work"),
+        "the deny stays, after the open rule"
+    );
+}
+
+/// A deny on a network no member of `home` is on (`lab`: only seed 9), and
+/// an outbound deny, do not block.
+#[tokio::test]
+async fn open_network_ignores_deny_rules_no_member_meets_and_outbound() {
+    use ray_proto::{Action::Deny, Direction, Protocol};
+    let r = roster().network(network(
+        "lab",
+        NetworkRole::Member,
+        vec![peer(9, Some("printer"), PeerState::Idle)],
+    ));
+    let ray = FakeRay::start();
+    ray.on(Kind::status(), Reply::status(r));
     ray.add_rule(
         FakeRule::new(Direction::In, Deny, Protocol::Tcp)
             .ports(22, 22)
-            .network("work"),
+            .network("lab"),
     )
     .add_rule(FakeRule::new(Direction::Out, Deny, Protocol::Any).network("home"));
     let out = admin(&ray).open_network("home", false).await.unwrap();
-    assert_eq!(
-        out,
-        OpenOutcome::Opened {
-            message: "1 rule added".into(),
-            overridden: vec![],
-        }
-    );
+    assert_eq!(out, opened(vec![], vec![]));
     assert_open_rule_sent(&fw_changes(&ray), "home");
+}
+
+/// I2: an old open rule behind a deny-all on `home`, opened with
+/// `override_deny`. The new rule has the same selector as both: Rayfish
+/// deletes both and puts the new rule first; the deny-all is `replaced`.
+/// Closing does not bring it back: with default allow, `home` ends wider
+/// than before.
+#[tokio::test]
+async fn override_replaces_a_deny_all_with_the_open_rule_selector() {
+    use ray_proto::{Action, Direction::In, Protocol};
+    let ray = fake();
+    ray.set_firewall_defaults(true, false);
+    ray.load_rules(vec![
+        FakeRule::new(In, Action::Deny, Protocol::Any).network("home"),
+        FakeRule::open("home"),
+        FakeRule::new(In, Action::Allow, Protocol::Icmp),
+    ]);
+    let deny_all = FirewallRule {
+        action: "deny".into(),
+        ..open_rule(0, "home")
+    };
+    let a = admin(&ray);
+    assert_eq!(
+        a.open_network("home", false).await.unwrap(),
+        OpenOutcome::BlockedByDeny(vec![deny_all.clone()]),
+        "the deny-all comes first: home is closed"
+    );
+    assert_eq!(
+        a.open_network("home", true).await.unwrap(),
+        opened(vec![deny_all], vec![])
+    );
+    let now = a.firewall_list(None).await.unwrap().rules;
+    assert_eq!(
+        now,
+        [open_rule(0, "home"), rule(1, "icmp", "*", "any", "any")],
+        "deny-all and old open rule gone; the new one first"
+    );
+
+    let out = a.close_network("home").await.unwrap();
+    assert_eq!(out.removed, [open_rule(0, "home")]);
+    assert_eq!(
+        out.after.unwrap().access,
+        Access::DefaultAllow,
+        "the deleted deny-all is not restored"
+    );
 }
 
 /// A network named `any` here: a rule shown on `any` may be that network's
@@ -1555,10 +1641,14 @@ async fn network_named_any_or_a_bad_name_is_refused_before_any_request() {
         a.open_network("any", false).await.unwrap_err(),
         a.open_network("any", true).await.unwrap_err(),
         a.close_network("any").await.unwrap_err(),
+        a.create_network("any", None).await.unwrap_err(),
     ] {
         assert!(matches!(err, NestError::Usage(_)), "{err:?}");
         let text = err.to_string();
-        assert!(text.contains("a network named \"any\""), "{text}");
+        assert!(
+            text.starts_with("the network name \"any\" is reserved"),
+            "{text}"
+        );
         assert!(text.contains("Nothing was changed"), "{text}");
     }
     for bad in ["", "Home", "ho me", "home\u{1b}[2J", "-home"] {
@@ -1607,11 +1697,11 @@ async fn open_needs_a_joined_network_close_does_not() {
     ray.take_requests();
 
     let out = a.close_network("gone").await.unwrap();
+    assert_eq!(out.removed, [open_rule(0, "gone")]);
+    assert!(out.interrupted.is_none());
     assert_eq!(
-        out,
-        CloseOutcome {
-            removed: vec![open_rule(0, "gone")],
-            interrupted: None,
+        out.after.unwrap(),
+        AfterClose {
             access: Access::Closed {
                 blocking_denies: vec![]
             },
@@ -1632,10 +1722,14 @@ async fn open_needs_a_joined_network_close_does_not() {
     );
     assert_eq!(ray.firewall_rules().len(), 1, "only the ICMP rule is left");
 
-    // Nothing left to remove: nothing sent.
+    // Nothing left to remove: nothing sent, no second read.
     let again = a.close_network("gone").await.unwrap();
     assert!(again.removed.is_empty());
-    assert!(fw_changes(&ray).is_empty());
+    assert!(again.after.is_ok());
+    assert!(matches!(
+        changes(&ray).as_slice(),
+        [IpcMessage::FirewallShow]
+    ));
 }
 
 #[tokio::test]
@@ -1711,7 +1805,7 @@ async fn close_network_removes_only_local_open_rules_highest_first() {
     let a = admin(&ray);
     let out = a.close_network("home").await.unwrap();
     assert_eq!(out.removed, [open_rule(7, "home"), open_rule(0, "home")]);
-    assert_eq!(out.interrupted, None);
+    assert!(out.interrupted.is_none());
     let removes: Vec<usize> = changes(&ray)
         .iter()
         .filter_map(|m| match m {
@@ -1720,21 +1814,28 @@ async fn close_network_removes_only_local_open_rules_highest_first() {
         })
         .collect();
     assert_eq!(removes, [7, 0], "highest index first");
-    // After: [share, 0-65535, icmp, work, any, deny home, peer, suggested].
-    let wide = rule(1, "any", "0-65535", "any", "home");
-    assert_eq!(out.access, Access::Open { rule: wide.clone() });
-    let allowed: Vec<(usize, String)> = out
+    // After: [share, 0-65535, icmp, open work, any, deny-all home, peer,
+    // suggested]. Desktop is on home and work, so work's rule still lets it
+    // in; ICMP is left out; the deny-all on home ends the search.
+    let after = out.after.unwrap();
+    assert_eq!(
+        after.access,
+        Access::Open {
+            rule: rule(1, "any", "0-65535", "any", "home")
+        }
+    );
+    let allowed: Vec<(usize, String, String)> = after
         .allowed
         .iter()
-        .map(|r| (r.index, r.port.clone()))
+        .map(|r| (r.index, r.port.clone(), r.network.clone()))
         .collect();
     assert_eq!(
         allowed,
         [
-            (0, "3000".to_owned()),
-            (1, "0-65535".to_owned()),
-            (6, "*".to_owned()),
-            (7, "*".to_owned()),
+            (0, "3000".to_owned(), "home".to_owned()),
+            (1, "0-65535".to_owned(), "home".to_owned()),
+            (3, "*".to_owned(), "work".to_owned()),
+            (4, "*".to_owned(), "any".to_owned()),
         ]
     );
     assert_eq!(ray.firewall_rules().len(), 8);
@@ -1757,7 +1858,7 @@ async fn close_network_refuses_when_the_list_changed() {
 }
 
 /// Two open rules; the list changes between the first and the second
-/// remove: the first stays removed and the outcome says what stopped it.
+/// remove: the first stays removed and the outcome carries the typed error.
 #[tokio::test]
 async fn close_network_reports_a_remove_interrupted_after_another() {
     let ray = fake();
@@ -1781,16 +1882,41 @@ async fn close_network_reports_a_remove_interrupted_after_another() {
         .once(show, fw_state(moved));
     let out = admin(&ray).close_network("home").await.unwrap();
     assert_eq!(out.removed, [open_rule(1, "home")]);
-    let why = out.interrupted.expect("interrupted");
-    assert!(why.contains("is not the one you chose any more"), "{why}");
+    assert!(
+        matches!(out.interrupted, Some(NestError::Changed(_))),
+        "{:?}",
+        out.interrupted
+    );
     assert_eq!(
-        out.access,
+        out.after.unwrap().access,
         Access::Open {
             rule: open_rule(0, "home")
         },
         "read after: one open rule left"
     );
     assert_eq!(ray.firewall_rules().len(), 2);
+}
+
+/// S1: the rule is removed, then the read after fails: still `Ok`, with the
+/// removed rule and the read's error.
+#[tokio::test]
+async fn close_network_keeps_removed_when_the_read_after_fails() {
+    let ray = fake();
+    ray.add_rule(FakeRule::open("home"));
+    let now = ray.firewall_rules();
+    let show = Kind::of(&IpcMessage::FirewallShow);
+    ray.once(show.clone(), fw_state(now.clone()))
+        .once(show.clone(), fw_state(now))
+        .once(show, Reply::error("daemon stopping"));
+    let out = admin(&ray).close_network("home").await.unwrap();
+    assert_eq!(out.removed, [open_rule(0, "home")]);
+    assert!(out.interrupted.is_none());
+    assert!(
+        matches!(&out.after, Err(NestError::Ray { message }) if message == "daemon stopping"),
+        "{:?}",
+        out.after
+    );
+    assert_eq!(ray.firewall_rules().len(), 1, "the rule is gone");
 }
 
 /// Each network has its own rule: open B after A gives two rules; closing A
@@ -1816,14 +1942,18 @@ async fn a_second_network_keeps_its_own_rule() {
     );
     let out = a.close_network("home").await.unwrap();
     assert_eq!(out.removed, [open_rule(1, "home")]);
+    let after = out.after.unwrap();
     assert_eq!(
-        out.access,
+        after.access,
         Access::Closed {
             blocking_denies: vec![]
         }
     );
+    // Desktop is on home and work: work's open rule still lets it in.
+    assert_eq!(after.allowed, [open_rule(0, "work")]);
+    let overview = a.client().overview().await.unwrap();
     assert_eq!(
-        services::network_access(&a.firewall_list(None).await.unwrap(), "work", false),
+        services::network_access(&a.firewall_list(None).await.unwrap(), "work", &overview),
         Access::Open {
             rule: open_rule(0, "work")
         }
