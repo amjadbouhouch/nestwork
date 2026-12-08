@@ -6,7 +6,7 @@ real terminals and real networks. The automated end-to-end test
 (`crates/nest-cli/tests/e2e.rs`) covers the same flow against fakes.
 
 Run them after [§9 step 0](rayfish-test-guide.md) showed Rayfish v0.5.21 works on
-your machines. Tick each box. Write down anything that differs in section 20.
+your machines. Tick each box. Write down anything that differs in section 21.
 
 ## 0. Setup
 
@@ -136,7 +136,7 @@ use `ray`.
 - [ ] **5.4 A coordinator cannot be revoked.**
   Do on `mac`: `ray kick home linux`.
   Expect: Rayfish refuses or `linux` stays a key-holder (`ray admin home list`).
-  Write down Rayfish's exact message in section 20.
+  Write down Rayfish's exact message in section 21.
 - [ ] **5.5 Recovery = re-create.** Practise it on throwaway networks; `home` stays for the
   rest of this file.
   Setup: on `mac`, `ray create --name spare`, `nestwork invite create spare`; on `linux`,
@@ -439,6 +439,10 @@ Setup: both engines running and approved on each other (11.5 both ways).
   `nestwork clip status` on `mac` shows the last error.
 
 ## 13. Services and share
+
+Run this section on a closed network: `nestwork close home` on `linux` first (`nestwork join`
+opens the network it joins; [lan-access.md](lan-access.md)). Open it again afterwards with
+`nestwork open home`.
 
 - [ ] **13.1 Local table.**
   Setup on `linux`: `python3 -m http.server 3000 --bind 0.0.0.0 &` and `python3 -m http.server 3001 --bind 127.0.0.1 &`.
@@ -796,7 +800,125 @@ Install the app there by app-install.md (copy the bundle: section 6 of that file
   Expect: the existing window comes to the front with keyboard focus; no second window. Write down
   any case where it stays behind other apps.
 
-## 20. Results
+## 20. Open networks (LAN access)
+
+Checks for [lan-access.md](lan-access.md). Machines: `mac`, `linux` and `win` (Windows 11, with
+the Rayfish service, and two accounts: one administrator, one standard user). All three run this
+build of `nestwork` and are Rayfish operators. Network: `home`. A second network: `lab`.
+
+On `win`, build with `cargo build --release -p nest-cli` and put `target\release` on `PATH`. Run
+`nestwork` in PowerShell or Windows Terminal. Exit status on Windows: `$LASTEXITCODE`.
+
+Each machine's mesh address: run `nestwork status` on that machine and read the ADDRESS column of
+`home`. Each machine's name: NAME in `nestwork peers`.
+
+- [ ] **20.1 Join opens.**
+  Setup: `win` is not on `home` (else run `nestwork close home`, then `ray leave home` there
+  first: Rayfish keeps the open rule after a leave, and the join would then print
+  `Already open …` without the warning). On `mac`:
+  `nestwork invite create home --expires 30m`.
+  Do on `win`: `nestwork join`, paste the code.
+  Expect: `Joined "home". …`, then `Opened "home" to its machines (Rayfish: …).`, then the warning
+  from lan-access.md §3, with the Windows line
+  `Windows file sharing and Remote Desktop, if they are turned on, are reachable too (they ask for a password unless that was turned off).`
+  Exit 0. `nestwork status` on `win`: ACCESS of `home` is `open`.
+- [ ] **20.2 Windows Firewall hint appears.**
+  Setup on `win`: Windows Firewall is on for public networks. The `Nestwork-Mesh-In` rule is not
+  there (if it is, run the removal script from lan-access.md §6 in PowerShell opened as
+  Administrator).
+  Do on `win` (administrator account, normal PowerShell, not elevated): `nestwork status`.
+  Expect: under the table, `Windows Firewall may block your machines: …`, then
+  `To add the rule, run this once in PowerShell opened as Administrator:` and the script, the same
+  as in lan-access.md §6, indented by four spaces.
+- [ ] **20.3 The script adds the rule, and the hint goes away.**
+  Do: copy the script from the output of 20.2. Paste it into PowerShell opened as Administrator.
+  Expect: no error.
+  Do: in that PowerShell, `Get-NetFirewallRule -Name 'Nestwork-Mesh-In' | Format-List Name,Group,Enabled,Direction,Action`
+  Expect: Group is `Nestwork`, Enabled is `True`, Direction is `Inbound`, Action is `Allow`.
+  Do: paste the script a second time.
+  Expect: no error; `Get-NetFirewallRule -Name 'Nestwork-Mesh-In'` still shows one rule.
+  Do (normal PowerShell): `nestwork status`.
+  Expect: no `Windows Firewall may block` lines.
+- [ ] **20.4 Standard account gets a correct answer.**
+  Do: sign in to `win` with the standard (non-admin) account. Run `nestwork status` with the rule
+  there (after 20.3). Then, as Administrator, remove the rule (lan-access.md §6). Run
+  `nestwork status` again as the standard user.
+  Expect: with the rule, no hint. Without the rule, the hint of 20.2. If the hint does not show
+  without the rule, the check could not tell: write it down in section 21. Optional, from this
+  repo: `cargo test -p nest-cli real_host_firewall_check -- --ignored --nocapture` prints what the
+  check found (expect `rule: Missing, public_on: Some(true)` without the rule). Add the rule
+  again (20.3) before 20.5.
+- [ ] **20.5 Mac to Windows.**
+  Setup on `win`: `python -m http.server 8000 --bind ::` in a second terminal. If Windows asks
+  whether Python may use networks, write down that it asked and what you chose.
+  Do on `mac`: `curl -g --max-time 10 'http://[<win mesh address>]:8000/'`, then
+  `curl --max-time 10 http://<win name>.home.ray:8000/`.
+  Expect: both print a directory listing (HTML). Stop the server with Ctrl-C.
+- [ ] **20.6 Windows: IPv4-only services are not reachable.**
+  Setup on `win`: `python -m http.server 8001 --bind 0.0.0.0` in a second terminal.
+  Do on `mac`: `curl -g --max-time 10 'http://[<win mesh address>]:8001/'`
+  Expect: no answer (Rayfish does not pass IPv4-only services on, on Windows;
+  lan-access.md §1). Stop the server with Ctrl-C.
+  Do on `win`: `python -m http.server 8001 --bind ::`, then the same `curl` on `mac`.
+  Expect: a directory listing. Stop the server with Ctrl-C.
+- [ ] **20.7 Windows to Mac.**
+  Setup on `mac`: `python3 -m http.server 8000 --bind ::` in a second terminal. If the macOS
+  firewall is on and macOS asks, choose **Allow**.
+  Do on `win`: `curl.exe -g --max-time 10 "http://[<mac mesh address>]:8000/"`, then
+  `curl.exe --max-time 10 http://<mac name>.home.ray:8000/`.
+  Expect: both print a directory listing. Stop the server with Ctrl-C.
+- [ ] **20.8 Linux with ufw on.**
+  Setup on `linux`, at the machine itself (`sudo ufw enable` can cut an SSH session): `home` is
+  open there (`nestwork open home`). `sudo ufw status` says `inactive`; `nestwork status` shows no
+  ufw lines. Then `sudo ufw enable`, and check that `systemctl is-active ufw` says `active`. Start
+  `python3 -m http.server 8000 --bind ::` in a second terminal.
+  Do on `linux`: `nestwork status`.
+  Expect: `The ufw service is active on this computer and may block your machines (Nestwork can't read firewall rules without root).`,
+  `To let them in, run:` and `    sudo ufw allow in on rayfish0` (or the interface name
+  `ip -6 addr` shows for the mesh address).
+  Do on `mac`: `curl -g --max-time 10 'http://[<linux mesh address>]:8000/'`
+  Expect: no answer (time-out).
+  Do on `linux`: the `sudo ufw allow in on …` line from the hint. Then the `curl` on `mac` again.
+  Expect: a directory listing. `nestwork status` on `linux` still shows the ufw lines (Nestwork
+  cannot read ufw's rules, so it says "may block" while ufw is active).
+  Clean up: `sudo ufw delete allow in on <interface>`; `sudo ufw disable` if it was off before.
+- [ ] **20.9 `close` closes.**
+  Setup: `win` and `mac` share only `home`. The server of 20.5 runs on `win` again.
+  Do on `win`: `nestwork close home; $LASTEXITCODE`
+  Expect: `Closed "home": removed the open rule (it was rule <n>).`, then
+  `Machines on "home" can no longer reach any service here (pings may still get through).` (or,
+  with mesh SSH on, `… can now reach only mesh SSH here …` and a mesh SSH line); exit 0.
+  `nestwork status`: ACCESS `closed`, and the `Closed: "home".` note. `nestwork services`: port
+  8000 shows MESH `not shared`. On `mac`, the `curl` of 20.5 gets no answer.
+  Do: `nestwork close home` again.
+  Expect: `"home" was not open; nothing was removed.`, exit 0.
+  Do: `nestwork open home`, then `nestwork open home` again.
+  Expect: first `Opened "home" to its machines (Rayfish: …).` and the warning; the `curl` of 20.5
+  works again; `nestwork services` shows MESH `yes (open to "home")` for 8000. Second:
+  `Already open to every machine on "home" (rule <n>); nothing changed.`
+- [ ] **20.10 A network joined with `ray join` stays closed.**
+  Setup: `nestwork status` on `linux` shows no left-over rule for `lab` (else run
+  `nestwork close lab` there first). On `mac`: `ray create --name lab`, then
+  `ray invite lab create --expires 1h`.
+  Do on `linux`: `ray join <invite-code> --name lab`, then `nestwork status`.
+  Expect: `lab` has ACCESS `closed`, `home` still `open`. Under the table, a note starts with
+  `Closed: "lab".` and ends with the command `nestwork open <network>`. `ray firewall show` has no
+  rule for `lab`.
+  Do on `linux`: `nestwork open lab`.
+  Expect: `Opened "lab" to its machines (Rayfish: …).` and the warning; ACCESS of `lab` is `open`.
+- [ ] **20.11 Left-over rule after `ray leave`.**
+  Do on `linux` (after 20.10, `lab` open): `ray leave lab`, then `nestwork status`.
+  Expect: a note that starts with `Left-over open rule for "lab", a network this machine is not on.`
+  and ends with the command `nestwork close <network>`.
+  Do: `nestwork close lab`.
+  Expect: `Closed "lab": removed the open rule (it was rule <n>).`; `nestwork status` shows no
+  left-over note. Clean up on `mac`: `ray leave lab` (or keep it for later tests).
+- [ ] **20.12 Upgrade opens nothing.**
+  Setup: a machine on a network joined with v0.1.0 (ACCESS was not shown then).
+  Do: install this build, then `nestwork status`.
+  Expect: that network is `closed` until you run `nestwork open <network>`.
+
+## 21. Results
 
 | Date | Machines + modes | Section | Result | Notes / exact messages |
 |---|---|---|---|---|

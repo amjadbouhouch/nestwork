@@ -16,6 +16,9 @@ It needs `curl` (or `wget`), `tar` and `sha256sum` (or `shasum`). It never chang
 (your engine key, approvals, known peers; it only looks for a running engine's socket there),
 except `--uninstall --purge`.
 
+How your machines reach each other's services, like a home network, and what that opens:
+[lan-access.md](lan-access.md).
+
 ## 1. Install
 
 Latest release:
@@ -95,6 +98,9 @@ not deleted.
 
 Rayfish is never removed (its state may hold a network key). Its own command removes the
 service: `sudo ray uninstall` ([app-install.md](app-install.md) §5).
+
+Open networks stay open: their rules are Rayfish's rules, and Rayfish keeps them. Run
+`nestwork close <network>` for each open network first ([lan-access.md](lan-access.md) §7).
 
 ## 5. Verify before you run
 

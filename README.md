@@ -6,6 +6,8 @@ off without cutting off the rest.
 
 On top of the network, Nestwork lets you:
 
+- let your machines reach each other's services, like a home network
+  ([docs/lan-access.md](docs/lan-access.md));
 - copy text on one machine and paste it on another;
 - list folders, read files, run commands or open a shell on another machine;
 - share a local port with your networks, or forward a peer's port to this machine;
