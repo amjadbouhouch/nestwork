@@ -1,14 +1,16 @@
-# Install Nestwork (macOS and Linux)
+# Install Nestwork
 
-Every release has an `install.sh` next to its archives. It installs **that release only**, for
-your user, without sudo, and checks what it downloads against the SHA-256 of each archive written
-into it when the release was built. Windows gets `install.ps1` later.
+Every release has an `install.sh` (macOS, Linux) and an `install.ps1` (Windows) next to its
+archives. Each installs **that release only**, for your user, without sudo or administrator
+rights, and checks what it downloads against the SHA-256 of each archive written into it when
+the release was built. Sections 1 to 8 are about `install.sh`; Windows is section 9.
 
 | OS | What | Where |
 |---|---|---|
 | macOS (Apple silicon, Intel) | `Nestwork.app` (menu bar app and engine) | `/Applications` if your account may write there (admin accounts, the default), else `~/Applications` |
 | macOS | `nestwork` command | `~/.local/bin/nestwork` |
 | Linux (x86_64, aarch64) | `nestwork` command and engine (static, any distro) | `~/.local/bin/nestwork` |
+| Windows (x64; ARM64 runs the x64 build) | `nestwork.exe` command and engine; no app yet | `%LOCALAPPDATA%\Programs\Nestwork\nestwork.exe` (section 9) |
 
 It needs `curl` (or `wget`), `tar` and `sha256sum` (or `shasum`). It never changes `~/.nestwork`
 (your engine key, approvals, known peers; it only looks for a running engine's socket there),
@@ -151,4 +153,109 @@ Privacy & Security → **Open Anyway**); see [app-install.md](app-install.md) §
 
 Each release lists `nestwork-vX.Y.Z-<os>-<arch>.tar.gz` (`macos-arm64`, `macos-x86_64`,
 `linux-x86_64`, `linux-aarch64`). Unpack it, put `bin/nestwork` on your `PATH`, and on macOS
-move `Nestwork.app` to `/Applications`.
+move `Nestwork.app` to `/Applications`. Windows: `nestwork-vX.Y.Z-windows-x86_64.zip` holds
+`nestwork.exe` and the license files; unpack it and put its folder on your `PATH`.
+
+## 9. Windows (`install.ps1`)
+
+Windows 10 or 11 on x64. Windows on ARM64 gets the x64 build (Windows runs it by emulation;
+the installer says so); other processors are refused before anything is written. It runs in
+Windows PowerShell 5.1 (built in) and PowerShell 7. Use a **normal** PowerShell window: in a
+window opened with "Run as administrator" it stops and changes nothing, because Nestwork
+installs for your own account.
+
+```powershell
+irm https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.ps1 | iex
+```
+
+This version only (the URL is the pin, as in section 2):
+
+```powershell
+irm https://github.com/amjadbouhouch/nestwork/releases/download/v0.2.0/install.ps1 | iex
+```
+
+What it does:
+
+- Downloads `nestwork-vX.Y.Z-windows-x86_64.zip` into a new folder in `%TEMP%`, checks its
+  SHA-256 (a mismatch installs nothing), unpacks it and deletes the temp folder.
+- Puts `nestwork.exe`, `LICENSE-MIT`, `LICENSE-APACHE` and `THIRD-PARTY-LICENSES.html` into
+  `%LOCALAPPDATA%\Programs\Nestwork\`.
+- Adds that folder to your **user** `PATH` once (an entry already there is not added again), and
+  to the current window. New terminals find `nestwork`. If another `nestwork.exe` comes first on
+  `PATH`, it warns.
+- No Start menu entry, no autostart and no app yet: start the engine with `nestwork daemon`.
+
+Same version already installed: it says so and changes nothing (it only puts the `PATH` entry
+back if it is missing). Upgrade: it stops your own programs that run from
+`%LOCALAPPDATA%\Programs\Nestwork` (the engine, a `nestwork shell`), by process id, replaces
+`nestwork.exe` and tells you to start the engine again with `nestwork daemon`. If such a program
+cannot be stopped, the running file is renamed `nestwork.exe.old`, the new one takes its place,
+and the old file is deleted the next time the installer runs. Downgrade works and warns, as in
+section 3.
+
+Options are switches, or environment variables set before the one-liner (`iex` passes no
+arguments). A variable must be `1` or unset; anything else stops the installer (exit 2):
+
+| Switch | Variable | Does |
+|---|---|---|
+| `-WithRayfish` | `$env:NESTWORK_WITH_RAYFISH = '1'` | also installs Rayfish (below) |
+| `-Uninstall` | `$env:NESTWORK_UNINSTALL = '1'` | removes Nestwork |
+| `-Purge` | `$env:NESTWORK_PURGE = '1'` | with `-Uninstall`: also deletes `%USERPROFILE%\.nestwork` |
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.ps1))) -WithRayfish
+```
+
+A variable stays set in that window; `Remove-Item Env:NESTWORK_UNINSTALL` clears it. The
+one-liner never closes the window: its exit code (0 done, 1 error, 2 usage) is in
+`$LASTEXITCODE`. Saved as a file and run with `-File`, it exits with that code.
+
+**Uninstall** (`-Uninstall`): stops your programs that run from the install folder, by process
+id, removes `%LOCALAPPDATA%\Programs\Nestwork` and its `PATH` entry. `%USERPROFILE%\.nestwork`
+stays (engine key, approvals); with `-Purge` it is deleted without a question, and a link inside
+it is removed without touching what it points to. With `NEST_HOME` set, that folder is not
+deleted. Running it again is harmless. Rayfish stays installed; remove it with Settings > Apps >
+Installed apps > Rayfish > Uninstall.
+
+**Rayfish** (`-WithRayfish`, x64 only): first, without administrator rights, it looks at
+`%ProgramFiles%\Rayfish\ray.exe` and the `rayfish` service.
+
+- The version this release names, running: nothing to do, no prompt.
+- An older version: it updates it. A newer version: it warns and leaves it alone (never a
+  downgrade); if that one is stopped, it only starts it.
+- Installed but stopped: it starts it.
+
+Otherwise Windows asks **once** for administrator permission (the prompt names Windows
+PowerShell). The elevated part is a fixed script built into `install.ps1` at release time; it
+gets only your account's SID (checked before and inside it) and what to do. No file of yours is
+run. It:
+
+1. Makes `%ProgramData%\Nestwork\setup\<random>`, which only SYSTEM and Administrators can
+   change. If `%ProgramData%\Nestwork` or its `setup` folder already exists as a link, or is
+   owned by anyone else, it stops.
+2. Downloads Rayfish's `ray-windows-x86_64.msi` there and checks its pinned SHA-256 (a mismatch
+   installs nothing).
+3. Runs `msiexec /i … /qn /norestart` with a log in that folder (a "restart needed" result
+   counts as done).
+4. Runs `ray set-operator <your account>`, so your account may control Rayfish, and waits up to
+   30 seconds for the service to run.
+5. Deletes the download folder.
+
+If you close the prompt or answer No, it says so and exits 1; Nestwork itself stays installed.
+Run the installer again with `-WithRayfish` to retry.
+
+Without `-WithRayfish`, install Rayfish yourself from its release (`ray-windows-x86_64.msi`, the
+version the release notes name), then in PowerShell opened as Administrator:
+`& "$env:ProgramFiles\Rayfish\ray.exe" set-operator <account>`, where `<account>` is what
+`whoami` prints in your normal window.
+
+**Verify before you run** (as in section 5):
+
+```powershell
+irm https://github.com/amjadbouhouch/nestwork/releases/download/v0.2.0/install.ps1 -OutFile install.ps1
+gh attestation verify install.ps1 --repo amjadbouhouch/nestwork
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`-ExecutionPolicy Bypass` applies to that one `powershell` process. A download cut off midway
+runs nothing: the whole script is one function, called on its last line.

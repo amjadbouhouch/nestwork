@@ -5,7 +5,11 @@
 # - macos: the GitHub macOS runner with the toolchain from rust-toolchain.toml.
 # - windows: the GitHub Windows runner (MSVC host), check.sh under Git Bash.
 #   nest-core and nest-cli build and test; the engine's transports are not
-#   on Windows yet (X-W0; plan-xplat §2).
+#   on Windows yet (X-W0; plan-xplat §2). install.ps1 (X-W5):
+#   scripts/install-test.ps1 under Windows PowerShell 5.1 and PowerShell 7,
+#   then PSScriptAnalyzer (scripts/ps-lint.ps1) on the template, the
+#   rendered copy the test leaves in target/install-ps1 and the elevated
+#   Rayfish script.
 # Every action is pinned to a full commit SHA; the comment names its release.
 name: ci
 
@@ -35,12 +39,15 @@ jobs:
       CARGO_TERM_COLOR: always
       # term_cmds tests: fish is installed below, so a missing fish is a failure.
       NW_REQUIRE_FISH: "1"
+      # release-test.sh: the Windows zip layout test needs bsdtar
+      # (libarchive-tools, installed below); a missing one is a failure.
+      NW_REQUIRE_BSDTAR: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Test shells, sftp-server and shellcheck
-        run: apt-get update -qq && apt-get install -y -qq openssh-sftp-server tcsh fish shellcheck
+        run: apt-get update -qq && apt-get install -y -qq openssh-sftp-server tcsh fish shellcheck libarchive-tools
       - name: shellcheck scripts
         run: shellcheck --version && shellcheck scripts/*.sh && shellcheck -s sh scripts/install.sh.in
       # install.sh (X3): ~1 min for sh (dash here) and bash, so not in check.sh.
@@ -70,6 +77,8 @@ jobs:
       # so a missing fish is a failure. tcsh (/bin/tcsh) and sftp-server
       # (/usr/libexec/sftp-server) ship with macOS.
       NW_REQUIRE_FISH: "1"
+      # release-test.sh: macOS tar is bsdtar.
+      NW_REQUIRE_BSDTAR: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -110,6 +119,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # install.ps1 (X-W5): ~3 min per shell, so not in check.sh. Offline;
+      # never the runner's real PATH, services or Rayfish (see the script).
+      - name: scripts/install-test.ps1 (Windows PowerShell 5.1)
+        shell: pwsh
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/install-test.ps1
+      - name: scripts/install-test.ps1 (PowerShell 7)
+        shell: pwsh
+        run: pwsh -NoProfile -NonInteractive -File scripts/install-test.ps1
+      - name: PSScriptAnalyzer (scripts/ps-lint.ps1)
+        shell: pwsh
+        run: pwsh -NoProfile -NonInteractive -File scripts/ps-lint.ps1 scripts/install.ps1.in target/install-ps1/install.ps1 crates/nest-ui/src/install/rayfish_windows.ps1 scripts/ps-lint.ps1
       - name: Rust toolchain
         run: rustup toolchain install && rustc -vV
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

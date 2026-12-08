@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Windows install: `irm https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.ps1 | iex`
+  installs `nestwork.exe` for your account, without administrator rights, into
+  `%LOCALAPPDATA%\Programs\Nestwork` and adds it to your user PATH; `-WithRayfish` also installs
+  Rayfish after one Windows administrator prompt, `-Uninstall` (and `-Purge`) remove it again.
+  Releases now include `nestwork-vX.Y.Z-windows-x86_64.zip` (docs/install.md section 9).
 - Windows: `nestwork` talks to the Rayfish service (status, peers, ping, invites, joins and the
   other network changes). It only opens Rayfish's own pipe, and refuses it unless the pipe was
   created by the Rayfish service; a user who is not the Rayfish operator is told to run

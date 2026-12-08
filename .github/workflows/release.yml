@@ -1,14 +1,17 @@
 # Release (plan-xplat §2.1, X2): a pushed tag vX.Y.Z (made by
 # scripts/release.sh) becomes a *draft* GitHub release; the user publishes it.
 #
-#   verify ─► notices ─► build-macos (arm64, x86_64) ─┐
-#                     └► build-linux (x86_64, aarch64) ┴► assemble ─► publish
+#   verify ─► notices ─► build-macos (arm64, x86_64) ──┐
+#                     ├► build-linux (x86_64, aarch64) ─┼► assemble ─► publish
+#                     └► build-windows (x86_64) ────────┘
 #
 # - verify: tag == v + workspace version, tag annotated and on main, CHANGELOG
 #   section, scripts lint (install.sh.in: sh -n under dash and bash,
-#   shellcheck), Rayfish pins == published sidecars, ci.yml green for the
-#   commit. Nothing builds before it passes. It hands the pins and the macOS
-#   Rayfish root script to `assemble`, which renders install.sh.
+#   shellcheck; install.ps1.in and the elevated Rayfish script:
+#   PSScriptAnalyzer), Rayfish pins == published sidecars, ci.yml green for
+#   the commit. Nothing builds before it passes. It hands the pins, the macOS
+#   Rayfish root script and the Windows elevated script to `assemble`, which
+#   renders install.sh and install.ps1.
 # - Builds are clean: no cache (a tag build must not restore what other refs
 #   wrote), --locked, CARGO_INCREMENTAL=0. Every job checks its own archive.
 # - Only `publish` can write (contents, attestations, id-token); every other job
@@ -125,10 +128,16 @@ jobs:
           mkdir install-inputs
           cargo run -q --locked -p nest-ui --example rayfish_pins > install-inputs/pins.txt
           cargo run -q --locked -p nest-ui --example rayfish_root_script > install-inputs/rayfish-root.sh
+          cargo run -q --locked -p nest-ui --example rayfish_windows_script > install-inputs/rayfish-windows.ps1
           scripts/release-steps.sh pins install-inputs/pins.txt \
             "https://github.com/rayfish/rayfish/releases/download/$rayfish"
           echo "rayfish=$rayfish" >> "$GITHUB_OUTPUT"
-      # install.sh is rendered in `assemble`, once the archive hashes exist.
+      # PSScriptAnalyzer 1.24.0 (scripts/ps-lint.ps1 pins it by SHA-256).
+      - name: Scripts lint (install.ps1.in and the elevated script, PSScriptAnalyzer)
+        shell: pwsh
+        run: scripts/ps-lint.ps1 scripts/install.ps1.in install-inputs/rayfish-windows.ps1
+      # install.sh and install.ps1 are rendered in `assemble`, once the archive
+      # hashes exist.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: install-inputs
@@ -157,7 +166,7 @@ jobs:
         run: |
           cargo fetch --locked
           mkdir -p notices
-          for t in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+          for t in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc; do
             "$RUNNER_TEMP/about/bin/cargo-about" generate --locked --fail --workspace --target "$t" \
               -c about.toml -o "notices/THIRD-PARTY-LICENSES-$t.html" about.hbs
           done
@@ -289,9 +298,56 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # CLI and engine only until the Windows app lands (X-WA1).
+  build-windows:
+    needs: [verify, notices]
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      PLATFORM: windows-x86_64
+      TARGET: x86_64-pc-windows-msvc
+      VERSION: ${{ needs.verify.outputs.version }}
+      # The C runtime linked in: nestwork.exe runs on a fresh Windows without
+      # the Visual C++ Redistributable (vcruntime140.dll). With --target it
+      # applies to the target only, not to build scripts.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install && rustup target add "$TARGET" && rustc -vV
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: notices
+      - name: Build nestwork.exe
+        run: cargo build --release --locked -p nest-cli --target "$TARGET"
+      - name: Package
+        run: |
+          scripts/package-release.sh --platform "$PLATFORM" --version "$VERSION" \
+            --cli "target/$TARGET/release/nestwork.exe" \
+            --notices "notices/THIRD-PARTY-LICENSES-$TARGET.html" --out dist
+      - name: Check the archive
+        shell: pwsh
+        run: |
+          $x = Join-Path $env:RUNNER_TEMP 'x'
+          Expand-Archive -LiteralPath "dist/nestwork-v$env:VERSION-$env:PLATFORM.zip" -DestinationPath $x
+          $names = (Get-ChildItem -LiteralPath $x -Force | ForEach-Object Name | Sort-Object) -join ' '
+          if ($names -ne 'LICENSE-APACHE LICENSE-MIT nestwork.exe THIRD-PARTY-LICENSES.html') { throw "archive holds: $names" }
+          $out = & (Join-Path $x 'nestwork.exe') --version
+          $out
+          if ($out -cne "nestwork $env:VERSION") { throw 'nestwork.exe --version' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-windows-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
   # SHA256SUMS and release notes, read-only; dry runs stop here.
   assemble:
-    needs: [verify, build-macos, build-linux]
+    needs: [verify, build-macos, build-linux, build-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -311,15 +367,20 @@ jobs:
         with:
           name: install-inputs
           path: install-inputs
-      - name: install.sh, SHA256SUMS and notes
+      - name: install.sh, install.ps1, SHA256SUMS and notes
         run: |
           scripts/release-steps.sh archives release/files "$VERSION"
-          scripts/release-steps.sh render-install scripts/install.sh.in release/files/install.sh \
+          # Both render from the five archives alone, then join them.
+          scripts/release-steps.sh render-install scripts/install.sh.in "$RUNNER_TEMP/install.sh" \
             "$VERSION" "$RAYFISH" release/files install-inputs/pins.txt install-inputs/rayfish-root.sh
+          scripts/release-steps.sh render-install-ps1 scripts/install.ps1.in "$RUNNER_TEMP/install.ps1" \
+            "$VERSION" "$RAYFISH" release/files install-inputs/pins.txt install-inputs/rayfish-windows.ps1
+          mv "$RUNNER_TEMP/install.sh" "$RUNNER_TEMP/install.ps1" release/files/
           dash -n release/files/install.sh
           bash -n release/files/install.sh
           command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
           shellcheck -s sh release/files/install.sh
+          pwsh -NoProfile -NonInteractive -File scripts/ps-lint.ps1 release/files/install.ps1
           scripts/release-steps.sh sums release/files > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" release/files/SHA256SUMS
           cat release/files/SHA256SUMS

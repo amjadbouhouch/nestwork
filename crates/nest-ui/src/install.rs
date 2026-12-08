@@ -543,6 +543,37 @@ pub fn root_script() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// The Windows elevated script (plan-xplat §2.6)
+
+/// The fixed PowerShell script that installs, updates or starts Rayfish on
+/// Windows x64, or gives an account control of it, run elevated after one UAC
+/// prompt. `install.ps1 -WithRayfish` carries this exact text (the release job
+/// renders it in from `examples/rayfish_windows_script.rs`); the Windows app
+/// will run the same text.
+///
+/// It is started as `powershell.exe -NoProfile -NonInteractive
+/// -ExecutionPolicy Bypass -EncodedCommand <base64>`, the base64 holding
+/// exactly `& {\n<script>\n} '<SID>' '<mode>'`: the caller's SID, checked
+/// against `^S-1-5-21-[0-9]{1,10}(-[0-9]{1,10}){3}\z` before and inside the
+/// script, and one of [`WINDOWS_MODES`]. No temp file holds the script, so
+/// nothing can change it between the prompt and the run.
+///
+/// Its steps (install/update): a download folder
+/// `%ProgramData%\Nestwork\setup\<random>` that only SYSTEM and Administrators
+/// can change (the two parent folders too; an existing parent that is a link,
+/// or is owned by anyone else, stops it), the pinned MSI downloaded there and
+/// checked against [`RAYFISH_ASSETS`]' SHA-256, `msiexec /i … /qn /norestart`
+/// (0 and 3010 succeed), `ray.exe set-operator "<DOMAIN\user>"` with the SID
+/// translated inside the script, then a wait for the `rayfish` service. `grant`:
+/// set-operator only; `start`: `Start-Service rayfish` and the wait. Plain
+/// text: no `{}` or `@…@` placeholder, nothing substituted at build or render
+/// time (a test checks the pin and the version in it).
+pub const WINDOWS_SCRIPT: &str = include_str!("install/rayfish_windows.ps1");
+
+/// The mode words [`WINDOWS_SCRIPT`] takes (as [`Mode::word`]).
+pub const WINDOWS_MODES: [&str; 4] = ["install", "update", "grant", "start"];
+
+// ---------------------------------------------------------------------------
 // The AppleScript wrapper and osascript argv
 
 /// `text` as an AppleScript string literal body: `\` and `"` escaped, line

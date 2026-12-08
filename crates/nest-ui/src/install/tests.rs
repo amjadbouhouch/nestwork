@@ -454,6 +454,102 @@ fn detail_is_a_short_clean_tail() {
     assert!(detail.chars().count() <= DETAIL_CHARS + 1);
 }
 
+// ---------------------------------------------------------------------------
+// WINDOWS_SCRIPT (the elevated Windows script; run by scripts/install-test.ps1)
+
+/// The one line of `WINDOWS_SCRIPT` that starts with `prefix`.
+fn ps_line<'a>(prefix: &str) -> &'a str {
+    let lines: Vec<&str> = WINDOWS_SCRIPT
+        .lines()
+        .filter(|l| l.starts_with(prefix))
+        .collect();
+    assert_eq!(lines.len(), 1, "{prefix}: {lines:?}");
+    lines[0]
+}
+
+#[test]
+fn windows_script_carries_the_pinned_msi_and_this_rayfish() {
+    let msi = rayfish_asset("windows", "x86_64", "").expect("windows pin");
+    assert_eq!(
+        ps_line("$RayVersion = "),
+        format!("$RayVersion = '{RAYFISH_VERSION}'")
+    );
+    assert_eq!(
+        ps_line("$MsiUrl = "),
+        format!(
+            "$MsiUrl = 'https://github.com/rayfish/rayfish/releases/download/v{RAYFISH_VERSION}/{}'",
+            msi.name
+        )
+    );
+    assert_eq!(
+        ps_line("$MsiSha256 = "),
+        format!("$MsiSha256 = '{}'", msi.sha256)
+    );
+    assert!(WINDOWS_SCRIPT.starts_with(&format!(
+        "# Nestwork: install, update or start Rayfish {RAYFISH_VERSION} on Windows x64"
+    )));
+}
+
+/// Golden: plain text, nothing to substitute, safe inside install.ps1's
+/// single-quoted here-string and in `irm | iex` (ASCII, LF).
+#[test]
+fn windows_script_is_plain_text_with_no_placeholder() {
+    let s = WINDOWS_SCRIPT;
+    assert!(s.is_ascii() && !s.contains('\r') && s.ends_with("exit 0\n"));
+    assert!(!s.contains("{}"), "format placeholder");
+    assert!(
+        !s.split('@').skip(1).step_by(2).any(|w| !w.is_empty()
+            && w.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')),
+        "@PLACEHOLDER@"
+    );
+    // install.ps1 holds it in @' ... '@: a line starting with '@ would end it.
+    assert!(!s.lines().any(|l| l.starts_with("'@")));
+    assert_eq!(
+        s.lines()
+            .filter(|l| *l == "# -- end of constants --")
+            .count(),
+        1
+    );
+    assert!(s.lines().any(|l| l == "param([string]$Sid, [string]$Mode)"));
+    // The modes the script accepts are WINDOWS_MODES, and only those.
+    let words: Vec<String> = WINDOWS_MODES.iter().map(|w| format!("'{w}'")).collect();
+    assert!(
+        s.contains(&format!("if (@({}) -cnotcontains $Mode)", words.join(", "))),
+        "mode check"
+    );
+    for (mode, word) in Mode::ALL.iter().zip(WINDOWS_MODES) {
+        assert_eq!(mode.word(), word);
+    }
+    // Programs only by absolute path from fixed folders.
+    for line in [
+        "$Msiexec = Join-Path -Path ([Environment]::SystemDirectory) -ChildPath 'msiexec.exe'",
+        "$RayExe = Join-Path -Path ([Environment]::GetFolderPath('ProgramFiles')) -ChildPath 'Rayfish\\ray.exe'",
+        "$SetupParent = Join-Path -Path ([Environment]::GetFolderPath('CommonApplicationData')) -ChildPath 'Nestwork'",
+    ] {
+        assert!(s.lines().any(|l| l == line), "{line}");
+    }
+    // Nothing comes from the environment (a user variable can shadow a system one).
+    assert!(!s.to_ascii_lowercase().contains("$env:"));
+    assert_eq!(include_str!("rayfish_windows.ps1"), s);
+}
+
+/// The UAC launch fits Windows' 32 767-character command line with room to
+/// spare, for the longest SID the script accepts.
+#[test]
+fn windows_encoded_command_fits_the_command_line_limit() {
+    let sid = "S-1-5-21-4294967295-4294967295-4294967295-4294967295";
+    let text = format!("& {{\n{WINDOWS_SCRIPT}\n}} '{sid}' 'install'");
+    let utf16_bytes = text.encode_utf16().count() * 2;
+    let base64 = utf16_bytes.div_ceil(3) * 4;
+    let exe = r"C:\WINDOWS\Sysnative\WindowsPowerShell\v1.0\powershell.exe";
+    let line =
+        format!("\"{exe}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ")
+            .len()
+            + base64;
+    assert!(line < 30_000, "command line {line} characters");
+}
+
 /// Production header, test assignments, production body.
 fn script_with(overrides: &str) -> String {
     format!("{}{overrides}{SCRIPT_BODY}", script_header())
