@@ -22,8 +22,8 @@ use nest_core::link::rpc::ServiceInfo;
 use nest_core::ray::mutate::TRUST_USER_SOCKET_ENV;
 use nest_core::services::PeerServices;
 use nest_testkit::fake_ray::{
-    Auth, FakeRay, FakeStatus, Kind, RayMessage, RayPeerState, RayRole, Reply, endpoint_hex,
-    endpoint_id, network, peer, short_hex,
+    Auth, FakeRay, FakeRule, FakeStatus, Kind, RayMessage, RayPeerState, RayRole, Reply,
+    endpoint_hex, endpoint_id, network, peer, short_hex,
 };
 use nest_testkit::homes::TempHome;
 use nest_testkit::ssh_server::{TestSshServer, sftp_server_path};
@@ -398,8 +398,66 @@ fn share_and_unshare_reject_bad_ports_as_usage() {
     assert!(ray.take_requests().is_empty());
 }
 
+#[test]
+fn share_on_an_open_network_changes_nothing() {
+    let ray = daemon(home_roster());
+    ray.add_rule(FakeRule::open("home"));
+    let (_l, port) = wildcard_listener();
+    let p = port.to_string();
+    for args in [
+        vec!["share", p.as_str()],
+        vec!["share", p.as_str(), "--peer", "desktop"],
+    ] {
+        let out = run(&ray, &args);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert_eq!(
+            stdout(&out),
+            format!(
+                "TCP port {port} is already open to every machine on \"home\" (all ports \
+                 are open to them, rule 0); nothing changed.\n"
+            )
+        );
+    }
+    assert!(changes(&ray).is_empty());
+
+    // A deny for the port before the open rule (first match wins,
+    // rf:src/firewall.rs:653-666): not open, so share goes on as before
+    // (and here meets that deny rule's selector).
+    ray.add_deny_rule(port, Some("home"));
+    let out = run(&ray, &["share", &p]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(stderr(&out).contains("--replace-deny"), "{}", stderr(&out));
+    assert!(changes(&ray).is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // unshare
+
+#[test]
+fn unshare_on_an_open_network_names_close() {
+    let ray = daemon(home_roster());
+    let (_l, port) = wildcard_listener();
+    let p = port.to_string();
+    assert_eq!(run(&ray, &["share", &p]).status.code(), Some(0));
+    // Firewall now: [open (0), share (1), icmp default (2)].
+    ray.add_rule(FakeRule::open("home"));
+    let _ = changes(&ray);
+    let out = run(&ray, &["unshare", &p]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(
+            "  - rule 0: every port is open to machines on network \"home\" (`nestwork close \
+             <network>` closes it)"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("not made by `nestwork share`"), "{err}");
+    assert!(matches!(
+        changes(&ray).as_slice(),
+        [RayMessage::FirewallRemove { index: 1 }]
+    ));
+}
 
 #[test]
 fn unshare_removes_only_the_shared_rule() {

@@ -1,6 +1,7 @@
 //! One file per subcommand. Each file owns its `Args` (clap) and `run`;
 //! slices edit only their own file. The subcommand list lives in `main.rs`
-//! and is fixed by slice S0.
+//! and is fixed by slice S0, except by an owner decision recorded in the
+//! CHANGELOG (`open`, `close`: L2).
 
 use std::fmt;
 use std::process::ExitCode;
@@ -10,6 +11,7 @@ use nest_core::NestError;
 pub mod approve;
 pub mod cat;
 pub mod clip;
+pub mod close;
 pub mod daemon;
 pub mod deny;
 pub mod engine;
@@ -19,6 +21,7 @@ pub mod invite;
 pub mod join;
 pub mod ls;
 pub mod machines;
+pub mod open;
 pub mod peers;
 pub mod pending;
 pub mod ping;

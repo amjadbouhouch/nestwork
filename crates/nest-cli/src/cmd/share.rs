@@ -7,7 +7,10 @@
 //!    machine is on several: usage error, exit 2) and the peer.
 //! 2. Scan local listeners: a port with only loopback listeners is refused
 //!    (Rayfish never bridges loopback; `nestwork forward` is the way).
-//! 3. Read the firewall: an identical rule already there → nothing sent. A
+//! 3. Read the firewall: an identical rule already there → nothing sent.
+//!    The network open to its machines on every port (`nestwork open`, a
+//!    suggested allow-all rule, or one for every network) and no deny rule
+//!    before that rule for this port → nothing sent either (slice L2). A
 //!    deny rule with the same selector would be replaced by Rayfish and
 //!    `unshare` could not bring it back: refused unless `--replace-deny`.
 //! 4. Print what will be opened, then send one `FirewallAdd`.
@@ -19,9 +22,9 @@ use std::process::ExitCode;
 
 use nest_core::NestError;
 use nest_core::ray::model::clean_name;
-use nest_core::ray::mutate::{PortProtocol, RayAdmin, machine_on};
+use nest_core::ray::mutate::{FirewallList, FirewallRule, PortProtocol, RayAdmin, machine_on};
 use nest_core::ray::{NetworkInfo, Overview};
-use nest_core::services::{self, Bind};
+use nest_core::services::{self, Access, Bind};
 
 /// Open a local port to your networks (firewall allow rule)
 ///
@@ -88,6 +91,48 @@ pub fn pick_network<'a>(
             ))
             .into()),
         },
+    }
+}
+
+/// The allow-all rule that already opens every port of this machine to the
+/// network ([`Access`] `Open`, `OpenBySuggestion` or `AllNetworksRule`),
+/// unless a deny rule before it (first match wins, rf:src/firewall.rs:653-666)
+/// may stop TCP `port` for some machine in `reach` (the network plus every
+/// network its machines share with us, rf:src/firewall.rs:577-583). Default
+/// allow and a disabled firewall do not count: a share rule still matters
+/// once they change.
+fn open_for_port<'a>(
+    list: &FirewallList,
+    access: &'a Access,
+    port: u16,
+    reach: &[String],
+) -> Option<&'a FirewallRule> {
+    let rule = match access {
+        Access::Open { rule }
+        | Access::OpenBySuggestion { rule }
+        | Access::AllNetworksRule { rule } => rule,
+        _ => return None,
+    };
+    let denied_before = list.rules.iter().take(rule.index).any(|r| {
+        r.direction == "in"
+            && r.action == "deny"
+            && (r.protocol == "tcp" || r.protocol == "any")
+            && port_covers(&r.port, port)
+            && (r.network == "any" || reach.contains(&r.network))
+    });
+    (!denied_before).then_some(rule)
+}
+
+/// A rule's port text (`*`, `443`, `a-b`; rf:src/firewall.rs:1209-1213)
+/// includes `port`. Unreadable text counts as covering (the safe side here).
+fn port_covers(text: &str, port: u16) -> bool {
+    if text == "*" {
+        return true;
+    }
+    let (a, b) = text.split_once('-').unwrap_or((text, text));
+    match (a.parse::<u16>(), b.parse::<u16>()) {
+        (Ok(a), Ok(b)) => (a..=b).contains(&port),
+        _ => true,
     }
 }
 
@@ -159,6 +204,17 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         println!(
             "TCP port {port} is already open to {who} on {:?}; nothing changed.",
             clean_name(&net.name)
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let reach = services::networks_in_reach(&overview.machines, &net.name, peer_id.as_deref());
+    let access = services::network_access(&firewall, &net.name, &overview);
+    if let Some(rule) = open_for_port(&firewall, &access, port, &reach) {
+        println!(
+            "TCP port {port} is already open to every machine on {:?} (all ports are open \
+             to them, rule {}); nothing changed.",
+            clean_name(&net.name),
+            rule.index
         );
         return Ok(ExitCode::SUCCESS);
     }

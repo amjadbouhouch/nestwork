@@ -17,8 +17,9 @@ struct Cli {
     command: Command,
 }
 
-/// The full v1 command list (fixed by slice S0). Help text and arguments
-/// live in each `cmd/<name>.rs`, so slices never edit this enum.
+/// The command list, fixed by slice S0 except where the owner decided
+/// otherwise (recorded in the CHANGELOG: `open`/`close`, L2). Help text and
+/// arguments live in each `cmd/<name>.rs`, so slices never edit this enum.
 #[derive(Debug, Subcommand)]
 enum Command {
     // Network (Rayfish)
@@ -41,6 +42,8 @@ enum Command {
     Services(cmd::services::Args),
     Share(cmd::share::Args),
     Unshare(cmd::unshare::Args),
+    Open(cmd::open::Args),
+    Close(cmd::close::Args),
     Forward(cmd::forward::Args),
     // Engine and approvals
     Daemon(cmd::daemon::Args),
@@ -70,6 +73,8 @@ async fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         Command::Services(a) => cmd::services::run(a).await,
         Command::Share(a) => cmd::share::run(a).await,
         Command::Unshare(a) => cmd::unshare::run(a).await,
+        Command::Open(a) => cmd::open::run(a).await,
+        Command::Close(a) => cmd::close::run(a).await,
         Command::Forward(a) => cmd::forward::run(a).await,
         Command::Daemon(a) => cmd::daemon::run(a).await,
         Command::Engine(a) => cmd::engine::run(a).await,

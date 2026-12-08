@@ -327,7 +327,10 @@ pub enum OpenOutcome {
     /// - `replaced`: deny rules with the open rule's own selector
     ///   ([`has_open_rule_selector`]): Rayfish deleted them when it added the
     ///   open rule (rf:src/daemon/mesh/firewall.rs:97-98). Closing does not
-    ///   bring them back.
+    ///   bring them back, but one a network suggested (`suggested_by:
+    ///   Some`) comes back when Rayfish next applies that network's
+    ///   suggestions: appended after the open rule with auto-accept, else
+    ///   queued for review again (rf:src/firewall.rs:330-334).
     /// - `overridden`: deny rules still in the list, now after the open rule,
     ///   so they no longer stop the network's machines (first match wins,
     ///   rf:src/firewall.rs:653-666). Indices are from the read before the add.
