@@ -5,7 +5,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use nest_core::NestError;
-use nest_core::term::{self, Controls, LocalSignal, RemoteShell, SessionIo};
+#[cfg(unix)]
+use nest_core::term::SessionIo;
+use nest_core::term::{self, Controls, RemoteShell};
 
 use super::{remote, session};
 
@@ -60,14 +62,6 @@ pub struct Args {
     pub command: Vec<OsString>,
 }
 
-/// Local signals that end an exec session.
-const STOP: &[LocalSignal] = &[
-    LocalSignal::Int,
-    LocalSignal::Term,
-    LocalSignal::Hup,
-    LocalSignal::Quit,
-];
-
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     // Bad arguments: usage error, exit 2, nothing sent. These checks hold
     // for every peer; the Windows-only ones need the peer's shell, known
@@ -90,14 +84,18 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         };
         let controls = Controls {
             resize: None,
-            stop: Some(session::stop_signals(STOP, None)?),
+            stop: Some(session::stop_signals(session::STOP, None)?),
             deadline: args.timeout.map(Duration::from_secs),
         };
+        #[cfg(unix)]
         let io = SessionIo {
             stdin: term::detached_stdin()?,
             stdout: tokio::io::stdout(),
             stderr: tokio::io::stderr(),
         };
+        // Windows: a console refuses output that is not UTF-8 (X-W4).
+        #[cfg(windows)]
+        let io = session::windows_io()?;
         let result = term::exec(&ssh, shell, &argv, io, controls).await;
         session::finish(ssh, result).await
     })

@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other network changes). It only opens Rayfish's own pipe, and refuses it unless the pipe was
   created by the Rayfish service; a user who is not the Rayfish operator is told to run
   `ray set-operator` from a terminal opened as Administrator.
+- Windows terminal and clipboard: in `nestwork shell`, arrows, Home/End, function keys, Ctrl and
+  Alt keys and any Unicode text reach the remote shell as a Unix terminal sends them, window
+  resizes follow, Ctrl-C goes to the remote program and `~.` disconnects; Ctrl-Break and closing
+  the console window end `shell`, `exec` and `forward` cleanly (Windows does not tell nestwork
+  about logoff or shutdown). Use Windows Terminal or the classic console for `shell`; Git Bash's
+  own window (mintty) may not pass key presses to it. Copies a password manager marks private are
+  not synced, and text Nestwork puts on the clipboard (received clipboard text) stays out of
+  Windows clipboard history, cloud sync and clipboard monitors.
 
 ## [0.1.0] - 2026-12-07
 

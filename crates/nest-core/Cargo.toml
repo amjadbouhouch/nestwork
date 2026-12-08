@@ -43,6 +43,7 @@ rustix.workspace = true        # S6: getuid() for the control boundary and owner
 
 [target.'cfg(windows)'.dependencies]
 same-file.workspace = true     # X-W0: identity::private_fs swap check (no (dev, ino) on Windows)
+clipboard-win.workspace = true # X-W4: clip/concealed.rs (clipboard formats, sequence number)
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true            # S8: clip/concealed.rs (autoreleasepool; approved in NW-11 r1)

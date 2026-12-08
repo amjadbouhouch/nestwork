@@ -5,7 +5,7 @@
 //! engine starts with it saved on, is the baseline ([`ClipSync::take_baseline`]):
 //! already handled, so only copies made afterwards are sent.
 //!
-//! Each poll first asks for the clipboard's change marker (macOS
+//! Each poll first asks for the clipboard's change marker (macOS and Windows
 //! `changeCount`, [`Clipboard::change_marker`](super::Clipboard::change_marker));
 //! while it stays the same, the clipboard is not read again. Where the OS has
 //! no marker, every poll reads, and an oversized text costs only a bounded

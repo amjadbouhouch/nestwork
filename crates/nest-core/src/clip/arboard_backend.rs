@@ -11,7 +11,18 @@
 //!   `org.nspasteboard.ConcealedType` (an empty string) next to the text;
 //! - Linux (`SetExtLinux::exclude_from_history`): adds the MIME type
 //!   `x-kde-passwordManagerHint` (value `secret`) on X11 and Wayland;
-//! - Windows (`SetExtWindows::exclude_from_history`, out of scope here).
+//! - Windows (`SetExtWindows`, X-W4): `exclude_from_history`,
+//!   `exclude_from_cloud` and `exclude_from_monitoring` put the formats
+//!   `CanIncludeInClipboardHistory` (0), `CanUploadToCloudClipboard` (0)
+//!   and `ExcludeClipboardContentFromMonitorProcessing` next to the text
+//!   (arboard-3.7.0/src/platform/windows.rs:798-843): what we write is
+//!   neither kept in clipboard history (Win+V), nor synced to other
+//!   devices, nor read by clipboard monitors.
+//!
+//! Every write goes through here: on Windows today that is received clip
+//! text (the app's invite-code Copy is macOS-only until the Windows app).
+//! On macOS and Windows our own writes read back as concealed and are never
+//! forwarded again from here.
 
 use std::sync::Mutex;
 
@@ -84,6 +95,13 @@ impl Clipboard for ArboardClipboard {
                 use arboard::SetExtLinux;
                 set.exclude_from_history()
             };
+            #[cfg(windows)]
+            let set = {
+                use arboard::SetExtWindows;
+                set.exclude_from_history()
+                    .exclude_from_cloud()
+                    .exclude_from_monitoring()
+            };
             set.text(text).map_err(|e| unavailable(&e))
         })
     }
@@ -112,8 +130,32 @@ mod tests {
         cb.write("nestwork clipboard test").unwrap();
         let snap = cb.read().unwrap();
         assert_eq!(snap.text(), Some("nestwork clipboard test"));
-        // Our own writes carry the exclude-from-history marker (macOS: ConcealedType).
-        assert_eq!(snap.concealed, cfg!(target_os = "macos"));
+        // Our own writes carry the exclude-from-history marker (macOS:
+        // ConcealedType; Windows: the clipboard-exclusion formats).
+        assert_eq!(snap.concealed, cfg!(any(target_os = "macos", windows)));
+    }
+
+    /// What we write on Windows (received clip text) stays out of clipboard
+    /// history, cloud sync and monitors: all three exclusion formats are on
+    /// the clipboard.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "real clipboard"]
+    fn windows_write_excludes_history_cloud_and_monitoring() {
+        use clipboard_win::raw;
+
+        ArboardClipboard::new()
+            .write("nestwork clipboard write test")
+            .unwrap();
+        for format in [
+            "CanIncludeInClipboardHistory",
+            "CanUploadToCloudClipboard",
+            "ExcludeClipboardContentFromMonitorProcessing",
+        ] {
+            let id = raw::register_format(format).unwrap();
+            assert!(raw::is_format_avail(id.get()), "{format}");
+        }
+        assert!(concealed::pasteboard_state().concealed);
     }
 
     #[test]
