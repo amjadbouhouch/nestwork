@@ -20,11 +20,19 @@
 //!   removes whitespace and decodes locally ([`InviteCode::parse`]) before
 //!   anything is sent; its errors are fixed texts that never quote the code.
 //!   [`join`] logs and returns nothing that holds the code.
+//! - A network the flow creates or joins is opened to its machines right
+//!   after (plan-lan-access §2.3, [`open_after`]): with the same `RayAdmin`,
+//!   so no new admin prompt, and never over a deny rule. Whatever the open
+//!   does, the network step counts as done; the done screen says what
+//!   happened ([`OpenStep`]). A queued join opens nothing.
 
 use nest_core::NestError;
 use nest_core::ray::RayClient;
 use nest_core::ray::model::{clean_message, clean_name, is_unsafe_char};
-use nest_core::ray::mutate::{InviteCode, JoinOptions, JoinOutcome, RayAdmin, SocketOwner};
+use nest_core::ray::mutate::{
+    InviteCode, JoinOptions, JoinOutcome, OpenOutcome, RESERVED_NETWORK_NAME, RayAdmin, SocketOwner,
+};
+use nest_core::services::{Access, is_open_rule};
 use serde::Serialize;
 
 use crate::install::{InstallError, Mode, RAYFISH_VERSION};
@@ -188,13 +196,36 @@ pub enum NetworkDone {
     Created {
         name: String,
         my_ipv6: String,
+        opened: OpenStep,
     },
     Joined {
         network: String,
         my_ipv6: String,
+        opened: OpenStep,
     },
-    /// Queued for a coordinator's approval.
+    /// Queued for a coordinator's approval. Nothing was opened: the network
+    /// has no name here yet.
     Queued,
+}
+
+/// What opening the network did after Create or Join ([`open_after`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenStep {
+    /// The open rule was added.
+    Opened,
+    /// `open_network` found the network open already and sent nothing.
+    /// `closable`: what opens it is a local open rule of exactly the shape
+    /// `nestwork close` removes ([`is_open_rule`]); else it is some other
+    /// Rayfish firewall setting. Which settings `open_network` counts as
+    /// already open is its own choice; this only reads the `Access` it
+    /// returns.
+    AlreadyOpen { closable: bool },
+    /// Inbound deny rules would be overridden; nothing was sent (the app
+    /// never overrides one). `denies`: how many.
+    Blocked { denies: usize },
+    /// The open failed (timeout, no rights, …): one clean line, never quoting
+    /// anything but Rayfish's cleaned text.
+    Failed(String),
 }
 
 /// A network step that did not work.
@@ -215,30 +246,70 @@ impl StepError {
     }
 }
 
-/// Create the network `name` (closed, this Mac coordinates it). The name is
-/// checked by `create_network` (Rayfish's label rule, `any` reserved)
-/// before anything is sent.
+/// Create the network `name` (closed, this Mac coordinates it), then open
+/// it ([`open_after`]). The name is checked by `create_network` (Rayfish's
+/// label rule, `any` reserved) before anything is sent.
 pub async fn create(admin: &RayAdmin, name: &str) -> Result<NetworkDone, StepError> {
     match admin.create_network(name, None).await {
-        Ok(c) => Ok(NetworkDone::Created {
-            name: c.name,
-            my_ipv6: c.my_ipv6,
-        }),
-        Err(e) => Err(StepError::of(&e)),
+        Ok(c) => {
+            let opened = open_after(admin, &c.name).await;
+            Ok(NetworkDone::Created {
+                name: c.name,
+                my_ipv6: c.my_ipv6,
+                opened,
+            })
+        }
+        Err(e) => {
+            let mut err = StepError::of(&e);
+            // The shared refusal of `any` ends "Nothing was changed."; on
+            // this screen the user picks the name, so say what to do.
+            if name == RESERVED_NETWORK_NAME
+                && let StepError::Failed(msg) = &mut err
+            {
+                msg.push_str(" Choose another name.");
+            }
+            Err(err)
+        }
     }
 }
 
-/// Join with the code the user pasted. Decoded locally first
+/// Join with the code the user pasted, then open the network once joined
+/// ([`open_after`]; a queued join opens nothing). Decoded locally first
 /// ([`code_from_input`]): a bad code sends nothing. The raw text is not kept
 /// past the decode; only the code's length is logged (by `RayAdmin::join`).
 pub async fn join(admin: &RayAdmin, raw: &str) -> Result<NetworkDone, StepError> {
     let code = code_from_input(raw).map_err(|e| StepError::of(&e))?;
     match admin.join(&code, JoinOptions::default()).await {
         Ok(JoinOutcome::Joined { network, my_ipv6 }) => {
-            Ok(NetworkDone::Joined { network, my_ipv6 })
+            let opened = open_after(admin, &network).await;
+            Ok(NetworkDone::Joined {
+                network,
+                my_ipv6,
+                opened,
+            })
         }
         Ok(JoinOutcome::Queued { .. }) => Ok(NetworkDone::Queued),
         Err(e) => Err(StepError::of(&e)),
+    }
+}
+
+/// Open `network` to its machines after the flow created or joined it
+/// (`RayAdmin::open_network`, never `override_deny`), with the `admin` the
+/// step used: the same rights, no new admin prompt. Never fails the step:
+/// every outcome is an [`OpenStep`] for the done screen.
+pub async fn open_after(admin: &RayAdmin, network: &str) -> OpenStep {
+    match admin.open_network(network, false).await {
+        Ok(OpenOutcome::Opened { .. }) => OpenStep::Opened,
+        Ok(OpenOutcome::AlreadyOpen(access)) => OpenStep::AlreadyOpen {
+            closable: matches!(&access, Access::Open { rule } if is_open_rule(rule, network)),
+        },
+        Ok(OpenOutcome::BlockedByDeny(rules)) => OpenStep::Blocked {
+            denies: rules.len(),
+        },
+        Err(e) => OpenStep::Failed(match Refusal::of(&e) {
+            Some(_) => "Rayfish did not let your account change its firewall".to_owned(),
+            None => clean_message(&e.to_string()),
+        }),
     }
 }
 
@@ -681,19 +752,31 @@ fn blocked_text(state: &SetupState) -> String {
 
 fn done_text(network: Option<&NetworkDone>, active: bool) -> String {
     let mut text = match network {
-        Some(NetworkDone::Created { name, my_ipv6 }) => format!(
+        Some(NetworkDone::Created {
+            name,
+            my_ipv6,
+            opened,
+        }) => format!(
             "Created the network \u{201C}{}\u{201D}; this Mac ({}) coordinates it. Add devices \
-             with \u{201C}Add a device…\u{201D} in the menu.",
+             with \u{201C}Add a device…\u{201D} in the menu. {}",
             clean_name(name),
-            clean_name(my_ipv6)
+            clean_name(my_ipv6),
+            open_text(name, opened, Who::Coordinator)
         ),
-        Some(NetworkDone::Joined { network, my_ipv6 }) => format!(
-            "Joined \u{201C}{}\u{201D}. This Mac's address there is {}.",
+        Some(NetworkDone::Joined {
+            network,
+            my_ipv6,
+            opened,
+        }) => format!(
+            "Joined \u{201C}{}\u{201D}. This Mac's address there is {}. {}",
             clean_name(network),
-            clean_name(my_ipv6)
+            clean_name(my_ipv6),
+            open_text(network, opened, Who::Member)
         ),
         Some(NetworkDone::Queued) => "Waiting for a coordinator to admit this Mac. The menu \
-             shows the network once it does."
+             shows the network once it does. It does not open by itself: once this Mac is in, \
+             run `nestwork open <network>` to let the machines on it reach the services on \
+             this Mac."
             .to_owned(),
         None => "Nestwork is set up and running.".to_owned(),
     };
@@ -701,6 +784,75 @@ fn done_text(network: Option<&NetworkDone>, active: bool) -> String {
         text.push_str(" Rayfish is on standby: turn on \u{201C}Connected\u{201D} in the menu.");
     }
     text
+}
+
+/// Whose network it is, for who decides who may join it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Who {
+    /// This Mac created it: closed, joiners need an invite or approval
+    /// (`create_network` makes it `Restricted`).
+    Coordinator,
+    /// This Mac joined it: its coordinator decides.
+    Member,
+}
+
+/// What opening `network` did, for the done screen: the warning
+/// (plan-lan-access §2.6) when it is open, else why not and the command.
+/// The name is a quoted label only, never inside a command.
+fn open_text(network: &str, opened: &OpenStep, who: Who) -> String {
+    let net = format!("\u{201C}{}\u{201D}", clean_name(network));
+    let until = "Until it is open, the other machines on it reach only the services you share \
+                 one by one (`nestwork share <port>`).";
+    match opened {
+        OpenStep::Opened => format!(
+            "{} To close it again, run `nestwork close <network>` (network {net}); it also \
+             says if anything else still lets machines in.",
+            warning(&net, "can now reach", who)
+        ),
+        OpenStep::AlreadyOpen { closable: true } => format!(
+            "{net} was already open: a firewall rule from before lets its machines in, so \
+             nothing was changed. {} `nestwork close <network>` removes that rule (network \
+             {net}).",
+            warning(&net, "can reach", who)
+        ),
+        OpenStep::AlreadyOpen { closable: false } => format!(
+            "{net} was already open: other Rayfish firewall settings let its machines in, so \
+             nothing was changed. {} `ray firewall show` lists those settings.",
+            warning(&net, "can reach", who)
+        ),
+        OpenStep::Blocked { denies } => {
+            let (rules, stop, them) = if *denies == 1 {
+                ("a deny rule".to_owned(), "stops", "it")
+            } else {
+                (format!("{denies} deny rules"), "stop", "them")
+            };
+            format!(
+                "Your network works, but it was not opened: {rules} in this Mac's Rayfish \
+                 firewall {stop} some traffic from machines on {net}, and opening would \
+                 override {them}. {until} `ray firewall show` lists the rules. To open it \
+                 anyway, run `nestwork open <network> --override-deny` (network {net})."
+            )
+        }
+        OpenStep::Failed(why) => format!(
+            "Your network works, but opening it failed: {}. {until} Try again with \
+             `nestwork open <network>` (network {net}).",
+            clean_message(why.trim_end_matches('.'))
+        ),
+    }
+}
+
+/// The warning (plan-lan-access §2.6) for an open network; `net` is the
+/// quoted label, `reach` "can now reach" or "can reach".
+fn warning(net: &str, reach: &str, who: Who) -> String {
+    let join = match who {
+        Who::Coordinator => format!("Only machines you invite or let in can join {net}."),
+        Who::Member => format!("Who can join {net} is up to its coordinator."),
+    };
+    format!(
+        "Machines on {net} {reach} every service on this Mac that listens on the network, as \
+         on a home Wi-Fi: web servers, file shares, game servers, SSH. Machines that join {net} \
+         later can too. Services that listen only on 127.0.0.1 (localhost) stay private. {join}"
+    )
 }
 
 // Unix only until the Windows app slices (plan-xplat X-WA*): these tests use

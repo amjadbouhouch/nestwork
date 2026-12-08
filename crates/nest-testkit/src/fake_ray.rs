@@ -71,12 +71,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use ray_proto::GroupMode;
 use ray_proto::ipc::{
     self, ConnType, ConnectionInfo, ConnectionQuality, FirewallRuleView, InactiveNetwork,
     InviteInfo, IpcMessage, KickTarget, MeshVersionMismatch, NetworkRole, NetworkStatus,
     NodeStatus, PeerState, PeerStatus, PendingRequestInfo, SshAllowView,
 };
-use ray_proto::{Action as FwAction, Direction, GroupMode, Protocol};
+/// The field types of [`FakeRule`], for crates that seed rules without
+/// depending on ray-proto.
+pub use ray_proto::{Action as FwAction, Direction, Protocol};
 #[cfg(unix)]
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};

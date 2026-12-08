@@ -8,7 +8,8 @@ use nest_core::ray::mutate::SocketOwner;
 
 use crate::setup::ProbePaths;
 use nest_testkit::fake_ray::{
-    Auth, FakeRay, FakeStatus, Kind, RayMessage, RayRole, Reply, invite_code, network,
+    Auth, Direction, FakeRay, FakeRule, FakeStatus, FwAction, Kind, NOT_OPERATOR_MESSAGE, Protocol,
+    RayMessage, RayRole, Reply, invite_code, kind_name, network,
 };
 
 use super::*;
@@ -356,6 +357,7 @@ fn engine_step_after_network_then_done() {
     f.network_done(Ok(NetworkDone::Created {
         name: "home".into(),
         my_ipv6: "fd00::1".into(),
+        opened: OpenStep::Opened,
     }));
     assert_eq!(step(&f), "engine");
     assert_eq!(f.next_task(), Some(Task::InstallEngine));
@@ -386,37 +388,204 @@ fn engine_step_after_network_then_done() {
     assert!(!f.retry_engine(), "nothing to retry");
 }
 
+fn done_of(network: Option<NetworkDone>, active: bool) -> String {
+    let mut f = flow(Entry::Join, ready(active), true);
+    if let Some(n) = network {
+        f.network_done(Ok(n));
+    } else {
+        f.entry = Entry::Setup;
+    }
+    f.engine_done(Ok(()));
+    match f.screen() {
+        Screen::Done { text } => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn created(name: &str, opened: OpenStep) -> NetworkDone {
+    NetworkDone::Created {
+        name: name.into(),
+        my_ipv6: "fd00::1".into(),
+        opened,
+    }
+}
+
+fn joined(network: &str, opened: OpenStep) -> NetworkDone {
+    NetworkDone::Joined {
+        network: network.into(),
+        my_ipv6: "fd00::2".into(),
+        opened,
+    }
+}
+
 #[test]
 fn done_texts() {
-    let done = |network: Option<NetworkDone>, active: bool| {
-        let mut f = flow(Entry::Join, ready(active), true);
-        if let Some(n) = network {
-            f.network_done(Ok(n));
-        } else {
-            f.entry = Entry::Setup;
-        }
-        f.engine_done(Ok(()));
-        match f.screen() {
-            Screen::Done { text } => text,
-            other => panic!("{other:?}"),
-        }
-    };
     assert_eq!(
-        done(Some(NetworkDone::Queued), true),
-        "Waiting for a coordinator to admit this Mac. The menu shows the network once it does."
+        done_of(Some(NetworkDone::Queued), true),
+        "Waiting for a coordinator to admit this Mac. The menu shows the network once it does. \
+         It does not open by itself: once this Mac is in, run `nestwork open <network>` to let \
+         the machines on it reach the services on this Mac."
     );
     assert!(
-        done(
-            Some(NetworkDone::Joined {
-                network: "home".into(),
-                my_ipv6: "fd00::2".into()
-            }),
-            true
-        )
-        .starts_with("Joined \u{201C}home\u{201D}. This Mac's address there is fd00::2.")
+        done_of(Some(joined("home", OpenStep::Opened)), true)
+            .starts_with("Joined \u{201C}home\u{201D}. This Mac's address there is fd00::2.")
     );
-    assert_eq!(done(None, true), "Nestwork is set up and running.");
-    assert!(done(None, false).contains("standby"));
+    assert_eq!(done_of(None, true), "Nestwork is set up and running.");
+    assert!(done_of(None, false).contains("standby"));
+    assert!(
+        done_of(Some(created("home", OpenStep::Opened)), false)
+            .ends_with("Rayfish is on standby: turn on \u{201C}Connected\u{201D} in the menu.")
+    );
+}
+
+/// The done screen for every open outcome, created and joined, word for
+/// word (plan-lan-access §2.3, §2.6).
+#[test]
+fn done_texts_say_what_opening_did() {
+    let created_home = "Created the network \u{201C}home\u{201D}; this Mac (fd00::1) coordinates it. Add \
+         devices with \u{201C}Add a device…\u{201D} in the menu. ";
+    let warn = |reach: &str, join: &str| {
+        format!(
+            "Machines on \u{201C}home\u{201D} {reach} every service on this Mac that listens on \
+             the network, as on a home Wi-Fi: web servers, file shares, game servers, SSH. \
+             Machines that join \u{201C}home\u{201D} later can too. Services that listen only on \
+             127.0.0.1 (localhost) stay private. {join}"
+        )
+    };
+    let invite = "Only machines you invite or let in can join \u{201C}home\u{201D}.";
+    let coordinator = "Who can join \u{201C}home\u{201D} is up to its coordinator.";
+    let until = "Until it is open, the other machines on it reach only the services you share \
+                 one by one (`nestwork share <port>`).";
+
+    assert_eq!(
+        done_of(Some(created("home", OpenStep::Opened)), true),
+        format!(
+            "{created_home}{} To close it again, run `nestwork close <network>` (network \
+             \u{201C}home\u{201D}); it also says if anything else still lets machines in.",
+            warn("can now reach", invite)
+        )
+    );
+    assert_eq!(
+        done_of(Some(joined("home", OpenStep::Opened)), true),
+        format!(
+            "Joined \u{201C}home\u{201D}. This Mac's address there is fd00::2. {} To close it \
+             again, run `nestwork close <network>` (network \u{201C}home\u{201D}); it also says \
+             if anything else still lets machines in.",
+            warn("can now reach", coordinator)
+        )
+    );
+    assert_eq!(
+        done_of(
+            Some(created("home", OpenStep::AlreadyOpen { closable: true })),
+            true
+        ),
+        format!(
+            "{created_home}\u{201C}home\u{201D} was already open: a firewall rule from before \
+             lets its machines in, so nothing was changed. {} `nestwork close <network>` removes \
+             that rule (network \u{201C}home\u{201D}).",
+            warn("can reach", invite)
+        )
+    );
+    assert_eq!(
+        done_of(
+            Some(created("home", OpenStep::AlreadyOpen { closable: false })),
+            true
+        ),
+        format!(
+            "{created_home}\u{201C}home\u{201D} was already open: other Rayfish firewall \
+             settings let its machines in, so nothing was changed. {} `ray firewall show` lists \
+             those settings.",
+            warn("can reach", invite)
+        )
+    );
+    assert_eq!(
+        done_of(Some(created("home", OpenStep::Blocked { denies: 1 })), true),
+        format!(
+            "{created_home}Your network works, but it was not opened: a deny rule in this Mac's \
+             Rayfish firewall stops some traffic from machines on \u{201C}home\u{201D}, and \
+             opening would override it. {until} `ray firewall show` lists the rules. To open it \
+             anyway, run `nestwork open <network> --override-deny` (network \
+             \u{201C}home\u{201D})."
+        )
+    );
+    assert!(
+        done_of(Some(joined("home", OpenStep::Blocked { denies: 3 })), true).contains(
+            "it was not opened: 3 deny rules in this Mac's Rayfish firewall stop some traffic \
+             from machines on \u{201C}home\u{201D}, and opening would override them."
+        )
+    );
+    assert_eq!(
+        done_of(
+            Some(created(
+                "home",
+                OpenStep::Failed("firewall add timed out after 5s".into())
+            )),
+            true
+        ),
+        format!(
+            "{created_home}Your network works, but opening it failed: firewall add timed out \
+             after 5s. {until} Try again with `nestwork open <network>` (network \
+             \u{201C}home\u{201D})."
+        )
+    );
+}
+
+/// Every text in backticks is a fixed command; a network name (here one
+/// another machine chose, with command-like text) only ever appears as a
+/// quoted label outside it (REVIEW.md "No peer-supplied text inside a
+/// command").
+#[test]
+fn no_network_name_inside_a_command() {
+    const HOSTILE: &str = "home; rm -rf ~ $(x)";
+    let fixed = [
+        "nestwork close <network>",
+        "nestwork open <network>",
+        "nestwork open <network> --override-deny",
+        "nestwork share <port>",
+        "ray firewall show",
+    ];
+    let outcomes = [
+        OpenStep::Opened,
+        OpenStep::AlreadyOpen { closable: true },
+        OpenStep::AlreadyOpen { closable: false },
+        OpenStep::Blocked { denies: 2 },
+        OpenStep::Failed(format!("network {HOSTILE:?} not found")),
+    ];
+    let mut texts = vec![done_of(Some(NetworkDone::Queued), true)];
+    for o in outcomes {
+        texts.push(done_of(Some(created(HOSTILE, o.clone())), true));
+        texts.push(done_of(Some(joined(HOSTILE, o)), false));
+    }
+    for text in texts {
+        let spans: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
+        assert!(!spans.is_empty(), "{text}");
+        for span in spans {
+            assert!(
+                fixed.contains(&span),
+                "not a fixed command: {span:?} in {text}"
+            );
+        }
+        assert_eq!(text.matches('`').count() % 2, 0, "{text}");
+        assert!(!text.contains('\n'), "{text}");
+    }
+}
+
+/// The name and Rayfish's reason are cleaned for the page.
+#[test]
+fn done_text_cleans_names_and_reasons() {
+    let text = done_of(
+        Some(joined(
+            "ho\u{202E}me\n",
+            OpenStep::Failed("bad\u{0}\nreason.".into()),
+        )),
+        true,
+    );
+    assert!(text.contains("Joined \u{201C}ho?me?\u{201D}"), "{text}");
+    assert!(
+        text.contains("opening it failed: bad??reason. Until"),
+        "{text}"
+    );
+    assert!(!text.chars().any(|c| c.is_control() || is_unsafe_char(c)));
 }
 
 // -- menu rows ----------------------------------------------------------------------
@@ -552,13 +721,78 @@ fn admin(ray: &FakeRay) -> RayAdmin {
     RayAdmin::new(RayClient::new(ray.socket())).with_socket_owner(SocketOwner::CurrentUser)
 }
 
+/// This Mac on `home`, as coordinator.
+fn home() -> FakeStatus {
+    FakeStatus::new(1).network(network("home", RayRole::Coordinator, vec![]))
+}
+
 fn fake() -> FakeRay {
     let ray = FakeRay::start();
-    ray.on(
-        Kind::status(),
-        Reply::status(FakeStatus::new(1).network(network("home", RayRole::Coordinator, vec![]))),
-    );
+    ray.on(Kind::status(), Reply::status(home()));
     ray
+}
+
+/// Rayfish lists a network in `Status` once it is created or joined
+/// (rf:src/daemon/op.rs:64-72); the fake answers `Status` from its script.
+/// So the next `Status` (`open_network`'s check that the network is joined)
+/// lists `name` too, while the roster the fake checks `Create` against stays
+/// `before` (else it would refuse `name` as already active,
+/// rf:src/daemon/network_registry.rs:1371-1383).
+fn listed_next(ray: &FakeRay, before: FakeStatus, name: &str, role: RayRole) {
+    ray.once(
+        Kind::status(),
+        Reply::status(before.clone().network(network(name, role, vec![]))),
+    );
+    ray.set_roster(before);
+}
+
+fn firewall_add_kind() -> Kind {
+    Kind::of(&RayMessage::FirewallAdd {
+        direction: Direction::In,
+        action: FwAction::Allow,
+        protocol: Protocol::Any,
+        port: None,
+        peer: None,
+        network: None,
+    })
+}
+
+/// The one `FirewallAdd` `open_network` sends (plan-lan-access §2.1) is
+/// the only change in `sent` besides `change`.
+fn assert_opened(sent: &[RayMessage], change: &str, net: &str) {
+    let kinds: Vec<String> = sent.iter().map(kind_name).collect();
+    assert_eq!(kinds, [change, "Status", "FirewallShow", "FirewallAdd"]);
+    let Some(RayMessage::FirewallAdd {
+        direction,
+        action,
+        protocol,
+        port,
+        peer,
+        network,
+    }) = sent.last()
+    else {
+        panic!("{sent:?}")
+    };
+    assert_eq!(*direction, Direction::In);
+    assert_eq!(*action, FwAction::Allow);
+    assert_eq!(*protocol, Protocol::Any);
+    assert_eq!(*port, None, "no port filter: one rule, shown `*`");
+    assert_eq!(*peer, None);
+    assert_eq!(network.as_deref(), Some(net));
+}
+
+/// The open rule for `net` is in the fake's list, as `FirewallShow` shows
+/// it (`in allow any * any <net>`, local).
+fn has_open_rule(ray: &FakeRay, net: &str) -> bool {
+    ray.firewall_rules().iter().any(|r| {
+        r.direction == Direction::In
+            && r.action == FwAction::Allow
+            && r.protocol == Protocol::Any
+            && r.port == "*"
+            && r.peer == "any"
+            && r.network == net
+            && r.suggested_by.is_none()
+    })
 }
 
 fn join_kind() -> Kind {
@@ -594,25 +828,6 @@ async fn join_bad_code_sends_nothing() {
 async fn join_outcomes() {
     let ray = fake();
     let code = format!(" {}\n", invite_code(7, 8, 9));
-    // rf:src/daemon/mesh/create_join.rs:444 (queued for approval)
-    ray.once(
-        join_kind(),
-        Reply::ok(
-            "join request sent - waiting for coordinator approval (run `ray status` to check)",
-        ),
-    );
-    assert_eq!(join(&admin(&ray), &code).await, Ok(NetworkDone::Queued));
-    ray.once(
-        join_kind(),
-        Reply::joined("work", "fd00:2::5".parse().unwrap()),
-    );
-    assert_eq!(
-        join(&admin(&ray), &code).await,
-        Ok(NetworkDone::Joined {
-            network: "work".into(),
-            my_ipv6: "fd00:2::5".into()
-        })
-    );
     // Already a member: Rayfish's text, passed through cleaned
     // (rf:src/daemon/mesh/create_join.rs:596-599).
     ray.once(
@@ -625,7 +840,7 @@ async fn join_outcomes() {
             "Rayfish: already in this network as 'home'".into()
         ))
     );
-    assert_eq!(ray.request_kinds(), ["Join", "Join", "Join"]);
+    assert_eq!(ray.request_kinds(), ["Join"], "a failed join opens nothing");
 }
 
 #[tokio::test]
@@ -666,11 +881,303 @@ async fn create_checks_and_rayfish_errors() {
             "Rayfish: network 'home' already active".into()
         ))
     );
+    assert_eq!(
+        ray.request_kinds(),
+        ["Create"],
+        "a failed create opens nothing"
+    );
+    ray.take_requests();
+    listed_next(&ray, home(), "lab", RayRole::Coordinator);
     assert!(matches!(
         create(&admin(&ray), "lab").await,
-        Ok(NetworkDone::Created { name, .. }) if name == "lab"
+        Ok(NetworkDone::Created { name, opened: OpenStep::Opened, .. }) if name == "lab"
     ));
     assert_eq!(ray.created_networks(), ["lab"]);
+}
+
+/// `any` is refused before anything is sent, and the Create screen says to
+/// pick another name (L1's shared text ends "Nothing was changed.").
+#[tokio::test]
+async fn create_any_says_choose_another_name() {
+    let ray = fake();
+    match create(&admin(&ray), "any").await {
+        Err(StepError::Failed(msg)) => {
+            assert!(
+                msg.starts_with("the network name \"any\" is reserved"),
+                "{msg}"
+            );
+            assert!(
+                msg.ends_with("Nothing was changed. Choose another name."),
+                "{msg}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(ray.take_requests().is_empty());
+}
+
+// -- opening the network after create / join (slice L4) -----------------------------
+
+fn done_after(result: Result<NetworkDone, StepError>) -> String {
+    let mut f = flow(Entry::Setup, ready(true), false);
+    f.network_done(result);
+    assert_eq!(step(&f), "engine", "the network step counts as done");
+    f.engine_done(Ok(()));
+    match f.screen() {
+        Screen::Done { text } => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Created → the open rule is in Rayfish's list, exactly the rule of
+/// plan-lan-access §2.1, and the done screen warns.
+#[tokio::test]
+async fn create_opens_the_network() {
+    let ray = fake();
+    listed_next(&ray, home(), "lab", RayRole::Coordinator);
+    let done = create(&admin(&ray), "lab").await.unwrap();
+    assert!(
+        matches!(&done, NetworkDone::Created { name, opened: OpenStep::Opened, .. } if name == "lab"),
+        "{done:?}"
+    );
+    assert_opened(&ray.take_requests(), "Create", "lab");
+    assert!(has_open_rule(&ray, "lab"));
+    assert!(!has_open_rule(&ray, "home"), "only the new network");
+    let text = done_after(Ok(done));
+    assert!(
+        text.contains("Machines on \u{201C}lab\u{201D} can now reach every service"),
+        "{text}"
+    );
+    assert!(
+        text.contains("listen only on 127.0.0.1 (localhost) stay private"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Only machines you invite or let in can join"),
+        "{text}"
+    );
+}
+
+/// Joined → the open rule is in Rayfish's list.
+#[tokio::test]
+async fn join_opens_the_network() {
+    let ray = fake();
+    ray.once(
+        join_kind(),
+        Reply::joined("work", "fd00:2::5".parse().unwrap()),
+    );
+    listed_next(&ray, home(), "work", RayRole::Member);
+    let done = join(&admin(&ray), &invite_code(7, 8, 9)).await.unwrap();
+    assert_eq!(
+        done,
+        NetworkDone::Joined {
+            network: "work".into(),
+            my_ipv6: "fd00:2::5".into(),
+            opened: OpenStep::Opened,
+        }
+    );
+    assert_opened(&ray.take_requests(), "Join", "work");
+    assert!(has_open_rule(&ray, "work"));
+    let text = done_after(Ok(done));
+    assert!(
+        text.contains("Machines on \u{201C}work\u{201D} can now reach"),
+        "{text}"
+    );
+    assert!(text.contains("Who can join \u{201C}work\u{201D} is up to its coordinator."));
+}
+
+/// Queued → nothing opened, no rule, and the done screen gives the command.
+#[tokio::test]
+async fn queued_join_opens_nothing() {
+    let ray = fake();
+    let before = ray.firewall_rules();
+    // rf:src/daemon/mesh/create_join.rs:444 (queued for approval)
+    ray.once(
+        join_kind(),
+        Reply::ok(
+            "join request sent - waiting for coordinator approval (run `ray status` to check)",
+        ),
+    );
+    let done = join(&admin(&ray), &invite_code(7, 8, 9)).await.unwrap();
+    assert_eq!(done, NetworkDone::Queued);
+    assert_eq!(ray.request_kinds(), ["Join"]);
+    assert_eq!(ray.firewall_rules(), before);
+    let text = done_after(Ok(done));
+    assert!(text.contains("run `nestwork open <network>`"), "{text}");
+}
+
+/// The open times out: the network step is still done, and the done screen
+/// says the network works but is not open, why, and the command.
+#[tokio::test]
+async fn open_timeout_still_counts_as_done() {
+    let ray = fake();
+    listed_next(&ray, home(), "lab", RayRole::Coordinator);
+    ray.once(firewall_add_kind(), Reply::hang());
+    let admin = RayAdmin::new(RayClient::new(ray.socket()).with_timeout(Duration::from_secs(1)))
+        .with_socket_owner(SocketOwner::CurrentUser);
+    let done = create(&admin, "lab").await.unwrap();
+    let NetworkDone::Created {
+        opened: OpenStep::Failed(why),
+        ..
+    } = &done
+    else {
+        panic!("{done:?}")
+    };
+    assert!(why.contains("timed out"), "{why}");
+    assert_eq!(ray.created_networks(), ["lab"], "the network stays");
+    let text = done_after(Ok(done));
+    assert!(
+        text.contains("Your network works, but opening it failed: Rayfish firewall add timed out"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Until it is open, the other machines on it reach only the services"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Try again with `nestwork open <network>` (network \u{201C}lab\u{201D}).")
+    );
+}
+
+/// Rayfish refuses the open (no rights): plain words, step still done, and
+/// no admin prompt is offered on the done screen.
+#[tokio::test]
+async fn open_refused_still_counts_as_done() {
+    let ray = fake();
+    ray.once(
+        join_kind(),
+        Reply::joined("work", "fd00:2::5".parse().unwrap()),
+    );
+    listed_next(&ray, home(), "work", RayRole::Member);
+    // The operator changed between the join and the open: Rayfish's own
+    // refusal of a change (rf:src/daemon/ipc_dispatch.rs:126-139).
+    ray.once(firewall_add_kind(), Reply::error(NOT_OPERATOR_MESSAGE));
+    let done = join(&admin(&ray), &invite_code(7, 8, 9)).await.unwrap();
+    assert!(
+        matches!(&done, NetworkDone::Joined { opened: OpenStep::Failed(why), .. }
+            if why == "Rayfish did not let your account change its firewall"),
+        "{done:?}"
+    );
+    let mut f = flow(Entry::Join, ready(true), false);
+    f.network_done(Ok(done));
+    assert_eq!(
+        f.refusal(),
+        None,
+        "the next detection does not ask for a grant"
+    );
+    assert_eq!(step(&f), "engine");
+    f.engine_done(Ok(()));
+    assert_eq!(f.privileged_mode(), None);
+    let Screen::Done { text } = f.screen() else {
+        panic!()
+    };
+    assert!(
+        text.contains(
+            "opening it failed: Rayfish did not let your account change its firewall. Until"
+        ),
+        "{text}"
+    );
+}
+
+/// A deny rule that applies to the network's machines: not opened, nothing
+/// sent (the app never overrides), and the command to open anyway.
+#[tokio::test]
+async fn deny_rule_blocks_the_open_and_nothing_is_sent() {
+    let ray = fake();
+    // `ray firewall add deny in tcp --port 22`: every network.
+    ray.add_rule(FakeRule::new(Direction::In, FwAction::Deny, Protocol::Tcp).ports(22, 22));
+    let before = ray.firewall_rules();
+    listed_next(&ray, home(), "lab", RayRole::Coordinator);
+    let done = create(&admin(&ray), "lab").await.unwrap();
+    assert!(
+        matches!(
+            &done,
+            NetworkDone::Created {
+                opened: OpenStep::Blocked { denies: 1 },
+                ..
+            }
+        ),
+        "{done:?}"
+    );
+    assert_eq!(ray.request_kinds(), ["Create", "Status", "FirewallShow"]);
+    assert_eq!(ray.firewall_rules(), before);
+    let text = done_after(Ok(done));
+    assert!(
+        text.contains("Your network works, but it was not opened"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "run `nestwork open <network> --override-deny` (network \u{201C}lab\u{201D})."
+        ),
+        "{text}"
+    );
+}
+
+/// Creating `home` when a rule left from an earlier `home` is still there:
+/// already open, nothing sent, and the done screen still warns.
+#[tokio::test]
+async fn left_over_rule_means_already_open_and_still_warns() {
+    let ray = FakeRay::start();
+    let none = FakeStatus::new(1);
+    ray.on(Kind::status(), Reply::status(none.clone()));
+    // Rayfish keeps a network's rules after leaving it
+    // (rf:src/daemon/network_registry.rs:958-970, 1048-1062).
+    ray.add_rule(FakeRule::open("home"));
+    let before = ray.firewall_rules();
+    listed_next(&ray, none, "home", RayRole::Coordinator);
+    let done = create(&admin(&ray), "home").await.unwrap();
+    assert!(
+        matches!(
+            &done,
+            NetworkDone::Created {
+                opened: OpenStep::AlreadyOpen { closable: true },
+                ..
+            }
+        ),
+        "{done:?}"
+    );
+    assert_eq!(ray.request_kinds(), ["Create", "Status", "FirewallShow"]);
+    assert_eq!(ray.firewall_rules(), before);
+    let text = done_after(Ok(done));
+    assert!(text.contains("\u{201C}home\u{201D} was already open: a firewall rule from before"));
+    assert!(
+        text.contains("Machines on \u{201C}home\u{201D} can reach every service"),
+        "{text}"
+    );
+    assert!(text.contains("stay private"), "{text}");
+    assert!(
+        text.contains("`nestwork close <network>` removes that rule"),
+        "{text}"
+    );
+}
+
+/// Already open by a rule `nestwork close` does not remove (here: a local
+/// allow-all rule for every network, `ray firewall add allow in any`):
+/// nothing sent, and no `nestwork close` (it would not close it).
+#[tokio::test]
+async fn open_by_other_settings_does_not_offer_close() {
+    let ray = fake();
+    ray.add_rule(FakeRule::new(Direction::In, FwAction::Allow, Protocol::Any));
+    listed_next(&ray, home(), "lab", RayRole::Coordinator);
+    let done = create(&admin(&ray), "lab").await.unwrap();
+    assert!(
+        matches!(
+            &done,
+            NetworkDone::Created {
+                opened: OpenStep::AlreadyOpen { closable: false },
+                ..
+            }
+        ),
+        "{done:?}"
+    );
+    assert_eq!(ray.request_kinds(), ["Create", "Status", "FirewallShow"]);
+    let text = done_after(Ok(done));
+    assert!(
+        text.contains("other Rayfish firewall settings let its machines in"),
+        "{text}"
+    );
+    assert!(!text.contains("nestwork close"), "{text}");
 }
 
 #[tokio::test]
