@@ -651,8 +651,6 @@ pub(crate) mod private_fs {
     }
 
     /// [`check_private_dir`] for a dir inside the home (`run/`).
-    // Windows (X-W0): its only caller, the control client, comes with X-W1.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn check_private_subdir(dir: &Path) -> Result<FileId> {
         check_dir(dir, current_owner(), DirKind::Sub)
     }

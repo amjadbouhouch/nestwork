@@ -42,6 +42,13 @@ rustix = { version = "1.1", default-features = false, features = ["std", "proces
 # handle) for the private_fs swap check that (dev, ino) does on Unix.
 # Already in Cargo.lock via walkdir (approved in plan-xplat §5/§10).
 same-file = "1.0.6"
+# X-W1, Windows only: the engine's control pipe (named pipe with an SDDL DACL,
+# first-instance flag, remote clients rejected, client/server pids), all safe API
+# (plan-xplat §1.3/§5, approved §10 Q4). Exact pin: High path (control boundary).
+interprocess = { version = "=2.4.11", default-features = false, features = ["tokio"] }
+# X-W1, Windows only: `U16CString` for interprocess's `SecurityDescriptor::deserialize`
+# (not re-exported there). Already in Cargo.lock (1.2.1).
+widestring = "1.2.1"
 # X-W4, Windows only: concealed-clipboard detection (clip/concealed.rs) through
 # its safe `raw::register_format` / `raw::is_format_avail` / `raw::seq_num`.
 # Same version arboard already pulls in (Cargo.lock); approved in plan-xplat §1.2.
