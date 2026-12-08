@@ -21,7 +21,7 @@ use nest_core::link::DialOptions;
 use nest_core::ray::Overview;
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{FirewallList, FirewallRule, RESERVED_NETWORK_NAME, RayAdmin};
-use nest_core::services::{self, Access, Bind, Reach, RemoteService, Service};
+use nest_core::services::{self, Bind, Reach, RemoteService, Service};
 
 /// List listening services on this machine or a peer
 ///
@@ -150,25 +150,29 @@ fn mesh_reach(s: &Service, overview: &Overview, fw: &FirewallList) -> Reach {
     }
 }
 
-/// The MESH words for an allow-all `rule` that opens its network: `open to
-/// "home"`, plus `, suggested by the network` when `status` says
-/// `open (suggested by the network)` ([`Access::OpenBySuggestion`]: the
-/// first allow-all rule for it is the coordinator's suggestion, which
-/// `nestwork close` does not remove). `None`
-/// for any other rule, a rule shown on `any`, or a network that a deny rule
-/// keeps closed ([`services::network_access`]); those read as `shared: ...`.
+/// The MESH words for an allow-all `rule` that opens its network
+/// ([`services::network_access`]): `open to "home"` when a rule this machine
+/// added opens it ([`services::Access::local_rule`]: what `nestwork open` adds and
+/// `nestwork close` removes, or an allow-all for every network); with
+/// `, suggested by the network` when the rule that opens it is the
+/// coordinator's suggestion instead ([`services::Access::OpenBySuggestion`], `status`
+/// says `open (suggested by the network)`; `close` does not remove it).
+/// `None` for any other rule, a rule shown on `any`, or a network that a
+/// deny rule keeps closed; those read as `shared: ...`. Firewall off and
+/// default allow never get here: [`services::reach`] gives [`Reach::Open`].
 fn open_label(rule: &FirewallRule, fw: &FirewallList, overview: &Overview) -> Option<String> {
     if !allows_everything(rule) || rule.network == RESERVED_NETWORK_NAME {
         return None;
     }
     let name = format!("{:?}", clean_name(&rule.network));
-    match services::network_access(fw, &rule.network, overview) {
-        Access::Closed { .. } => None,
-        Access::OpenBySuggestion { .. } => {
-            Some(format!("open to {name}, suggested by the network"))
-        }
-        _ => Some(format!("open to {name}")),
+    let access = services::network_access(fw, &rule.network, overview);
+    if !access.is_open() {
+        return None;
     }
+    if access.local_rule().is_none() && access.rule().is_some() {
+        return Some(format!("open to {name}, suggested by the network"));
+    }
+    Some(format!("open to {name}"))
 }
 
 fn mesh_text(s: &Service, overview: &Overview, fw: &FirewallList) -> String {
@@ -494,6 +498,38 @@ mod tests {
             );
             crate::cmd::status::assert_no_name_in_commands(&out, &["home", "work", "gone"]);
         }
+    }
+
+    /// The mesh SSH rule (`ray firewall ssh on`) is known by its shape
+    /// (`services::is_mesh_ssh_rule`), never by the name "ssh": a network
+    /// called `ssh` opened by its own suggestion still reads as open.
+    #[test]
+    fn mesh_ssh_rule_and_a_network_named_ssh() {
+        let o = overview(&["home", "ssh"]);
+        let ssh = FirewallRule {
+            protocol: "tcp".into(),
+            port: "22".into(),
+            suggested_by: Some("ssh".into()),
+            ..open_rule("any")
+        };
+        assert!(services::is_mesh_ssh_rule(&ssh));
+        let f = fw(vec![open_rule("home"), ssh]);
+        let out = render_local(&[wildcard(22), wildcard(8000)], Some((&o, &f)));
+        eprintln!("{out}");
+        assert_eq!(
+            mesh_cell(&out, 22),
+            r#"yes (open to "home"); shared: any peer on any network"#
+        );
+        assert_eq!(mesh_cell(&out, 8000), r#"yes (open to "home")"#);
+
+        let f = fw(vec![suggested("ssh")]);
+        assert!(!services::is_mesh_ssh_rule(&f.rules[0]));
+        let out = render_local(&[wildcard(8000)], Some((&o, &f)));
+        assert_eq!(
+            mesh_cell(&out, 8000),
+            r#"yes (open to "ssh", suggested by the network)"#
+        );
+        crate::cmd::status::assert_no_name_in_commands(&out, &["home", "ssh"]);
     }
 
     /// I2: an open rule left for a network this machine is not on lets
