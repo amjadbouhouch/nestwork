@@ -9,11 +9,33 @@ use nest_core::services::{self, Bind};
 #[cfg(unix)]
 use nest_testkit::two_engines::TwoEngines;
 
+/// On a Windows desktop, a test program that listens on a wildcard address
+/// makes Windows Defender Firewall ask the user "allow this app?" for every
+/// new build of the test binary. So on Windows the wildcard half runs only
+/// in CI (`CI` set, as on GitHub runners, which show no prompt); a local run
+/// checks loopback only and says so on stderr.
+fn wildcard_listeners_allowed() -> bool {
+    if cfg!(windows) && std::env::var_os("CI").is_none() {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "scan test: wildcard listeners skipped on this Windows machine \
+             (they open a firewall prompt); CI runs them"
+        );
+        return false;
+    }
+    true
+}
+
 #[tokio::test]
 async fn scan_classifies_loopback_v4_wildcard_and_v6_wildcard() {
     let lo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-    let v6 = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+    let wild = wildcard_listeners_allowed().then(|| {
+        (
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap(),
+            TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap(),
+        )
+    });
     let port = |l: &TcpListener| l.local_addr().unwrap().port();
 
     let all = services::scan().await.unwrap();
@@ -32,8 +54,10 @@ async fn scan_classifies_loopback_v4_wildcard_and_v6_wildcard() {
         s.process_label().is_some(),
         "our own process has a name: {s:?}"
     );
-    assert_eq!(find(port(&v4)).bind, Bind::Wildcard);
-    assert_eq!(find(port(&v6)).bind, Bind::Wildcard);
+    if let Some((v4, v6)) = &wild {
+        assert_eq!(find(port(v4)).bind, Bind::Wildcard);
+        assert_eq!(find(port(v6)).bind, Bind::Wildcard);
+    }
     // Sorted, one entry per port.
     assert!(all.windows(2).all(|w| w[0].port < w[1].port));
 
