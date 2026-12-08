@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
 ### Added
 - Windows install: `irm https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.ps1 | iex`
   installs `nestwork.exe` for your account, without administrator rights, into
