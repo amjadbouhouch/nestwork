@@ -10,9 +10,12 @@
 //!    ([`check_socket`]); then, on the connected stream, that the process
 //!    serving it runs as root (peer credentials). Reads skip this.
 //!    Windows: the client opens Rayfish's pipe only through
-//!    `ray_proto::ipc::connect()`, which refuses a pipe not owned by
-//!    LocalSystem before anything is sent, for every request (reads too);
-//!    [`SocketOwner`] has no effect there (see [`super::client`]).
+//!    `ray_proto::ipc::connect()`, which, for every request (reads too),
+//!    refuses before anything is sent a pipe object not created by
+//!    LocalSystem (a squatter while the service is stopped). It cannot tell
+//!    an instance another logged-in user added while the service runs
+//!    (Rayfish's pipe ACL; see [`super::client`]). [`SocketOwner`] has no
+//!    effect there.
 //!
 //! Peers go to Rayfish as full endpoint ids, never as names: Rayfish resolves
 //! a network-scoped peer by **exact hostname first**
@@ -731,9 +734,9 @@ impl RayAdmin {
     }
 
     /// Windows: one request like a read; the client's
-    /// `ray_proto::ipc::connect()` and its LocalSystem owner check replace
-    /// the socket and peer checks. `timeout` covers send and reply, after
-    /// the pipe open's own deadline (`PIPE_CONNECT_TIMEOUT`).
+    /// `ray_proto::ipc::connect()` and its LocalSystem owner check (module
+    /// docs say what it proves) replace the socket and peer checks.
+    /// `timeout` covers the whole exchange: pipe open, send and reply.
     #[cfg(windows)]
     async fn mutate(&self, op: &str, msg: IpcMessage, timeout: Duration) -> Result<IpcMessage> {
         tracing::debug!(op, "sending rayfish change");

@@ -1,5 +1,5 @@
 //! Rayfish daemon client: one connection per request, one timeout around
-//! the exchange (send and reply; on Unix the connect too), frames capped at
+//! the whole exchange (connect, send, reply), frames capped at
 //! [`MAX_FRAME_LEN`] by `ray_proto`'s codec, and daemon `Error{..}` replies
 //! mapped to [`NestError`].
 //!
@@ -8,20 +8,46 @@
 //! on Unix: that path is a process-global set-once value.
 //!
 //! Windows: every request goes through `ray_proto::ipc::connect()`
-//! (rf:ray-proto/src/ipc.rs:1941-1970). It opens Rayfish's fixed pipe
-//! `\\.\pipe\rayfish`, retries a busy pipe for 5 s, and refuses a pipe not
-//! owned by LocalSystem before a byte is sent (its `unsafe`, not ours). The
-//! pipe cannot be chosen: a shipped build ignores `NEST_RAY_SOCKET` and the
-//! path given to [`RayClient::new`] (see `select_pipe`). Only the
+//! (rf:ray-proto/src/ipc.rs:1941-1970), inside the same one timeout. It
+//! opens Rayfish's fixed pipe `\\.\pipe\rayfish`, retries a busy pipe for
+//! 5 s, and before a byte is sent refuses a pipe whose owner is not
+//! LocalSystem (its `unsafe`, not ours). What that check proves: the pipe
+//! object was created by LocalSystem, so a squatter that took the name
+//! while the Rayfish service is not running is refused. What it does not
+//! prove: which process serves the instance we reached. Rayfish's pipe ACL
+//! grants Authenticated Users `GENERIC_WRITE` (rf:src/windows_security.rs:224-229),
+//! which on a pipe includes `FILE_CREATE_PIPE_INSTANCE`, so while the
+//! service runs another logged-in user may add an instance of the same
+//! pipe; all instances share one security descriptor, so that instance
+//! passes the owner check too (an upstream Rayfish matter; Rayfish's own
+//! `ray` CLI has the same exposure).
+//!
+//! The pipe cannot be chosen: a shipped build ignores `NEST_RAY_SOCKET` and
+//! the path given to [`RayClient::new`] (see `select_pipe`). Only the
 //! `test-boundary` feature (nest-testkit) lets a client open another pipe,
-//! the fake daemon's. The open has its own deadline,
-//! [`PIPE_CONNECT_TIMEOUT`], so a busy pipe reports ray-proto's own error;
-//! the request timeout then covers send and reply.
+//! the fake daemon's, and an optimized build with that feature does not
+//! compile (the `compile_error!` below). If the timeout fires while the pipe
+//! is still opening (e.g. busy), the Windows error says "opening"; a caller
+//! whose timeout is longer than ray-proto's 5 s busy retry gets ray-proto's
+//! own busy message instead.
+
+// `test-boundary` lets tests weaken boundaries (control uid checks, the
+// Windows Rayfish pipe). Cargo merges features across a whole-workspace
+// build, and nest-testkit turns it on, so `cargo build --release` at the
+// workspace root would link it into `nestwork`. Refuse that build.
+#[cfg(all(feature = "test-boundary", not(debug_assertions)))]
+compile_error!(
+    "nest-core's `test-boundary` feature (tests only) is on in an optimized build. \
+     A release build of the whole workspace merges in nest-testkit's features; \
+     build the shipped binaries by package instead: \
+     `cargo build --release -p nest-cli` or `cargo build --release -p nest-app`."
+);
 
 use std::error::Error as StdError;
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ray_proto::ipc::{self, IpcMessage, NodeStatus};
@@ -70,13 +96,6 @@ pub fn ping_timeout(base: Duration, count: u32, interval: Duration) -> Duration 
     base.saturating_add(PING_DIAL_ALLOWANCE)
         .saturating_add(per_probe.saturating_mul(count))
 }
-
-/// Longest wait to open Rayfish's Windows pipe: ray-proto retries a busy
-/// pipe for 5 s (rf:ray-proto/src/ipc.rs:1943-1957), plus 1 s for the open
-/// and its owner check. Separate from the request timeout, so a busy pipe
-/// ends with ray-proto's own error, not a timeout.
-#[cfg(windows)]
-pub const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// How long ray-proto retries a busy Windows pipe before it gives up
 /// (rf:ray-proto/src/ipc.rs:1943).
@@ -219,23 +238,28 @@ impl RayClient {
         timeout: Duration,
         verify: impl FnOnce(&RayStream) -> Result<()> + Send,
     ) -> Result<IpcMessage> {
-        // Windows: the open has its own deadline (PIPE_CONNECT_TIMEOUT).
-        #[cfg(windows)]
-        let framed = self.connect_pipe(op).await?;
-        let exchange = async move {
+        // Set once the connection is open, so a timeout can say which stage
+        // it cut (Windows only; Unix messages stay as they were).
+        let opened = AtomicBool::new(false);
+        let whole = async {
             #[cfg(unix)]
             let framed = self.connect_socket().await?;
+            #[cfg(windows)]
+            let framed = self.connect_pipe().await?;
+            opened.store(true, Ordering::Relaxed);
             verify(framed.get_ref())?;
             exchange(framed, msg).await
         };
-        let reply = match tokio::time::timeout(timeout, exchange).await {
+        let reply = match tokio::time::timeout(timeout, whole).await {
             Ok(reply) => reply?,
             Err(_) => {
                 tracing::debug!(op, ?timeout, "rayfish request timed out");
-                return Err(NestError::Timeout {
-                    op: format!("Rayfish {op}"),
-                    after: timeout,
-                });
+                let op = if cfg!(windows) && !opened.load(Ordering::Relaxed) {
+                    format!("Rayfish {op} (opening {})", self.socket.display())
+                } else {
+                    format!("Rayfish {op}")
+                };
+                return Err(NestError::Timeout { op, after: timeout });
             }
         };
         match reply {
@@ -252,33 +276,22 @@ impl RayClient {
             .map_err(|e| self.connect_error(e))
     }
 
-    /// Open the Windows pipe within [`PIPE_CONNECT_TIMEOUT`]. Shipped
-    /// builds: only `ray_proto::ipc::connect()`, which returns no stream
-    /// unless the pipe's owner is LocalSystem, so nothing is ever sent to a
-    /// squatter.
+    /// Open the Windows pipe (under the caller's timeout). Shipped builds:
+    /// only `ray_proto::ipc::connect()`, which returns no stream unless the
+    /// pipe object's owner is LocalSystem: a squatter on the name while the
+    /// Rayfish service is stopped gets nothing. It cannot tell an instance
+    /// another logged-in user added while the service runs (module docs).
     #[cfg(windows)]
-    async fn connect_pipe(&self, op: &str) -> Result<RayFramed> {
-        let open = async {
-            match &self.pipe {
-                Pipe::Rayfish => ipc::connect()
-                    .await
-                    .map_err(|e| pipe_connect_error(&self.socket, e.chain())),
-                #[cfg(feature = "test-boundary")]
-                Pipe::Test(name) => test_pipe::open(name)
-                    .await
-                    .map(ipc::framed)
-                    .map_err(|e| pipe_connect_error(&self.socket, error_chain(&e))),
-            }
-        };
-        match tokio::time::timeout(PIPE_CONNECT_TIMEOUT, open).await {
-            Ok(framed) => framed,
-            Err(_) => {
-                tracing::debug!(op, "opening the rayfish pipe timed out");
-                Err(NestError::Timeout {
-                    op: format!("Rayfish {op} (opening {})", self.socket.display()),
-                    after: PIPE_CONNECT_TIMEOUT,
-                })
-            }
+    async fn connect_pipe(&self) -> Result<RayFramed> {
+        match &self.pipe {
+            Pipe::Rayfish => ipc::connect()
+                .await
+                .map_err(|e| pipe_connect_error(&self.socket, e.chain())),
+            #[cfg(feature = "test-boundary")]
+            Pipe::Test(name) => test_pipe::open(name)
+                .await
+                .map(ipc::framed)
+                .map_err(|e| pipe_connect_error(&self.socket, error_chain(&e))),
         }
     }
 
@@ -390,7 +403,9 @@ mod win_code {
 }
 
 /// Texts of ray-proto's owner check (rf:ray-proto/src/ipc.rs:2037-2048,
-/// 2065-2068); none carries an OS error to match on.
+/// 2065-2068); none carries an OS error to match on. A reworded text after
+/// a tag bump still sends nothing (`ipc::connect()` returned no stream); it
+/// only changes which message the user sees.
 #[cfg(any(windows, test))]
 const OWNER_CHECK_TEXTS: [&str; 3] = [
     "rather than LocalSystem",
@@ -463,14 +478,28 @@ mod test_pipe {
     /// `ERROR_PIPE_BUSY` (rf:ray-proto/src/ipc.rs:1983).
     const PIPE_BUSY: i32 = 231;
 
+    /// `name` if it is `\\.\pipe\` plus one plain segment: no `\` or `/`
+    /// after the prefix and not `.` or `..`, so Win32 path handling can
+    /// never turn it into another pipe (e.g. `\\.\pipe\x\..\rayfish`, which
+    /// would reach Rayfish's pipe without the owner check).
+    pub(super) fn plain_name(name: &Path) -> Option<&str> {
+        let name = name.to_str()?;
+        let prefix = name.get(..PIPE_PREFIX.len())?;
+        let rest = &name[PIPE_PREFIX.len()..];
+        let plain = prefix.eq_ignore_ascii_case(PIPE_PREFIX)
+            && !rest.is_empty()
+            && rest != "."
+            && rest != ".."
+            && !rest.contains(['\\', '/']);
+        plain.then_some(name)
+    }
+
     /// Open `name` with `ipc::connect()`'s loop (rf:ray-proto/src/ipc.rs:1941-1965):
     /// retry a busy pipe every 50 ms for 5 s, then fail with its text. A
-    /// name that is not a pipe counts as missing (never opens a file).
+    /// name that is not a plain pipe name ([`plain_name`]) counts as missing
+    /// (never opens a file or another pipe).
     pub(super) async fn open(name: &Path) -> io::Result<NamedPipeClient> {
-        let Some(name) = name.to_str().filter(|n| {
-            n.get(..PIPE_PREFIX.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(PIPE_PREFIX))
-        }) else {
+        let Some(name) = plain_name(name) else {
             return Err(io::Error::from_raw_os_error(win_code::FILE_NOT_FOUND));
         };
         let deadline = Instant::now() + PIPE_BUSY_WAIT;
@@ -914,5 +943,43 @@ mod tests {
         }
         let client = RayClient::new(r"\\.\pipe\nestwork-fake-ray");
         assert_eq!(client.socket(), Path::new(r"\\.\pipe\nestwork-fake-ray"));
+    }
+
+    /// A test pipe name is one plain segment after `\\.\pipe\`: names that
+    /// Win32 could resolve to another pipe (Rayfish's among them) are never
+    /// opened; they count as missing.
+    #[cfg(all(windows, feature = "test-boundary"))]
+    #[test]
+    fn test_pipe_names_with_path_segments_are_refused() {
+        for ok in [
+            r"\\.\pipe\nestwork-fake-ray-1",
+            r"\\.\PIPE\x.y",
+            r"\\.\pipe\..x",
+        ] {
+            assert_eq!(test_pipe::plain_name(Path::new(ok)), Some(ok), "{ok}");
+        }
+        for bad in [
+            r"\\.\pipe\x\..\rayfish",
+            r"\\.\pipe\x/../rayfish",
+            r"\\.\pipe\..\pipe\rayfish",
+            r"\\.\pipe\.",
+            r"\\.\pipe\..",
+            r"\\.\pipe\",
+            r"\\.\pipe",
+            r"C:\somewhere\ray.sock",
+            r"\\?\pipe\rayfish",
+        ] {
+            assert_eq!(test_pipe::plain_name(Path::new(bad)), None, "{bad}");
+        }
+        // The client takes such a name as a test pipe, and the open refuses
+        // it as missing before anything is opened.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(RayClient::new(r"\\.\pipe\x\..\rayfish").status())
+            .unwrap_err();
+        assert!(matches!(err, NestError::RayUnavailable { .. }), "{err:?}");
     }
 }

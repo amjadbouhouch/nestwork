@@ -410,17 +410,18 @@ async fn relay_link_type_is_reported() {
 // ---------------------------------------------------------------------------
 // Windows pipe (X-W2)
 
-/// A pipe busy for longer than ray-proto's 5 s retry ends with ray-proto's
-/// own text (rf:ray-proto/src/ipc.rs:1952-1956), not a timeout: the pipe
-/// open has its own deadline (6 s), longer than the retry. Upper bound 9 s
-/// for a loaded machine.
+/// A caller whose timeout is longer than ray-proto's 5 s busy retry gets
+/// ray-proto's own text (rf:ray-proto/src/ipc.rs:1952-1956), within that
+/// timeout. The 20 s budget leaves 15 s for a loaded machine: an open
+/// that ignored the retry limit would still fail the test.
 #[cfg(windows)]
 #[tokio::test]
 async fn pipe_busy_for_5s_passes_ray_proto_error_on() {
     let busy = nest_testkit::fake_ray::BusyPipe::new();
+    let timeout = Duration::from_secs(20);
     let started = Instant::now();
     let err = RayClient::new(busy.name())
-        .with_timeout(Duration::from_millis(200))
+        .with_timeout(timeout)
         .status()
         .await
         .unwrap_err();
@@ -433,9 +434,42 @@ async fn pipe_busy_for_5s_passes_ray_proto_error_on() {
         other => panic!("{other:?}"),
     }
     assert!(
-        took >= Duration::from_millis(4900) && took <= Duration::from_secs(9),
+        took >= Duration::from_millis(4900) && took < timeout,
         "took {took:?}"
     );
+}
+
+/// One deadline, the caller's, covers the pipe open too: a busy pipe and a
+/// short timeout end at that timeout, reported as the open stage. Lower
+/// bound: the timeout itself. Upper bound: timeout + 2 s, far below the 5 s
+/// busy retry a separate open deadline would add.
+#[cfg(windows)]
+#[tokio::test]
+async fn busy_pipe_open_stays_inside_the_callers_timeout() {
+    let busy = nest_testkit::fake_ray::BusyPipe::new();
+    let timeout = Duration::from_millis(500);
+    let started = Instant::now();
+    let err = RayClient::new(busy.name())
+        .with_timeout(timeout)
+        .status()
+        .await
+        .unwrap_err();
+    let took = started.elapsed();
+    match &err {
+        NestError::Timeout { op, after } => {
+            assert_eq!(*after, timeout);
+            assert_eq!(
+                *op,
+                format!("Rayfish status (opening {})", busy.name().display())
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        took >= timeout && took < timeout + Duration::from_secs(2),
+        "took {took:?}"
+    );
+    assert!(err.to_string().contains("(opening "), "{err}");
 }
 
 /// A pipe busy for a moment is retried, as ray-proto does
@@ -503,8 +537,10 @@ async fn pipe_that_never_answers_times_out() {
         .status()
         .await
         .unwrap_err();
+    // A reply timeout, not an open-stage one.
     assert!(
-        matches!(&err, NestError::Timeout { after, .. } if *after == Duration::from_millis(300)),
+        matches!(&err, NestError::Timeout { op, after }
+            if *after == Duration::from_millis(300) && op == "Rayfish status"),
         "{err:?}"
     );
     assert!(started.elapsed() < Duration::from_secs(3), "{err:?}");
