@@ -5,9 +5,10 @@
 //! over mesh SSH (`direct-tcpip`) to `127.0.0.1:5432` on desktop. Runs in
 //! the foreground until Ctrl-C (exit 0) or until the SSH session drops
 //! (exit 1). A failed connection is reported and the forward keeps going.
-//! Windows (X-W4): Ctrl-Break, the console window closing, logoff and
-//! shutdown stop it too (the SSH session is closed first), exiting 128+n
-//! like the matching Unix signal ([`stopped_exit`]).
+//! Windows (X-W4): Ctrl-Break and the console window closing stop it too
+//! (the SSH session is closed first), exiting 128+n like the matching Unix
+//! signal ([`stopped_exit`]). Logoff and shutdown are not delivered to
+//! nestwork (`session::console_events_for`).
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -72,7 +73,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     #[cfg(unix)]
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     #[cfg(windows)]
-    let mut stop = super::session::stop_signals(WINDOWS_STOP, None)?;
+    let mut stop = super::session::stop_signals(super::session::STOP, None)?;
     let mut fwd = forward::local_with(
         session.clone(),
         remote_port,
@@ -95,10 +96,10 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     // The event stream ends (None) once the forward has ended by itself.
     let (end, stopped_by) = loop {
         tokio::select! {
-            sig = stop_requested(&mut stop) => break (fwd.stop().await, sig),
+            sig = stop_requested(&mut stop) => break (fwd.stop().await, Some(sig)),
             ev = fwd.next_event() => match ev {
                 Some(ev) => report(&ev, remote_port),
-                None => break (fwd.ended().await, LocalSignal::Int),
+                None => break (fwd.ended().await, None),
             },
         }
     };
@@ -112,7 +113,8 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
                 println!("Stopped.");
                 Ok(ExitCode::SUCCESS)
             }
-            // The console is closing or the user logs off: nobody reads stdout.
+            // Ctrl-Break or the console window closing: report it like the
+            // matching Unix signal, quietly (a closing console has no reader).
             code => Ok(ExitCode::from(code)),
         },
         ForwardEnd::SessionClosed => {
@@ -123,18 +125,6 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     }
 }
 
-/// Windows console events that stop the forward: Ctrl-C as on Unix, and
-/// Ctrl-Break, the console window closing, logoff and shutdown, so the SSH
-/// session is closed instead of the process being killed with it open
-/// (`session::console_events_for`).
-#[cfg(windows)]
-const WINDOWS_STOP: &[LocalSignal] = &[
-    LocalSignal::Int,
-    LocalSignal::Quit,
-    LocalSignal::Hup,
-    LocalSignal::Term,
-];
-
 /// Wait for Ctrl-C (SIGINT).
 #[cfg(unix)]
 async fn stop_requested(interrupt: &mut tokio::signal::unix::Signal) -> LocalSignal {
@@ -142,7 +132,10 @@ async fn stop_requested(interrupt: &mut tokio::signal::unix::Signal) -> LocalSig
     LocalSignal::Int
 }
 
-/// Wait for one of [`WINDOWS_STOP`] (a second one exits at once).
+/// Wait for one of `session::STOP` (Windows console events: Ctrl-C as on
+/// Unix, and Ctrl-Break and the window closing, so the SSH session is
+/// closed instead of the process being killed with it open; a second one
+/// exits at once).
 #[cfg(windows)]
 async fn stop_requested(stop: &mut tokio::sync::mpsc::Receiver<LocalSignal>) -> LocalSignal {
     match stop.recv().await {
@@ -151,13 +144,14 @@ async fn stop_requested(stop: &mut tokio::sync::mpsc::Receiver<LocalSignal>) -> 
     }
 }
 
-/// Exit code after a stop by `sig`: 0 for Ctrl-C (the way to stop it, as
-/// on Unix), else 128+n as a process ended by that signal reports on Unix
-/// (Windows: console window closed 129, logoff or shutdown 143, Ctrl-Break 131).
-fn stopped_exit(sig: LocalSignal) -> u8 {
-    match sig {
-        LocalSignal::Int => 0,
-        other => 128 + other.number(),
+/// Exit code after the forward stopped, `by` a signal or by itself: 0 for
+/// Ctrl-C (the way to stop it, as on Unix) or no signal, else 128+n as a
+/// process ended by that signal reports on Unix (Windows: console window
+/// closed 129, Ctrl-Break 131).
+fn stopped_exit(by: Option<LocalSignal>) -> u8 {
+    match by {
+        None | Some(LocalSignal::Int) => 0,
+        Some(other) => 128 + other.number(),
     }
 }
 
@@ -211,11 +205,12 @@ mod tests {
     #[test]
     fn stop_exit_codes_match_unix() {
         // Ctrl-C: "Stopped.", exit 0 (SIGINT on Unix, Ctrl-C on Windows).
-        assert_eq!(stopped_exit(LocalSignal::Int), 0);
-        // Windows console closed, logoff/shutdown, Ctrl-Break: the code a
-        // Unix process ended by SIGHUP, SIGTERM, SIGQUIT reports.
-        assert_eq!(stopped_exit(LocalSignal::Hup), 129);
-        assert_eq!(stopped_exit(LocalSignal::Term), 143);
-        assert_eq!(stopped_exit(LocalSignal::Quit), 131);
+        assert_eq!(stopped_exit(Some(LocalSignal::Int)), 0);
+        assert_eq!(stopped_exit(None), 0);
+        // Windows console closed, Ctrl-Break (and TERM if it ever came):
+        // the code a Unix process ended by SIGHUP, SIGQUIT, SIGTERM reports.
+        assert_eq!(stopped_exit(Some(LocalSignal::Hup)), 129);
+        assert_eq!(stopped_exit(Some(LocalSignal::Quit)), 131);
+        assert_eq!(stopped_exit(Some(LocalSignal::Term)), 143);
     }
 }

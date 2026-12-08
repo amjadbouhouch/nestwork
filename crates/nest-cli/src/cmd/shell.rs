@@ -15,10 +15,11 @@
 //! from [`console::ConsoleInput`], which encodes each key as xterm sends it
 //! ([`keys::encode_key`]); the `~.` escape and the rest of the session see
 //! the same bytes as on Unix. Raw mode makes Ctrl-C a key (0x03 to the
-//! peer). Ctrl-Break, closing the console window, logoff and shutdown end
-//! the session (`session::console_events_for`); a panic, an error, `~.` and
-//! a lost connection restore the console as on Unix. Resizes are read from
-//! the window ([`console::watch_sizes`]). Unix keeps reading raw stdin bytes.
+//! peer). Ctrl-Break and closing the console window end the session
+//! (`session::console_events_for`; logoff and shutdown are not delivered to
+//! nestwork, see there); a panic, an error, `~.` and a lost connection
+//! restore the console as on Unix. Resizes are read from the window
+//! ([`console::watch_sizes`]). Unix keeps reading raw stdin bytes.
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -75,19 +76,12 @@ fn terminal_size() -> Option<TermSize> {
         .map(|(cols, rows)| TermSize { cols, rows })
 }
 
-/// Local signals that end a shell session (raw mode turns Ctrl-C, Ctrl-\ and
-/// Ctrl-Z into bytes for the peer; these come from other processes).
-const STOP: &[LocalSignal] = &[
-    LocalSignal::Term,
-    LocalSignal::Hup,
-    LocalSignal::Int,
-    LocalSignal::Quit,
-];
-
-/// [`STOP`], plus SIGTSTP with a terminal: suspending with the terminal in raw
-/// mode would leave it unusable, so it ends the session instead.
+/// [`session::STOP`] (raw mode turns Ctrl-C, Ctrl-\ and Ctrl-Z into bytes
+/// for the peer, so these come from other processes), plus SIGTSTP with a
+/// terminal: suspending with the terminal in raw mode would leave it
+/// unusable, so it ends the session instead.
 fn stop_signals_for(interactive: bool) -> Vec<LocalSignal> {
-    let mut which = STOP.to_vec();
+    let mut which = session::STOP.to_vec();
     if interactive {
         which.push(LocalSignal::Tstp);
     }
@@ -99,11 +93,16 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         let (_machine, peer) = remote::resolve_peer(&args.peer).await?;
         let ssh = remote::connect(&peer, args.user.as_deref()).await?;
         let interactive = std::io::stdin().is_terminal();
-        let size = terminal_size();
+        #[cfg(unix)]
         let pty = interactive.then(|| {
-            #[cfg(unix)]
             let term_env = std::env::var("TERM").ok();
-            #[cfg(windows)]
+            term::pty_spec(term_env.as_deref(), terminal_size())
+        });
+        // Windows: the size is kept for the resize watcher's start.
+        #[cfg(windows)]
+        let size = interactive.then(terminal_size).flatten();
+        #[cfg(windows)]
+        let pty = interactive.then(|| {
             let term_env = windows_term(
                 std::env::var("TERM").ok(),
                 crossterm::ansi_support::supports_ansi(),
@@ -128,7 +127,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             None
         };
         #[cfg(windows)]
-        let (stdin, stdout, stderr, resize) = windows_io(interactive, size)?;
+        let (io, resize) = windows_io(interactive, size)?;
         let controls = Controls {
             resize,
             stop: Some(session::stop_signals(
@@ -142,12 +141,6 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             stdin: term::detached_stdin()?,
             stdout: tokio::io::stdout(),
             stderr: tokio::io::stderr(),
-        };
-        #[cfg(windows)]
-        let io = SessionIo {
-            stdin,
-            stdout,
-            stderr,
         };
         let result = term::open_shell(&ssh, pty.as_ref(), raw.as_ref(), io, controls).await;
         // Already restored by open_shell; dropping makes sure before any message.
@@ -186,56 +179,37 @@ fn windows_term(
     None
 }
 
-/// Boxed session ends, as the Windows input and output differ by console.
-#[cfg(windows)]
-type Input = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
-#[cfg(windows)]
-pub(crate) type Output = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
-
-/// `w` for session output on Windows: through [`console::ConsoleOut`] when
-/// it is a console (whose writer refuses bytes that are not UTF-8), as is
-/// when it is a file or pipe. `shell` and `exec` both use it.
-#[cfg(windows)]
-pub(crate) fn windows_output<W>(w: W, is_console: bool) -> Output
-where
-    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    if is_console {
-        Box::new(console::ConsoleOut::new(w))
-    } else {
-        Box::new(w)
-    }
-}
-
-/// Windows session ends. With a console: input from console key events
-/// ([`console::ConsoleInput`]), resizes from [`console::watch_sizes`],
-/// output through [`console::ConsoleOut`], which follows the peer's
-/// cursor-key mode. Without (stdin redirected): stdin bytes as on Unix.
-/// Output to a console is made valid UTF-8 (the console writer refuses
-/// anything else); output to a file or pipe passes unchanged.
+/// Windows session ends and resizes. With a console: input from console
+/// key events ([`console::ConsoleInput`]), resizes from
+/// [`console::watch_sizes`], output through [`console::ConsoleOut`], which
+/// follows the peer's cursor-key mode. Without (stdin redirected): what
+/// `exec` uses ([`session::windows_io`]).
 #[cfg(windows)]
 fn windows_io(
     interactive: bool,
     size: Option<TermSize>,
-) -> std::io::Result<(Input, Output, Output, Option<mpsc::Receiver<TermSize>>)> {
+) -> std::io::Result<(session::WindowsIo, Option<mpsc::Receiver<TermSize>>)> {
+    if !interactive {
+        return Ok((session::windows_io()?, None));
+    }
     let cursor = console::CursorMode::default();
-    let stdout_console = std::io::stdout().is_terminal();
-    let stdout: Output = if stdout_console && interactive {
+    let stdout: session::Output = if std::io::stdout().is_terminal() {
         Box::new(console::ConsoleOut::tracking(
             tokio::io::stdout(),
             cursor.clone(),
         ))
     } else {
-        windows_output(tokio::io::stdout(), stdout_console)
+        Box::new(tokio::io::stdout())
     };
-    let stderr = windows_output(tokio::io::stderr(), std::io::stderr().is_terminal());
-    if !interactive {
-        return Ok((Box::new(term::detached_stdin()?), stdout, stderr, None));
-    }
-    let (resized_tx, resized_rx) = mpsc::channel(1);
-    let stdin = console::ConsoleInput::new(console::console_events()?, cursor, resized_tx);
-    let resize = console::watch_sizes(size, terminal_size, resized_rx, console::RESIZE_POLL);
-    Ok((Box::new(stdin), stdout, stderr, Some(resize)))
+    let (nudge, nudges) = console::resize_nudges();
+    let stdin = console::ConsoleInput::new(console::console_events()?, cursor, nudge);
+    let resize = console::watch_sizes(size, terminal_size, nudges, console::RESIZE_POLL)?;
+    let io = SessionIo {
+        stdin: Box::new(stdin) as session::Input,
+        stdout,
+        stderr: session::console_safe(tokio::io::stderr(), std::io::stderr().is_terminal()),
+    };
+    Ok((io, Some(resize)))
 }
 
 /// SIGWINCH → the new terminal size.

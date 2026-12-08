@@ -176,30 +176,53 @@ fn control_byte(c: char, shift: bool) -> Option<u8> {
 
 /// How long after the last key press a key may still be held down. Windows
 /// repeats a held key at least every second (keyboard delay at most 1 s),
-/// so with no press for longer, no character key is down any more.
+/// so with no press for longer, no character key is down any more (unless
+/// auto-repeat is off; see [`KeyInput`]).
 pub const HELD_KEY_LIMIT: Duration = Duration::from_secs(2);
 
 /// Most characters tracked as held down at once.
 const MAX_HELD: usize = 16;
 
+/// Most distinct characters remembered as typed by a key (a keyboard has
+/// about 100 keys, a few characters each). Past it, no key-up is sent.
+const MAX_PRESSED: usize = 512;
+
 /// Which key events are keystrokes.
 ///
 /// The Windows console reports a key-down and a key-up for every key:
-/// only the down (press, or repeat while held) sends bytes, so nothing is
-/// sent twice. One key-up does carry a character: the console delivers a
-/// character it cannot map to a key of the current layout (an Alt+numpad
-/// code, and in pasted text a symbol such as `€` on a US layout) as the
-/// release of the Alt key, with no press before it. So a character key-up
-/// is sent when no character key is held down: none pressed and not yet
-/// released, or the last press is older than [`HELD_KEY_LIMIT`]. A release
-/// of a key whose press was seen is never sent; when in doubt (a press whose
-/// release names another character, e.g. Shift let go first), the key-up
-/// is dropped rather than sent, so a stray character never reaches the peer.
+/// only the down (press, or repeat while held) sends bytes. One key-up does
+/// carry a character: the console delivers a character it cannot map to a
+/// key of the current layout (an Alt+numpad code, and in pasted text a
+/// symbol such as `€` on a US layout) as the release of the Alt key, with
+/// no press before it. crossterm does not say which key a key-up belongs
+/// to, so a character key-up is sent only when all of these hold:
+///
+/// - no press of that character was ever seen in this session (kept for
+///   the whole session, never cleared): so the key-up of a key we saw go
+///   down is never sent, whatever came between (a focus change, a long
+///   hold, auto-repeat off), and nothing is sent twice;
+/// - no character key is held down (pressed and not released, with a
+///   press in the last [`HELD_KEY_LIMIT`]), which drops the key-up that
+///   names another character than its press (Shift let go first: `!`
+///   down, `1` up);
+/// - no Ctrl (a chord whose press we missed).
+///
+/// The cost, chosen over ever doubling a key: a symbol the console
+/// delivers on a key-up is dropped if the same character was typed with a
+/// key earlier in the session (e.g. an Alt+numpad code for a letter on the
+/// keyboard), or within [`HELD_KEY_LIMIT`] of a key-up that did not match
+/// its press. One stray character remains possible: with auto-repeat off,
+/// Shift let go first and the key then held longer than
+/// [`HELD_KEY_LIMIT`], if that unshifted character was never typed before.
 #[derive(Debug, Default)]
 pub struct KeyInput {
-    /// Characters pressed and not released yet (lowercase).
+    /// Characters pressed and not released yet (folded).
     held: Vec<char>,
     last_press: Option<Instant>,
+    /// Every character a key press produced in this session (folded).
+    pressed: Vec<char>,
+    /// [`MAX_PRESSED`] reached: key-ups are never sent any more.
+    pressed_full: bool,
 }
 
 impl KeyInput {
@@ -223,6 +246,13 @@ impl KeyInput {
                     if !self.held.contains(&c) && self.held.len() < MAX_HELD {
                         self.held.push(c);
                     }
+                    if !self.pressed.contains(&c) {
+                        if self.pressed.len() < MAX_PRESSED {
+                            self.pressed.push(c);
+                        } else {
+                            self.pressed_full = true;
+                        }
+                    }
                 }
                 encode_key(key, cursor)
             }
@@ -230,25 +260,27 @@ impl KeyInput {
                 let KeyCode::Char(c) = key.code else {
                     return Vec::new();
                 };
-                if self.held.is_empty() {
-                    // Not the end of a keystroke we saw: a character the
-                    // console delivered on a key-up. Never with Ctrl (that
-                    // would be a chord whose press we missed).
-                    if key.modifiers.contains(KeyModifiers::CONTROL) {
-                        return Vec::new();
-                    }
-                    let mut utf8 = [0u8; 4];
-                    return c.encode_utf8(&mut utf8).as_bytes().to_vec();
+                let folded = fold(c);
+                let was_held = !self.held.is_empty();
+                self.held.retain(|&h| h != folded);
+                // Only a character the console delivered on a key-up (see
+                // the type doc): never the end of a keystroke we saw.
+                let key_up_only = !was_held
+                    && !self.pressed_full
+                    && !self.pressed.contains(&folded)
+                    && !key.modifiers.contains(KeyModifiers::CONTROL);
+                if !key_up_only {
+                    return Vec::new();
                 }
-                let c = fold(c);
-                self.held.retain(|&h| h != c);
-                Vec::new()
+                let mut utf8 = [0u8; 4];
+                c.encode_utf8(&mut utf8).as_bytes().to_vec()
             }
         }
     }
 
     /// Forget held keys (the console lost or got focus: key-ups may have
-    /// gone to another window).
+    /// gone to another window). What was pressed is kept: a key-up of a
+    /// key pressed before the focus change still sends nothing.
     pub fn reset(&mut self) {
         self.held.clear();
         self.last_press = None;
@@ -570,6 +602,72 @@ mod tests {
         assert_eq!(input.feed(&press('q'), n, later), b"q");
         input.reset();
         assert_eq!(input.feed(&release('€'), n, later), "€".as_bytes());
+    }
+
+    #[test]
+    fn a_focus_change_between_press_and_release_sends_once() {
+        let mut input = KeyInput::new();
+        let n = CursorKeys::Normal;
+        let now = Instant::now();
+        assert_eq!(input.feed(&press('x'), n, now), b"x");
+        input.reset(); // focus lost
+        input.reset(); // focus gained
+        assert!(input.feed(&release('x'), n, now).is_empty());
+        // Shifted, released unshifted, after a focus change: still once.
+        let shift_a = ev(KeyCode::Char('A'), SHIFT, KeyEventKind::Press);
+        assert_eq!(input.feed(&shift_a, n, now), b"A");
+        input.reset();
+        assert!(input.feed(&release('a'), n, now).is_empty());
+    }
+
+    #[test]
+    fn a_long_hold_without_repeats_sends_once() {
+        // Auto-repeat off (FilterKeys): one press, the release 3 s later.
+        let mut input = KeyInput::new();
+        let n = CursorKeys::Normal;
+        let start = Instant::now();
+        assert_eq!(input.feed(&press('é'), n, start), "é".as_bytes());
+        let later = start + Duration::from_secs(3);
+        assert!(input.feed(&release('é'), n, later).is_empty());
+        // Same through a later focus change and a much longer hold.
+        assert_eq!(input.feed(&press('k'), n, later), b"k");
+        input.reset();
+        let much_later = later + Duration::from_secs(60);
+        assert!(input.feed(&release('k'), n, much_later).is_empty());
+    }
+
+    #[test]
+    fn a_key_up_only_character_already_typed_with_a_key_is_dropped() {
+        // The chosen cost: never double a key, so an Alt+numpad `a` after
+        // typing `a` is lost.
+        let mut input = KeyInput::new();
+        let n = CursorKeys::Normal;
+        let start = Instant::now();
+        assert_eq!(input.feed(&press('a'), n, start), b"a");
+        assert!(input.feed(&release('a'), n, start).is_empty());
+        let later = start + Duration::from_secs(5);
+        assert!(input.feed(&release('a'), n, later).is_empty());
+        assert!(input.feed(&release('A'), n, later).is_empty());
+        // A character never typed with a key still arrives.
+        assert_eq!(input.feed(&release('€'), n, later), "€".as_bytes());
+    }
+
+    #[test]
+    fn key_ups_stop_once_too_many_characters_were_typed() {
+        let mut input = KeyInput::new();
+        let n = CursorKeys::Normal;
+        let now = Instant::now();
+        let typed: Vec<char> = (0x4e00..)
+            .filter_map(char::from_u32)
+            .take(MAX_PRESSED + 1)
+            .collect();
+        for c in &typed {
+            input.feed(&press(*c), n, now);
+            input.feed(&release(*c), n, now);
+        }
+        // The last one was not remembered, and no key-up is sent any more.
+        assert!(input.feed(&release(typed[MAX_PRESSED]), n, now).is_empty());
+        assert!(input.feed(&release('€'), n, now).is_empty());
     }
 
     #[test]

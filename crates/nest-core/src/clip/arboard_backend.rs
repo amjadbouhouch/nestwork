@@ -15,11 +15,14 @@
 //!   `exclude_from_cloud` and `exclude_from_monitoring` put the formats
 //!   `CanIncludeInClipboardHistory` (0), `CanUploadToCloudClipboard` (0)
 //!   and `ExcludeClipboardContentFromMonitorProcessing` next to the text
-//!   (arboard-3.7.0/src/platform/windows.rs:798-843): an invite code is
-//!   neither kept in clipboard history (Win+V) nor synced to other devices.
+//!   (arboard-3.7.0/src/platform/windows.rs:798-843): what we write is
+//!   neither kept in clipboard history (Win+V), nor synced to other
+//!   devices, nor read by clipboard monitors.
 //!
-//! So on macOS and Windows our own writes (invite codes, received clip
-//! text) read back as concealed and are never forwarded again from here.
+//! Every write goes through here: on Windows today that is received clip
+//! text (the app's invite-code Copy is macOS-only until the Windows app).
+//! On macOS and Windows our own writes read back as concealed and are never
+//! forwarded again from here.
 
 use std::sync::Mutex;
 
@@ -132,8 +135,9 @@ mod tests {
         assert_eq!(snap.concealed, cfg!(any(target_os = "macos", windows)));
     }
 
-    /// An invite code copied on Windows stays out of clipboard history and
-    /// cloud sync: all three exclusion formats are on the clipboard.
+    /// What we write on Windows (received clip text) stays out of clipboard
+    /// history, cloud sync and monitors: all three exclusion formats are on
+    /// the clipboard.
     #[cfg(windows)]
     #[test]
     #[ignore = "real clipboard"]
@@ -141,7 +145,7 @@ mod tests {
         use clipboard_win::raw;
 
         ArboardClipboard::new()
-            .write("nestwork invite copy test")
+            .write("nestwork clipboard write test")
             .unwrap();
         for format in [
             "CanIncludeInClipboardHistory",

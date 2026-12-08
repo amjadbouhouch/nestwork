@@ -13,16 +13,16 @@
 //! - [`watch_sizes`]: new window sizes for `window-change`. The console's own
 //!   resize event reports the *buffer* size (a classic console window keeps
 //!   thousands of rows of scrollback and sends nothing when only its height
-//!   changes), so the size is read from the window and also checked every
-//!   [`RESIZE_POLL`].
+//!   changes), so the size is read from the window, on its own thread (a
+//!   console call), on each resize event and every [`RESIZE_POLL`].
 //! - [`ConsoleOut`]: peer output → the console. Rust's console writer refuses
 //!   bytes that are not UTF-8 (the session would end on the first stray byte
 //!   of `cat` on a binary file), so invalid sequences become U+FFFD, as a
 //!   terminal shows them. It also watches the output for the peer switching
 //!   cursor keys to application mode (DECCKM), which [`super::keys`] needs.
 //!
-//! All of it is plain tokio code with no console call except the size and
-//! event sources the caller passes in, so it is tested on every OS.
+//! None of it calls the console except through the size and event sources
+//! the caller passes in, so it is tested on every OS.
 
 use std::io;
 use std::pin::Pin;
@@ -92,17 +92,13 @@ pub struct ConsoleInput {
     events: mpsc::Receiver<Event>,
     keys: KeyInput,
     cursor: CursorMode,
-    resized: mpsc::Sender<()>,
+    resized: ResizeNudge,
     buf: Vec<u8>,
     pos: usize,
 }
 
 impl ConsoleInput {
-    pub fn new(
-        events: mpsc::Receiver<Event>,
-        cursor: CursorMode,
-        resized: mpsc::Sender<()>,
-    ) -> Self {
+    pub fn new(events: mpsc::Receiver<Event>, cursor: CursorMode, resized: ResizeNudge) -> Self {
         Self {
             events,
             keys: KeyInput::new(),
@@ -154,38 +150,57 @@ impl AsyncRead for ConsoleInput {
     }
 }
 
+/// The sending end of [`watch_sizes`]' nudges: [`ConsoleInput`] sends one
+/// on each console resize event (dropped when one is already waiting).
+pub type ResizeNudge = std::sync::mpsc::SyncSender<()>;
+
+/// A nudge channel for [`ConsoleInput`] and [`watch_sizes`].
+pub fn resize_nudges() -> (ResizeNudge, std::sync::mpsc::Receiver<()>) {
+    std::sync::mpsc::sync_channel(1)
+}
+
 /// New window sizes: `size` is read on each nudge from `resized` and every
 /// `period`; a size different from the last one (starting at `initial`, the
-/// size the PTY was opened with) is sent. Ends when the receiver is dropped.
+/// size the PTY was opened with) is sent. `size` is a console call, so it
+/// runs on its own thread, never on a runtime thread. The thread ends at
+/// its next wake after the receiver is dropped.
 pub fn watch_sizes(
     initial: Option<TermSize>,
     size: impl Fn() -> Option<TermSize> + Send + 'static,
-    mut resized: mpsc::Receiver<()>,
+    resized: std::sync::mpsc::Receiver<()>,
     period: Duration,
-) -> mpsc::Receiver<TermSize> {
+) -> io::Result<mpsc::Receiver<TermSize>> {
+    use std::sync::mpsc::RecvTimeoutError;
+
     let (tx, rx) = mpsc::channel(4);
-    tokio::spawn(async move {
-        let mut last = initial;
-        let mut tick = tokio::time::interval(period);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut nudges = true;
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                nudge = resized.recv(), if nudges => nudges = nudge.is_some(),
-                () = tx.closed() => return,
-            }
-            if let Some(now) = size().filter(|s| s.cols > 0 && s.rows > 0)
-                && last != Some(now)
-            {
-                last = Some(now);
-                if tx.send(now).await.is_err() {
+    std::thread::Builder::new()
+        .name("nestwork-resize".into())
+        .spawn(move || {
+            let mut last = initial;
+            let mut nudges = true;
+            loop {
+                if nudges {
+                    match resized.recv_timeout(period) {
+                        Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => nudges = false,
+                    }
+                } else {
+                    std::thread::sleep(period);
+                }
+                if tx.is_closed() {
                     return;
                 }
+                if let Some(now) = size().filter(|s| s.cols > 0 && s.rows > 0)
+                    && last != Some(now)
+                {
+                    last = Some(now);
+                    if tx.blocking_send(now).is_err() {
+                        return;
+                    }
+                }
             }
-        }
-    });
-    rx
+        })?;
+    Ok(rx)
 }
 
 // ---------------------------------------------------------------------------
@@ -436,13 +451,16 @@ mod tests {
     }
 
     /// All input bytes for `events` (the channel then ends).
-    async fn input_for(events: Vec<Event>, cursor: CursorMode) -> (Vec<u8>, mpsc::Receiver<()>) {
+    async fn input_for(
+        events: Vec<Event>,
+        cursor: CursorMode,
+    ) -> (Vec<u8>, std::sync::mpsc::Receiver<()>) {
         let (tx, rx) = mpsc::channel(events.len().max(1));
         for e in events {
             tx.send(e).await.unwrap();
         }
         drop(tx);
-        let (resized_tx, resized_rx) = mpsc::channel(1);
+        let (resized_tx, resized_rx) = resize_nudges();
         let mut input = ConsoleInput::new(rx, cursor, resized_tx);
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes).await.unwrap();
@@ -496,8 +514,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_focus_change_between_key_down_and_up_sends_once() {
+        let events = vec![
+            key(KeyCode::Char('x'), KeyModifiers::NONE, KeyEventKind::Press),
+            Event::FocusLost,
+            Event::FocusGained,
+            key(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ),
+        ];
+        let (bytes, _) = input_for(events, CursorMode::default()).await;
+        assert_eq!(bytes, b"x");
+    }
+
+    #[tokio::test]
     async fn resize_event_nudges_the_size_watcher() {
-        let (_, mut resized) = input_for(vec![Event::Resize(1, 9001)], CursorMode::default()).await;
+        let (_, resized) = input_for(vec![Event::Resize(1, 9001)], CursorMode::default()).await;
         assert_eq!(resized.try_recv(), Ok(()));
     }
 
@@ -511,13 +545,14 @@ mod tests {
         let term = FakeTerm::new();
         term.set_size(size(80, 24));
         let source = term.clone();
-        let (_nudge, resized) = mpsc::channel(1);
+        let (_nudge, resized) = resize_nudges();
         let mut sizes = watch_sizes(
             Some(size(80, 24)),
             move || source.size(),
             resized,
             RESIZE_POLL,
-        );
+        )
+        .unwrap();
         term.set_size(size(80, 40));
         let got = tokio::time::timeout(Duration::from_secs(1), sizes.recv()).await;
         assert_eq!(got.expect("no resize within 1 s"), Some(size(80, 40)));
@@ -532,43 +567,53 @@ mod tests {
         let term = FakeTerm::new();
         term.set_size(size(80, 24));
         let source = term.clone();
-        let (nudge, resized) = mpsc::channel(1);
-        // A poll period far beyond the test: only the nudge can deliver it.
+        let (nudge, resized) = resize_nudges();
+        // The watcher waits a whole hour between polls (and does not poll
+        // at start): within the test, only the nudge can deliver the size.
         let mut sizes = watch_sizes(
             Some(size(80, 24)),
             move || source.size(),
             resized,
             Duration::from_secs(3600),
-        );
-        // The first tick fires at once; let it pass with the old size.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        )
+        .unwrap();
         term.set_size(size(100, 30));
-        nudge.send(()).await.unwrap();
+        nudge.try_send(()).unwrap();
         let got = tokio::time::timeout(Duration::from_secs(1), sizes.recv()).await;
         assert_eq!(got.expect("nudge not acted on"), Some(size(100, 30)));
         // An unknown or zero size is never sent.
         term.set_size(size(0, 30));
-        nudge.send(()).await.unwrap();
+        nudge.try_send(()).unwrap();
         let got = tokio::time::timeout(Duration::from_millis(200), sizes.recv()).await;
         assert!(got.is_err(), "{got:?}");
     }
 
     #[tokio::test]
     async fn the_watcher_stops_when_the_session_drops_it() {
-        let term = FakeTerm::new();
-        let source = term.clone();
-        let (nudge, resized) = mpsc::channel(1);
+        // The size source lives on the watcher thread: when the thread ends,
+        // it is dropped.
+        let alive = Arc::new(());
+        let held = alive.clone();
+        let (_nudge, resized) = resize_nudges();
         let sizes = watch_sizes(
             None,
-            move || source.size(),
+            move || {
+                let _ = &held;
+                None
+            },
             resized,
             Duration::from_millis(10),
-        );
+        )
+        .unwrap();
         drop(sizes);
-        // The task ends and drops the nudge receiver.
-        tokio::time::timeout(Duration::from_secs(1), nudge.closed())
+        let gone = async {
+            while Arc::strong_count(&alive) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), gone)
             .await
-            .expect("watcher still running");
+            .expect("watcher thread still running");
     }
 
     async fn console_text(chunks: &[&[u8]]) -> Vec<u8> {

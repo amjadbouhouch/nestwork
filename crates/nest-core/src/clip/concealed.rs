@@ -117,11 +117,20 @@ pub fn pasteboard_state() -> PasteboardState {
 pub fn pasteboard_state() -> PasteboardState {
     use clipboard_win::raw;
 
+    windows_state(raw::seq_num().map(|n| n.get()), |name| {
+        raw::register_format(name).map(|id| raw::is_format_avail(id.get()))
+    })
+}
+
+/// One look at the Windows clipboard from its sequence number (`None`:
+/// `GetClipboardSequenceNumber` gave 0, no access) and the markers
+/// `present` reports ([`concealed_by_formats`]). Without a sequence number
+/// a copy made during the read cannot be noticed ([`checked_read`]), so the
+/// copy counts as concealed: fail closed.
+pub fn windows_state(seq: Option<u32>, present: impl Fn(&str) -> Option<bool>) -> PasteboardState {
     PasteboardState {
-        change_count: change_count(),
-        concealed: concealed_by_formats(|name| {
-            raw::register_format(name).map(|id| raw::is_format_avail(id.get()))
-        }),
+        change_count: seq.map(i64::from),
+        concealed: seq.is_none() || concealed_by_formats(present),
     }
 }
 
@@ -215,6 +224,18 @@ mod tests {
                 "Clipboard Viewer Ignore"
             ]
         );
+    }
+
+    #[test]
+    fn windows_without_a_sequence_number_is_concealed() {
+        let plain = windows_state(Some(7), |_| Some(false));
+        assert_eq!(plain.change_count, Some(7));
+        assert!(!plain.concealed);
+        // No sequence number: a mid-read copy could not be seen; skip.
+        let blind = windows_state(None, |_| Some(false));
+        assert_eq!(blind.change_count, None);
+        assert!(blind.concealed);
+        assert!(windows_state(Some(7), |f| Some(f == WINDOWS_CONCEALED_FORMATS[0])).concealed);
     }
 
     #[cfg(not(any(target_os = "macos", windows)))]

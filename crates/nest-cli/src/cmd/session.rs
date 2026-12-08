@@ -1,6 +1,6 @@
 //! What `shell` and `exec` share (S7): the 255 rule for failures, local stop
-//! signals, and turning a session [`Outcome`] into a message and exit code.
-//! Not a subcommand.
+//! signals, turning a session [`Outcome`] into a message and exit code, and
+//! (X-W4) the Windows session ends. Not a subcommand.
 //!
 //! Both commands end the process here with [`end`] (`std::process::exit`)
 //! instead of returning to `main`: tokio's stdout writes run on its blocking
@@ -71,6 +71,14 @@ fn listen(sig: LocalSignal, tx: mpsc::Sender<LocalSignal>) -> io::Result<()> {
     Ok(())
 }
 
+/// Local signals that end a session (`shell`, `exec`; `forward` on Windows).
+pub const STOP: &[LocalSignal] = &[
+    LocalSignal::Int,
+    LocalSignal::Term,
+    LocalSignal::Hup,
+    LocalSignal::Quit,
+];
+
 /// A Windows console event (`HandlerRoutine` control types).
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +97,12 @@ pub enum ConsoleEvent {
 /// console window closed → HUP (129, as when a Unix terminal window
 /// closes), logoff or shutdown → TERM (143). TSTP has no counterpart.
 ///
+/// Logoff and shutdown are mapped but in practice never arrive: Windows
+/// does not send `CTRL_LOGOFF_EVENT` or `CTRL_SHUTDOWN_EVENT` to a console
+/// process that loaded user32.dll (`SetConsoleCtrlHandler` documentation),
+/// and nestwork does (crossterm, arboard and clipboard-win link it). At
+/// logoff or shutdown Windows ends nestwork without the clean close.
+///
 /// In a raw-mode `shell`, Ctrl-C is a key (sent to the peer as 0x03), never
 /// this event; Ctrl-Break stays a console event in every mode, so it is the
 /// local way to end a stuck session besides `~.`.
@@ -104,9 +118,9 @@ pub fn console_events_for(sig: LocalSignal) -> &'static [ConsoleEvent] {
 }
 
 /// Spawn a task per console event of `sig` ([`console_events_for`]) that
-/// sends `sig` to `tx` each time it arrives. tokio's handler keeps the
-/// process alive after a close, logoff or shutdown event until we exit, so
-/// the session is closed before the console goes.
+/// sends `sig` to `tx` each time it arrives. After a close event, tokio's
+/// handler keeps the process alive until we exit (Windows allows about
+/// 5 s), so the session is closed before the console goes.
 #[cfg(windows)]
 fn listen(sig: LocalSignal, tx: mpsc::Sender<LocalSignal>) -> io::Result<()> {
     use tokio::signal::windows;
@@ -165,6 +179,44 @@ pub fn stop_signals(
         }
     });
     Ok(rx)
+}
+
+/// Session input on Windows: console key events (`shell`) or stdin bytes.
+#[cfg(windows)]
+pub type Input = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+/// Session output on Windows: a console or a file/pipe ([`console_safe`]).
+#[cfg(windows)]
+pub type Output = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+/// The ends of a Windows session.
+#[cfg(windows)]
+pub type WindowsIo = nest_core::term::SessionIo<Input, Output, Output>;
+
+/// `w` for session output on Windows: through `ConsoleOut` when it is a
+/// console, whose writer refuses bytes that are not UTF-8 (invalid ones
+/// become U+FFFD); unchanged when it is a file or pipe.
+#[cfg(windows)]
+pub fn console_safe<W>(w: W, is_console: bool) -> Output
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    if is_console {
+        Box::new(super::shell::console::ConsoleOut::new(w))
+    } else {
+        Box::new(w)
+    }
+}
+
+/// Windows session ends from stdin bytes (`exec`, `shell` without a
+/// terminal), output made [`console_safe`].
+#[cfg(windows)]
+pub fn windows_io() -> io::Result<WindowsIo> {
+    use std::io::IsTerminal;
+
+    Ok(nest_core::term::SessionIo {
+        stdin: Box::new(nest_core::term::detached_stdin()?),
+        stdout: console_safe(tokio::io::stdout(), io::stdout().is_terminal()),
+        stderr: console_safe(tokio::io::stderr(), io::stderr().is_terminal()),
+    })
 }
 
 /// Close the session, report how it ended, and pick the exit code. The
