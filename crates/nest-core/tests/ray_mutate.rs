@@ -1351,6 +1351,7 @@ fn opened(replaced: Vec<FirewallRule>, overridden: Vec<FirewallRule>) -> OpenOut
         message: "1 rule added".into(),
         replaced,
         overridden,
+        was_open: None,
     }
 }
 
@@ -1386,11 +1387,11 @@ async fn open_network_sends_exactly_the_open_rule() {
 }
 
 #[tokio::test]
-async fn open_network_sends_nothing_when_already_open() {
+async fn open_network_sends_nothing_when_open_by_a_local_rule() {
     use ray_proto::{Action::Allow, Direction::In, Protocol::Any};
     type Seed = fn(&FakeRay);
     type Want = fn(&Access) -> bool;
-    let cases: [(&str, Seed, Want); 6] = [
+    let cases: [(&str, Seed, Want); 3] = [
         (
             "open rule, port *",
             |r| {
@@ -1406,18 +1407,44 @@ async fn open_network_sends_nothing_when_already_open() {
             |a| matches!(a, Access::Open { rule } if rule.port == "0-65535"),
         ),
         (
+            "local allow-all on every network",
+            |r| {
+                r.add_rule(FakeRule::new(In, Allow, Any));
+            },
+            |a| matches!(a, Access::AllNetworksRule { rule } if rule.network == "any"),
+        ),
+    ];
+    for (what, seed, want) in cases {
+        let ray = fake();
+        seed(&ray);
+        let before = ray.firewall_rules();
+        let out = admin(&ray).open_network("home", false).await.unwrap();
+        match &out {
+            OpenOutcome::AlreadyOpen(access) => assert!(want(access), "{what}: {access:?}"),
+            other => panic!("{what}: {other:?}"),
+        }
+        assert!(fw_changes(&ray).is_empty(), "{what}: something was sent");
+        assert_eq!(ray.firewall_rules(), before, "{what}");
+    }
+}
+
+/// Open only by the network's suggestion, an inbound default of allow or a
+/// disabled firewall: those can change without the user (a suggestion is
+/// replaced from the network, rf:src/firewall.rs:330-334), so the open rule
+/// is still sent, with the same deny check as for a closed network, and
+/// `was_open` says what let the machines in before.
+#[tokio::test]
+async fn open_network_sends_the_rule_when_open_only_in_a_way_that_may_not_last() {
+    use ray_proto::{Action::Deny, Direction::In, Protocol::Tcp};
+    type Seed = fn(&FakeRay);
+    type Want = fn(&Access) -> bool;
+    let cases: [(&str, Seed, Want); 3] = [
+        (
             "suggested by the network",
             |r| {
                 r.add_rule(FakeRule::open("home").suggested_by("home"));
             },
             |a| matches!(a, Access::OpenBySuggestion { rule } if rule.suggested_by.as_deref() == Some("home")),
-        ),
-        (
-            "allow-all on every network",
-            |r| {
-                r.add_rule(FakeRule::new(In, Allow, Any));
-            },
-            |a| matches!(a, Access::AllNetworksRule { rule } if rule.network == "any"),
         ),
         (
             "default allow",
@@ -1435,16 +1462,58 @@ async fn open_network_sends_nothing_when_already_open() {
         ),
     ];
     for (what, seed, want) in cases {
+        // No deny rule: sent at once.
         let ray = fake();
         seed(&ray);
-        let before = ray.firewall_rules();
-        let out = admin(&ray).open_network("home", false).await.unwrap();
-        match &out {
-            OpenOutcome::AlreadyOpen(access) => assert!(want(access), "{what}: {access:?}"),
+        let a = admin(&ray);
+        match a.open_network("home", false).await.unwrap() {
+            OpenOutcome::Opened {
+                replaced,
+                overridden,
+                was_open: Some(before),
+                ..
+            } => {
+                assert!(want(&before), "{what}: {before:?}");
+                assert!(replaced.is_empty() && overridden.is_empty(), "{what}");
+            }
             other => panic!("{what}: {other:?}"),
         }
+        assert_open_rule_sent(&fw_changes(&ray), "home");
+        // Now open by the local rule: nothing more is sent.
+        assert!(matches!(
+            a.open_network("home", false).await.unwrap(),
+            OpenOutcome::AlreadyOpen(Access::Open { .. })
+        ));
+        assert!(fw_changes(&ray).is_empty(), "{what}");
+
+        // With a deny rule on the network: refused unless asked.
+        let ray = fake();
+        seed(&ray);
+        ray.add_rule(FakeRule::new(In, Deny, Tcp).ports(22, 22).network("home"));
+        let before = ray.firewall_rules();
+        let a = admin(&ray);
+        let denies = match a.open_network("home", false).await.unwrap() {
+            OpenOutcome::BlockedByDeny(d) => d,
+            other => panic!("{what}: {other:?}"),
+        };
+        assert_eq!(denies.len(), 1, "{what}: {denies:?}");
+        assert_eq!(denies[0].port, "22", "{what}");
         assert!(fw_changes(&ray).is_empty(), "{what}: something was sent");
         assert_eq!(ray.firewall_rules(), before, "{what}");
+        match a.open_network("home", true).await.unwrap() {
+            OpenOutcome::Opened {
+                replaced,
+                overridden,
+                was_open: Some(before),
+                ..
+            } => {
+                assert!(want(&before), "{what}: {before:?}");
+                assert!(replaced.is_empty(), "{what}");
+                assert_eq!(overridden, denies, "{what}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+        assert_open_rule_sent(&fw_changes(&ray), "home");
     }
 }
 

@@ -84,9 +84,10 @@ fn describe(rule: &FirewallRule, overview: &Overview) -> String {
     } else {
         format!("network {:?}", clean_name(&rule.network))
     };
+    // Mesh SSH by its exact shape: a network named "ssh" shows the same origin.
     let origin = match rule.suggested_by.as_deref() {
         None => String::new(),
-        Some("ssh") => " (mesh SSH passthrough)".to_owned(),
+        Some(_) if services::is_mesh_ssh_rule(rule) => " (mesh SSH passthrough)".to_owned(),
         Some(n) => format!(" (suggested by network {:?})", clean_name(n)),
     };
     format!(
@@ -123,10 +124,10 @@ fn still_open_text(port: u16, open: &[StillOpen], overview: &Overview) -> String
                 clean_name(&r.network)
             ),
             StillOpen::Rule(r) => {
-                match r.suggested_by.as_deref() {
-                    Some("ssh") => ssh = true,
-                    Some(_) => suggested = true,
-                    None => {}
+                if services::is_mesh_ssh_rule(r) {
+                    ssh = true;
+                } else if r.suggested_by.is_some() {
+                    suggested = true;
                 }
                 describe(r, overview)
             }

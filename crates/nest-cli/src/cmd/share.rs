@@ -8,9 +8,11 @@
 //! 2. Scan local listeners: a port with only loopback listeners is refused
 //!    (Rayfish never bridges loopback; `nestwork forward` is the way).
 //! 3. Read the firewall: an identical rule already there → nothing sent.
-//!    The network open to its machines on every port (`nestwork open`, a
-//!    suggested allow-all rule, or one for every network) and no deny rule
-//!    before that rule for this port → nothing sent either (slice L2). A
+//!    A rule this machine added that opens every port to the network
+//!    (`nestwork open`'s, or a local allow-all on every network) and no deny
+//!    rule before it that may stop this port → nothing sent either (slice
+//!    L2). Open only by the network's suggestion, default allow or a
+//!    firewall that is off does not count: those can change. A
 //!    deny rule with the same selector would be replaced by Rayfish and
 //!    `unshare` could not bring it back: refused unless `--replace-deny`.
 //! 4. Print what will be opened, then send one `FirewallAdd`.
@@ -57,11 +59,13 @@ pub struct Args {
 pub const PER_USER_NOTE: &str = "Rayfish applies a per-machine rule to every device of that \
      machine's Rayfish user, including devices paired later.";
 
-/// `--network` if given (must be one of ours), else the only network.
-/// Several networks and no `--network` is a usage error (exit 2).
+/// `wanted` if given (must be one of ours), else the only network. Several
+/// networks and no name is a usage error (exit 2) ending with `choose`, the
+/// calling command's own way to name one.
 pub fn pick_network<'a>(
     overview: &'a Overview,
     wanted: Option<&str>,
+    choose: &str,
 ) -> anyhow::Result<&'a NetworkInfo> {
     let known = || overview.networks.iter().map(|n| n.name.clone()).collect();
     match wanted {
@@ -83,7 +87,7 @@ pub fn pick_network<'a>(
             )
             .into()),
             many => Err(NestError::Usage(format!(
-                "this machine is on several networks ({}); choose one with --network <name>",
+                "this machine is on several networks ({}); {choose}",
                 many.iter()
                     .map(|n| format!("{:?}", clean_name(&n.name)))
                     .collect::<Vec<_>>()
@@ -94,52 +98,38 @@ pub fn pick_network<'a>(
     }
 }
 
-/// The allow-all rule that already opens every port of this machine to the
-/// network ([`Access`] `Open`, `OpenBySuggestion` or `AllNetworksRule`),
-/// unless a deny rule before it (first match wins, rf:src/firewall.rs:653-666)
-/// may stop TCP `port` for some machine in `reach` (the network plus every
-/// network its machines share with us, rf:src/firewall.rs:577-583). Default
-/// allow and a disabled firewall do not count: a share rule still matters
-/// once they change.
+/// The rule this machine added that already opens every port to the
+/// network ([`Access::local_rule`]: `nestwork open`'s rule, or a local
+/// allow-all on every network), unless a deny rule before it (first match
+/// wins, rf:src/firewall.rs:653-666) may stop TCP `port` for some machine in
+/// `reach` (the network, or the `--peer` machine, plus every network those
+/// machines share with us, rf:src/firewall.rs:577-583). A deny whose port
+/// Nestwork cannot read counts as stopping it
+/// ([`services::may_deny_inbound_tcp`]), so "already open" is never claimed
+/// on a guess. A network's suggestion, default allow and a disabled firewall
+/// do not count: they can change without the user, and the share must stay.
 fn open_for_port<'a>(
     list: &FirewallList,
     access: &'a Access,
     port: u16,
     reach: &[String],
 ) -> Option<&'a FirewallRule> {
-    let rule = match access {
-        Access::Open { rule }
-        | Access::OpenBySuggestion { rule }
-        | Access::AllNetworksRule { rule } => rule,
-        _ => return None,
-    };
+    let rule = access.local_rule()?;
     let denied_before = list.rules.iter().take(rule.index).any(|r| {
-        r.direction == "in"
-            && r.action == "deny"
-            && (r.protocol == "tcp" || r.protocol == "any")
-            && port_covers(&r.port, port)
+        services::may_deny_inbound_tcp(r, port)
             && (r.network == "any" || reach.contains(&r.network))
     });
     (!denied_before).then_some(rule)
 }
 
-/// A rule's port text (`*`, `443`, `a-b`; rf:src/firewall.rs:1209-1213)
-/// includes `port`. Unreadable text counts as covering (the safe side here).
-fn port_covers(text: &str, port: u16) -> bool {
-    if text == "*" {
-        return true;
-    }
-    let (a, b) = text.split_once('-').unwrap_or((text, text));
-    match (a.parse::<u16>(), b.parse::<u16>()) {
-        (Ok(a), Ok(b)) => (a..=b).contains(&port),
-        _ => true,
-    }
-}
-
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let admin = RayAdmin::from_env();
     let overview = admin.client().overview().await?;
-    let net = pick_network(&overview, args.network.as_deref())?;
+    let net = pick_network(
+        &overview,
+        args.network.as_deref(),
+        "choose one with --network <name>",
+    )?;
     if net.name == "any" {
         // `FirewallShow` writes the any-network scope as `any` too, so a rule
         // for this network could never be told apart (or unshared) later.
@@ -208,12 +198,12 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let reach = services::networks_in_reach(&overview.machines, &net.name, peer_id.as_deref());
-    let access = services::network_access(&firewall, &net.name, &overview);
+    // The rules, also while the firewall is off: our rule decides once it is on.
+    let access = services::network_access_by_rules(&firewall, &net.name, &overview);
     if let Some(rule) = open_for_port(&firewall, &access, port, &reach) {
         println!(
-            "TCP port {port} is already open to every machine on {:?} (all ports are open \
-             to them, rule {}); nothing changed.",
-            clean_name(&net.name),
+            "TCP port {port} is already open to {who}: rule {} lets them reach every port; \
+             nothing changed.",
             rule.index
         );
         return Ok(ExitCode::SUCCESS);
@@ -282,4 +272,129 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         clean_name(&net.name)
     );
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(index: usize, action: &str, protocol: &str, port: &str, network: &str) -> FirewallRule {
+        FirewallRule {
+            index,
+            direction: "in".into(),
+            action: action.into(),
+            protocol: protocol.into(),
+            port: port.into(),
+            peer: "any".into(),
+            network: network.into(),
+            suggested_by: None,
+        }
+    }
+
+    fn list(rules: Vec<FirewallRule>) -> FirewallList {
+        FirewallList {
+            default_inbound: "deny".into(),
+            default_outbound: "allow".into(),
+            reject: false,
+            disabled: false,
+            rules,
+        }
+    }
+
+    fn reach(nets: &[&str]) -> Vec<String> {
+        nets.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    /// `rules[open]` is the open rule for "home"; is TCP 8080 surely open?
+    fn open(rules: Vec<FirewallRule>, open: usize, nets: &[&str]) -> bool {
+        let access = Access::Open {
+            rule: rules[open].clone(),
+        };
+        open_for_port(&list(rules), &access, 8080, &reach(nets)).is_some()
+    }
+
+    #[test]
+    fn open_rule_alone_covers_the_port() {
+        assert!(open(
+            vec![rule(0, "allow", "any", "*", "home")],
+            0,
+            &["home"]
+        ));
+    }
+
+    #[test]
+    fn deny_after_the_open_rule_does_not_matter() {
+        let rules = vec![
+            rule(0, "allow", "any", "*", "home"),
+            rule(1, "deny", "tcp", "8080", "home"),
+        ];
+        assert!(open(rules, 0, &["home"]));
+    }
+
+    #[test]
+    fn deny_before_the_open_rule_stops_it_when_it_reaches() {
+        // The port itself, a range holding it, and all of TCP.
+        for port in ["8080", "8000-9000", "*"] {
+            let rules = vec![
+                rule(0, "deny", "tcp", port, "home"),
+                rule(1, "allow", "any", "*", "home"),
+            ];
+            assert!(!open(rules, 1, &["home"]), "{port}");
+        }
+        // A range without it does not.
+        let rules = vec![
+            rule(0, "deny", "tcp", "9000-9100", "home"),
+            rule(1, "allow", "any", "*", "home"),
+        ];
+        assert!(open(rules, 1, &["home"]));
+    }
+
+    #[test]
+    fn deny_on_another_network_counts_only_for_machines_on_it() {
+        let rules = vec![
+            rule(0, "deny", "tcp", "8080", "work"),
+            rule(1, "allow", "any", "*", "home"),
+        ];
+        // `--peer` on home only: work is not in its reach.
+        assert!(open(rules.clone(), 1, &["home"]));
+        // Some machine on home is also on work.
+        assert!(!open(rules.clone(), 1, &["home", "work"]));
+        // A deny on every network reaches everyone.
+        let rules = vec![
+            rule(0, "deny", "any", "*", "any"),
+            rule(1, "allow", "any", "*", "home"),
+        ];
+        assert!(!open(rules, 1, &["home"]));
+    }
+
+    #[test]
+    fn unreadable_deny_port_counts_as_stopping_it() {
+        let rules = vec![
+            rule(0, "deny", "tcp", "??", "home"),
+            rule(1, "allow", "any", "*", "home"),
+        ];
+        assert!(!open(rules, 1, &["home"]));
+    }
+
+    #[test]
+    fn suggestion_default_allow_and_firewall_off_are_not_lasting() {
+        let mut suggested = rule(0, "allow", "any", "*", "home");
+        suggested.suggested_by = Some("home".into());
+        let l = list(vec![suggested.clone()]);
+        let home = reach(&["home"]);
+        for access in [
+            Access::OpenBySuggestion { rule: suggested },
+            Access::DefaultAllow,
+            Access::FirewallOff,
+        ] {
+            assert!(
+                open_for_port(&l, &access, 8080, &home).is_none(),
+                "{access:?}"
+            );
+        }
+        // A local allow-all on every network is this machine's own.
+        let all = rule(0, "allow", "any", "*", "any");
+        let access = Access::AllNetworksRule { rule: all.clone() };
+        assert!(open_for_port(&list(vec![all]), &access, 8080, &home).is_some());
+    }
 }

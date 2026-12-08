@@ -30,23 +30,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that listens on the network, as on a home Wi-Fi: every port and protocol, also for machines that
   join the network later. Services that listen only on 127.0.0.1 stay private. Each time a network
   is opened, Nestwork says this in plain words (on Windows also that Windows file sharing and
-  Remote Desktop, if turned on, are reachable). If a deny rule applies to some of the network's
-  machines today, `open` lists it and changes nothing unless given `--override-deny`. Opening a
-  network that is already open says so and sends nothing.
+  Remote Desktop, if turned on, are reachable, and ask for a password unless that was turned off).
+  If a deny rule applies to some of the network's machines today, `open` lists it and changes
+  nothing unless given `--override-deny`. Only a rule this machine added (the one `open` adds, or
+  an allow-all for every network) counts as already open: then `open` says so and sends nothing.
+  A network open only because the network suggested it, because the inbound default is allow, or
+  because the Rayfish firewall is off gets the rule all the same (with the same deny check), and
+  `open` says what let the machines in before and that the rule keeps the network open if that
+  changes.
 - `nestwork close [<network>]` removes that rule again, also for a network this machine has left,
   then lists what still lets that network's machines in (port shares, rules a network suggested,
   rules for every network or for another network they share, an inbound default of allow, the
   Rayfish firewall being off). It exits 1 when anything but pings and mesh SSH still lets them in,
-  or when it could not finish. Both commands need the network name only when this machine is on
-  several networks.
+  or when it could not finish. Mesh SSH is the rule `ray firewall ssh on` adds, known by its
+  shape, not by the name "ssh" (a network may be called that). Both commands need the network
+  name only when this machine is on several networks.
 - `nestwork join` opens the network it joined, as `open` does. If it cannot, it prints that the
-  machine joined, why the network was not opened and the command to retry, and exits 1. A join
-  that waits for a coordinator opens nothing and says how to open the network later.
-  `nestwork invite create` opens the network too, once the invite is created; if it cannot, the
-  invite still stands, a note says why, and the exit code is 0.
+  machine joined and why the network was not opened, and exits 3 when the Rayfish daemon stopped
+  answering, else 1. The command to retry is shown only when a retry can help; for a network name
+  Nestwork cannot open, it shows how to rename the network on this machine first. A join that
+  waits for a coordinator opens nothing and says how to open the network later.
+  `nestwork invite create` opens the network too, once the invite is created. If it cannot (a deny
+  rule, no operator rights, Rayfish not answering), the invite still stands and is printed, a note
+  on standard error says why the network was not opened, and the exit code is 0.
 - Core for opening a network to your machines (used by `open`, `close`, `join` and
   `invite create`): one Rayfish rule per network lets the machines on it reach every service
-  here, as on a home network. Before adding it, Nestwork reads the firewall once; if an inbound
+  here, as on a home network. Before adding it, Nestwork reads the firewall once. Only a rule this
+  machine added (that one, or an allow-all for every network) counts as already open, and then
+  nothing is sent; a network open only by its own suggestion, an inbound default of allow or a
+  firewall that is off gets the rule, and the check below, too. If an inbound
   deny rule applies to a machine on that network today (on the network, on every network, or on
   another network one of its machines also shares with this one), it adds nothing unless asked
   to. A deny rule added after that read, or one on a network that a machine joining later shares,
@@ -58,11 +70,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   network this machine has left.
 
 ### Changed
-- `nestwork share <port>` on a network opened on every port by a rule (the one `open` adds, one
-  the network suggested, or one for every network) says so and changes nothing, unless a deny rule
-  before that rule covers the port. `nestwork unshare <port>` names `nestwork close` when the rule
-  `open` adds still lets the port in.
-- Owner decision (2026-12-08): the command list fixed by slice S0 gains `open` and `close`.
+- `nestwork share <port>` on a network opened on every port by a rule this machine added (the one
+  `open` adds, or an allow-all for every network) says the port is already open to those machines
+  (all machines on the network, or the `--peer` machine) and changes nothing, unless a deny rule
+  before that rule may cover the port for one of them. A network open only by its own suggestion,
+  an inbound default of allow or a firewall that is off still gets the share, so it stays when
+  that changes. `nestwork unshare <port>` names `nestwork close` when the rule `open` adds still
+  lets the port in.
+- Owner decision (2026-12-08): the subcommand list fixed by slice S0 gains `open` and `close`.
 
 ### Upgrading
 - Networks joined or created with v0.1.0 stay as they were: nothing opens by itself. Run

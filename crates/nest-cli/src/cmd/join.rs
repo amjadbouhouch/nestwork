@@ -6,17 +6,20 @@
 //! Once joined, the network is opened to its machines (slice L2,
 //! plan-lan-access §2.3): `RayAdmin::open_network`, as `nestwork open`
 //! does, with the same texts. A join that worked but could not open prints
-//! "Joined …", the reason and the command to retry, and exits 1. A queued
-//! join has no network name yet: nothing is opened, the output says how.
+//! "Joined …", the reason and what to do (the retry when a retry can help,
+//! the rename step for a name Nestwork refuses), and does not exit 0: 3
+//! when Rayfish stopped, else 1. A queued join has no network name yet:
+//! nothing is opened, the output says how.
 
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use anyhow::Context;
+use nest_core::NestError;
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{InviteCode, JoinOptions, JoinOutcome, OpenOutcome, RayAdmin};
 
-use super::open::{blocked_text, render_open};
+use super::open::render_open_after;
 
 /// Join a network with an invite code
 ///
@@ -29,6 +32,9 @@ use super::open::{blocked_text, render_open};
 /// (`nestwork close` undoes it). Services that listen only on 127.0.0.1
 /// (localhost) stay private. Needs operator rights on the Rayfish daemon
 /// (`sudo ray set-operator $USER` once per machine).
+///
+/// Exit codes: 0 joined (and opened, or asked to wait for a coordinator);
+/// joined but not opened: 3 when Rayfish stopped, else 1.
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Local name for the network on this machine
@@ -63,42 +69,27 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let opened = admin.open_network(network, false).await;
-    let (stdout, error) = render_open_after_join(network, &opened);
+    let lead = format!("joined {:?}", clean_name(network));
+    let (stdout, error) = render_open_after(&lead, network, &opened, true);
     print!("{stdout}");
     match error {
         None => Ok(ExitCode::SUCCESS),
         // Joined, not opened: a half-done command never exits 0.
         Some(e) => {
             eprintln!("nestwork: {e}");
-            Ok(ExitCode::from(super::exit::FAILURE))
+            Ok(ExitCode::from(open_failure_code(&opened)))
         }
     }
 }
 
-/// The open that follows a join: text for standard output, and the error
-/// (exit 1) when the network was joined but not opened, with the command to
-/// retry. The network name is a quoted label, never inside the command.
-pub fn render_open_after_join(
-    network: &str,
-    opened: &nest_core::Result<OpenOutcome>,
-) -> (String, Option<String>) {
-    let net = clean_name(network);
+/// Exit code of a join whose open did not happen: the usual mapping of the
+/// open's error (Rayfish not running → 3, operator rights → 1), except that
+/// a name Nestwork refuses is not a usage error of this command (the
+/// coordinator chose the name): 1. Blocked by a deny rule: 1.
+pub fn open_failure_code(opened: &nest_core::Result<OpenOutcome>) -> u8 {
     match opened {
-        Ok(OpenOutcome::BlockedByDeny(rules)) => (
-            String::new(),
-            Some(format!(
-                "joined {net:?}, but did not open it to its machines. {}",
-                blocked_text(network, rules)
-            )),
-        ),
-        Ok(outcome) => (format!("\n{}", render_open(network, outcome)), None),
-        Err(e) => (
-            String::new(),
-            Some(format!(
-                "joined {net:?}, but could not open it to its machines: {e}\n\
-                 Try again with `nestwork open <network>` (network {net:?})."
-            )),
-        ),
+        Err(NestError::Usage(_)) | Ok(_) => super::exit::FAILURE,
+        Err(e) => super::nest_error_code(e),
     }
 }
 

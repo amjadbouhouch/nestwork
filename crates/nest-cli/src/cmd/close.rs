@@ -16,17 +16,19 @@ use std::process::ExitCode;
 use nest_core::ray::Overview;
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{CloseOutcome, FirewallRule, RayAdmin};
-use nest_core::services::Access;
+use nest_core::services::{self, Access};
 
 use super::open::describe;
 use super::share::pick_network;
 
 /// Stop the machines on a network from reaching every service here
 ///
-/// Removes the rule `nestwork open` added for NETWORK; machines on it then
-/// reach only ports you share (`nestwork share`). Works for a network this
-/// machine has left too. Then lists whatever else still lets them in. Needs
-/// operator rights on the Rayfish daemon.
+/// Removes the rule `nestwork open` added for NETWORK, and no other rule.
+/// Works for a network this machine has left too. Then lists everything
+/// else that still lets the network's machines in (port shares, other
+/// rules, the firewall's defaults) and exits 1 if anything but pings and
+/// mesh SSH does. Changing the firewall needs operator rights on the
+/// Rayfish daemon.
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Network to close (as `nestwork status` names it, or a network this
@@ -41,7 +43,9 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         Some(n) => n,
         None => {
             let overview: Overview = admin.client().overview().await?;
-            pick_network(&overview, None)?.name.clone()
+            pick_network(&overview, None, "name one: `nestwork close <network>`")?
+                .name
+                .clone()
         }
     };
     let outcome = admin.close_network(&network).await?;
@@ -107,30 +111,30 @@ pub fn render_close(network: &str, outcome: &CloseOutcome) -> (String, Option<St
         Access::DefaultAllow => reasons.push(
             "the inbound default policy is allow (`ray firewall default deny` changes it)".into(),
         ),
-        Access::Open { rule }
-        | Access::OpenBySuggestion { rule }
-        | Access::AllNetworksRule { rule } => {
-            if !after.allowed.iter().any(|r| r.index == rule.index) {
+        _ => {
+            if let Some(rule) = after.access.rule()
+                && !after.allowed.iter().any(|r| r.index == rule.index)
+            {
                 reasons.push(format!("rule {}: {}", rule.index, describe(rule)));
             }
         }
-        Access::Closed { .. } => {}
     }
-    let mut ssh: Vec<&FirewallRule> = Vec::new();
+    let mut ssh: Option<&FirewallRule> = None;
     let mut suggested = false;
     let mut by_hand = false;
     for r in &after.allowed {
-        match r.suggested_by.as_deref() {
-            Some("ssh") => {
-                ssh.push(r);
-                continue;
-            }
+        // By its exact shape: a network named "ssh" shows the same origin.
+        if services::is_mesh_ssh_rule(r) {
+            ssh.get_or_insert(r);
+            continue;
+        }
+        match r.suggested_by {
             Some(_) => suggested = true,
             None => by_hand = true,
         }
         reasons.push(format!("rule {}: {}", r.index, describe(r)));
     }
-    let ssh_note = ssh.first().map(|r| {
+    let ssh_note = ssh.map(|r| {
         format!(
             "Mesh SSH (rule {}) stays reachable while mesh SSH is on; `nestwork shell`, \
              `exec`, `ls`, `cat` and `forward` use it.\n",
@@ -141,10 +145,17 @@ pub fn render_close(network: &str, outcome: &CloseOutcome) -> (String, Option<St
     if reasons.is_empty() {
         if removed.is_empty() {
             let _ = writeln!(out, "{net:?} was not open; nothing was removed.");
+        } else if ssh.is_some() {
+            let _ = writeln!(
+                out,
+                "Machines on {net:?} can now reach only mesh SSH here (and pings, if \
+                 allowed)."
+            );
         } else {
             let _ = writeln!(
                 out,
-                "Machines on {net:?} can no longer reach services on this machine."
+                "Machines on {net:?} can no longer reach any service here (pings may still \
+                 get through)."
             );
         }
         out.push_str(ssh_note.as_deref().unwrap_or_default());
@@ -230,7 +241,8 @@ mod tests {
         assert_eq!(
             out,
             "Closed \"home\": removed the open rule (it was rule 0).\n\
-             Machines on \"home\" can no longer reach services on this machine.\n"
+             Machines on \"home\" can no longer reach any service here (pings may still get \
+             through).\n"
         );
     }
 
@@ -250,7 +262,42 @@ mod tests {
             &outcome(vec![rule(1, "any", "*", "home")], closed(vec![ssh])),
         );
         assert_eq!(err, None, "{out}");
-        assert!(out.contains("Mesh SSH (rule 0) stays reachable"), "{out}");
+        assert_eq!(
+            out,
+            "Closed \"home\": removed the open rule (it was rule 1).\n\
+             Machines on \"home\" can now reach only mesh SSH here (and pings, if allowed).\n\
+             Mesh SSH (rule 0) stays reachable while mesh SSH is on; `nestwork shell`, \
+             `exec`, `ls`, `cat` and `forward` use it.\n"
+        );
+    }
+
+    /// I1: a network named "ssh" shows the same origin text as mesh SSH
+    /// (rf:src/firewall.rs:1215-1218); its allow-all is a reason, not a note.
+    #[test]
+    fn a_network_named_ssh_is_not_mesh_ssh() {
+        let mut from_net = rule(0, "any", "*", "ssh");
+        from_net.suggested_by = Some("ssh".into());
+        let mut ssh = rule(1, "tcp", "22", "any");
+        ssh.suggested_by = Some("ssh".into());
+        for net in ["ssh", "home"] {
+            let (out, err) = render_close(
+                net,
+                &outcome(
+                    vec![rule(2, "any", "*", net)],
+                    closed(vec![from_net.clone(), ssh.clone()]),
+                ),
+            );
+            let err = err.unwrap_or_else(|| panic!("{net}: exit 0:\n{out}"));
+            assert!(
+                err.contains(
+                    "  - rule 0: allow all traffic from any machine on network \"ssh\" \
+                     (suggested by network \"ssh\")\n"
+                ),
+                "{err}"
+            );
+            assert!(err.contains("Mesh SSH (rule 1) stays reachable"), "{err}");
+            assert!(!out.contains("can no longer reach"), "{out}");
+        }
     }
 
     #[test]

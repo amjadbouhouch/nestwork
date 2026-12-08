@@ -138,7 +138,7 @@ fn assert_no_name_in_commands(text: &str, names: &[&str]) {
 }
 
 const WINDOWS_LINE: &str = "Windows file sharing and Remote Desktop, if they are turned on, \
-                            are reachable too (they still ask for a password).";
+                            are reachable too (they ask for a password unless that was turned off).";
 
 fn deny_all(net: &str) -> FakeRule {
     FakeRule::new(Direction::In, FwAction::Deny, Protocol::Any).network(net)
@@ -184,7 +184,7 @@ fn open_without_name_on_one_network_sends_the_rule_and_warns() {
     assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
     assert_eq!(
         stdout(&again),
-        "Already open to every machine on \"home\"; nothing changed.\n"
+        "Already open to every machine on \"home\" (rule 0); nothing changed.\n"
     );
     assert!(changes(&ray).is_empty());
 }
@@ -192,13 +192,17 @@ fn open_without_name_on_one_network_sends_the_rule_and_warns() {
 #[test]
 fn open_on_several_networks_needs_a_name() {
     let ray = daemon(two_networks());
-    let out = run(&ray, &["open"]);
-    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
-    assert!(
-        stderr(&out).contains("on several networks (\"home\", \"work\")"),
-        "{}",
-        stderr(&out)
-    );
+    for cmd in ["open", "close"] {
+        let out = run(&ray, &[cmd]);
+        assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+        assert_eq!(
+            stderr(&out),
+            format!(
+                "nestwork: this machine is on several networks (\"home\", \"work\"); name one: \
+                 `nestwork {cmd} <network>`\n"
+            )
+        );
+    }
     assert!(changes(&ray).is_empty());
     let out = run(&ray, &["open", "work"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -254,7 +258,7 @@ fn deny_rule_blocks_open_until_override() {
     assert!(
         err.contains(
             "  - rule 0: deny all traffic from any machine on network \"home\" (opening would \
-             remove this one)\n"
+             delete this one)\n"
         ) && err.contains("  - rule 1: deny TCP port 22 from any machine on network \"home\"\n"),
         "{err}"
     );
@@ -350,7 +354,8 @@ fn close_removes_the_open_rule_only() {
     assert_eq!(
         stdout(&out),
         "Closed \"home\": removed the open rule (it was rule 0).\n\
-         Machines on \"home\" can no longer reach services on this machine.\n"
+         Machines on \"home\" can no longer reach any service here (pings may still get \
+         through).\n"
     );
     assert!(matches!(
         changes(&ray).as_slice(),
@@ -536,8 +541,9 @@ fn join_that_cannot_open_says_joined_and_exits_1() {
     );
     let err = stderr(&out);
     assert!(
-        err.starts_with("nestwork: joined \"office\", but did not open it to its machines. ")
-            && err.contains("rule 0: deny TCP port 22")
+        err.starts_with(
+            "nestwork: joined \"office\", but \"office\" is not opened to its machines. "
+        ) && err.contains("rule 0: deny TCP port 22")
             && err.contains("`nestwork open <network> --override-deny` (network \"office\")"),
         "{err}"
     );
@@ -557,12 +563,202 @@ fn join_whose_open_times_out_says_joined_and_exits_1() {
     );
     let err = stderr(&out);
     assert!(
-        err.contains("joined \"office\", but could not open it to its machines: ")
+        err.contains("joined \"office\", but could not open \"office\" to its machines: ")
             && err.contains("timed out")
             && err.contains("Try again with `nestwork open <network>` (network \"office\")."),
         "{err}"
     );
     assert!(changes(&ray).is_empty());
+}
+
+#[test]
+fn join_whose_open_lacks_operator_rights_gives_the_hint_and_exits_1() {
+    let ray = joined_daemon();
+    // Only the firewall change is refused, as Rayfish refuses a mutation
+    // from a user who is not the operator (rf:src/daemon/ipc_dispatch.rs:15-43).
+    ray.once(
+        Kind::of(&add_sample()),
+        Reply::error(nest_testkit::fake_ray::NOT_OPERATOR_MESSAGE),
+    );
+    let out = join(&ray);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(stdout(&out).starts_with("Joined \"office\"."));
+    let err = stderr(&out);
+    assert!(
+        err.contains("This user is not a Rayfish operator.")
+            && err.contains("Try again with `nestwork open <network>` (network \"office\")."),
+        "{err}"
+    );
+}
+
+#[test]
+fn join_of_a_network_whose_name_nestwork_refuses_gives_the_rename_step() {
+    // The coordinator chose the name; Rayfish accepts it, Nestwork's name
+    // check does not (lowercase a-z, digits, '-').
+    let ray = daemon(home());
+    ray.once(
+        Kind::of(&join_sample()),
+        Reply::joined("Office", ipv6(9, 1)),
+    );
+    let out = join(&ray);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(stdout(&out).starts_with("Joined \"Office\"."));
+    let err = stderr(&out);
+    assert!(
+        err.contains(
+            "Rename it on this machine with `ray rename <network> <new-name>` (network \
+             \"Office\"), then run `nestwork open <new-name>`."
+        ) && !err.contains("Try again"),
+        "{err}"
+    );
+    assert_no_name_in_commands(&err, &["Office"]);
+    assert!(changes(&ray).is_empty());
+}
+
+fn add_sample() -> RayMessage {
+    RayMessage::FirewallAdd {
+        direction: Direction::In,
+        action: FwAction::Allow,
+        protocol: Protocol::Any,
+        port: None,
+        peer: None,
+        network: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// open when the network is open only in a way that may not last (L2 r1 I2)
+
+#[test]
+fn open_sends_the_rule_when_open_only_by_suggestion_default_or_firewall_off() {
+    type Seed = fn(&FakeRay);
+    let cases: [(&str, Seed, &str); 3] = [
+        (
+            "suggestion",
+            |r| {
+                r.add_rule(FakeRule::open("home").suggested_by("home"));
+            },
+            "because of the network's own suggestion (rule 1);",
+        ),
+        (
+            "default allow",
+            |r| {
+                r.set_firewall_defaults(true, false);
+            },
+            "because this machine's firewall lets every network in by default;",
+        ),
+        (
+            "firewall off",
+            |r| {
+                r.set_firewall_defaults(false, true);
+            },
+            "because the Rayfish firewall is off;",
+        ),
+    ];
+    for (what, seed, says) in cases {
+        let ray = daemon(home());
+        seed(&ray);
+        let out = run(&ray, &["open"]);
+        assert_eq!(out.status.code(), Some(0), "{what}: {}", stderr(&out));
+        let text = stdout(&out);
+        assert!(
+            text.contains(&format!(
+                "They could already reach every service here, {says} the new rule keeps it \
+                 that way if that changes.\n"
+            )),
+            "{what}: {text}"
+        );
+        assert!(
+            text.contains("can now reach every service"),
+            "{what}: {text}"
+        );
+        let sent = changes(&ray);
+        assert_eq!(sent.len(), 1, "{what}: {sent:?}");
+        assert_open_rule(&sent[0], "home");
+        // Now it is our rule: nothing more is sent, also with the firewall off.
+        let again = run(&ray, &["open"]);
+        assert_eq!(
+            stdout(&again),
+            "Already open to every machine on \"home\" (rule 0); nothing changed.\n",
+            "{what}"
+        );
+        assert!(changes(&ray).is_empty(), "{what}");
+
+        // With a deny rule: refused without the flag, like a closed network.
+        let ray = daemon(home());
+        seed(&ray);
+        ray.add_rule(deny_tcp(22, "home"));
+        let out = run(&ray, &["open"]);
+        assert_eq!(out.status.code(), Some(1), "{what}: {}", stdout(&out));
+        assert!(stderr(&out).contains("--override-deny"), "{what}");
+        assert!(changes(&ray).is_empty(), "{what}");
+        let out = run(&ray, &["open", "--override-deny"]);
+        assert_eq!(out.status.code(), Some(0), "{what}: {}", stderr(&out));
+        assert!(
+            stdout(&out).contains("These deny rules stay, but no longer apply"),
+            "{what}: {}",
+            stdout(&out)
+        );
+        assert_open_rule(&changes(&ray)[0], "home");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// close: mesh SSH by shape (L2 r1 I1), a close that stops half way (S5)
+
+#[test]
+fn close_of_a_network_named_ssh_reports_its_suggestion_and_exits_1() {
+    let ray = daemon(FakeStatus::new(1).network(network(
+        "ssh",
+        RayRole::Member,
+        vec![peer(2, Some("desktop"), RayPeerState::Active)],
+    )));
+    // The real mesh SSH passthrough rule, our open rule, and an allow-all
+    // the network "ssh" suggested (shown `suggested_by: "ssh"`,
+    // rf:src/firewall.rs:1215-1218). The fake keeps both origins as "ssh"
+    // and `add_ssh_passthrough_rule` drops every such rule, so it goes first.
+    ray.add_ssh_passthrough_rule(22);
+    ray.add_rule(FakeRule::open("ssh"));
+    ray.add_rule(FakeRule::open("ssh").suggested_by("ssh"));
+    let out = run(&ray, &["close"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(
+            "allow all traffic from any machine on network \"ssh\" (suggested by network \"ssh\")"
+        ),
+        "{err}"
+    );
+    assert!(err.contains("Mesh SSH (rule 0) stays reachable"), "{err}");
+    assert!(
+        !stdout(&out).contains("can no longer reach"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn close_that_stops_half_way_says_so_and_exits_1() {
+    let ray = daemon(home());
+    // A hand-edited firewall.toml can hold two open rules
+    // (rf:src/firewall.rs:931-939).
+    ray.load_rules(vec![FakeRule::open("home"), FakeRule::open("home")]);
+    let remove = || RayMessage::FirewallRemove { index: 0 };
+    ray.once(Kind::of(&remove()), Reply::ok("rule removed"));
+    ray.once(Kind::of(&remove()), Reply::error("firewall busy"));
+    let out = run(&ray, &["close"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).starts_with("Closed \"home\": removed the open rule (it was rule 1).\n"),
+        "{}",
+        stdout(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("removed 1 open rule(s) for \"home\", then stopped: Rayfish: firewall busy")
+            && err.contains("Run `nestwork close <network>` again (network \"home\")"),
+        "{err}"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -404,17 +404,23 @@ fn share_on_an_open_network_changes_nothing() {
     ray.add_rule(FakeRule::open("home"));
     let (_l, port) = wildcard_listener();
     let p = port.to_string();
-    for args in [
-        vec!["share", p.as_str()],
-        vec!["share", p.as_str(), "--peer", "desktop"],
+    for (args, who) in [
+        (
+            vec!["share", p.as_str()],
+            "any machine on \"home\"".to_owned(),
+        ),
+        (
+            vec!["share", p.as_str(), "--peer", "desktop"],
+            format!("desktop ({}, on home)", short_hex(2)),
+        ),
     ] {
         let out = run(&ray, &args);
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
         assert_eq!(
             stdout(&out),
             format!(
-                "TCP port {port} is already open to every machine on \"home\" (all ports \
-                 are open to them, rule 0); nothing changed.\n"
+                "TCP port {port} is already open to {who}: rule 0 lets them reach every \
+                 port; nothing changed.\n"
             )
         );
     }
@@ -428,6 +434,32 @@ fn share_on_an_open_network_changes_nothing() {
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     assert!(stderr(&out).contains("--replace-deny"), "{}", stderr(&out));
     assert!(changes(&ray).is_empty());
+}
+
+#[test]
+fn share_on_a_network_open_only_by_its_suggestion_adds_the_share() {
+    // The network's own suggestion can be replaced from the network
+    // (rf:src/firewall.rs:330-334), so it does not count as open: the share
+    // must stay when the suggestion goes (L2 r1 I2).
+    let ray = daemon(home_roster());
+    ray.add_rule(FakeRule::open("home").suggested_by("home"));
+    let (_l, port) = wildcard_listener();
+    let p = port.to_string();
+    let out = run(&ray, &["share", &p]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("already open"), "{}", stdout(&out));
+    let sent = changes(&ray);
+    assert_eq!(
+        sent.iter().map(add_fields).collect::<Vec<_>>(),
+        vec![(
+            "in".into(),
+            "allow".into(),
+            "tcp".into(),
+            Some(p.clone()),
+            None,
+            Some("home".into())
+        )]
+    );
 }
 
 // ---------------------------------------------------------------------------

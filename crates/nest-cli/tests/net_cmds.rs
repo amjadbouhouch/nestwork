@@ -153,7 +153,7 @@ fn changes(ray: &FakeRay) -> Vec<IpcMessage> {
 fn os_neutral(text: &str) -> String {
     text.replace(
         "Windows file sharing and Remote Desktop, if they are turned on, are reachable too \
-         (they still ask for a password).\n",
+         (they ask for a password unless that was turned off).\n",
         "",
     )
 }

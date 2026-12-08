@@ -13,10 +13,10 @@ use std::process::ExitCode;
 
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{
-    CreatedInvite, InviteEntry, InviteOptions, OpenOutcome, RayAdmin, RevokeOutcome, parse_expiry,
+    CreatedInvite, InviteEntry, InviteOptions, RayAdmin, RevokeOutcome, parse_expiry,
 };
 
-use super::open::{blocked_text, render_open};
+use super::open::render_open_after;
 
 /// Create, list or revoke invite codes
 ///
@@ -82,7 +82,8 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             // The invite is the command's job: it stands whatever the open
             // does, and a failed invite never changed the firewall.
             let opened = admin.open_network(&network, false).await;
-            let (stdout, note) = render_open_after_invite(&network, &opened);
+            // Already open: the invite alone. The note never holds the code.
+            let (stdout, note) = render_open_after("the invite is ready", &network, &opened, false);
             print!("{stdout}");
             if let Some(note) = note {
                 eprintln!("nestwork: {note}");
@@ -114,35 +115,6 @@ pub fn human_duration(secs: u64) -> String {
         s if s >= 3_600 && s % 3_600 == 0 => format!("{}h", s / 3_600),
         s if s >= 60 => format!("{}m", s / 60),
         s => format!("{s}s"),
-    }
-}
-
-/// The open after an invite was created: text for standard output (the
-/// open, after a blank line; nothing when it was open already), and a "not
-/// opened" note for standard error when it could not open. The invite stands
-/// either way (exit 0). The note never holds the code.
-pub fn render_open_after_invite(
-    network: &str,
-    opened: &nest_core::Result<OpenOutcome>,
-) -> (String, Option<String>) {
-    let net = clean_name(network);
-    match opened {
-        Ok(OpenOutcome::AlreadyOpen(_)) => (String::new(), None),
-        Ok(OpenOutcome::BlockedByDeny(rules)) => (
-            String::new(),
-            Some(format!(
-                "the invite is ready, but {net:?} is not opened to its machines. {}",
-                blocked_text(network, rules)
-            )),
-        ),
-        Ok(outcome) => (format!("\n{}", render_open(network, outcome)), None),
-        Err(e) => (
-            String::new(),
-            Some(format!(
-                "the invite is ready, but {net:?} is not opened to its machines: {e}\n\
-                 Try again with `nestwork open <network>` (network {net:?})."
-            )),
-        ),
     }
 }
 

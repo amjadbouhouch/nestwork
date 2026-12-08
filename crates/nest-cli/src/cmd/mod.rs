@@ -93,21 +93,24 @@ pub fn exit_code(err: &anyhow::Error) -> ExitCode {
     let code = if err.is::<NotImplemented>() {
         exit::USAGE
     } else if let Some(e) = err.downcast_ref::<NestError>() {
-        match e {
-            NestError::RayUnavailable { .. } | NestError::EngineUnavailable { .. } => {
-                exit::UNAVAILABLE
-            }
-            // Bad arguments caught before anything was sent; a part this OS
-            // does not have yet counts as "not yet implemented".
-            NestError::Usage(_) | NestError::InvalidInvite { .. } | NestError::Unsupported(_) => {
-                exit::USAGE
-            }
-            _ => exit::FAILURE,
-        }
+        nest_error_code(e)
     } else {
         exit::FAILURE
     };
     ExitCode::from(code)
+}
+
+/// The exit code of a [`NestError`], as [`exit_code`] maps it.
+pub fn nest_error_code(e: &NestError) -> u8 {
+    match e {
+        NestError::RayUnavailable { .. } | NestError::EngineUnavailable { .. } => exit::UNAVAILABLE,
+        // Bad arguments caught before anything was sent; a part this OS
+        // does not have yet counts as "not yet implemented".
+        NestError::Usage(_) | NestError::InvalidInvite { .. } | NestError::Unsupported(_) => {
+            exit::USAGE
+        }
+        _ => exit::FAILURE,
+    }
 }
 
 #[cfg(test)]
