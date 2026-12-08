@@ -444,3 +444,30 @@ async fn serve(
     tracing::debug!(id, sent, received, "forward: connection closed");
     emit(tx, ForwardEvent::Closed { id, sent, received });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_ipv6_sockets_map_like_eafnosupport_on_every_os() {
+        let raw = std::io::Error::from_raw_os_error;
+        assert!(ipv6_unavailable(&raw(EAFNOSUPPORT)));
+        #[cfg(target_os = "linux")]
+        assert!(ipv6_unavailable(&raw(97)));
+        #[cfg(target_os = "macos")]
+        assert!(ipv6_unavailable(&raw(47)));
+        // Windows sockets: WSAEAFNOSUPPORT, and WSAEADDRNOTAVAIL (std maps
+        // it to AddrNotAvailable).
+        #[cfg(windows)]
+        {
+            assert!(ipv6_unavailable(&raw(10047)));
+            assert!(ipv6_unavailable(&raw(10049)));
+        }
+        // A busy port or a refusal is a real error, not "no IPv6".
+        assert!(!ipv6_unavailable(&ErrorKind::AddrInUse.into()));
+        assert!(!ipv6_unavailable(&ErrorKind::PermissionDenied.into()));
+        #[cfg(windows)]
+        assert!(!ipv6_unavailable(&raw(10048))); // WSAEADDRINUSE
+    }
+}

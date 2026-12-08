@@ -49,6 +49,10 @@ interprocess = { version = "=2.4.11", default-features = false, features = ["tok
 # X-W1, Windows only: `U16CString` for interprocess's `SecurityDescriptor::deserialize`
 # (not re-exported there). Already in Cargo.lock (1.2.1).
 widestring = "1.2.1"
+# X-W4, Windows only: concealed-clipboard detection (clip/concealed.rs) through
+# its safe `raw::register_format` / `raw::is_format_avail` / `raw::seq_num`.
+# Same version arboard already pulls in (Cargo.lock); approved in plan-xplat §1.2.
+clipboard-win = "5.5.0"
 # S8, macOS only: read the pasteboard types to skip password-manager copies
 # and its change count (clip/concealed.rs), inside an autorelease pool. Same
 # versions arboard already pulls in (Cargo.lock); only the features those

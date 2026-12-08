@@ -605,6 +605,30 @@ impl LocalSignal {
             LocalSignal::Tstp => "TSTP",
         }
     }
+
+    /// What the user knows it as, for messages: `SIGINT` on Unix; on
+    /// Windows the console event it stands for (the CLI maps Ctrl-C → INT,
+    /// Ctrl-Break → QUIT, console window closed → HUP, logoff or shutdown →
+    /// TERM; TSTP never comes there).
+    pub fn label(self) -> &'static str {
+        #[cfg(unix)]
+        let label = match self {
+            LocalSignal::Hup => "SIGHUP",
+            LocalSignal::Int => "SIGINT",
+            LocalSignal::Quit => "SIGQUIT",
+            LocalSignal::Term => "SIGTERM",
+            LocalSignal::Tstp => "SIGTSTP",
+        };
+        #[cfg(windows)]
+        let label = match self {
+            LocalSignal::Hup => "the console window closing",
+            LocalSignal::Int => "Ctrl-C",
+            LocalSignal::Quit => "Ctrl-Break",
+            LocalSignal::Term => "logoff or shutdown",
+            LocalSignal::Tstp => "SIGTSTP",
+        };
+        label
+    }
 }
 
 /// How a session ended.
@@ -662,8 +686,8 @@ impl Outcome {
             }
             Outcome::Disconnected => Some(format!("connection to {peer:?} closed (~.)")),
             Outcome::Interrupted(sig) => Some(format!(
-                "interrupted by SIG{}; closed the session to {peer:?}",
-                sig.name()
+                "interrupted by {}; closed the session to {peer:?}",
+                sig.label()
             )),
             Outcome::ConnectionLost => Some(format!(
                 "connection to {peer:?} lost before the remote side reported an exit status"
@@ -1558,6 +1582,28 @@ mod tests {
         assert_eq!(Outcome::Interrupted(LocalSignal::Term).exit_code(), 143);
         assert_eq!(Outcome::Interrupted(LocalSignal::Hup).exit_code(), 129);
         assert_eq!(Outcome::OutputClosed.exit_code(), 141);
+        // Windows console events end a session with the codes their Unix
+        // counterparts give (Linux numbering on Windows).
+        assert_eq!(Outcome::Interrupted(LocalSignal::Int).exit_code(), 130);
+        assert_eq!(Outcome::Interrupted(LocalSignal::Quit).exit_code(), 131);
+    }
+
+    #[test]
+    fn interrupted_message_names_the_signal_as_the_user_knows_it() {
+        let m = Outcome::Interrupted(LocalSignal::Int)
+            .message("desk")
+            .unwrap();
+        assert!(m.contains("\"desk\""), "{m}");
+        #[cfg(unix)]
+        assert!(m.starts_with("interrupted by SIGINT;"), "{m}");
+        #[cfg(windows)]
+        {
+            assert!(m.starts_with("interrupted by Ctrl-C;"), "{m}");
+            let m = Outcome::Interrupted(LocalSignal::Hup)
+                .message("desk")
+                .unwrap();
+            assert!(m.contains("console window closing"), "{m}");
+        }
     }
 
     #[test]

@@ -3284,6 +3284,7 @@ name = "nest-core"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "clipboard-win",
  "ed25519-dalek",
  "interprocess",
  "listeners",
