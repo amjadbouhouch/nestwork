@@ -4,3 +4,7 @@ Invite a0000001 for "home" (single-use, expires in 7d):
 
 On the new machine, run `nestwork join` and paste the code.
 Anyone with the code can join until it expires or is revoked; it is shown only once.
+
+Opened "home" to its machines (Rayfish: 1 rule added).
+Machines on "home" can now reach every service on this machine that listens on the network, as on a home Wi-Fi: web servers, file shares, game servers, SSH. Machines that join "home" later can too. Services that listen only on 127.0.0.1 (localhost) stay private.
+Close it again with `nestwork close <network>` (network "home").

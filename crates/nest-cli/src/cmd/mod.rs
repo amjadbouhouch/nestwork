@@ -1,6 +1,7 @@
 //! One file per subcommand. Each file owns its `Args` (clap) and `run`;
 //! slices edit only their own file. The subcommand list lives in `main.rs`
-//! and is fixed by slice S0.
+//! and is fixed by slice S0, except by an owner decision recorded in the
+//! CHANGELOG (`open`, `close`: L2).
 
 use std::fmt;
 use std::process::ExitCode;
@@ -10,6 +11,7 @@ use nest_core::NestError;
 pub mod approve;
 pub mod cat;
 pub mod clip;
+pub mod close;
 pub mod daemon;
 pub mod deny;
 pub mod engine;
@@ -19,6 +21,7 @@ pub mod invite;
 pub mod join;
 pub mod ls;
 pub mod machines;
+pub mod open;
 pub mod peers;
 pub mod pending;
 pub mod ping;
@@ -90,21 +93,24 @@ pub fn exit_code(err: &anyhow::Error) -> ExitCode {
     let code = if err.is::<NotImplemented>() {
         exit::USAGE
     } else if let Some(e) = err.downcast_ref::<NestError>() {
-        match e {
-            NestError::RayUnavailable { .. } | NestError::EngineUnavailable { .. } => {
-                exit::UNAVAILABLE
-            }
-            // Bad arguments caught before anything was sent; a part this OS
-            // does not have yet counts as "not yet implemented".
-            NestError::Usage(_) | NestError::InvalidInvite { .. } | NestError::Unsupported(_) => {
-                exit::USAGE
-            }
-            _ => exit::FAILURE,
-        }
+        nest_error_code(e)
     } else {
         exit::FAILURE
     };
     ExitCode::from(code)
+}
+
+/// The exit code of a [`NestError`], as [`exit_code`] maps it.
+pub fn nest_error_code(e: &NestError) -> u8 {
+    match e {
+        NestError::RayUnavailable { .. } | NestError::EngineUnavailable { .. } => exit::UNAVAILABLE,
+        // Bad arguments caught before anything was sent; a part this OS
+        // does not have yet counts as "not yet implemented".
+        NestError::Usage(_) | NestError::InvalidInvite { .. } | NestError::Unsupported(_) => {
+            exit::USAGE
+        }
+        _ => exit::FAILURE,
+    }
 }
 
 #[cfg(test)]

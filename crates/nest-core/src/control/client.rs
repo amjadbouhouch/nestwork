@@ -733,7 +733,8 @@ mod windows_tests {
                 proof: Proof::random().unwrap(),
             })
             .unwrap();
-            std::fs::write(paths.control_pipe(), bytes).unwrap();
+            crate::identity::private_fs::write_private_file_atomic(&paths.control_pipe(), &bytes)
+                .unwrap();
             let msg = ControlClient::new(&paths)
                 .status()
                 .await
@@ -751,7 +752,8 @@ mod windows_tests {
             (b"\xff\x00garbage".to_vec(), "damaged"),
             (vec![b'x'; 1024 * 1024], "too large"),
         ] {
-            std::fs::write(paths.control_pipe(), body).unwrap();
+            crate::identity::private_fs::write_private_file_atomic(&paths.control_pipe(), &body)
+                .unwrap();
             let msg = ControlClient::new(&paths)
                 .status()
                 .await

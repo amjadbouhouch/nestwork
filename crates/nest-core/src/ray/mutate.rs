@@ -44,7 +44,8 @@ use super::client::{RayClient, unexpected};
 use super::model::{Machine, Overview, clean_message, clean_name, clean_text};
 use crate::error::{NestError, Result};
 use crate::services::{
-    Access, has_open_rule_selector, is_open_rule, network_access, rules_still_allowing,
+    Access, blocking_denies, has_open_rule_selector, is_open_rule, network_access,
+    network_access_by_rules, rules_still_allowing,
 };
 
 /// Client-side timeout for `Join`: the daemon dials the coordinator and runs
@@ -322,27 +323,47 @@ pub enum KickOutcome {
 /// What [`RayAdmin::open_network`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenOutcome {
-    /// The open rule was added; Rayfish's message (cleaned). Both lists are
-    /// empty unless `override_deny` was given:
-    /// - `replaced`: deny rules with the open rule's own selector
-    ///   ([`has_open_rule_selector`]): Rayfish deleted them when it added the
-    ///   open rule (rf:src/daemon/mesh/firewall.rs:97-98). Closing does not
-    ///   bring them back.
+    /// The open rule was added; Rayfish's message (cleaned). Indices are
+    /// from the read before the add.
+    /// - `replaced`: every rule with the open rule's own selector
+    ///   ([`has_open_rule_selector`]), allow or deny (see `action`): Rayfish
+    ///   deleted them when it added the open rule
+    ///   (rf:src/daemon/mesh/firewall.rs:97-98). An exact copy of the open
+    ///   rule ([`is_open_rule`], an older one behind a deny) is left out: the
+    ///   new rule is the same, so nothing was lost. Without `override_deny`
+    ///   only allow rules can be here: in practice the network's own
+    ///   suggested allow-all ([`Access::OpenBySuggestion`]; a local one
+    ///   would have been [`OpenOutcome::AlreadyOpen`]), since such a deny
+    ///   blocks the open. Closing brings none of them back, but one a network
+    ///   suggested (`suggested_by: Some`) comes back when Rayfish next applies
+    ///   that network's suggestions: appended after the open rule with
+    ///   auto-accept, else queued for review again (rf:src/firewall.rs:330-334).
     /// - `overridden`: deny rules still in the list, now after the open rule,
     ///   so they no longer stop the network's machines (first match wins,
-    ///   rf:src/firewall.rs:653-666). Indices are from the read before the add.
+    ///   rf:src/firewall.rs:653-666). Empty unless `override_deny`.
+    ///
+    /// `was_open`: what already let the network's machines reach every port
+    /// before the add and may not last ([`Access::OpenBySuggestion`],
+    /// [`Access::DefaultAllow`], [`Access::FirewallOff`]); `None` when the
+    /// network was closed. The open rule now keeps it open if that changes.
+    /// A suggestion with the open rule's selector is not kept: it is in
+    /// `replaced` too.
     Opened {
         message: String,
         replaced: Vec<FirewallRule>,
         overridden: Vec<FirewallRule>,
+        was_open: Option<Access>,
     },
-    /// Already open, and why (never [`Access::Closed`]); nothing was sent.
+    /// Already open by a rule this machine added, which lasts until it is
+    /// removed ([`Access::local_rule`]: [`Access::Open`], or a local
+    /// [`Access::AllNetworksRule`]); nothing was sent.
     AlreadyOpen(Access),
     /// Inbound deny rules that the open rule (which Rayfish puts first)
     /// would override or delete for machines on the network today
-    /// ([`Access::Closed`]: on the network, on `any`, or on another network a
-    /// current member shares); nothing was sent. Call again with
-    /// `override_deny` to open anyway. A deny on a network that only a
+    /// ([`blocking_denies`]: on the network, on `any`, or on another network
+    /// a current member shares); nothing was sent. Checked whether the
+    /// network is closed or open only in a way that may not last. Call again
+    /// with `override_deny` to open anyway. A deny on a network that only a
     /// machine joining later shares cannot be known here.
     BlockedByDeny(Vec<FirewallRule>),
 }
@@ -1453,17 +1474,22 @@ impl RayAdmin {
     /// Before anything is sent: the name is checked ([`check_ray_label`],
     /// not `any`); `network` must be joined ([`NestError::UnknownNetwork`]);
     /// then `FirewallShow` and the `Status` roster decide ([`network_access`]):
-    /// - already open in any way ([`Access`] other than `Closed`):
-    ///   [`OpenOutcome::AlreadyOpen`], nothing sent;
-    /// - closed, with inbound deny rules that apply to a machine on the
-    ///   network today (on `network`, on `any`, or on another network a
-    ///   current member shares with this machine): Rayfish inserts every new
-    ///   rule at index 0 (rf:src/daemon/mesh/firewall.rs:89-100) and the
+    /// - already open by a rule this machine added ([`Access::local_rule`]):
+    ///   [`OpenOutcome::AlreadyOpen`], nothing sent. Open only by the
+    ///   network's suggestion, an inbound default of allow or a disabled
+    ///   firewall does not count: those can change without the user, so the
+    ///   rule is still sent (reported in `Opened::was_open`);
+    /// - inbound deny rules that apply to a machine on the network today
+    ///   ([`blocking_denies`]: on `network`, on `any`, or on another network
+    ///   a current member shares with this machine): Rayfish inserts every
+    ///   new rule at index 0 (rf:src/daemon/mesh/firewall.rs:89-100) and the
     ///   first match wins (rf:src/firewall.rs:653-666), so the open rule
     ///   would override them, and delete one with its own selector
     ///   (rf:src/firewall.rs:206-212): [`OpenOutcome::BlockedByDeny`],
     ///   nothing sent, unless `override_deny`;
-    /// - else the rule is sent: [`OpenOutcome::Opened`].
+    /// - else the rule is sent: [`OpenOutcome::Opened`], with every rule
+    ///   Rayfish deleted for having its selector in `replaced` (the
+    ///   network's own suggested allow-all among them).
     ///
     /// Not seen: a rule someone adds between the read and the add, and a
     /// deny rule on a network that a machine joining `network` later also
@@ -1473,19 +1499,39 @@ impl RayAdmin {
         let status = self.status_with(network).await?;
         let overview = Overview::from_status(&status);
         let list = self.firewall_list(None).await?;
-        let blocking_denies = match network_access(&list, network, &overview) {
-            Access::Closed { blocking_denies } => blocking_denies,
-            open => return Ok(OpenOutcome::AlreadyOpen(open)),
+        let access = network_access(&list, network, &overview);
+        // With the firewall off, `access` hides the rules: look at them too.
+        let by_rules = network_access_by_rules(&list, network, &overview);
+        if by_rules.local_rule().is_some() {
+            return Ok(OpenOutcome::AlreadyOpen(by_rules));
+        }
+        let blocking_denies = match access {
+            Access::Closed {
+                ref blocking_denies,
+            } => blocking_denies.clone(),
+            _ => blocking_denies(&list, network, &overview),
         };
+        let was_open = access.is_open().then_some(access);
         if !blocking_denies.is_empty() && !override_deny {
             return Ok(OpenOutcome::BlockedByDeny(blocking_denies));
         }
         let message = self
             .ok_message("firewall add", open_rule_request(network))
             .await?;
-        let (replaced, overridden): (Vec<_>, Vec<_>) = blocking_denies
+        // Rayfish drops every rule with the new rule's selector, allow rules
+        // too (rf:src/daemon/mesh/firewall.rs:97-98): all of them are
+        // reported, except an exact copy of the open rule (an older one
+        // behind a deny), which the new one replaces with no loss.
+        let replaced: Vec<FirewallRule> = list
+            .rules
+            .iter()
+            .filter(|r| has_open_rule_selector(r, network) && !is_open_rule(r, network))
+            .cloned()
+            .collect();
+        let overridden: Vec<FirewallRule> = blocking_denies
             .into_iter()
-            .partition(|r| has_open_rule_selector(r, network));
+            .filter(|r| !has_open_rule_selector(r, network))
+            .collect();
         tracing::debug!(
             replaced = replaced.len(),
             overridden = overridden.len(),
@@ -1495,13 +1541,14 @@ impl RayAdmin {
             message,
             replaced,
             overridden,
+            was_open,
         })
     }
 
     /// Close `network` again: remove every local open rule for it
     /// ([`is_open_rule`]: exactly the shape [`Self::open_network`] sends) and
     /// nothing else. Suggested rules, ranges, rules on `any`, port shares
-    /// and deny rules stay. A deny rule that opening deleted
+    /// and deny rules stay. A rule that opening deleted
     /// ([`OpenOutcome::Opened`]`.replaced`) is not brought back. Each removal
     /// goes through [`Self::firewall_remove`] (re-read, refuse with
     /// [`NestError::Changed`] when the rule moved), highest index first so
