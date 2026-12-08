@@ -554,10 +554,14 @@ pub fn root_script() -> String {
 ///
 /// It is started as `powershell.exe -NoProfile -NonInteractive
 /// -ExecutionPolicy Bypass -EncodedCommand <base64>`, the base64 holding
-/// exactly `& {\n<script>\n} '<SID>' '<mode>' {\n<rule>\n}`: the caller's SID,
+/// exactly `& {\n<compact script>\n} '<SID>' '<mode>' {\n<rule>\n}`. The
+/// compact script is this text without comment lines, blank lines and
+/// indentation: `install.ps1`'s `Get-CompactScript`, the one compactor
+/// (`scripts/install-test.ps1` checks that the parser tokens stay the same and
+/// that the command line fits Windows' 32 767 characters). The caller's SID is
 /// checked against `^S-1-(5-21|12-1)-[0-9]{1,10}(-[0-9]{1,10}){3}\z` (local,
-/// domain or Entra ID user) before and inside the script, one of
-/// [`WINDOWS_MODES`], and as `<rule>` the fixed text of
+/// domain or Entra ID user) before and inside the script; `<mode>` is one of
+/// [`WINDOWS_MODES`]; `<rule>` is the fixed text of
 /// `nest_core::services::host_fw::WINDOWS_RULE_SCRIPT` (rendered into
 /// `install.ps1` from `nest-core/examples/windows_rule_script.rs`). The rule
 /// runs only after Rayfish is set up; its failure is exit 23, after the
@@ -576,28 +580,14 @@ pub fn root_script() -> String {
 /// succeed; its log `setup\msiexec.log` is kept when it fails),
 /// `ray.exe set-operator "<DOMAIN\user>"` with the SID translated inside the
 /// script, then a wait for the `rayfish` service. `grant`: set-operator only;
-/// `start`: `Start-Service rayfish` and the wait. Plain text: no `{}` or
+/// `start`: `sc.exe start rayfish` (bounded) and the wait. set-operator
+/// replaces any other operator account (Rayfish keeps one). Plain text: no `{}` or
 /// `@…@` placeholder, nothing substituted at build or render time (a test
 /// checks the pin and the version in it).
 pub const WINDOWS_SCRIPT: &str = include_str!("install/rayfish_windows.ps1");
 
 /// The mode words [`WINDOWS_SCRIPT`] takes (as [`Mode::word`]).
 pub const WINDOWS_MODES: [&str; 4] = ["install", "update", "grant", "start"];
-
-/// [`WINDOWS_SCRIPT`] as it goes into the `-EncodedCommand`: without comment
-/// lines, blank lines and indentation, lines joined by `\n`. The command line
-/// holds it as UTF-16 in base64 (2.7 characters per character) under
-/// Windows' 32 767, and the comments are most of the text. The script has no
-/// here-string and no block comment (a test checks), so no code changes.
-/// `install.ps1`'s `Get-CompactScript` does the same.
-pub fn windows_compact(script: &str) -> String {
-    script
-        .lines()
-        .map(str::trim_start)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 // ---------------------------------------------------------------------------
 // The AppleScript wrapper and osascript argv

@@ -567,56 +567,6 @@ fn windows_script_closes_module_path_and_path_first() {
     assert_eq!(code[1..3], WINDOWS_LOCKDOWN);
 }
 
-/// Dropping comment lines, blank lines and indentation changes no code: the
-/// script has no here-string (whose lines would be text) and no block
-/// comment, and the compact form keeps every code line in order.
-#[test]
-fn windows_compact_drops_only_comments_blanks_and_indentation() {
-    let s = WINDOWS_SCRIPT;
-    for line in s.lines() {
-        let t = line.trim_end();
-        assert!(
-            !t.ends_with("@'") && !t.ends_with("@\""),
-            "here-string: {line}"
-        );
-        assert!(
-            !line.contains("<#") && !line.contains("#>"),
-            "block comment: {line}"
-        );
-    }
-    let compact = windows_compact(s);
-    let code: Vec<&str> = s
-        .lines()
-        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-        .collect();
-    assert_eq!(compact.lines().count(), code.len());
-    for (c, l) in compact.lines().zip(&code) {
-        assert_eq!(c, l.trim_start());
-    }
-    assert!(compact.starts_with("param([string]$Sid, [string]$Mode, [scriptblock]$Rule)\n"));
-    assert!(compact.ends_with("exit 0"));
-    assert_eq!(windows_compact("  # c\n\n  a  \n\tb\n# d\n"), "a  \nb");
-}
-
-/// The UAC launch fits Windows' 32 767-character command line with room to
-/// spare, for the longest SID the script accepts.
-#[test]
-fn windows_encoded_command_fits_the_command_line_limit() {
-    let sid = "S-1-5-21-4294967295-4294967295-4294967295-4294967295";
-    let script = windows_compact(WINDOWS_SCRIPT);
-    // L5's firewall rule goes in as the third argument.
-    let rule = WINDOWS_RULE_SCRIPT.trim_end_matches('\n');
-    let text = format!("& {{\n{script}\n}} '{sid}' 'install' {{\n{rule}\n}}");
-    let utf16_bytes = text.encode_utf16().count() * 2;
-    let base64 = utf16_bytes.div_ceil(3) * 4;
-    let exe = r"C:\WINDOWS\Sysnative\WindowsPowerShell\v1.0\powershell.exe";
-    let line =
-        format!("\"{exe}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ")
-            .len()
-            + base64;
-    assert!(line < 28_000, "command line {line} characters");
-}
-
 /// The rule scripts as `scripts/release-test.sh` and `scripts/install-test.ps1`
 /// read them from host_fw.rs (they run without cargo): the lines between
 /// `pub const NAME: &str = "\` and `";`. That reading gives the constants

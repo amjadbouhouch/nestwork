@@ -61,6 +61,29 @@ function Invoke-NestworkInstaller {
     $RuleRemove = @'
 @WINDOWS_RULE_REMOVE@
 '@
+    # Whether the rule is there, read only, in a child Windows PowerShell
+    # (Get-MeshRuleState gives it a deadline): one line, `nestwork-rule`
+    # and present (group Nestwork, on), disabled, missing or unknown. Not
+    # found is told from every other error (access denied, firewall service
+    # stopped) by its error id, as nest-core's host_fw check does.
+    $MeshRuleCheck = @'
+$ErrorActionPreference = 'Stop'
+$state = 'unknown'
+try {
+    $r = @(Get-NetFirewallRule -Name 'Nestwork-Mesh-In' -PolicyStore PersistentStore)
+    if ($r.Count -eq 1 -and [string]$r[0].Group -ceq 'Nestwork') {
+        $state = 'disabled'
+        if ([string]$r[0].Enabled -eq 'True') {
+            $state = 'present'
+        }
+    }
+} catch {
+    if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') {
+        $state = 'missing'
+    }
+}
+'nestwork-rule ' + $state
+'@
     # How long to wait for the elevated script: longer than the sum of its
     # own limits ($DownloadSeconds + $MsiSeconds + $OperatorSeconds +
     # $ServiceSeconds there; scripts/install-test.ps1 checks the margin).
@@ -186,18 +209,14 @@ function Invoke-NestworkInstaller {
         }
     }
     # The firewall rule Nestwork-Mesh-In, read only (no administrator rights
-    # needed): 'present' (group Nestwork, enabled), 'missing', or 'unknown'.
+    # needed): $MeshRuleCheck in Windows PowerShell, within 10 seconds.
+    # 'present', 'disabled', 'missing' or 'unknown' (also on no answer).
     function Get-MeshRuleState {
-        try {
-            $r = @(Get-NetFirewallRule -Name 'Nestwork-Mesh-In' -PolicyStore PersistentStore -ErrorAction SilentlyContinue)
-        } catch {
-            return 'unknown'
-        }
-        if ($r.Count -eq 0) {
-            return 'missing'
-        }
-        if ($r.Count -eq 1 -and [string]$r[0].Group -ceq 'Nestwork' -and [string]$r[0].Enabled -eq 'True') {
-            return 'present'
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($MeshRuleCheck))
+        $r = Invoke-Captured -FilePath (Get-WindowsPowerShell) -Arguments "-NoProfile -NonInteractive -EncodedCommand $encoded" -Seconds 10
+        $m = [regex]::Match($r.Out, '(?m)^nestwork-rule (present|disabled|missing|unknown)\r?$')
+        if ($r.Code -eq 0 -and $m.Success) {
+            return $m.Groups[1].Value
         }
         'unknown'
     }
@@ -426,6 +445,9 @@ function Invoke-NestworkInstaller {
         $unpacked = Join-Path -Path $State.Tmp -ChildPath 'x'
         Show-Line "downloading $archive"
         try {
+            # -TimeoutSec bounds the connection and each read, not the whole
+            # download; this part runs unelevated in the person's own window,
+            # where Ctrl+C stops it.
             Invoke-WebRequest -Uri "$($BaseUrl)v$NestworkVersion/$archive" -OutFile $zip -UseBasicParsing -TimeoutSec 300
         } catch {
             Exit-Installer 1 "downloading $archive failed; nothing was installed ($($_.Exception.Message))"
@@ -494,6 +516,15 @@ function Invoke-NestworkInstaller {
         }
     }
 
+    # The 64-bit Windows PowerShell 5.1 (from 32-bit PowerShell: Sysnative).
+    function Get-WindowsPowerShell {
+        $sys = 'System32'
+        if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+            $sys = 'Sysnative'
+        }
+        Join-Path -Path ([Environment]::GetFolderPath('Windows')) -ChildPath "$sys\WindowsPowerShell\v1.0\powershell.exe"
+    }
+
     # What a non-zero exit of the elevated script means; every code the
     # elevated script uses has a sentence (scripts/install-test.ps1 checks).
     function Get-RayfishFailure([int]$Code) {
@@ -520,17 +551,33 @@ function Invoke-NestworkInstaller {
     # anything: listing a network's invites is not an open read
     # (rf:src/daemon/ipc_dispatch.rs:15-42), so Rayfish answers anyone but its
     # operator (and administrators) with "not authorized to control rayfish"
-    # (:136-145) before it looks at the network. False only on that answer.
-    function Test-RayfishOperator([string]$RayExe) {
+    # (:136-145) before it looks at the network; its operator gets "network
+    # 'nestwork-operator-check' not active" (rf:src/daemon/mesh/invite.rs:161-166),
+    # or the list should such a network exist. 'yes' and 'no' only on those
+    # answers; anything else (no answer in 10 s, another error) is 'unknown'.
+    function Get-RayfishOperator([string]$RayExe) {
         $r = Invoke-Captured -FilePath $RayExe -Arguments 'invite nestwork-operator-check list' -Seconds 10
-        -not ($r.Code -ne 0 -and ($r.Out + $r.Err) -match 'not authorized to control rayfish')
+        $text = $r.Out + $r.Err
+        if ($r.Code -eq 0 -or ($r.Code -eq 1 -and $text.Contains("network 'nestwork-operator-check' not active"))) {
+            return 'yes'
+        }
+        if ($r.Code -eq 1 -and $text.Contains('not authorized to control rayfish')) {
+            return 'no'
+        }
+        'unknown'
+    }
+
+    # When the check could not tell: how to give access by hand, no prompt.
+    function Show-OperatorHint([string]$RayExe) {
+        Show-Line "could not tell whether your account may control Rayfish. If ray says this user is not authorized, run this once in PowerShell opened as Administrator, with your account as whoami prints it: & `"$RayExe`" set-operator <account> (it replaces any other account that controlled Rayfish)"
     }
 
     # The elevated script as it goes on the command line: without comment
     # lines, blank lines and indentation (the command line holds it as UTF-16
-    # in base64, 2.7 characters per character, under Windows' 32767). The
-    # script has no here-string or block comment, so this changes no code
-    # (crates/nest-ui/src/install/tests.rs checks; X-WA2 compacts the same).
+    # in base64, 2.7 characters per character, under Windows' 32767). It
+    # changes no code: scripts/install-test.ps1 runs this function and
+    # compares the parser tokens of the script before and after (the one
+    # compactor; X-WA2 must do the same or call a copy that test checks).
     function Get-CompactScript([string]$Text) {
         $lines = foreach ($l in $Text.Replace("`r`n", "`n").Split("`n")) {
             $t = $l.TrimStart()
@@ -551,10 +598,14 @@ function Invoke-NestworkInstaller {
 
     # The rule that lets your machines in, when this run did not add it.
     function Show-RuleHint {
-        if ((Get-MeshRuleState) -ceq 'present') {
+        $rule = Get-MeshRuleState
+        if ($rule -ceq 'present') {
             return
         }
         Show-Line 'Windows Firewall may stop your machines from reaching this computer; the rule Nestwork-Mesh-In lets them in (inbound, mesh addresses 200::/7 only).'
+        if ($rule -ceq 'unknown') {
+            Show-Line 'the installer could not check whether that rule is already there; if it is, running this changes nothing.'
+        }
         Show-AdminBlock $RuleScript
     }
 
@@ -596,25 +647,25 @@ function Invoke-NestworkInstaller {
                 if ([string]$svc.Status -ne 'Running') {
                     Show-Line "Rayfish $have is installed but not running; starting it"
                     $mode = 'start'
-                } elseif (Test-RayfishOperator $rayExe) {
-                    Show-Line "Rayfish $have is installed and running"
-                    return 0
                 } else {
-                    Show-Line "Rayfish $have is running, but your account may not control it yet"
-                    $mode = 'grant'
+                    $operator = Get-RayfishOperator $rayExe
+                    if ($operator -ceq 'no') {
+                        Show-Line "Rayfish $have is running, but your account may not control it yet"
+                        $mode = 'grant'
+                    } else {
+                        Show-Line "Rayfish $have is installed and running"
+                        if ($operator -ceq 'unknown') {
+                            Show-OperatorHint $rayExe
+                        }
+                        return 0
+                    }
                 }
             }
         } elseif ($haveExe -or $null -ne $svc) {
             Show-Line "Rayfish is installed only in part; installing Rayfish $RayfishVersion again"
         }
 
-        $winDir = [Environment]::GetFolderPath('Windows')
-        $sys = 'System32'
-        if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
-            # From 32-bit PowerShell: the 64-bit Windows PowerShell.
-            $sys = 'Sysnative'
-        }
-        $psExe = Join-Path -Path $winDir -ChildPath "$sys\WindowsPowerShell\v1.0\powershell.exe"
+        $psExe = Get-WindowsPowerShell
         $command = "& {`n" + (Get-CompactScript $ElevatedScript) + "`n} '" + $sid + "' '" + $mode + "' {`n" + $RuleScript + "`n}"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $psArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
@@ -624,8 +675,8 @@ function Invoke-NestworkInstaller {
         }
         switch ($mode) {
             'start' { Show-Line 'Windows asks once for administrator permission to start Rayfish and add the firewall rule (the prompt names Windows PowerShell)' }
-            'grant' { Show-Line 'Windows asks once for administrator permission to give your account access to Rayfish and add the firewall rule (the prompt names Windows PowerShell)' }
-            default { Show-Line "installing Rayfish $RayfishVersion and the firewall rule; Windows asks once for administrator permission (the prompt names Windows PowerShell)" }
+            'grant' { Show-Line 'Windows asks once for administrator permission to make your account the one that controls Rayfish (this replaces any other account that did) and add the firewall rule (the prompt names Windows PowerShell)' }
+            default { Show-Line "installing Rayfish $RayfishVersion, making your account the one that controls it (this replaces any other account that did) and adding the firewall rule; Windows asks once for administrator permission (the prompt names Windows PowerShell)" }
         }
         $rc = Invoke-ElevatedPowerShell -FilePath $psExe -ArgumentList $psArgs
         # The rule runs only after Rayfish is set up (exit 0 or 23): its
@@ -634,8 +685,11 @@ function Invoke-NestworkInstaller {
             switch ($mode) {
                 'start' {
                     Show-Line 'Rayfish is running'
-                    if (-not (Test-RayfishOperator $rayExe)) {
+                    $operator = Get-RayfishOperator $rayExe
+                    if ($operator -ceq 'no') {
                         Show-Line 'your account may not control Rayfish yet; to give it access, run the installer again with -WithRayfish'
+                    } elseif ($operator -ceq 'unknown') {
+                        Show-OperatorHint $rayExe
                     }
                 }
                 'grant' { Show-Line 'your account may now control Rayfish' }
@@ -718,7 +772,11 @@ function Invoke-NestworkInstaller {
             Show-Line 'Nestwork was not installed here'
         }
         Show-Line 'Rayfish stays installed. To remove it: Settings > Apps > Installed apps > Rayfish > Uninstall'
-        if ((Get-MeshRuleState) -cne 'missing') {
+        $rule = Get-MeshRuleState
+        if ($rule -ceq 'unknown') {
+            Show-Line 'the Windows Firewall rule Nestwork-Mesh-In may still be there (the installer could not check). To remove it if it is:'
+            Show-AdminBlock $RuleRemove
+        } elseif ($rule -cne 'missing') {
             Show-Line 'the Windows Firewall rule Nestwork-Mesh-In stays. To remove it:'
             Show-AdminBlock $RuleRemove
         }

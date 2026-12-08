@@ -398,8 +398,9 @@ cmp -s "$tmp/elev-out.ps1" "$elev" || fail "install.ps1 does not carry the eleva
 here() { awk -v start="    \$$1 = @'" '$0 == start { inside = 1; next } inside && /^'"'"'@$/ { exit } inside { print }' "$ps1"; }
 here RuleScript >"$tmp/rule-add-out.ps1"
 here RuleRemove >"$tmp/rule-remove-out.ps1"
-cmp -s "$tmp/rule-add-out.ps1" "$tmp/rule-add.ps1" && cmp -s "$tmp/rule-remove-out.ps1" "$tmp/rule-remove.ps1" \
-    || fail "install.ps1 does not carry the firewall rule scripts unchanged"
+if ! cmp -s "$tmp/rule-add-out.ps1" "$tmp/rule-add.ps1" || ! cmp -s "$tmp/rule-remove-out.ps1" "$tmp/rule-remove.ps1"; then
+    fail "install.ps1 does not carry the firewall rule scripts unchanged"
+fi
 # No test seam: the system-calls block is the template's, no file: base.
 block() { awk '/# >>> system calls/ { inside = 1 } inside { print } /# <<< system calls/ { exit }' "$1"; }
 [[ -n "$(block "$ps_template")" && "$(block "$ps1")" == "$(block "$ps_template")" ]] || fail "install.ps1 system-calls block differs from the template"

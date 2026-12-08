@@ -35,16 +35,18 @@ $MsiSha256 = 'addfd26108a8e2bd9f8931e3a0956e50ed465d1727b967fddd26e32717a13d50'
 $SetupParent = Join-Path -Path ([Environment]::GetFolderPath('CommonApplicationData')) -ChildPath 'Nestwork'
 $RayExe = Join-Path -Path ([Environment]::GetFolderPath('ProgramFiles')) -ChildPath 'Rayfish\ray.exe'
 $Msiexec = Join-Path -Path ([Environment]::SystemDirectory) -ChildPath 'msiexec.exe'
+$Sc = Join-Path -Path ([Environment]::SystemDirectory) -ChildPath 'sc.exe'
 $ServiceName = 'rayfish'
 # A local, domain or Microsoft Entra ID user; install.ps1 checks the same.
 $SidPattern = '^S-1-(5-21|12-1)-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}\z'
 # DOMAIN\name (AzureAD\name for Entra ID): no quote, no control character.
 $AccountPattern = '^[^\\"\x00-\x1f]{1,256}\\[^\\"\x00-\x1f]{1,256}\z'
-# Time limits. Their sum (22.5 minutes) stays well under the 30 minutes
+# Time limits. Their sum (23 minutes) stays well under the 30 minutes
 # install.ps1 waits for this script (scripts/install-test.ps1 checks it).
 $DownloadSeconds = 300
 $MsiSeconds = 900
 $OperatorSeconds = 120
+$StartSeconds = 30
 $ServiceSeconds = 30
 $Elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $X64 = [Environment]::Is64BitProcess -and ([string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'X64')
@@ -117,6 +119,7 @@ function Save-Msi([string]$Path) {
     $client = New-Object -TypeName System.Net.Http.HttpClient
     $client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
     $file = $null
+    $response = $null
     try {
         $deadline = [DateTime]::UtcNow.AddSeconds($DownloadSeconds)
         $get = $client.GetAsync($MsiUrl, [Net.Http.HttpCompletionOption]::ResponseHeadersRead)
@@ -134,11 +137,15 @@ function Save-Msi([string]$Path) {
     } catch {
         return $false
     } finally {
-        # Disposing the client also stops a download still in flight.
-        $client.Dispose()
+        # A copy still running at the deadline fails once its file and the
+        # response stream are closed here; this script exits (12) right after.
+        if ($null -ne $response) {
+            $response.Dispose()
+        }
         if ($null -ne $file) {
             $file.Dispose()
         }
+        $client.Dispose()
     }
 }
 
@@ -234,7 +241,11 @@ try {
             if ($null -eq (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
                 Exit-Setup 16 'Rayfish is not installed (no rayfish service)'
             }
-            Start-Service -Name $ServiceName
+            # sc.exe asks the service to start and returns (within
+            # StartSeconds); Wait-RayfishRunning then waits at most
+            # ServiceSeconds. Start-Service would wait without a limit on a
+            # service stuck in "start pending".
+            $null = Invoke-Program -FilePath $Sc -Arguments @('start', $ServiceName) -Seconds $StartSeconds
             Wait-RayfishRunning
         }
         default { Install-Rayfish $account }

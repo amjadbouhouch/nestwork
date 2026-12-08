@@ -193,11 +193,12 @@ What it does:
 - No Start menu entry, no autostart and no app yet: start the engine with `nestwork daemon`.
 - Windows Firewall: your machines reach this computer through one rule, `Nestwork-Mesh-In`
   (inbound, from and to mesh addresses `200::/7` only, every port, no edge traversal). The
-  installer never changes the firewall without administrator rights: with `-WithRayfish` the one
-  administrator prompt adds the rule too (below); otherwise, when the rule is not there (it
-  checks, read only), it prints the fixed script to run once in PowerShell opened as
-  Administrator. `nestwork status` and `nestwork open` print the same script when the firewall
-  may block your machines.
+  installer never changes the firewall without administrator rights. With `-WithRayfish`, when
+  Rayfish needs the administrator prompt, that same prompt adds the rule too (below). When
+  Rayfish is already right there is no prompt; then, as without `-WithRayfish`, the installer
+  checks read only whether the rule is there and, if it is not (or it cannot tell), prints the
+  fixed script to run once in PowerShell opened as Administrator. `nestwork status` and
+  `nestwork open` print the same script when the firewall may block your machines.
 
 Same version already installed: it says so and does not replace `nestwork.exe`; it only deletes
 old copies left by an earlier upgrade (below) and puts the `PATH` entry back if it is missing.
@@ -236,19 +237,22 @@ without touching what it points to. With `NEST_HOME` set, that folder is not del
 it again is harmless. Rayfish stays installed; remove it with Settings > Apps > Installed apps >
 Rayfish > Uninstall. The firewall rule `Nestwork-Mesh-In` stays too: unless the installer finds
 it gone, it prints the fixed line that removes it (only a rule of that name in group `Nestwork`),
-to run once in PowerShell opened as Administrator; running it twice is harmless.
+to run once in PowerShell opened as Administrator; running it twice is harmless. When it cannot
+check (for example, a standard account may not read firewall rules), it prints that line too.
 
 **Rayfish** (`-WithRayfish`, x64 only): first, without administrator rights, it looks at
 `%ProgramFiles%\Rayfish\ray.exe` and the `rayfish` service.
 
 - The version this release names (or a newer one), running, and your account may control it
   (checked with a read-only `ray invite … list`): nothing to do, no prompt.
-- Running, but your account may not control it yet: the prompt below only runs
+- Running, but Rayfish says your account may not control it: the prompt below only runs
   `ray set-operator <your account>`.
+- Running, but the check gets no clear answer: no prompt; it prints how to run
+  `ray set-operator` yourself.
 - An older version: it updates it. A newer version: it warns and leaves it alone (never a
   downgrade).
 - The version this release names or a newer one, installed but stopped: the prompt below only
-  starts the service and waits for it. If your account still may not control it afterwards, it
+  starts the service (at most 30 seconds to ask, then at most 30 seconds to wait for it). If your account still may not control it afterwards, it
   says so; run the installer again with `-WithRayfish` to give it access.
 - `ray.exe` is there but `ray --version` cannot be read: it stops (exit 1) and changes nothing.
 
@@ -266,7 +270,8 @@ it) and one fixed word for what to do. No file of yours is run. To install or up
    done). Its log is `%ProgramData%\Nestwork\setup\msiexec.log`: kept, and named in the error,
    when the install fails or runs out of time; deleted after a good install.
 4. Runs `ray set-operator <your account>`, so your account may control Rayfish, and waits up to
-   30 seconds for the service to run.
+   30 seconds for the service to run. Rayfish has one operator account: this replaces any other
+   account that controlled it (the same holds for the prompt that only gives access).
 5. Deletes the download folder.
 
 In every case, once Rayfish is set up (installed, updated, started or given to your account),

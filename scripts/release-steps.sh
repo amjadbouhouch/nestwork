@@ -399,10 +399,14 @@ render_install_ps1() {
     # Nestwork-Mesh-In, and one line that removes it.
     [[ "$(head -n 1 "$rule")" == '& {' && "$(tail -n 1 "$rule")" == '}' ]] \
         || die "$rule is not one & { ... } block"
-    grep -qF "\$name = 'Nestwork-Mesh-In'" "$rule" && grep -qF 'New-NetFirewallRule -Name $name' "$rule" \
-        || die "$rule does not add the firewall rule Nestwork-Mesh-In"
-    [[ "$(wc -l <"$unrule")" -eq 1 ]] && grep -qE "^Get-NetFirewallRule -Name 'Nestwork-Mesh-In' .*\| Remove-NetFirewallRule\$" "$unrule" \
-        || die "$unrule does not remove the firewall rule Nestwork-Mesh-In"
+    # shellcheck disable=SC2016 # $name is PowerShell text, matched literally
+    if ! grep -qF "\$name = 'Nestwork-Mesh-In'" "$rule" || ! grep -qF 'New-NetFirewallRule -Name $name' "$rule"; then
+        die "$rule does not add the firewall rule Nestwork-Mesh-In"
+    fi
+    if [[ "$(wc -l <"$unrule")" -ne 1 ]] \
+        || ! grep -qE "^Get-NetFirewallRule -Name 'Nestwork-Mesh-In' .*\| Remove-NetFirewallRule\$" "$unrule"; then
+        die "$unrule does not remove the firewall rule Nestwork-Mesh-In"
+    fi
     for f in "$script" "$rule" "$unrule"; do
         ! grep -q '@[A-Z0-9_]*@' "$f" || die "$f holds a placeholder"
     done

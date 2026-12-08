@@ -143,35 +143,35 @@ function Get-Sha256([string]$Path) {
 # --- Fixtures -------------------------------------------------------------------
 $Fx = Join-Path -Path $Tmp -ChildPath 'fx'
 $null = New-Item -ItemType Directory -Path $Fx
-# Deny: the ray fake answers `invite <net> list` as Rayfish 0.5.21 answers a
-# user who is not its operator: InviteList is not an open read
-# (rf:src/daemon/ipc_dispatch.rs:15-42), the refusal text is :142-145, and
-# the CLI prints it and exits 1 (rf:src/cli/status.rs:57-59). The operator
-# gets the daemon's error for a network it does not have, also exit 1.
+# Answer: how the ray fake answers `invite <net> list`, as Rayfish 0.5.21
+# does. InviteList is not an open read (rf:src/daemon/ipc_dispatch.rs:15-42):
+# 'deny' is a user who is not its operator (the refusal text is :142-145);
+# 'operator' gets the daemon's error for a network it does not have
+# (rf:src/daemon/mesh/invite.rs:161-166). The CLI prints either as an error
+# block on stderr and exits 1 (rf:src/cli/status.rs:38-59). 'odd' is any
+# other answer (here: a daemon that is not running).
 $Fakes = @(
-    @{ Exe = "nestwork-$Old.exe"; Line = "nestwork $Old"; Deny = $false },
-    @{ Exe = "nestwork-$V.exe"; Line = "nestwork $V"; Deny = $false },
-    @{ Exe = "nestwork-$New.exe"; Line = "nestwork $New"; Deny = $false },
-    @{ Exe = 'ray-0.5.20.exe'; Line = 'ray 0.5.20 (00000000)'; Deny = $false },
-    @{ Exe = 'ray-0.5.21.exe'; Line = 'ray 0.5.21 (26b77034)'; Deny = $false },
-    @{ Exe = 'ray-0.5.21-noop.exe'; Line = 'ray 0.5.21 (26b77034)'; Deny = $true },
-    @{ Exe = 'ray-0.6.0.exe'; Line = 'ray 0.6.0 (11111111)'; Deny = $false },
-    @{ Exe = 'ray-bad.exe'; Line = 'Rayfish, version unknown'; Deny = $false }
+    @{ Exe = "nestwork-$Old.exe"; Line = "nestwork $Old"; Answer = 'operator' },
+    @{ Exe = "nestwork-$V.exe"; Line = "nestwork $V"; Answer = 'operator' },
+    @{ Exe = "nestwork-$New.exe"; Line = "nestwork $New"; Answer = 'operator' },
+    @{ Exe = 'ray-0.5.20.exe'; Line = 'ray 0.5.20 (00000000)'; Answer = 'operator' },
+    @{ Exe = 'ray-0.5.21.exe'; Line = 'ray 0.5.21 (26b77034)'; Answer = 'operator' },
+    @{ Exe = 'ray-0.5.21-noop.exe'; Line = 'ray 0.5.21 (26b77034)'; Answer = 'deny' },
+    @{ Exe = 'ray-0.5.21-odd.exe'; Line = 'ray 0.5.21 (26b77034)'; Answer = 'odd' },
+    @{ Exe = 'ray-0.6.0.exe'; Line = 'ray 0.6.0 (11111111)'; Answer = 'operator' },
+    @{ Exe = 'ray-bad.exe'; Line = 'Rayfish, version unknown'; Answer = 'operator' }
 )
 $compile = "`$ErrorActionPreference = 'Stop'`n"
 foreach ($f in $Fakes) {
-    $deny = 'false'
-    if ($f.Deny) {
-        $deny = 'true'
-    }
     $src = @"
 using System; using System.Threading;
-public static class FakeProgram { static bool Deny = $deny; public static int Main(string[] a) {
+public static class FakeProgram { static string Answer = "$($f.Answer)"; public static int Main(string[] a) {
   if (a.Length == 1 && a[0] == "--version") { Console.WriteLine("$($f.Line)"); return 0; }
   if (a.Length == 1 && (a[0] == "daemon" || a[0] == "shell")) { Thread.Sleep(300000); return 0; }
   if (a.Length == 3 && a[0] == "invite" && a[2] == "list") {
-    if (Deny) { Console.Error.WriteLine("error\npermission denied: this user is not authorized to control rayfish.\nGrant access from an Administrator terminal with: ray set-operator <user>"); return 1; }
-    Console.Error.WriteLine("error\nno network named " + a[1]); return 1; }
+    if (Answer == "deny") { Console.Error.WriteLine("  x error\n    permission denied: this user is not authorized to control rayfish.\n    Grant access from an Administrator terminal with: ray set-operator <user>"); return 1; }
+    if (Answer == "odd") { Console.Error.WriteLine("  x rayfish daemon is not running"); return 1; }
+    Console.Error.WriteLine("  x error\n    network '" + a[1] + "' not active"); return 1; }
   return 2; } }
 "@
     $cs = Join-Path -Path $Fx -ChildPath ($f.Exe + '.cs')
@@ -365,6 +365,10 @@ function global:Start-Process {
             [IO.File]::WriteAllText($ray, 'fake ray')
         }
     }
+    # sc.exe start: the service runs, unless it is stuck in "start pending".
+    if ($leaf -eq 'sc.exe' -and $ArgumentList[0] -eq 'start' -and (Test-State 'service') -and -not (Test-State 'service-stuck') -and -not (Test-State 'hang-sc.exe')) {
+        [IO.File]::WriteAllText((Join-Path -Path $env:NWT_STATE -ChildPath 'service'), 'Running')
+    }
     $o = [pscustomobject]@{ Handle = [IntPtr]::Zero; ExitCode = $rc; Hang = (Test-State "hang-$leaf") }
     $o | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) -not $this.Hang }
     $o
@@ -434,11 +438,17 @@ function global:Get-NetFirewallRule {
     param([string]$Name, [string]$PolicyStore)
     Write-TestCall "Get-NetFirewallRule [$Name] [$PolicyStore]"
     if ($PolicyStore -cne 'PersistentStore') { throw 'test: Get-NetFirewallRule without -PolicyStore PersistentStore' }
+    # A standard account that may not read the store (the CIM error id).
+    if (Test-State 'fw-denied') {
+        Write-Error -Message 'Access is denied.' -ErrorId 'Windows System Error 5' -Category PermissionDenied
+        return
+    }
     $all = @(Read-FwRule)
     if (-not $Name) { return $all }
     $hit = @($all | Where-Object { $_.Name -eq $Name })
     if ($hit.Count -eq 0) {
-        Write-Error -Message "No MSFT_NetFirewallRule objects found with property 'Name' equal to '$Name'.  Verify the value of the property and retry." -Category ObjectNotFound
+        # The real error id: CmdletizationQuery_NotFound_Name,Get-NetFirewallRule.
+        Write-Error -Message "No MSFT_NetFirewallRule objects found with property 'Name' equal to '$Name'.  Verify the value of the property and retry." -ErrorId 'CmdletizationQuery_NotFound_Name' -Category ObjectNotFound
         return
     }
     $hit
@@ -628,10 +638,56 @@ function Start-Engine([string]$Word) {
 function Test-Alive([int]$Id) {
     $null -ne (Get-Process -Id $Id -ErrorAction SilentlyContinue)
 }
-# The elevated script as install.ps1 launches it (nest-ui windows_compact):
-# no comment lines, blank lines or indentation.
+# The elevated script as install.ps1 launches it: install.ps1's own
+# Get-CompactScript, taken from the release render (below).
 function Get-CompactText([string]$Text) {
-    (@($Text.Split("`n") | ForEach-Object { $_.TrimStart() } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') })) -join "`n"
+    Get-CompactScript $Text
+}
+# The parser tokens of a script as "Kind Text", without comments and line
+# continuations; a run of line ends counts as one, and none at the start or
+# the end (so a dropped comment or blank line changes nothing, but a line
+# continuation that now joins two statements does). $null when it does not
+# parse.
+function Get-CodeToken([string]$Text) {
+    $tokens = $null
+    $errors = $null
+    $null = [Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tokens, [ref]$errors)
+    if (@($errors).Count -gt 0) {
+        return $null
+    }
+    $list = New-Object -TypeName System.Collections.Generic.List[string]
+    foreach ($t in $tokens) {
+        $kind = [string]$t.Kind
+        if ($kind -ceq 'Comment' -or $kind -ceq 'LineContinuation') {
+            continue
+        }
+        if ($kind -ceq 'NewLine') {
+            if ($list.Count -eq 0 -or $list[$list.Count - 1] -ceq 'NewLine') {
+                continue
+            }
+            $list.Add('NewLine')
+            continue
+        }
+        if ($kind -ceq 'EndOfInput' -and $list.Count -gt 0 -and $list[$list.Count - 1] -ceq 'NewLine') {
+            $list.RemoveAt($list.Count - 1)
+        }
+        $list.Add("$kind $($t.Text)")
+    }
+    , $list.ToArray()
+}
+# True when compacting Text keeps every code token, in order.
+function Test-CompactKeepsCode([string]$Text) {
+    $a = Get-CodeToken $Text
+    $b = Get-CodeToken (Get-CompactScript $Text)
+    if ($null -eq $a -or $null -eq $b -or $a.Count -ne $b.Count) {
+        return $false
+    }
+    for ($i = 0; $i -lt $a.Count; $i++) {
+        if ($a[$i] -cne $b[$i]) {
+            return $false
+        }
+    }
+    $true
 }
 function Get-Decoded([string]$Base64) {
     [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Base64))
@@ -673,6 +729,25 @@ try {
     Pass 'render_carries_the_elevated_script_unchanged'
     Pass 'render_carries_the_firewall_rule_scripts_unchanged'
 
+    # The one compactor is the release file's Get-CompactScript; the elevated
+    # script keeps every parser token through it (a multi-line string or a
+    # line continuation it would change fails here; so do the two samples).
+    $ast = [Management.Automation.Language.Parser]::ParseInput($prodText, [ref]$null, [ref]$null)
+    $fn = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-CompactScript' }, $true))
+    Assert ($fn.Count -eq 1) 'Get-CompactScript in the release install.ps1'
+    . ([scriptblock]::Create($fn[0].Extent.Text))
+    Assert (-not ($ElevatedText -cmatch '[^\t\n\x20-\x7e]')) 'the elevated script is not ASCII (tab, LF, printable)'
+    Assert (Test-CompactKeepsCode $ElevatedText) 'compacting the elevated script changes its code tokens'
+    Assert (-not (Test-CompactKeepsCode "`$x = 'a`n  # b'`nWrite-Output `$x`n")) 'the token check missed a multi-line string'
+    Assert (-not (Test-CompactKeepsCode "Write-Output a ```n`n  b`n")) 'the token check missed a line continuation'
+    Assert (-not (Test-CompactKeepsCode "`$x = `"a`n    b`"`n")) 'the token check missed indentation inside a string'
+    # The longest SID the script takes still fits the command line.
+    $longSid = 'S-1-5-21-4294967295-4294967295-4294967295-4294967295'
+    $longCmd = "& {`n" + (Get-CompactScript $ElevatedText) + "`n} '$longSid' 'install'" + $RuleArg
+    $longLine = "`"$($WinPs.Replace('System32', 'Sysnative'))`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($longCmd))
+    Assert ($longLine.Length -lt 28000) "UAC command line $($longLine.Length) characters (limit 32767; keep room)"
+    Pass 'compact_script_keeps_every_code_token'
+
     # The installer and the elevated script agree: the same SID pattern, a
     # sentence for every exit code, an outer wait longer than the inner
     # limits, and the minutes the messages name.
@@ -686,7 +761,11 @@ try {
         Assert ($ElevatedText -match "(?m)^#.*\b$c [A-Za-z]") "exit $c is not in the elevated script's header list"
     }
     $limit = { param($n) [int]([regex]::Match($ElevatedText, "(?m)^\`$$n = ([0-9]+)$")).Groups[1].Value }
-    $inner = (& $limit 'DownloadSeconds') + (& $limit 'MsiSeconds') + (& $limit 'OperatorSeconds') + (& $limit 'ServiceSeconds')
+    $inner = 0
+    foreach ($m in [regex]::Matches($ElevatedText, "(?m)^\`$[A-Za-z]+Seconds = ([0-9]+)$")) {
+        $inner += [int]$m.Groups[1].Value
+    }
+    Assert ((& $limit 'StartSeconds') -gt 0) 'StartSeconds limit'
     $outer = [int]([regex]::Match($tplText, "(?m)^    \`$ElevatedWaitSeconds = ([0-9]+)$")).Groups[1].Value
     Assert ($inner -gt 0 -and $outer -ge $inner + 300) "elevated limits sum to $inner s; install.ps1 waits $outer s (needs 5 minutes more)"
     Assert ($tplText.Contains("took more than $((& $limit 'DownloadSeconds') / 60) minutes")) 'download minutes in the 12 sentence'
@@ -727,6 +806,13 @@ try {
     Assert-Unchanged $before 'same version changed files'
     Assert (-not (Get-Called 'Invoke-WebRequest') -and -not (Get-Called 'Write-UserPath')) "same version downloaded or wrote PATH: $(Get-CallLog)"
     Pass 'same_version_already_installed_exit_0'
+    # Could not check the rule: the block, with "if it is there".
+    Set-State 'mesh-rule' 'unknown'
+    Invoke-Installer
+    Assert-Rc 0 'rule unknown'
+    Assert-Out 'could not check whether that rule is already there; if it is, running this changes nothing' 'unknown rule wording'
+    Assert ((Get-OutText).Contains($RuleBlock)) "rule block not printed when the check could not tell: $($script:Out)"
+    Pass 'plain_install_unknown_rule_prints_the_block'
 
     New-Case 'path-kept'
     Set-State 'userpath.json' '{"Value":"C:\\Tools;%USERPROFILE%\\bin;","Kind":"ExpandString"}'
@@ -866,12 +952,19 @@ try {
     Assert-Out 'kept .*\.nestwork' 'kept message'
     Assert-Out 'Rayfish stays installed' 'Rayfish hint'
     # The rule may be there (unknown): its removal, printed, never run.
-    Set-State 'mesh-rule' 'unknown'
+    Set-State 'mesh-rule' 'present'
     Invoke-Installer $null @('-Uninstall')
     Assert-Rc 0 'uninstall twice'
     Assert-Out 'Nestwork was not installed here' 'uninstall twice'
     Assert-Out 'the Windows Firewall rule Nestwork-Mesh-In stays' 'rule removal hint'
     Assert ((Get-OutText).Contains($UnruleBlock)) "rule removal block not printed: $($script:Out)"
+    # Could not check (a standard account may not read the rules): the
+    # removal, printed with "if it is".
+    Set-State 'mesh-rule' 'unknown'
+    Invoke-Installer $null @('-Uninstall')
+    Assert-Rc 0 'uninstall, rule unknown'
+    Assert-Out 'may still be there \(the installer could not check\)\. To remove it if it is:' 'unknown rule removal hint'
+    Assert ((Get-OutText).Contains($UnruleBlock)) "rule removal block not printed when unknown: $($script:Out)"
     Set-State 'mesh-rule' 'missing'
     Invoke-Installer $null @('-Uninstall')
     Assert-Rc 0 'uninstall three times'
@@ -1089,6 +1182,7 @@ try {
     Invoke-Installer $null @('-WithRayfish')
     Assert-Rc 0 'Rayfish current'
     Assert-Out "Rayfish $RayVer is installed and running" 'Rayfish current'
+    Assert (-not ($script:Out -match 'could not tell whether')) 'operator hint although Rayfish said "not active" (the operator)'
     Assert (-not (Get-Called 'Invoke-ElevatedPowerShell')) 'prompted although Rayfish is current'
     Assert ((Get-OutText).Contains($RuleBlock)) 'no prompt and no rule: the rule block is not printed'
     Set-State 'mesh-rule' 'present'
@@ -1116,7 +1210,25 @@ try {
     Assert ((Get-UacMode) -ceq 'start') 'stopped: not started'
     Assert-Out 'your account may not control Rayfish yet; to give it access, run the installer again with -WithRayfish' 'grant hint after start'
     Assert (([regex]::Matches((Get-CallLog), 'Invoke-ElevatedPowerShell')).Count -eq 1) 'more than one prompt'
+    # Any other answer (here: the daemon is not running): not taken as
+    # "may control it"; no prompt, one plain line on how to give access.
+    New-Case 'rayfish-operator-unknown'
+    Set-State 'sid' $Sid
+    Set-Rayfish '0.5.21-odd' 'Running'
+    Invoke-Installer $null @('-WithRayfish')
+    Assert-Rc 0 'operator check without a clear answer'
+    Assert (-not (Get-Called 'Invoke-ElevatedPowerShell')) 'prompted on an unclear operator answer'
+    Assert-Out 'could not tell whether your account may control Rayfish' 'unclear operator answer'
+    Assert-Out 'set-operator <account> \(it replaces any other account that controlled Rayfish\)' 'set-operator hint'
+    New-Case 'rayfish-stopped-operator-unknown'
+    Set-State 'sid' $Sid
+    Set-Rayfish '0.5.21-odd' 'Stopped'
+    Invoke-Installer $null @('-WithRayfish')
+    Assert-Rc 0 'started, operator unclear'
+    Assert ((Get-UacMode) -ceq 'start') 'stopped, operator unclear: not started'
+    Assert-Out 'could not tell whether your account may control Rayfish' 'unclear operator answer after start'
     Pass 'rayfish_operator_checked_read_only_grant_when_not'
+    Pass 'rayfish_operator_unclear_answer_hint_no_prompt'
 
     New-Case 'rayfish-unreadable'
     Set-State 'sid' $Sid
@@ -1182,7 +1294,7 @@ try {
     function Invoke-ElevatedCase([string]$CaseSid, [string]$Mode, [string]$Overrides, [switch]$NoRule) {
         $script:PD = Join-Path -Path $C -ChildPath 'ProgramData\Nestwork'
         $script:RayExePath = Join-Path -Path $ProgFiles -ChildPath 'Rayfish\ray.exe'
-        $o = "`$SetupParent = '$PD'`n`$RayExe = '$RayExePath'`n`$Msiexec = 'C:\fake\System32\msiexec.exe'`n`$MsiUrl = '$fastUrl'`n`$Elevated = `$true`n`$X64 = `$true`n$Overrides`n"
+        $o = "`$SetupParent = '$PD'`n`$RayExe = '$RayExePath'`n`$Msiexec = 'C:\fake\System32\msiexec.exe'`n`$Sc = 'C:\fake\System32\sc.exe'`n`$MsiUrl = '$fastUrl'`n`$Elevated = `$true`n`$X64 = `$true`n$Overrides`n"
         $i = $ElevatedText.IndexOf($marker) + $marker.Length
         # Compacted after the overrides go in, as install.ps1 launches it.
         $text = Get-CompactText ($ElevatedText.Substring(0, $i) + $o + $ElevatedText.Substring($i))
@@ -1345,11 +1457,22 @@ try {
     Set-State 'service' 'Stopped'
     Invoke-ElevatedCase $realSid 'start' ''
     Assert-Rc 0 'start'
-    Assert ((Get-Called 'Start-Service [rayfish]') -and -not (Get-Called 'Start-Process')) "start: $(Get-CallLog)"
+    Assert ((Get-Called 'Start-Process [C:\fake\System32\sc.exe] [start] [rayfish]') -and -not (Get-Called 'Start-Service') -and -not (Get-Called 'msiexec')) "start: $(Get-CallLog)"
+    # Stuck in "start pending", or sc.exe itself hanging: bounded, exit 13.
+    foreach ($stuck in @('service-stuck', 'hang-sc.exe')) {
+        Clear-CallLog
+        Set-State 'service' 'Stopped'
+        Set-State $stuck '1'
+        Invoke-ElevatedCase $realSid 'start' ''
+        Assert-Rc 13 "start, $stuck"
+        Assert (([regex]::Matches((Get-CallLog), 'Start-Sleep')).Count -eq 30) "start, ${stuck}: the wait is not bounded to 30 s"
+        Remove-Item -LiteralPath (Join-Path -Path $State -ChildPath $stuck)
+    }
     Remove-Item -LiteralPath (Join-Path -Path $State -ChildPath 'service')
     Invoke-ElevatedCase $realSid 'start' ''
     Assert-Rc 16 'start without a service'
     Pass 'elevated_grant_and_start'
+    Pass 'elevated_start_is_bounded'
 
     # L5's rule, run by the elevated script after Rayfish (grant: the
     # shortest Rayfish step). An earlier rule of that name in group Nestwork
@@ -1385,6 +1508,24 @@ try {
     Assert ((Get-Called '[set-operator]') -and (Get-FwText) -ceq $before) "other group's rule changed or Rayfish step skipped: $(Get-FwText)"
     Assert (-not (Get-Called 'Set-NetFirewallRule') -and -not (Get-Called 'New-NetFirewallRule')) 'rule written over another group'
     Pass 'elevated_rule_of_another_group_stops_with_a_clear_error'
+
+    # install.ps1's read-only rule check ($MeshRuleCheck, run by
+    # Get-MeshRuleState in Windows PowerShell): not found is 'missing'; an
+    # access-denied error or a rule of another group is 'unknown'.
+    $checkText = ([regex]::Match($prodText, "(?s)\n    \`$MeshRuleCheck = @'\n(.*?)\n'@\n")).Groups[1].Value
+    Assert ($checkText.Contains('nestwork-rule')) 'MeshRuleCheck in the release install.ps1'
+    New-Case 'rule-check'
+    $onRule = [pscustomobject]@{ Name = 'Nestwork-Mesh-In'; DisplayName = 'Nestwork: your machines over Rayfish'; Group = 'Nestwork'; Enabled = 'True'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'; Protocol = 'Any'; LocalAddress = '200::/7'; RemoteAddress = '200::/7'; EdgeTraversalPolicy = 'Block' }
+    foreach ($ck in @(@{ Rules = @(); Want = 'missing' }, @{ Rules = @($otherRule, $onRule); Want = 'present' }, @{ Rules = @($oldRule); Want = 'disabled' }, @{ Rules = @($squat); Want = 'unknown' }, @{ Rules = @($onRule); Denied = $true; Want = 'unknown' })) {
+        Set-FwRuleList $ck.Rules
+        if ($ck.ContainsKey('Denied')) {
+            Set-State 'fw-denied' '1'
+        }
+        Invoke-CaseText $checkText
+        Assert-Rc 0 "rule check, want $($ck.Want)"
+        Assert ((Get-OutText).Trim() -ceq "nestwork-rule $($ck.Want)") "rule check: $($script:Out), want $($ck.Want)"
+    }
+    Pass 'rule_check_tells_missing_from_access_denied'
 
     # L5's removal, as -Uninstall prints it: twice is no error; a rule of
     # that name in another group stays.

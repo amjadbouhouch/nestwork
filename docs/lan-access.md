@@ -247,8 +247,11 @@ To run it:
 You can run it again. It then updates the rule and does not add a second one. It stops, and
 changes nothing, if a rule from another group already has the name `Nestwork-Mesh-In`.
 
-A later Windows installer (`install.ps1 -WithRayfish`) will add this rule. The install page
-([install.md](install.md)) will then give the details.
+The Windows installer adds this rule for you when you install with `install.ps1 -WithRayfish`
+and Windows asks for administrator permission (the same prompt that sets up Rayfish). Without
+`-WithRayfish`, or when Rayfish is already set up and no prompt is needed, the installer prints
+this script for you to run; it does not change the firewall itself. Details:
+[install.md, section 9](install.md#9-windows-installps1).
 
 To remove the rule, run this in PowerShell opened as Administrator:
 
