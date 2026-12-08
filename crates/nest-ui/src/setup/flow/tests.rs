@@ -452,10 +452,9 @@ fn done_texts_say_what_opening_did() {
              127.0.0.1 (localhost) stay private. {join}"
         )
     };
-    let invite = "Only machines you invite or let in can join \u{201C}home\u{201D}.";
+    let invite = "Machines join \u{201C}home\u{201D} with an invite or your approval, and so \
+                  can the other devices of anyone already on it.";
     let coordinator = "Who can join \u{201C}home\u{201D} is up to its coordinator.";
-    let until = "Until it is open, the other machines on it reach only the services you share \
-                 one by one (`nestwork share <port>`).";
 
     assert_eq!(
         done_of(Some(created("home", OpenStep::Opened)), true),
@@ -502,16 +501,17 @@ fn done_texts_say_what_opening_did() {
         done_of(Some(created("home", OpenStep::Blocked { denies: 1 })), true),
         format!(
             "{created_home}Your network works, but it was not opened: a deny rule in this Mac's \
-             Rayfish firewall stops some traffic from machines on \u{201C}home\u{201D}, and \
-             opening would override it. {until} `ray firewall show` lists the rules. To open it \
-             anyway, run `nestwork open <network> --override-deny` (network \
+             Rayfish firewall applies to some machines on \u{201C}home\u{201D}, and opening \
+             would override it, so nothing was changed. `ray firewall show` lists the rules. To \
+             open it anyway, run `nestwork open <network> --override-deny` (network \
              \u{201C}home\u{201D})."
         )
     );
     assert!(
         done_of(Some(joined("home", OpenStep::Blocked { denies: 3 })), true).contains(
-            "it was not opened: 3 deny rules in this Mac's Rayfish firewall stop some traffic \
-             from machines on \u{201C}home\u{201D}, and opening would override them."
+            "it was not opened: 3 deny rules in this Mac's Rayfish firewall apply to some \
+             machines on \u{201C}home\u{201D}, and opening would override them, so nothing was \
+             changed."
         )
     );
     assert_eq!(
@@ -524,19 +524,20 @@ fn done_texts_say_what_opening_did() {
         ),
         format!(
             "{created_home}Your network works, but opening it failed: firewall add timed out \
-             after 5s. {until} Try again with `nestwork open <network>` (network \
-             \u{201C}home\u{201D})."
+             after 5s. Other machines may not reach the services on this Mac yet. Try again with \
+             `nestwork open <network>` (network \u{201C}home\u{201D})."
         )
     );
 }
 
-/// Every text in backticks is a fixed command; a network name (here one
-/// another machine chose, with command-like text) only ever appears as a
-/// quoted label outside it (REVIEW.md "No peer-supplied text inside a
+/// Every text in backticks is a fixed command; a network name or a Rayfish
+/// reason (here ones another machine could choose, with command-like text
+/// and backticks) only ever appears as a quoted label outside it, its
+/// backticks shown as `'` (REVIEW.md "No peer-supplied text inside a
 /// command").
 #[test]
 fn no_network_name_inside_a_command() {
-    const HOSTILE: &str = "home; rm -rf ~ $(x)";
+    const HOSTILE: &str = "home`; rm -rf ~ `$(x)";
     let fixed = [
         "nestwork close <network>",
         "nestwork open <network>",
@@ -549,7 +550,9 @@ fn no_network_name_inside_a_command() {
         OpenStep::AlreadyOpen { closable: true },
         OpenStep::AlreadyOpen { closable: false },
         OpenStep::Blocked { denies: 2 },
-        OpenStep::Failed(format!("network {HOSTILE:?} not found")),
+        OpenStep::Failed(format!(
+            "network {HOSTILE:?} not found; run `nestwork open {HOSTILE}`"
+        )),
     ];
     let mut texts = vec![done_of(Some(NetworkDone::Queued), true)];
     for o in outcomes {
@@ -568,6 +571,18 @@ fn no_network_name_inside_a_command() {
         assert_eq!(text.matches('`').count() % 2, 0, "{text}");
         assert!(!text.contains('\n'), "{text}");
     }
+    let text = done_of(
+        Some(joined(HOSTILE, OpenStep::Failed("x `ray leave` y".into()))),
+        true,
+    );
+    assert!(
+        text.contains("Joined \u{201C}home'; rm -rf ~ '$(x)\u{201D}"),
+        "{text}"
+    );
+    assert!(
+        text.contains("opening it failed: x 'ray leave' y."),
+        "{text}"
+    );
 }
 
 /// The name and Rayfish's reason are cleaned for the page.
@@ -582,7 +597,7 @@ fn done_text_cleans_names_and_reasons() {
     );
     assert!(text.contains("Joined \u{201C}ho?me?\u{201D}"), "{text}");
     assert!(
-        text.contains("opening it failed: bad??reason. Until"),
+        text.contains("opening it failed: bad??reason. Other machines"),
         "{text}"
     );
     assert!(!text.chars().any(|c| c.is_control() || is_unsafe_char(c)));
@@ -738,7 +753,7 @@ fn fake() -> FakeRay {
 /// lists `name` too, while the roster the fake checks `Create` against stays
 /// `before` (else it would refuse `name` as already active,
 /// rf:src/daemon/network_registry.rs:1371-1383).
-fn listed_next(ray: &FakeRay, before: FakeStatus, name: &str, role: RayRole) {
+fn next_status_lists(ray: &FakeRay, before: FakeStatus, name: &str, role: RayRole) {
     ray.once(
         Kind::status(),
         Reply::status(before.clone().network(network(name, role, vec![]))),
@@ -887,7 +902,7 @@ async fn create_checks_and_rayfish_errors() {
         "a failed create opens nothing"
     );
     ray.take_requests();
-    listed_next(&ray, home(), "lab", RayRole::Coordinator);
+    next_status_lists(&ray, home(), "lab", RayRole::Coordinator);
     assert!(matches!(
         create(&admin(&ray), "lab").await,
         Ok(NetworkDone::Created { name, opened: OpenStep::Opened, .. }) if name == "lab"
@@ -934,7 +949,7 @@ fn done_after(result: Result<NetworkDone, StepError>) -> String {
 #[tokio::test]
 async fn create_opens_the_network() {
     let ray = fake();
-    listed_next(&ray, home(), "lab", RayRole::Coordinator);
+    next_status_lists(&ray, home(), "lab", RayRole::Coordinator);
     let done = create(&admin(&ray), "lab").await.unwrap();
     assert!(
         matches!(&done, NetworkDone::Created { name, opened: OpenStep::Opened, .. } if name == "lab"),
@@ -953,7 +968,7 @@ async fn create_opens_the_network() {
         "{text}"
     );
     assert!(
-        text.contains("Only machines you invite or let in can join"),
+        text.contains("with an invite or your approval, and so can the other devices"),
         "{text}"
     );
 }
@@ -966,7 +981,7 @@ async fn join_opens_the_network() {
         join_kind(),
         Reply::joined("work", "fd00:2::5".parse().unwrap()),
     );
-    listed_next(&ray, home(), "work", RayRole::Member);
+    next_status_lists(&ray, home(), "work", RayRole::Member);
     let done = join(&admin(&ray), &invite_code(7, 8, 9)).await.unwrap();
     assert_eq!(
         done,
@@ -1011,7 +1026,7 @@ async fn queued_join_opens_nothing() {
 #[tokio::test]
 async fn open_timeout_still_counts_as_done() {
     let ray = fake();
-    listed_next(&ray, home(), "lab", RayRole::Coordinator);
+    next_status_lists(&ray, home(), "lab", RayRole::Coordinator);
     ray.once(firewall_add_kind(), Reply::hang());
     let admin = RayAdmin::new(RayClient::new(ray.socket()).with_timeout(Duration::from_secs(1)))
         .with_socket_owner(SocketOwner::CurrentUser);
@@ -1031,7 +1046,7 @@ async fn open_timeout_still_counts_as_done() {
         "{text}"
     );
     assert!(
-        text.contains("Until it is open, the other machines on it reach only the services"),
+        text.contains("Other machines may not reach the services on this Mac yet."),
         "{text}"
     );
     assert!(
@@ -1048,7 +1063,7 @@ async fn open_refused_still_counts_as_done() {
         join_kind(),
         Reply::joined("work", "fd00:2::5".parse().unwrap()),
     );
-    listed_next(&ray, home(), "work", RayRole::Member);
+    next_status_lists(&ray, home(), "work", RayRole::Member);
     // The operator changed between the join and the open: Rayfish's own
     // refusal of a change (rf:src/daemon/ipc_dispatch.rs:126-139).
     ray.once(firewall_add_kind(), Reply::error(NOT_OPERATOR_MESSAGE));
@@ -1073,7 +1088,7 @@ async fn open_refused_still_counts_as_done() {
     };
     assert!(
         text.contains(
-            "opening it failed: Rayfish did not let your account change its firewall. Until"
+            "opening it failed: Rayfish did not let your account change its firewall. Other"
         ),
         "{text}"
     );
@@ -1087,7 +1102,7 @@ async fn deny_rule_blocks_the_open_and_nothing_is_sent() {
     // `ray firewall add deny in tcp --port 22`: every network.
     ray.add_rule(FakeRule::new(Direction::In, FwAction::Deny, Protocol::Tcp).ports(22, 22));
     let before = ray.firewall_rules();
-    listed_next(&ray, home(), "lab", RayRole::Coordinator);
+    next_status_lists(&ray, home(), "lab", RayRole::Coordinator);
     let done = create(&admin(&ray), "lab").await.unwrap();
     assert!(
         matches!(
@@ -1125,7 +1140,7 @@ async fn left_over_rule_means_already_open_and_still_warns() {
     // (rf:src/daemon/network_registry.rs:958-970, 1048-1062).
     ray.add_rule(FakeRule::open("home"));
     let before = ray.firewall_rules();
-    listed_next(&ray, none, "home", RayRole::Coordinator);
+    next_status_lists(&ray, none, "home", RayRole::Coordinator);
     let done = create(&admin(&ray), "home").await.unwrap();
     assert!(
         matches!(
@@ -1159,7 +1174,7 @@ async fn left_over_rule_means_already_open_and_still_warns() {
 async fn open_by_other_settings_does_not_offer_close() {
     let ray = fake();
     ray.add_rule(FakeRule::new(Direction::In, FwAction::Allow, Protocol::Any));
-    listed_next(&ray, home(), "lab", RayRole::Coordinator);
+    next_status_lists(&ray, home(), "lab", RayRole::Coordinator);
     let done = create(&admin(&ray), "lab").await.unwrap();
     assert!(
         matches!(

@@ -21,7 +21,7 @@
 //!   anything is sent; its errors are fixed texts that never quote the code.
 //!   [`join`] logs and returns nothing that holds the code.
 //! - A network the flow creates or joins is opened to its machines right
-//!   after (plan-lan-access §2.3, [`open_after`]): with the same `RayAdmin`,
+//!   after (plan-lan-access §2.3, `open_after`): with the same `RayAdmin`,
 //!   so no new admin prompt, and never over a deny rule. Whatever the open
 //!   does, the network step counts as done; the done screen says what
 //!   happened ([`OpenStep`]). A queued join opens nothing.
@@ -208,7 +208,7 @@ pub enum NetworkDone {
     Queued,
 }
 
-/// What opening the network did after Create or Join ([`open_after`]).
+/// What opening the network did after Create or Join (`open_after`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenStep {
     /// The open rule was added.
@@ -247,7 +247,7 @@ impl StepError {
 }
 
 /// Create the network `name` (closed, this Mac coordinates it), then open
-/// it ([`open_after`]). The name is checked by `create_network` (Rayfish's
+/// it (`open_after`). The name is checked by `create_network` (Rayfish's
 /// label rule, `any` reserved) before anything is sent.
 pub async fn create(admin: &RayAdmin, name: &str) -> Result<NetworkDone, StepError> {
     match admin.create_network(name, None).await {
@@ -274,7 +274,7 @@ pub async fn create(admin: &RayAdmin, name: &str) -> Result<NetworkDone, StepErr
 }
 
 /// Join with the code the user pasted, then open the network once joined
-/// ([`open_after`]; a queued join opens nothing). Decoded locally first
+/// (`open_after`; a queued join opens nothing). Decoded locally first
 /// ([`code_from_input`]): a bad code sends nothing. The raw text is not kept
 /// past the decode; only the code's length is logged (by `RayAdmin::join`).
 pub async fn join(admin: &RayAdmin, raw: &str) -> Result<NetworkDone, StepError> {
@@ -297,7 +297,7 @@ pub async fn join(admin: &RayAdmin, raw: &str) -> Result<NetworkDone, StepError>
 /// (`RayAdmin::open_network`, never `override_deny`), with the `admin` the
 /// step used: the same rights, no new admin prompt. Never fails the step:
 /// every outcome is an [`OpenStep`] for the done screen.
-pub async fn open_after(admin: &RayAdmin, network: &str) -> OpenStep {
+async fn open_after(admin: &RayAdmin, network: &str) -> OpenStep {
     match admin.open_network(network, false).await {
         Ok(OpenOutcome::Opened { .. }) => OpenStep::Opened,
         Ok(OpenOutcome::AlreadyOpen(access)) => OpenStep::AlreadyOpen {
@@ -306,10 +306,13 @@ pub async fn open_after(admin: &RayAdmin, network: &str) -> OpenStep {
         Ok(OpenOutcome::BlockedByDeny(rules)) => OpenStep::Blocked {
             denies: rules.len(),
         },
-        Err(e) => OpenStep::Failed(match Refusal::of(&e) {
-            Some(_) => "Rayfish did not let your account change its firewall".to_owned(),
-            None => clean_message(&e.to_string()),
-        }),
+        // Rayfish refused the `FirewallAdd` (not the operator, or in app
+        // mode not the user who connected the app): plain words instead of
+        // the CLI hint. Every other error keeps its own cleaned text.
+        Err(NestError::RayPermission { .. }) => {
+            OpenStep::Failed("Rayfish did not let your account change its firewall".to_owned())
+        }
+        Err(e) => OpenStep::Failed(clean_message(&e.to_string())),
     }
 }
 
@@ -759,8 +762,8 @@ fn done_text(network: Option<&NetworkDone>, active: bool) -> String {
         }) => format!(
             "Created the network \u{201C}{}\u{201D}; this Mac ({}) coordinates it. Add devices \
              with \u{201C}Add a device…\u{201D} in the menu. {}",
-            clean_name(name),
-            clean_name(my_ipv6),
+            label(name),
+            label(my_ipv6),
             open_text(name, opened, Who::Coordinator)
         ),
         Some(NetworkDone::Joined {
@@ -769,8 +772,8 @@ fn done_text(network: Option<&NetworkDone>, active: bool) -> String {
             opened,
         }) => format!(
             "Joined \u{201C}{}\u{201D}. This Mac's address there is {}. {}",
-            clean_name(network),
-            clean_name(my_ipv6),
+            label(network),
+            label(my_ipv6),
             open_text(network, opened, Who::Member)
         ),
         Some(NetworkDone::Queued) => "Waiting for a coordinator to admit this Mac. The menu \
@@ -786,11 +789,27 @@ fn done_text(network: Option<&NetworkDone>, active: bool) -> String {
     text
 }
 
+/// Text from Rayfish or another machine (a name, an address, a reason) for
+/// the done screen: cleaned ([`clean_message`]: no control or invisible
+/// characters, capped), and a backtick shown as `'`, so it can never open or
+/// close what looks like a command.
+fn shown(s: &str) -> String {
+    clean_message(s).replace('`', "'")
+}
+
+/// A name or address: [`shown`], capped like [`clean_name`].
+fn label(s: &str) -> String {
+    clean_name(s).replace('`', "'")
+}
+
 /// Whose network it is, for who decides who may join it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Who {
-    /// This Mac created it: closed, joiners need an invite or approval
-    /// (`create_network` makes it `Restricted`).
+    /// This Mac created it: `create_network` makes it `Restricted`. Rayfish
+    /// then admits a machine with an invite (rf:src/daemon/mesh/accept.rs:514-518)
+    /// or an approval (:500-512, queued at :545), and with neither a device
+    /// of this Mac's owner (`owner_admits`, :95-100) or of a user already on
+    /// the network (`member_admits`, :102-115; both used at :528-541).
     Coordinator,
     /// This Mac joined it: its coordinator decides.
     Member,
@@ -800,9 +819,7 @@ enum Who {
 /// (plan-lan-access §2.6) when it is open, else why not and the command.
 /// The name is a quoted label only, never inside a command.
 fn open_text(network: &str, opened: &OpenStep, who: Who) -> String {
-    let net = format!("\u{201C}{}\u{201D}", clean_name(network));
-    let until = "Until it is open, the other machines on it reach only the services you share \
-                 one by one (`nestwork share <port>`).";
+    let net = format!("\u{201C}{}\u{201D}", label(network));
     match opened {
         OpenStep::Opened => format!(
             "{} To close it again, run `nestwork close <network>` (network {net}); it also \
@@ -821,22 +838,22 @@ fn open_text(network: &str, opened: &OpenStep, who: Who) -> String {
             warning(&net, "can reach", who)
         ),
         OpenStep::Blocked { denies } => {
-            let (rules, stop, them) = if *denies == 1 {
-                ("a deny rule".to_owned(), "stops", "it")
+            let (rules, apply, them) = if *denies == 1 {
+                ("a deny rule".to_owned(), "applies", "it")
             } else {
-                (format!("{denies} deny rules"), "stop", "them")
+                (format!("{denies} deny rules"), "apply", "them")
             };
             format!(
                 "Your network works, but it was not opened: {rules} in this Mac's Rayfish \
-                 firewall {stop} some traffic from machines on {net}, and opening would \
-                 override {them}. {until} `ray firewall show` lists the rules. To open it \
+                 firewall {apply} to some machines on {net}, and opening would override {them}, \
+                 so nothing was changed. `ray firewall show` lists the rules. To open it \
                  anyway, run `nestwork open <network> --override-deny` (network {net})."
             )
         }
         OpenStep::Failed(why) => format!(
-            "Your network works, but opening it failed: {}. {until} Try again with \
-             `nestwork open <network>` (network {net}).",
-            clean_message(why.trim_end_matches('.'))
+            "Your network works, but opening it failed: {}. Other machines may not reach the \
+             services on this Mac yet. Try again with `nestwork open <network>` (network {net}).",
+            shown(why.trim_end_matches('.'))
         ),
     }
 }
@@ -845,7 +862,10 @@ fn open_text(network: &str, opened: &OpenStep, who: Who) -> String {
 /// quoted label, `reach` "can now reach" or "can reach".
 fn warning(net: &str, reach: &str, who: Who) -> String {
     let join = match who {
-        Who::Coordinator => format!("Only machines you invite or let in can join {net}."),
+        Who::Coordinator => format!(
+            "Machines join {net} with an invite or your approval, and so can the other devices \
+             of anyone already on it."
+        ),
         Who::Member => format!("Who can join {net} is up to its coordinator."),
     };
     format!(
