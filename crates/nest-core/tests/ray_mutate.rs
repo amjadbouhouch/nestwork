@@ -1,11 +1,12 @@
 //! `nest_core::ray::mutate` against the strict fake daemon: every request is
-//! asserted field by field with `take_requests()`. Slice S2.
+//! asserted field by field with `take_requests()`. Slice S2. Windows
+//! (X-W2): the same tests over the fake's named pipe; the Unix socket-owner
+//! checks stay Unix-only (on Windows `ray_proto::ipc::connect()` checks the
+//! pipe owner; its error mapping is unit-tested in `ray::client`).
 
-// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
-// fake Rayfish, test SSH server, engines or Unix sockets.
-#![cfg(unix)]
-
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,7 @@ fn changes(ray: &FakeRay) -> Vec<IpcMessage> {
         .collect()
 }
 
+#[cfg(unix)]
 fn running_as_root(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.uid() == 0)
 }
@@ -250,6 +252,7 @@ async fn join_times_out_after_join_timeout() {
 // ---------------------------------------------------------------------------
 // socket checks
 
+#[cfg(unix)]
 #[tokio::test]
 async fn socket_owned_by_non_root_refuses_mutation_but_reads_work() {
     let ray = fake();
@@ -287,6 +290,7 @@ async fn socket_owned_by_non_root_refuses_mutation_but_reads_work() {
     assert!(strict.client().status().await.is_ok());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn symlinked_socket_is_refused() {
     let ray = fake();
@@ -324,6 +328,22 @@ async fn symlinked_socket_is_refused() {
     );
 }
 
+/// Windows twin of the socket checks: a change aimed at a path that is not
+/// a pipe sends nothing and says Rayfish is not running. (A shipped build
+/// ignores the path and opens only Rayfish's pipe; see `ray::client`.)
+#[cfg(windows)]
+#[tokio::test]
+async fn change_to_a_path_that_is_not_a_pipe_sends_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ray.sock");
+    std::fs::write(&file, b"").unwrap();
+    let a = RayAdmin::new(RayClient::new(&file));
+    let code = InviteCode::parse(&invite_code(200, 7, 9)).unwrap();
+    let err = a.join(&code, JoinOptions::default()).await.unwrap_err();
+    assert!(matches!(err, NestError::RayUnavailable { .. }), "{err:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"", "bytes reached the file");
+}
+
 // ---------------------------------------------------------------------------
 // permission
 
@@ -339,10 +359,22 @@ async fn operator_not_set_gives_permission_hint() {
         NestError::RayPermission { hint } => assert_eq!(hint, OPERATOR_FIX),
         other => panic!("{other:?}"),
     }
+    #[cfg(unix)]
     assert!(
         err.to_string().contains("sudo ray set-operator $USER"),
         "{err}"
     );
+    // Windows: Rayfish's own refusal names an Administrator terminal
+    // (rf:src/daemon/ipc_dispatch.rs:140-145); so does the hint, never sudo.
+    #[cfg(windows)]
+    {
+        let text = err.to_string();
+        assert!(
+            text.contains("In a terminal opened as Administrator, run `ray set-operator <your Windows user name>`"),
+            "{text}"
+        );
+        assert!(!text.contains("sudo"), "{text}");
+    }
     // The fake refused like Rayfish: the request reached it and was denied.
     assert_eq!(ray.request_kinds(), ["Status", "InviteCreate"]);
     // Reads stay open for a non-operator.

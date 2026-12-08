@@ -1,11 +1,10 @@
-//! The local stream the control and link sockets use, and the Rayfish client.
-//! Slice X-W0. High review (control boundary).
+//! The local stream the control and link sockets use. Slice X-W0. High review (control boundary).
 //!
 //! Unix: Unix-domain sockets ([`tokio::net::UnixListener`]/`UnixStream`).
 //!
 //! Windows has none of these transports yet: the control pipe comes with
-//! X-W1, the Rayfish pipe client with X-W2, nest-link over loopback TCP with
-//! X-W3 (plan-xplat §2.3). Until then [`Listener`] and [`Stream`] are
+//! X-W1, nest-link over loopback TCP with X-W3 (plan-xplat §2.3). The
+//! Rayfish client has its own pipe (`ray::client`, X-W2). Until then [`Listener`] and [`Stream`] are
 //! placeholders with no constructor: no value of them is ever made, so the
 //! shared accept and serve code compiles unchanged and never runs, and every
 //! way in (binding, connecting) returns
@@ -16,9 +15,6 @@
 pub use self::unsupported::{Listener, Stream};
 #[cfg(unix)]
 pub use tokio::net::{UnixListener as Listener, UnixStream as Stream};
-
-#[cfg(windows)]
-pub(crate) use self::unsupported::RAYFISH_NOT_YET;
 
 /// [`NestError::Unsupported`](crate::error::NestError::Unsupported) text for
 /// the engine's own sockets (used on every OS: `Engine::start` checks with
@@ -35,11 +31,6 @@ mod unsupported {
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     use super::ENGINE_NOT_YET;
-
-    /// [`NestError::Unsupported`](crate::error::NestError::Unsupported) text
-    /// for the Rayfish client.
-    pub(crate) const RAYFISH_NOT_YET: &str =
-        "talking to Rayfish (status, peers, networks, invites) is not yet on Windows";
 
     fn not_yet() -> io::Error {
         io::Error::new(io::ErrorKind::Unsupported, ENGINE_NOT_YET)

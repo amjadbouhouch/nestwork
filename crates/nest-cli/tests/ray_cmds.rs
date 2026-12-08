@@ -4,10 +4,10 @@
 //! Golden files live in `tests/golden/`. To regenerate after a deliberate
 //! output change: `UPDATE_GOLDEN=1 cargo test -p nest-cli --test ray_cmds`,
 //! then review the diff.
-
-// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
-// fake Rayfish, test SSH server, engines or Unix sockets.
-#![cfg(unix)]
+//!
+//! Windows (X-W2): the same tests against the fake's named pipe (the test
+//! build of `nestwork` has nest-core's `test-boundary`; a shipped one
+//! ignores `NEST_RAY_SOCKET`).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

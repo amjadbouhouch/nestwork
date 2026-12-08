@@ -49,10 +49,17 @@
 //! hostname rules, name already in use (roster networks, inactive networks,
 //! networks created here); then the fake creates the network or flips its
 //! data plane ([`FakeRay::set_active`]) and answers with Rayfish's texts.
-
-// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
-// the fake daemon listens on a Unix socket.
-#![cfg(unix)]
+//!
+//! **Transport.** Unix: a Unix socket in its own temp dir. Windows (X-W2):
+//! a named pipe on a fresh random name (`\\.\pipe\nestwork-fake-ray-…`),
+//! served like Rayfish serves `\\.\pipe\rayfish`: the first instance is
+//! created with `first_pipe_instance` (a name already taken fails the fake's
+//! start instead of sharing it; rf:src/daemon/mesh/bootstrap.rs:1700-1703),
+//! and a new instance is made after each connection
+//! (rf:src/daemon/mesh/bootstrap.rs:1632-1657). [`FakeRay::socket`] returns
+//! the pipe name; `nest_core` opens it only in builds with its
+//! `test-boundary` feature. The texts Rayfish words per OS (the operator
+//! refusal, [`NOT_OPERATOR_MESSAGE`]) follow the OS the fake runs on.
 
 use std::collections::{HashMap, VecDeque};
 use std::mem::Discriminant;
@@ -70,8 +77,9 @@ use ray_proto::ipc::{
     NodeStatus, PeerState, PeerStatus, PendingRequestInfo, SshAllowView,
 };
 use ray_proto::{Action as FwAction, Direction, GroupMode, Protocol};
+#[cfg(unix)]
 use tempfile::TempDir;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 /// The `ray_proto` types tests usually need, so test crates (e.g. nest-cli)
 /// need no `ray-proto` dependency of their own.
@@ -328,6 +336,7 @@ struct Shared {
 
 /// A running fake daemon. See the module docs.
 pub struct FakeRay {
+    #[cfg(unix)]
     _dir: TempDir,
     socket: PathBuf,
     shared: Arc<Shared>,
@@ -339,28 +348,45 @@ pub struct FakeRay {
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl FakeRay {
-    /// Bind a socket in a fresh temp dir and start serving. Panics on setup
-    /// failure (test helper).
+    /// Bind a socket in a fresh temp dir (Unix) or a pipe on a fresh name
+    /// (Windows) and start serving. Panics on setup failure (test helper).
     pub fn start() -> Self {
-        // Short prefix: Unix socket paths are limited to ~104 bytes on macOS.
-        let dir = tempfile::Builder::new()
-            .prefix("nwray")
-            .tempdir()
-            .expect("temp dir");
-        let socket = dir.path().join("ray.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind fake ray");
-        listener.set_nonblocking(true).expect("nonblocking");
+        #[cfg(unix)]
+        let (dir, socket, listener) = {
+            // Short prefix: Unix socket paths are limited to ~104 bytes on macOS.
+            let dir = tempfile::Builder::new()
+                .prefix("nwray")
+                .tempdir()
+                .expect("temp dir");
+            let socket = dir.path().join("ray.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind fake ray");
+            listener.set_nonblocking(true).expect("nonblocking");
+            (dir, socket, listener)
+        };
+        #[cfg(windows)]
+        let (socket, listener) = {
+            let name = unique_pipe_name("ray");
+            (PathBuf::from(&name), name)
+        };
 
         let shared = Arc::new(Shared::default());
         let (stop, stopped) = oneshot::channel();
+        let (ready, is_ready) = std::sync::mpsc::channel();
         let thread = {
             let shared = shared.clone();
             std::thread::Builder::new()
                 .name("fake-ray".into())
-                .spawn(move || serve(listener, shared, stopped))
+                .spawn(move || serve(listener, shared, stopped, ready))
                 .expect("spawn fake ray")
         };
+        // The pipe exists only once its first instance is created, on the
+        // fake's runtime; a client started before that would see "missing".
+        is_ready
+            .recv()
+            .expect("fake ray thread")
+            .expect("listen fake ray");
         Self {
+            #[cfg(unix)]
             _dir: dir,
             socket,
             shared,
@@ -369,7 +395,8 @@ impl FakeRay {
         }
     }
 
-    /// Path to point `NEST_RAY_SOCKET` / `RayClient::new` at.
+    /// Path (Unix) or pipe name (Windows) to point `NEST_RAY_SOCKET` /
+    /// `RayClient::new` at.
     pub fn socket(&self) -> &Path {
         &self.socket
     }
@@ -689,34 +716,105 @@ impl Drop for FakeRay {
     }
 }
 
+/// What [`serve`] listens on: a bound Unix socket, or a pipe name.
+#[cfg(unix)]
+type Listen = std::os::unix::net::UnixListener;
+#[cfg(windows)]
+type Listen = String;
+
 fn serve(
-    listener: std::os::unix::net::UnixListener,
+    listener: Listen,
     shared: Arc<Shared>,
-    mut stopped: oneshot::Receiver<()>,
+    stopped: oneshot::Receiver<()>,
+    ready: std::sync::mpsc::Sender<std::io::Result<()>>,
 ) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("fake ray runtime");
-    rt.block_on(async move {
-        let listener = tokio::net::UnixListener::from_std(listener).expect("tokio listener");
-        loop {
-            tokio::select! {
-                _ = &mut stopped => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    shared.connections.fetch_add(1, Ordering::SeqCst);
-                    tokio::spawn(handle(stream, shared.clone()));
-                }
-            }
-        }
-    });
+    rt.block_on(accept_loop(listener, shared, stopped, ready));
     // Dropping the runtime cancels hung connection tasks.
     rt.shutdown_timeout(Duration::from_millis(100));
 }
 
-async fn handle(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
+#[cfg(unix)]
+async fn accept_loop(
+    listener: Listen,
+    shared: Arc<Shared>,
+    mut stopped: oneshot::Receiver<()>,
+    ready: std::sync::mpsc::Sender<std::io::Result<()>>,
+) {
+    let listener = match tokio::net::UnixListener::from_std(listener) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    loop {
+        tokio::select! {
+            _ = &mut stopped => break,
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue };
+                shared.connections.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(handle(stream, shared.clone()));
+            }
+        }
+    }
+}
+
+/// Rayfish's pipe loop (rf:src/daemon/mesh/bootstrap.rs:1611-1660): one
+/// instance waits; once a client connects, a new instance is created and the
+/// connected one is served. The first instance claims the name
+/// (`first_pipe_instance`, rf:src/daemon/mesh/bootstrap.rs:1700-1703).
+#[cfg(windows)]
+async fn accept_loop(
+    name: Listen,
+    shared: Arc<Shared>,
+    mut stopped: oneshot::Receiver<()>,
+    ready: std::sync::mpsc::Sender<std::io::Result<()>>,
+) {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let mut server = match ServerOptions::new().first_pipe_instance(true).create(&name) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    loop {
+        let connected = tokio::select! {
+            _ = &mut stopped => break,
+            connected = server.connect() => connected,
+        };
+        let Ok(next) = ServerOptions::new().create(&name) else {
+            break;
+        };
+        let client = std::mem::replace(&mut server, next);
+        if connected.is_ok() {
+            shared.connections.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(handle(client, shared.clone()));
+        }
+    }
+}
+
+/// A pipe name no other fake or test uses (Windows).
+#[cfg(windows)]
+fn unique_pipe_name(what: &str) -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    format!(
+        r"\\.\pipe\nestwork-fake-{what}-{}-{}-{:016x}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst),
+        rand::random::<u64>()
+    )
+}
+
+async fn handle<S: AsyncRead + AsyncWrite + Unpin>(stream: S, shared: Arc<Shared>) {
     let mut framed = ipc::framed(stream);
     let request = match tokio::time::timeout(READ_TIMEOUT, ipc::recv(&mut framed)).await {
         Ok(Ok(msg)) => msg,
@@ -782,6 +880,57 @@ async fn handle(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
     let _ = framed.get_mut().shutdown().await;
 }
 
+/// Windows: a pipe name nobody serves (an open gets "not found", as for a
+/// stopped Rayfish service). `dir` is not used: pipes live in their own
+/// namespace.
+#[cfg(windows)]
+pub fn stale_socket(dir: &Path) -> PathBuf {
+    let _ = dir;
+    PathBuf::from(unique_pipe_name("stale"))
+}
+
+/// Windows: a pipe whose only instance a client holds, so every other open
+/// gets `ERROR_PIPE_BUSY` until this is dropped. Must be made inside a tokio
+/// runtime.
+#[cfg(windows)]
+pub struct BusyPipe {
+    name: PathBuf,
+    _server: tokio::net::windows::named_pipe::NamedPipeServer,
+    _client: tokio::net::windows::named_pipe::NamedPipeClient,
+}
+
+#[cfg(windows)]
+impl BusyPipe {
+    pub fn new() -> Self {
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+        let name = unique_pipe_name("busy");
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .create(&name)
+            .expect("create busy pipe");
+        let client = ClientOptions::new()
+            .open(&name)
+            .expect("take the busy pipe's only instance");
+        Self {
+            name: PathBuf::from(name),
+            _server: server,
+            _client: client,
+        }
+    }
+
+    pub fn name(&self) -> &Path {
+        &self.name
+    }
+}
+
+#[cfg(windows)]
+impl Default for BusyPipe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A socket file nobody listens on (connect gets `ConnectionRefused`), in `dir`.
 ///
 /// Dropping the listener is not enough: a child that another test thread is
@@ -790,6 +939,7 @@ async fn handle(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
 /// listens, so a connect succeeds and then sees a reset instead of
 /// `ConnectionRefused`. Return only once a connect is refused: a socket whose
 /// last fd is closed never listens again.
+#[cfg(unix)]
 pub fn stale_socket(dir: &Path) -> PathBuf {
     let path = dir.join("stale.sock");
     drop(std::os::unix::net::UnixListener::bind(&path).expect("bind stale socket"));
@@ -799,6 +949,7 @@ pub fn stale_socket(dir: &Path) -> PathBuf {
 
 /// Wait until connecting to the Unix socket at `path` is refused (no
 /// process holds its listener any more). Panics after `deadline`.
+#[cfg(unix)]
 fn wait_until_refused(path: &Path, deadline: Duration) {
     let until = std::time::Instant::now() + deadline;
     loop {
@@ -818,9 +969,16 @@ fn wait_until_refused(path: &Path, deadline: Duration) {
 // cited next to it.
 
 /// Rayfish's refusal for a non-operator on a standalone daemon
-/// (rf:src/daemon/ipc_dispatch.rs:126-131).
+/// (rf:src/daemon/ipc_dispatch.rs:134-139).
+#[cfg(unix)]
 pub const NOT_OPERATOR_MESSAGE: &str = "permission denied: this user is not authorized to control rayfish.\n\
      Grant access with: sudo ray set-operator <user>";
+
+/// The Windows service's refusal for a non-operator
+/// (rf:src/daemon/ipc_dispatch.rs:140-145).
+#[cfg(windows)]
+pub const NOT_OPERATOR_MESSAGE: &str = "permission denied: this user is not authorized to control rayfish.\n\
+     Grant access from an Administrator terminal with: ray set-operator <user>";
 
 /// Rayfish's refusal in macOS app mode for a user other than the one who
 /// connected the app (rf:src/daemon/mesh/bootstrap.rs:990-992).
@@ -2131,8 +2289,13 @@ mod tests {
     use super::*;
 
     async fn ask(ray: &FakeRay, msg: IpcMessage) -> Result<IpcMessage, String> {
+        #[cfg(unix)]
         let stream = tokio::net::UnixStream::connect(ray.socket())
             .await
+            .map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let stream = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(ray.socket())
             .map_err(|e| e.to_string())?;
         let mut framed = ipc::framed(stream);
         ipc::send(&mut framed, msg)
@@ -2269,6 +2432,7 @@ mod tests {
     /// The listener fd lives on elsewhere for a while (as in a child between
     /// fork and exec): waiting returns only after the last copy is closed,
     /// and a connect is refused from then on.
+    #[cfg(unix)]
     #[test]
     fn stale_socket_wait_outlasts_an_inherited_listener_fd() {
         let dir = tempfile::tempdir().unwrap();
@@ -2533,6 +2697,7 @@ mod tests {
         assert_eq!(Kind::status().name(), "Status");
     }
 
+    #[cfg(unix)]
     #[test]
     fn stale_socket_refuses() {
         let dir = tempfile::tempdir().unwrap();
@@ -2540,6 +2705,65 @@ mod tests {
         assert!(path.exists());
         let err = std::os::unix::net::UnixStream::connect(&path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    /// Windows twin: nobody serves the stale pipe (Rayfish's "not running":
+    /// ERROR_FILE_NOT_FOUND, rf:ray-proto/src/ipc.rs:1984).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stale_socket_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = stale_socket(dir.path());
+        let err = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&path)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(2), "{err}");
+    }
+
+    /// The fake claims its pipe name like Rayfish (first instance): a second
+    /// server on the same name fails instead of sharing its clients, and
+    /// every connection gets its own instance.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pipe_name_is_claimed_and_serves_many_connections() {
+        let ray = FakeRay::start();
+        let squat = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(ray.socket());
+        assert!(squat.is_err(), "a second first instance was created");
+        assert!(
+            ray.socket()
+                .to_str()
+                .unwrap()
+                .starts_with(r"\\.\pipe\nestwork-fake-ray-")
+        );
+        ray.on(Kind::status(), Reply::status(FakeStatus::new(1)));
+        ray.on(Kind::of(&IpcMessage::Netcheck), Reply::hang());
+        // A hung connection keeps its instance; the next client gets a new one.
+        let hung = ask(&ray, IpcMessage::Netcheck);
+        tokio::pin!(hung);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut hung)
+                .await
+                .is_err()
+        );
+        for _ in 0..4 {
+            let reply = ask(&ray, IpcMessage::Status).await.unwrap();
+            assert!(matches!(reply, IpcMessage::StatusResponse(_)));
+        }
+        assert_eq!(ray.connections(), 5);
+    }
+
+    /// The busy pipe answers every open with ERROR_PIPE_BUSY
+    /// (rf:ray-proto/src/ipc.rs:1983).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn busy_pipe_is_busy() {
+        let busy = BusyPipe::new();
+        let err = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(busy.name())
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(231), "{err}");
     }
 
     fn fw_add(port: Option<&str>, peer: Option<&str>, network: Option<&str>) -> IpcMessage {

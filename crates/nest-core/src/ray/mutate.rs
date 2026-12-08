@@ -9,9 +9,10 @@
 //! 3. checks the daemon socket: not a symlink, a real socket, owned by root
 //!    ([`check_socket`]); then, on the connected stream, that the process
 //!    serving it runs as root (peer credentials). Reads skip this.
-//!    Windows (X-W0): no transport yet, every request is `Unsupported`; X-W2
-//!    uses `ray_proto::ipc::connect`, which checks the pipe is owned by
-//!    LocalSystem.
+//!    Windows: the client opens Rayfish's pipe only through
+//!    `ray_proto::ipc::connect()`, which refuses a pipe not owned by
+//!    LocalSystem before anything is sent, for every request (reads too);
+//!    [`SocketOwner`] has no effect there (see [`super::client`]).
 //!
 //! Peers go to Rayfish as full endpoint ids, never as names: Rayfish resolves
 //! a network-scoped peer by **exact hostname first**
@@ -314,7 +315,10 @@ pub enum KickOutcome {
 // ---------------------------------------------------------------------------
 // Socket check
 
-/// Who must own the daemon socket before a change is sent.
+/// Who must own the daemon socket before a change is sent. Unix only:
+/// on Windows the owner is always LocalSystem, checked by
+/// `ray_proto::ipc::connect()`, and the fake daemon's test pipe has no
+/// owner check, so both values behave the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketOwner {
     /// uid 0. Always, outside tests.
@@ -726,9 +730,10 @@ impl RayAdmin {
             .await
     }
 
-    /// Windows (X-W0): the client has no transport and answers
-    /// `Unsupported`. X-W2 sends through `ray_proto::ipc::connect`, whose
-    /// LocalSystem owner check replaces the socket and peer checks.
+    /// Windows: one request like a read; the client's
+    /// `ray_proto::ipc::connect()` and its LocalSystem owner check replace
+    /// the socket and peer checks. `timeout` covers send and reply, after
+    /// the pipe open's own deadline (`PIPE_CONNECT_TIMEOUT`).
     #[cfg(windows)]
     async fn mutate(&self, op: &str, msg: IpcMessage, timeout: Duration) -> Result<IpcMessage> {
         tracing::debug!(op, "sending rayfish change");

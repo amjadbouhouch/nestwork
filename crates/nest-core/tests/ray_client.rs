@@ -1,13 +1,12 @@
 //! `nest_core::ray` against the fake daemon: transport faults, error mapping,
-//! dedupe, online state, name lookup, ping. Slice S1.
-
-// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
-// fake Rayfish, test SSH server, engines or Unix sockets.
-#![cfg(unix)]
+//! dedupe, online state, name lookup, ping. Slice S1. Windows (X-W2): the
+//! same tests against the fake's named pipe, plus the pipe-only cases
+//! (busy pipe, a path that is not a pipe).
 
 use std::time::{Duration, Instant};
 
 use nest_core::NestError;
+use nest_core::ray::client::OPERATOR_FIX;
 use nest_core::ray::{Conn, Online, RayClient};
 use nest_testkit::fake_ray::{
     FakeRay, FakeStatus, Kind, Reply, connection, endpoint_hex, incompatible, ipv6, network, peer,
@@ -141,8 +140,19 @@ async fn daemon_permission_error_maps_to_ray_permission() {
     );
     let err = client(&ray).status().await.unwrap_err();
     assert!(
-        matches!(&err, NestError::RayPermission { hint } if hint.contains("sudo ray set-operator $USER")),
+        matches!(&err, NestError::RayPermission { hint } if hint == OPERATOR_FIX),
         "{err:?}"
+    );
+    #[cfg(unix)]
+    assert!(
+        err.to_string().contains("sudo ray set-operator $USER"),
+        "{err}"
+    );
+    #[cfg(windows)]
+    assert!(
+        err.to_string()
+            .contains("In a terminal opened as Administrator, run `ray set-operator"),
+        "{err}"
     );
 }
 
@@ -395,4 +405,108 @@ async fn relay_link_type_is_reported() {
     let o = client(&ray).overview().await.unwrap();
     let far = o.find("far").unwrap();
     assert_eq!((far.conn, far.rtt_ms), (Some(Conn::Relay), None));
+}
+
+// ---------------------------------------------------------------------------
+// Windows pipe (X-W2)
+
+/// A pipe busy for longer than ray-proto's 5 s retry ends with ray-proto's
+/// own text (rf:ray-proto/src/ipc.rs:1952-1956), not a timeout: the pipe
+/// open has its own deadline (6 s), longer than the retry. Upper bound 9 s
+/// for a loaded machine.
+#[cfg(windows)]
+#[tokio::test]
+async fn pipe_busy_for_5s_passes_ray_proto_error_on() {
+    let busy = nest_testkit::fake_ray::BusyPipe::new();
+    let started = Instant::now();
+    let err = RayClient::new(busy.name())
+        .with_timeout(Duration::from_millis(200))
+        .status()
+        .await
+        .unwrap_err();
+    let took = started.elapsed();
+    match &err {
+        NestError::Ray { message } => assert_eq!(
+            message,
+            "Rayfish service pipe remained busy for 5s; retry later"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        took >= Duration::from_millis(4900) && took <= Duration::from_secs(9),
+        "took {took:?}"
+    );
+}
+
+/// A pipe busy for a moment is retried, as ray-proto does
+/// (rf:ray-proto/src/ipc.rs:1949-1951).
+#[cfg(windows)]
+#[tokio::test]
+async fn pipe_busy_for_a_moment_is_retried() {
+    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+    let name = format!(r"\\.\pipe\nestwork-test-busy-retry-{}", std::process::id());
+    let server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .max_instances(1)
+        .create(&name)
+        .unwrap();
+    let holder = ClientOptions::new().open(&name).unwrap();
+    let serve = {
+        let name = name.clone();
+        tokio::spawn(async move {
+            // Free the only instance after 300 ms, then answer one Status.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(holder);
+            server.disconnect().unwrap();
+            drop(server);
+            let server = ServerOptions::new().create(&name).unwrap();
+            server.connect().await.unwrap();
+            let mut framed = ray_proto::ipc::framed(server);
+            let req = ray_proto::ipc::recv(&mut framed).await.unwrap();
+            assert!(matches!(req, IpcMessage::Status));
+            ray_proto::ipc::send(
+                &mut framed,
+                IpcMessage::StatusResponse(FakeStatus::new(1).build()),
+            )
+            .await
+            .unwrap();
+        })
+    };
+    let status = RayClient::new(&name).status().await.unwrap();
+    assert_eq!(status.endpoint_id.to_string(), endpoint_hex(1));
+    serve.await.unwrap();
+}
+
+/// A path that is not a pipe name is never opened as a file: the test
+/// pipe counts it as missing. (Shipped builds ignore the path entirely.)
+#[cfg(windows)]
+#[tokio::test]
+async fn path_that_is_not_a_pipe_is_rayfish_not_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ray.sock");
+    std::fs::write(&file, b"").unwrap();
+    let err = RayClient::new(&file).status().await.unwrap_err();
+    assert!(matches!(err, NestError::RayUnavailable { .. }), "{err:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"", "the file was written");
+}
+
+/// Must-work 6 on the pipe: a fake that accepts and never answers times
+/// out at the request timeout; the connection was made.
+#[cfg(windows)]
+#[tokio::test]
+async fn pipe_that_never_answers_times_out() {
+    let ray = FakeRay::start();
+    ray.on(Kind::status(), Reply::hang());
+    let started = Instant::now();
+    let err = client(&ray)
+        .with_timeout(Duration::from_millis(300))
+        .status()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, NestError::Timeout { after, .. } if *after == Duration::from_millis(300)),
+        "{err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3), "{err:?}");
+    assert_eq!(ray.connections(), 1);
 }

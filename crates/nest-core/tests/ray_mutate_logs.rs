@@ -5,10 +5,6 @@
 //! another test thread without a subscriber would be cached as "never"
 //! (tracing-core 0.1.36 callsite.rs `Rebuilder`). Do not add tests here.
 
-// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
-// fake Rayfish, test SSH server, engines or Unix sockets.
-#![cfg(unix)]
-
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

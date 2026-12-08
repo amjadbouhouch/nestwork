@@ -110,15 +110,20 @@ fn no_subcommand_is_a_usage_error() {
 /// Help and version never touch disk or the Rayfish socket: `--help`,
 /// `--version` and `<cmd> --help` for every command each exit 0, create no
 /// file anywhere under the temp root, and never connect to the socket.
-/// Windows: no Rayfish socket to watch yet (X-W2); the file check still runs.
+/// Windows: the socket is a fake Rayfish pipe that counts connections.
 #[test]
 fn help_and_version_write_no_files_and_make_no_connections() {
     let home = TempHome::new().unwrap();
+    #[cfg(unix)]
     let ray_socket = home.root().join("ray.sock");
     #[cfg(unix)]
     let listener = UnixListener::bind(&ray_socket).unwrap();
     #[cfg(unix)]
     listener.set_nonblocking(true).unwrap();
+    #[cfg(windows)]
+    let ray = nest_testkit::fake_ray::FakeRay::start();
+    #[cfg(windows)]
+    let ray_socket = ray.socket().to_owned();
     let before = tree(home.root());
 
     let mut runs: Vec<Vec<&str>> = vec![vec!["--help"], vec!["--version"], vec!["help"]];
@@ -150,18 +155,42 @@ fn help_and_version_write_no_files_and_make_no_connections() {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
         other => panic!("nestwork connected to the Rayfish socket: {other:?}"),
     }
+    #[cfg(windows)]
+    assert_eq!(
+        ray.connections(),
+        0,
+        "nestwork connected to the Rayfish pipe"
+    );
 }
 
-/// Windows (X-W0): what needs the engine or Rayfish says it is not there
-/// yet and exits 2, without creating anything.
+/// Windows (X-W2): with no Rayfish pipe, `status` says Rayfish is not
+/// running and exits 3, without creating anything.
 #[cfg(windows)]
 #[test]
-fn status_and_daemon_are_not_yet_on_windows() {
+fn status_without_rayfish_exits_3() {
+    let home = TempHome::new().unwrap();
+    let ray_socket = home.root().join("ray.sock");
+    let before = tree(home.root());
+    let out = run(nestwork(&home, &ray_socket, &["status"]));
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(err.contains("Rayfish is not running"), "{err}");
+    assert_eq!(
+        tree(home.root()),
+        before,
+        "files appeared under the temp root"
+    );
+}
+
+/// Windows (X-W0): what needs the engine says it is not there yet and
+/// exits 2, without creating anything.
+#[cfg(windows)]
+#[test]
+fn daemon_is_not_yet_on_windows() {
     let home = TempHome::new().unwrap();
     let ray_socket = home.root().join("ray.sock");
     let before = tree(home.root());
     for (args, what) in [
-        (&["status"][..], "talking to Rayfish"),
         (&["daemon"][..], "the Nestwork engine"),
         (&["machines"][..], "the Nestwork engine"),
     ] {

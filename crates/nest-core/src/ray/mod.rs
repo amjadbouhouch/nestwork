@@ -1,5 +1,6 @@
 //! Rayfish daemon client over `ray-proto`: one connection per request, always with a timeout.
-//! Never call `ray_proto::ipc::connect` or `set_socket_path` (process-global).
+//! Never call `set_socket_path` (process-global); `ray_proto::ipc::connect` only on Windows,
+//! where it is the one way to Rayfish's pipe (see [`client`]).
 //!
 //! - [`client`]: socket path, [`RayClient`] (`status`, `overview`, `ping`, raw `request`).
 //! - [`model`]: [`Machine`]/[`Overview`] built from `Status`, dedupe by endpoint id,

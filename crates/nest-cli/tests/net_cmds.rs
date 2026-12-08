@@ -4,12 +4,13 @@
 //! Golden files live in `tests/golden/`. Regenerate after a deliberate output
 //! change: `UPDATE_GOLDEN=1 cargo test -p nest-cli --test net_cmds`, then
 //! review the diff.
-
-// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
-// fake Rayfish, test SSH server, engines or Unix sockets.
-#![cfg(unix)]
+//!
+//! Windows (X-W2): the same tests against the fake's named pipe; the Unix
+//! socket-owner checks stay Unix-only, and the operator hint has its
+//! Windows wording.
 
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -378,6 +379,7 @@ fn join_sample() -> IpcMessage {
 // ---------------------------------------------------------------------------
 // socket and permission
 
+#[cfg(unix)]
 #[test]
 fn socket_owned_by_non_root_refuses_mutation_but_reads_work() {
     let ray = fake();
@@ -404,6 +406,7 @@ fn socket_owned_by_non_root_refuses_mutation_but_reads_work() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 }
 
+#[cfg(unix)]
 #[test]
 fn symlinked_socket_is_refused() {
     let ray = fake();
@@ -431,11 +434,22 @@ fn operator_not_set_gives_permission_hint() {
     ray.set_auth(Auth::NotOperator);
     let out = Run::new(&ray).args(&["invite", "create", "home"]);
     assert_eq!(out.status.code(), Some(1));
+    #[cfg(unix)]
     assert_eq!(
         stderr(&out),
         "nestwork: Rayfish refused the request: permission denied. This user is not a \
          Rayfish operator. Run `sudo ray set-operator $USER` once on this machine, then try \
          again.\n"
+    );
+    // Windows: the fake refuses with the Windows service's text
+    // (rf:src/daemon/ipc_dispatch.rs:140-145); the hint names an
+    // Administrator terminal, never sudo.
+    #[cfg(windows)]
+    assert_eq!(
+        stderr(&out),
+        "nestwork: Rayfish refused the request: permission denied. This user is not a \
+         Rayfish operator. In a terminal opened as Administrator, run `ray set-operator \
+         <your Windows user name>` once on this machine, then try again.\n"
     );
     ray.set_auth(Auth::AppOtherUser);
     let out = Run::new(&ray).args(&["ssh-access", "grant", "home", "desktop"]);
