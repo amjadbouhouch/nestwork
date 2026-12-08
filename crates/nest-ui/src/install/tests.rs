@@ -529,9 +529,65 @@ fn windows_script_is_plain_text_with_no_placeholder() {
     ] {
         assert!(s.lines().any(|l| l == line), "{line}");
     }
-    // Nothing comes from the environment (a user variable can shadow a system one).
-    assert!(!s.to_ascii_lowercase().contains("$env:"));
-    assert_eq!(include_str!("rayfish_windows.ps1"), s);
+    // Nothing comes from the environment (a user variable can shadow a system
+    // one); the only `$env:` lines are the two that close it.
+    let env_lines: Vec<&str> = s
+        .lines()
+        .filter(|l| l.to_ascii_lowercase().contains("$env:"))
+        .collect();
+    assert_eq!(env_lines, WINDOWS_LOCKDOWN);
+}
+
+/// The two lines that keep the calling account's modules and programs out
+/// of the elevated process (a module or a `Join-Path.ps1` the user can write
+/// would otherwise run as administrator).
+const WINDOWS_LOCKDOWN: [&str; 2] = [
+    "$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')",
+    "$env:Path = [Environment]::SystemDirectory + ';' + $PSHOME",
+];
+
+/// They come first: right after `param`, before anything that could look up
+/// a command (scripts/install-test.ps1 runs the script with a hostile module
+/// folder and PATH to prove it).
+#[test]
+fn windows_script_closes_module_path_and_path_first() {
+    let code: Vec<&str> = WINDOWS_SCRIPT
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .collect();
+    assert_eq!(code[0], "param([string]$Sid, [string]$Mode)");
+    assert_eq!(code[1..3], WINDOWS_LOCKDOWN);
+}
+
+/// Dropping comment lines, blank lines and indentation changes no code: the
+/// script has no here-string (whose lines would be text) and no block
+/// comment, and the compact form keeps every code line in order.
+#[test]
+fn windows_compact_drops_only_comments_blanks_and_indentation() {
+    let s = WINDOWS_SCRIPT;
+    for line in s.lines() {
+        let t = line.trim_end();
+        assert!(
+            !t.ends_with("@'") && !t.ends_with("@\""),
+            "here-string: {line}"
+        );
+        assert!(
+            !line.contains("<#") && !line.contains("#>"),
+            "block comment: {line}"
+        );
+    }
+    let compact = windows_compact(s);
+    let code: Vec<&str> = s
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .collect();
+    assert_eq!(compact.lines().count(), code.len());
+    for (c, l) in compact.lines().zip(&code) {
+        assert_eq!(c, l.trim_start());
+    }
+    assert!(compact.starts_with("param([string]$Sid, [string]$Mode)\n"));
+    assert!(compact.ends_with("exit 0"));
+    assert_eq!(windows_compact("  # c\n\n  a  \n\tb\n# d\n"), "a  \nb");
 }
 
 /// The UAC launch fits Windows' 32 767-character command line with room to
@@ -539,7 +595,8 @@ fn windows_script_is_plain_text_with_no_placeholder() {
 #[test]
 fn windows_encoded_command_fits_the_command_line_limit() {
     let sid = "S-1-5-21-4294967295-4294967295-4294967295-4294967295";
-    let text = format!("& {{\n{WINDOWS_SCRIPT}\n}} '{sid}' 'install'");
+    let script = windows_compact(WINDOWS_SCRIPT);
+    let text = format!("& {{\n{script}\n}} '{sid}' 'install'");
     let utf16_bytes = text.encode_utf16().count() * 2;
     let base64 = utf16_bytes.div_ceil(3) * 4;
     let exe = r"C:\WINDOWS\Sysnative\WindowsPowerShell\v1.0\powershell.exe";
@@ -547,7 +604,8 @@ fn windows_encoded_command_fits_the_command_line_limit() {
         format!("\"{exe}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ")
             .len()
             + base64;
-    assert!(line < 30_000, "command line {line} characters");
+    // Room left for more (phase 2 adds the firewall rule to the same run).
+    assert!(line < 26_000, "command line {line} characters");
 }
 
 /// Production header, test assignments, production body.

@@ -472,7 +472,7 @@ ok archive_layout_change_fails
 # The Windows zip: bsdtar writes and lists it (CI installs it on Linux).
 bsdtar=''
 for t in bsdtar tar; do
-    if command -v "$t" >/dev/null && "$t" --version 2>/dev/null | grep -q bsdtar; then bsdtar=$(command -v "$t") && break; fi
+    if command -v "$t" >/dev/null && "$t" --version 2>/dev/null | grep bsdtar >/dev/null; then bsdtar=$(command -v "$t") && break; fi
 done
 if [[ -n "$bsdtar" ]]; then
     a=$("$pk" --platform windows-x86_64 --version 1.2.3 --cli "$tmp/nestwork" --notices "$tmp/notices.html" --out "$tmp/out")
@@ -521,8 +521,11 @@ ok workflow_no_cache
     || fail "a job runs after a failure (no draft may follow a failed build)"
 [[ "$(job_lines | grep -E '^publish +needs:')" == "publish     needs: [verify, assemble]" ]] || fail "publish needs"
 [[ "$(job_lines | grep -E '^assemble +needs:')" == "assemble     needs: [verify, build-macos, build-linux, build-windows]" ]] || fail "assemble needs"
+# Captured once: `job_lines | grep -q` under pipefail fails when grep stops
+# reading early and macOS awk reports the closed pipe.
+jobs=$(job_lines)
 for j in notices build-macos build-linux build-windows; do
-    job_lines | grep -qE "^$j +needs: \[?verify" || fail "$j does not wait for verify"
+    grep -qE "^$j +needs: \[?verify" <<<"$jobs" || fail "$j does not wait for verify"
 done
 [[ "$(job_lines | grep -E '^publish +if:')" == "publish     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" ]] \
     || fail "publish runs on more than tag pushes"

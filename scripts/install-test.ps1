@@ -23,6 +23,9 @@
 # NWT_BASH: Git Bash's bash.exe when it is not found next to git.exe. The
 # production render is kept in target/install-ps1/install.ps1 for
 # scripts/ps-lint.ps1.
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'test helpers that change only this run''s temp folder')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPositionalParameters', '', Justification = 'calls to this file''s own test helpers')]
+param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -136,27 +139,62 @@ function Get-Sha256([string]$Path) {
 # --- Fixtures -------------------------------------------------------------------
 $Fx = Join-Path -Path $Tmp -ChildPath 'fx'
 $null = New-Item -ItemType Directory -Path $Fx
+# Deny: the ray fake answers `invite <net> list` as Rayfish 0.5.21 answers a
+# user who is not its operator: InviteList is not an open read
+# (rf:src/daemon/ipc_dispatch.rs:15-42), the refusal text is :142-145, and
+# the CLI prints it and exits 1 (rf:src/cli/status.rs:57-59). The operator
+# gets the daemon's error for a network it does not have, also exit 1.
 $Fakes = @(
-    @{ Exe = "nestwork-$Old.exe"; Line = "nestwork $Old" },
-    @{ Exe = "nestwork-$V.exe"; Line = "nestwork $V" },
-    @{ Exe = "nestwork-$New.exe"; Line = "nestwork $New" },
-    @{ Exe = 'ray-0.5.20.exe'; Line = 'ray 0.5.20 (00000000)' },
-    @{ Exe = 'ray-0.5.21.exe'; Line = 'ray 0.5.21 (26b77034)' },
-    @{ Exe = 'ray-0.6.0.exe'; Line = 'ray 0.6.0 (11111111)' }
+    @{ Exe = "nestwork-$Old.exe"; Line = "nestwork $Old"; Deny = $false },
+    @{ Exe = "nestwork-$V.exe"; Line = "nestwork $V"; Deny = $false },
+    @{ Exe = "nestwork-$New.exe"; Line = "nestwork $New"; Deny = $false },
+    @{ Exe = 'ray-0.5.20.exe'; Line = 'ray 0.5.20 (00000000)'; Deny = $false },
+    @{ Exe = 'ray-0.5.21.exe'; Line = 'ray 0.5.21 (26b77034)'; Deny = $false },
+    @{ Exe = 'ray-0.5.21-noop.exe'; Line = 'ray 0.5.21 (26b77034)'; Deny = $true },
+    @{ Exe = 'ray-0.6.0.exe'; Line = 'ray 0.6.0 (11111111)'; Deny = $false },
+    @{ Exe = 'ray-bad.exe'; Line = 'Rayfish, version unknown'; Deny = $false }
 )
-$compile = ''
+$compile = "`$ErrorActionPreference = 'Stop'`n"
 foreach ($f in $Fakes) {
+    $deny = 'false'
+    if ($f.Deny) {
+        $deny = 'true'
+    }
     $src = @"
 using System; using System.Threading;
-public static class FakeProgram { public static int Main(string[] a) {
+public static class FakeProgram { static bool Deny = $deny; public static int Main(string[] a) {
   if (a.Length == 1 && a[0] == "--version") { Console.WriteLine("$($f.Line)"); return 0; }
-  if (a.Length == 1 && a[0] == "daemon") { Thread.Sleep(300000); return 0; }
+  if (a.Length == 1 && (a[0] == "daemon" || a[0] == "shell")) { Thread.Sleep(300000); return 0; }
+  if (a.Length == 3 && a[0] == "invite" && a[2] == "list") {
+    if (Deny) { Console.Error.WriteLine("error\npermission denied: this user is not authorized to control rayfish.\nGrant access from an Administrator terminal with: ray set-operator <user>"); return 1; }
+    Console.Error.WriteLine("error\nno network named " + a[1]); return 1; }
   return 2; } }
 "@
     $cs = Join-Path -Path $Fx -ChildPath ($f.Exe + '.cs')
     Write-Text $cs $src
     $compile += "Add-Type -TypeDefinition ([IO.File]::ReadAllText('$cs')) -OutputAssembly '$(Join-Path -Path $Fx -ChildPath $f.Exe)' -OutputType ConsoleApplication`n"
 }
+# A one-file HTTP server on 127.0.0.1 (no firewall prompt for loopback) for
+# the elevated script's download: http-server.exe <port file> <body> fast|slow.
+# slow sends one byte a second.
+$serverSrc = @'
+using System; using System.IO; using System.Net; using System.Net.Sockets; using System.Text; using System.Threading;
+public static class FakeServer { public static int Main(string[] a) {
+  var l = new TcpListener(IPAddress.Loopback, 0); l.Start();
+  File.WriteAllText(a[0], ((IPEndPoint)l.LocalEndpoint).Port.ToString());
+  byte[] body = File.ReadAllBytes(a[1]); bool slow = a[2] == "slow";
+  while (true) { using (var c = l.AcceptTcpClient()) { try {
+    var s = c.GetStream(); var buf = new byte[4096]; var req = new StringBuilder();
+    while (!req.ToString().Contains("\r\n\r\n")) { int n = s.Read(buf, 0, buf.Length); if (n <= 0) break; req.Append(Encoding.ASCII.GetString(buf, 0, n)); }
+    var h = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n");
+    s.Write(h, 0, h.Length);
+    if (slow) { for (int i = 0; i < body.Length; i++) { s.WriteByte(body[i]); s.Flush(); Thread.Sleep(1000); } }
+    else { s.Write(body, 0, body.Length); }
+  } catch (Exception) { } } } } }
+'@
+$cs = Join-Path -Path $Fx -ChildPath 'http-server.cs'
+Write-Text $cs $serverSrc
+$compile += "Add-Type -TypeDefinition ([IO.File]::ReadAllText('$cs')) -OutputAssembly '$(Join-Path -Path $Fx -ChildPath 'http-server.exe')' -OutputType ConsoleApplication`n"
 $compileFile = Join-Path -Path $Fx -ChildPath 'compile.ps1'
 Write-Text $compileFile $compile
 # Windows PowerShell 5.1 compiles (pwsh's Add-Type writes no executables).
@@ -232,6 +270,17 @@ $TestBlock = @'
         }
         0
     }
+    function Test-CanAsk {
+        Test-Path -LiteralPath (Join-Path -Path $env:NWT_STATE -ChildPath 'can-ask')
+    }
+    function Read-Answer([string]$Prompt) {
+        Write-TestCall "Read-Answer [$Prompt]"
+        $f = Join-Path -Path $env:NWT_STATE -ChildPath 'answer'
+        if (Test-Path -LiteralPath $f) {
+            return [IO.File]::ReadAllText($f)
+        }
+        $null
+    }
     # <<< system calls
 '@
 
@@ -256,10 +305,6 @@ function global:Invoke-WebRequest {
         Copy-Item -LiteralPath ([Uri]$Uri).LocalPath -Destination $OutFile
         return
     }
-    if ($Uri -ceq 'https://github.com/rayfish/rayfish/releases/download/v0.5.21/ray-windows-x86_64.msi' -and (Test-State 'msi-payload')) {
-        Copy-Item -LiteralPath (Join-Path -Path $env:NWT_STATE -ChildPath 'msi-payload') -Destination $OutFile
-        return
-    }
     throw "test: no network ($Uri)"
 }
 function global:Start-Process {
@@ -270,10 +315,18 @@ function global:Start-Process {
     $leaf = Split-Path -Leaf $FilePath
     $rc = 0
     if (Test-State "rc-$leaf") { $rc = [int](Read-State "rc-$leaf") }
-    if ($leaf -eq 'msiexec.exe' -and (Test-State 'msi-creates')) {
-        $ray = Read-State 'msi-creates'
-        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $ray) -Force
-        [IO.File]::WriteAllText($ray, 'fake ray')
+    if ($leaf -eq 'msiexec.exe') {
+        $log = $ArgumentList[[array]::IndexOf($ArgumentList, '/l*v') + 1].Trim('"')
+        [IO.File]::WriteAllText($log, "fake msiexec log`n")
+        if (Test-State 'hang-msiexec.exe') {
+            # As a running msiexec does: the package stays open.
+            $global:NwtHeld = [IO.File]::Open($ArgumentList[1].Trim('"'), 'Open', 'Read', 'Read')
+        }
+        if (Test-State 'msi-creates') {
+            $ray = Read-State 'msi-creates'
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $ray) -Force
+            [IO.File]::WriteAllText($ray, 'fake ray')
+        }
     }
     $o = [pscustomobject]@{ Handle = [IntPtr]::Zero; ExitCode = $rc; Hang = (Test-State "hang-$leaf") }
     $o | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) -not $this.Hang }
@@ -368,10 +421,10 @@ function New-Case([string]$Name, [string]$Arch) {
 function Set-State([string]$Name, [string]$Value) {
     [IO.File]::WriteAllText((Join-Path -Path $State -ChildPath $Name), $Value)
 }
-function Get-Calls {
+function Get-CallLog {
     [IO.File]::ReadAllText((Join-Path -Path $State -ChildPath 'calls'))
 }
-function Clear-Calls {
+function Clear-CallLog {
     [IO.File]::WriteAllText((Join-Path -Path $State -ChildPath 'calls'), '')
 }
 function Get-CaseEnv([hashtable]$Extra) {
@@ -405,7 +458,7 @@ function Assert-Out([string]$Pattern, [string]$Name) {
     Assert ($script:Out -match $Pattern) "${Name}: output does not match /$Pattern/: $($script:Out)"
 }
 function Get-Called([string]$Text) {
-    (Get-Calls).Contains($Text)
+    (Get-CallLog).Contains($Text)
 }
 # Names, sizes and hashes of everything an installer may change.
 function Get-Snapshot {
@@ -457,15 +510,24 @@ function Get-UserPathValue {
     }
     [IO.File]::ReadAllText($f) | ConvertFrom-Json
 }
-# A process started from the install folder, as a running engine.
-function Start-Engine {
-    $p = Start-Process -FilePath $Exe -ArgumentList 'daemon' -PassThru -WindowStyle Hidden
+# A process started from the install folder: `daemon` (an engine) or
+# `shell` (another Nestwork program).
+function Start-Engine([string]$Word) {
+    if (-not $Word) {
+        $Word = 'daemon'
+    }
+    $p = Start-Process -FilePath $Exe -ArgumentList $Word -PassThru -WindowStyle Hidden
     $script:Started += $p.Id
     Set-State 'stoppable' ([string]$p.Id)
     $p.Id
 }
 function Test-Alive([int]$Id) {
     $null -ne (Get-Process -Id $Id -ErrorAction SilentlyContinue)
+}
+# The elevated script as install.ps1 launches it (nest-ui windows_compact):
+# no comment lines, blank lines or indentation.
+function Get-CompactText([string]$Text) {
+    (@($Text.Split("`n") | ForEach-Object { $_.TrimStart() } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') })) -join "`n"
 }
 function Get-Decoded([string]$Base64) {
     [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Base64))
@@ -500,6 +562,26 @@ try {
     Pass 'render_release_install_ps1_has_no_test_seam'
     Pass 'render_carries_the_elevated_script_unchanged'
 
+    # The installer and the elevated script agree: the same SID pattern, a
+    # sentence for every exit code, an outer wait longer than the inner
+    # limits, and the minutes the messages name.
+    $tplSid = ([regex]::Match($tplText, "(?m)^    \`$SidPattern = '(.*)'$")).Groups[1].Value
+    $elevSid = ([regex]::Match($ElevatedText, "(?m)^\`$SidPattern = '(.*)'$")).Groups[1].Value
+    Assert ($tplSid -ne '' -and $tplSid -ceq $elevSid) "SID patterns differ: [$tplSid] [$elevSid]"
+    $codes = @([regex]::Matches($ElevatedText, 'Exit-Setup ([0-9]+) ') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    Assert ($codes.Count -ge 12) "exit codes found: $($codes -join ' ')"
+    foreach ($c in $codes) {
+        Assert ($tplText -match "(?m)^            $c \{ return ") "exit $c of the elevated script has no Get-RayfishFailure sentence"
+        Assert ($ElevatedText -match "(?m)^#.*\b$c [A-Za-z]") "exit $c is not in the elevated script's header list"
+    }
+    $limit = { param($n) [int]([regex]::Match($ElevatedText, "(?m)^\`$$n = ([0-9]+)$")).Groups[1].Value }
+    $inner = (& $limit 'DownloadSeconds') + (& $limit 'MsiSeconds') + (& $limit 'OperatorSeconds') + (& $limit 'ServiceSeconds')
+    $outer = [int]([regex]::Match($tplText, "(?m)^    \`$ElevatedWaitSeconds = ([0-9]+)$")).Groups[1].Value
+    Assert ($inner -gt 0 -and $outer -ge $inner + 300) "elevated limits sum to $inner s; install.ps1 waits $outer s (needs 5 minutes more)"
+    Assert ($tplText.Contains("took more than $((& $limit 'DownloadSeconds') / 60) minutes")) 'download minutes in the 12 sentence'
+    Assert ($tplText.Contains("still running after $((& $limit 'MsiSeconds') / 60) minutes")) 'msiexec minutes in the 19 sentence'
+    Pass 'installer_and_elevated_script_agree'
+
     # -- Install -----------------------------------------------------------------
     New-Case 'fresh'
     Invoke-Installer
@@ -508,7 +590,7 @@ try {
     foreach ($f in @('LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-LICENSES.html')) {
         Assert (Test-Path -LiteralPath (Join-Path -Path $InstallDir -ChildPath $f)) "$f not installed"
     }
-    Assert (Get-Called "Invoke-WebRequest [file:///$(Get-Unix $Srv)/v$V/nestwork-v$V-windows-x86_64.zip]") "download: $(Get-Calls)"
+    Assert (Get-Called "Invoke-WebRequest [file:///$(Get-Unix $Srv)/v$V/nestwork-v$V-windows-x86_64.zip]") "download: $(Get-CallLog)"
     Assert (Get-Called '] [True] [300]') 'download without -UseBasicParsing or a timeout'
     Assert (@(Get-ChildItem -LiteralPath $TempDir -Force).Count -eq 0) 'temp folder left behind'
     $up = Get-UserPathValue
@@ -520,13 +602,13 @@ try {
     Pass 'fresh_install_per_user'
     Pass 'paths_with_spaces'
 
-    Clear-Calls
+    Clear-CallLog
     $before = Get-Snapshot
     Invoke-Installer
     Assert-Rc 0 'same version'
     Assert-Out "Nestwork $V is already installed" 'same version'
     Assert-Unchanged $before 'same version changed files'
-    Assert (-not (Get-Called 'Invoke-WebRequest') -and -not (Get-Called 'Write-UserPath')) "same version downloaded or wrote PATH: $(Get-Calls)"
+    Assert (-not (Get-Called 'Invoke-WebRequest') -and -not (Get-Called 'Write-UserPath')) "same version downloaded or wrote PATH: $(Get-CallLog)"
     Pass 'same_version_already_installed_exit_0'
 
     New-Case 'path-kept'
@@ -537,7 +619,7 @@ try {
     Assert-Rc 0 'upgrade'
     $up = Get-UserPathValue
     Assert ($up.Value -ceq "C:\Tools;%USERPROFILE%\bin;$InstallDir" -and $up.Kind -ceq 'ExpandString') "PATH after two installs: $($up.Value) ($($up.Kind))"
-    Assert (([regex]::Matches((Get-Calls), 'Write-UserPath')).Count -eq 1) "PATH written more than once: $(Get-Calls)"
+    Assert (([regex]::Matches((Get-CallLog), 'Write-UserPath')).Count -eq 1) "PATH written more than once: $(Get-CallLog)"
     Invoke-Installer $null @('-Uninstall')
     Assert-Rc 0 'uninstall'
     Assert ((Get-UserPathValue).Value -ceq 'C:\Tools;%USERPROFILE%\bin') "PATH after uninstall: $((Get-UserPathValue).Value)"
@@ -552,16 +634,27 @@ try {
     Invoke-Installer (Join-Path -Path $Tmp -ChildPath "install-$Old.ps1")
     $engine = Start-Engine
     Assert (Test-Alive $engine) 'dummy engine did not start'
-    Clear-Calls
+    Clear-CallLog
     Invoke-Installer
     Assert-Rc 0 'upgrade with a running engine'
-    Assert (Get-Called "Stop-Process [$engine]") "engine not stopped by pid: $(Get-Calls)"
+    Assert (Get-Called "Stop-Process [$engine]") "engine not stopped by pid: $(Get-CallLog)"
     Start-Sleep -Milliseconds 300
     Assert (-not (Test-Alive $engine)) 'engine still running'
     Assert ((Get-InstalledVersion) -ceq "nestwork $V") 'not upgraded'
     Assert (@(Get-ChildItem -LiteralPath $InstallDir -Filter '*.old').Count -eq 0) '*.old left after a stopped engine'
-    Assert-Out 'start it again with: nestwork daemon' 'restart hint'
+    Assert-Out 'the Nestwork engine was stopped; start it again with: nestwork daemon' 'restart hint'
+    Assert (-not ($script:Out -match 'other Nestwork program')) 'engine counted as another program'
     Pass 'running_engine_stopped_by_pid_and_replaced'
+
+    New-Case 'upgrade-shell'
+    Invoke-Installer (Join-Path -Path $Tmp -ChildPath "install-$Old.ps1")
+    $other = Start-Engine 'shell'
+    Invoke-Installer
+    Assert-Rc 0 'upgrade with a nestwork shell running'
+    Assert (-not (Test-Alive $other)) 'nestwork shell still running'
+    Assert-Out 'stopped 1 other Nestwork program\(s\) that ran from' 'other-program message'
+    Assert (-not ($script:Out -match 'engine was stopped')) "a shell reported as the engine: $($script:Out)"
+    Pass 'stopped_program_named_engine_only_for_nestwork_daemon'
 
     New-Case 'upgrade-in-use'
     Invoke-Installer (Join-Path -Path $Tmp -ChildPath "install-$Old.ps1")
@@ -606,8 +699,8 @@ try {
         Assert-Rc 1 "elevated $a"
         Assert-Out 'runs as administrator.*Open a normal PowerShell window' "elevated hint $a"
     }
-    Assert-Unchanged $before "elevated run changed something: $(Get-Calls)"
-    Assert ((Get-Calls) -eq '') "elevated run changed something: $(Get-Calls)"
+    Assert-Unchanged $before "elevated run changed something: $(Get-CallLog)"
+    Assert ((Get-CallLog) -eq '') "elevated run changed something: $(Get-CallLog)"
     Pass 'elevated_refused_with_hint'
 
     New-Case 'arm64' 'Arm64'
@@ -622,13 +715,13 @@ try {
         Assert-Rc 1 "arch $arch"
         Assert-Out 'is not supported' "arch $arch"
         Assert-Unchanged $before "arch $arch changed something"
-        Assert ((Get-Calls) -eq '') "arch $arch changed something"
+        Assert ((Get-CallLog) -eq '') "arch $arch changed something"
     }
     Pass 'arm64_gets_x64_with_note_others_refused'
 
     New-Case 'usage'
     $before = Get-Snapshot
-    foreach ($u in @(@{ A = @('-Purge') }, @{ A = @('-Uninstall', '-WithRayfish') }, @{ A = @(); E = @{ NESTWORK_UNINSTALL = 'yes' } }, @{ A = @(); E = @{ NESTWORK_PURGE = '1' } })) {
+    foreach ($u in @(@{ A = @('-Purge') }, @{ A = @('-Yes') }, @{ A = @('-Uninstall', '-WithRayfish') }, @{ A = @(); E = @{ NESTWORK_UNINSTALL = 'yes' } }, @{ A = @(); E = @{ NESTWORK_PURGE = '1' } }, @{ A = @(); E = @{ NESTWORK_YES = '1' } }, @{ A = @('-Uninstall', '-Purge'); E = @{ NESTWORK_YES = 'y' } })) {
         $ea = $null
         if ($u.ContainsKey('E')) {
             $ea = $u.E
@@ -637,7 +730,7 @@ try {
         Assert-Rc 2 "usage $($u.A) $($ea | Out-String)"
     }
     Assert-Unchanged $before 'usage errors changed something'
-    Assert ((Get-Calls) -eq '') 'usage errors changed something'
+    Assert ((Get-CallLog) -eq '') 'usage errors changed something'
     Pass 'usage_errors_exit_2_nothing_written'
 
     # -- Uninstall -----------------------------------------------------------------
@@ -670,12 +763,54 @@ try {
     $null = New-Item -ItemType Directory -Path $data
     Write-Text (Join-Path -Path $data -ChildPath 'identity.key') 'key'
     $null = New-Item -ItemType Junction -Path (Join-Path -Path $data -ChildPath 'link') -Target $outside
-    Invoke-Installer $null @('-Uninstall', '-Purge') @{ NEST_HOME = (Join-Path -Path $C -ChildPath 'elsewhere') }
+    Invoke-Installer $null @('-Uninstall', '-Purge', '-Yes') @{ NEST_HOME = (Join-Path -Path $C -ChildPath 'elsewhere') }
     Assert-Rc 0 'purge'
+    Assert (-not (Get-Called 'Read-Answer')) '-Yes still asked'
     Assert (-not (Test-Path -LiteralPath $data) -and -not (Test-Path -LiteralPath $InstallDir)) 'purge kept files'
     Assert (Test-Path -LiteralPath (Join-Path -Path $outside -ChildPath 'keep.txt')) 'purge followed a junction'
     Assert-Out 'NEST_HOME is set; .* was not deleted' 'NEST_HOME note'
     Pass 'purge_deletes_data_not_what_links_point_to'
+
+    # -Purge asks first, like install.sh --purge; without a console it refuses.
+    New-Case 'purge-ask'
+    Invoke-Installer
+    $data = Join-Path -Path $UserProfileDir -ChildPath '.nestwork'
+    $null = New-Item -ItemType Directory -Path $data
+    Write-Text (Join-Path -Path $data -ChildPath 'identity.key') 'key'
+    $engine = Start-Engine
+    Clear-CallLog
+    $before = Get-Snapshot
+    Invoke-Installer $null @('-Uninstall', '-Purge')
+    Assert-Rc 1 'purge without a console'
+    Assert-Out '-Purge deletes .*\.nestwork and cannot ask here \(no console\); add -Yes' 'purge without a console'
+    Assert-Unchanged $before 'purge without a console removed something'
+    Assert ((Test-Alive $engine) -and -not (Get-Called 'Stop-Process') -and -not (Get-Called 'Read-Answer')) "purge without a console went on: $(Get-CallLog)"
+    Set-State 'can-ask' '1'
+    Invoke-Installer $null @('-Uninstall', '-Purge')
+    Assert-Rc 1 'purge where the host cannot read an answer'
+    Assert-Out 'cannot ask here' 'purge where the host cannot read an answer'
+    foreach ($no in @('n', '', 'yes please', 'Yes')) {
+        Set-State 'answer' $no
+        Clear-CallLog
+        Invoke-Installer $null @('-Uninstall', '-Purge')
+        Assert-Rc 1 "purge answered '$no'"
+        Assert-Out 'not confirmed; nothing was removed' "purge answered '$no'"
+        Assert (Get-Called "Read-Answer [nestwork-install: delete $data (this machine's engine key, approvals, known peers)? [y/N]]") "purge question: $(Get-CallLog)"
+        Assert-Unchanged $before "purge answered '$no' removed something"
+    }
+    Assert (Test-Alive $engine) 'a refused purge stopped the engine'
+    Set-State 'answer' "y`n"
+    Invoke-Installer $null @('-Uninstall', '-Purge')
+    Assert-Rc 0 'purge answered y'
+    Assert (-not (Test-Path -LiteralPath $data) -and -not (Test-Path -LiteralPath $InstallDir)) 'purge answered y kept files'
+    New-Case 'purge-env-yes'
+    Invoke-Installer
+    $data = Join-Path -Path $UserProfileDir -ChildPath '.nestwork'
+    $null = New-Item -ItemType Directory -Path $data
+    Invoke-Installer $null @() @{ NESTWORK_UNINSTALL = '1'; NESTWORK_PURGE = '1'; NESTWORK_YES = '1' }
+    Assert-Rc 0 'NESTWORK_YES=1'
+    Assert (-not (Test-Path -LiteralPath $data) -and -not (Get-Called 'Read-Answer')) 'NESTWORK_YES=1 is not -Yes'
+    Pass 'purge_asks_first_and_refuses_without_a_console'
 
     New-Case 'env-options'
     Invoke-Installer
@@ -685,7 +820,7 @@ try {
     Assert-Rc 0 'NESTWORK_UNINSTALL=1'
     Assert (-not (Test-Path -LiteralPath $InstallDir) -and (Test-Path -LiteralPath $data)) 'NESTWORK_UNINSTALL=1 is not -Uninstall'
     Invoke-Installer
-    Invoke-Installer $null @() @{ NESTWORK_UNINSTALL = '1'; NESTWORK_PURGE = '1' }
+    Invoke-Installer $null @() @{ NESTWORK_UNINSTALL = '1'; NESTWORK_PURGE = '1'; NESTWORK_YES = '1' }
     Assert-Rc 0 'NESTWORK_PURGE=1'
     Assert (-not (Test-Path -LiteralPath $data)) 'NESTWORK_PURGE=1 is not -Purge'
     Invoke-Installer $null @() @{ NESTWORK_WITH_RAYFISH = '1' }
@@ -721,9 +856,9 @@ try {
     $before = Get-Snapshot
     foreach ($n in $cuts) {
         [IO.File]::WriteAllBytes($cut, $full[0..($n - 1)])
-        Clear-Calls
-        Invoke-Installer $cut @('-Uninstall', '-Purge')
-        Assert ((Get-Calls) -eq '') "script cut at byte $n of $($full.Length) ran: $(Get-Calls)"
+        Clear-CallLog
+        Invoke-Installer $cut @('-Uninstall', '-Purge', '-Yes')
+        Assert ((Get-CallLog) -eq '') "script cut at byte $n of $($full.Length) ran: $(Get-CallLog)"
         Assert-Unchanged $before "script cut at byte $n changed files"
     }
     Pass 'truncated_script_runs_nothing'
@@ -751,28 +886,38 @@ try {
     Set-State 'sid' $Sid
     Invoke-Installer $null @('-WithRayfish')
     Assert-Rc 0 '-WithRayfish'
-    Assert (([regex]::Matches((Get-Calls), 'Invoke-ElevatedPowerShell')).Count -eq 1) "UAC launches: $(Get-Calls)"
+    Assert (([regex]::Matches((Get-CallLog), 'Invoke-ElevatedPowerShell')).Count -eq 1) "UAC launches: $(Get-CallLog)"
     $lines = [IO.File]::ReadAllLines((Join-Path -Path $State -ChildPath 'uac-args'))
     Assert ($lines.Count -eq 7 -and $lines[0] -ceq $psPath) "UAC program: $($lines -join ' | ')"
     Assert ((($lines[1..5]) -join ' ') -ceq ($want -join ' ')) "UAC arguments: $($lines -join ' ')"
     $decoded = Get-Decoded $lines[6]
-    $expect = "& {`n" + $ElevatedText.TrimEnd("`n") + "`n} '$Sid' 'install'"
-    Assert ($decoded -ceq $expect) 'the encoded command is not exactly the fixed script, the SID and the mode'
+    $expect = "& {`n" + (Get-CompactText $ElevatedText) + "`n} '$Sid' 'install'"
+    Assert ($decoded -ceq $expect) 'the encoded command is not exactly the compact fixed script, the SID and the mode'
     Assert (("`"$psPath`" " + ($lines[1..6] -join ' ')).Length -lt 30000) 'command line near the 32767 limit'
     Assert-Out "Rayfish $RayVer is installed and your account may control it" 'Rayfish success message'
     Assert ((Get-InstalledVersion) -ceq "nestwork $V") 'Nestwork not installed with -WithRayfish'
     Pass 'with_rayfish_encoded_command_is_the_fixed_script_sid_and_mode'
 
     New-Case 'rayfish-bad-sid'
-    foreach ($bad in @('S-1-5-21-1-2-3', "S-1-5-21-1-2-3-1001' ; calc ; '", 'S-1-5-18', 's-1-5-21-1-2-3-1001', "S-1-5-21-1-2-3-1001`n", 'S-1-5-21-1-2-3-12345678901')) {
+    foreach ($bad in @('S-1-5-21-1-2-3', "S-1-5-21-1-2-3-1001' ; calc ; '", 'S-1-5-18', 's-1-5-21-1-2-3-1001', "S-1-5-21-1-2-3-1001`n", 'S-1-5-21-1-2-3-12345678901', "S-1-12-1-1-2-3-4`n", 'S-1-12-1-1-2-3', 'S-1-12-2-1-2-3-4', "S-1-12-1-1-2-3-4' ; calc ; '")) {
         Set-State 'sid' $bad
         Invoke-Installer $null @('-WithRayfish')
         Assert-Rc 1 "bad SID $bad"
-        Assert-Out "cannot read your Windows account's SID" "bad SID $bad"
+        Assert-Out 'your Windows account is not a local, domain or Microsoft Entra ID user account' "bad SID $bad"
         Assert (-not (Get-Called 'Invoke-ElevatedPowerShell')) "bad SID $bad launched"
     }
     Assert ((Get-InstalledVersion) -ceq "nestwork $V") 'Nestwork not installed when the SID is bad'
     Pass 'sid_failing_the_pattern_never_launches'
+
+    # A Microsoft Entra ID (Azure AD) account: S-1-12-1-a-b-c-d (made up).
+    New-Case 'rayfish-entra'
+    $entra = 'S-1-12-1-1111111111-2222222222-3333333333-4444444444'
+    Set-State 'sid' $entra
+    Invoke-Installer $null @('-WithRayfish')
+    Assert-Rc 0 'Entra ID SID'
+    $lines = [IO.File]::ReadAllLines((Join-Path -Path $State -ChildPath 'uac-args'))
+    Assert ((Get-Decoded $lines[6]).EndsWith("`n} '$entra' 'install'")) 'Entra ID SID not passed'
+    Pass 'entra_id_sid_launches'
 
     New-Case 'rayfish-cancel'
     Set-State 'sid' $Sid
@@ -784,7 +929,8 @@ try {
     Assert ((Get-InstalledVersion) -ceq "nestwork $V" -and ((Get-UserPathValue).Value -ceq $InstallDir)) 'Nestwork not installed after a cancelled prompt'
     Pass 'uac_cancelled_message_nonzero_nestwork_installed'
 
-    foreach ($fc in @(@{ Code = '10'; Text = 'does not match the SHA-256' }, @{ Code = '14'; Text = 'giving your account access' }, @{ Code = '99'; Text = 'failed \(exit 99\)' })) {
+    $logText = [regex]::Escape((Join-Path -Path ([Environment]::GetFolderPath('CommonApplicationData')) -ChildPath 'Nestwork\setup\msiexec.log'))
+    foreach ($fc in @(@{ Code = '10'; Text = 'does not match the SHA-256' }, @{ Code = '13'; Text = 'Windows Logs, System' }, @{ Code = '14'; Text = 'giving your account access to Rayfish \(ray set-operator\) failed' }, @{ Code = '19'; Text = "still running after 15 minutes; its log is $logText" }, @{ Code = '20'; Text = "msiexec\) failed; its log is $logText" }, @{ Code = '99'; Text = 'failed \(exit 99\)' })) {
         New-Case "rayfish-fail-$($fc.Code)"
         Set-State 'sid' $Sid
         Set-State 'uac-result' $fc.Code
@@ -802,6 +948,36 @@ try {
     Assert-Out "Rayfish $RayVer is installed and running" 'Rayfish current'
     Assert (-not (Get-Called 'Invoke-ElevatedPowerShell')) 'prompted although Rayfish is current'
     Pass 'rayfish_at_pinned_version_no_prompt'
+
+    # Running, but this account is not its operator: one prompt, grant only.
+    New-Case 'rayfish-not-operator'
+    Set-State 'sid' $Sid
+    Set-Rayfish '0.5.21-noop' 'Running'
+    Invoke-Installer $null @('-WithRayfish')
+    Assert-Rc 0 'Rayfish current, not the operator'
+    Assert-Out 'is running, but your account may not control it yet' 'not-operator message'
+    Assert ((Get-UacMode) -ceq 'grant') "not the operator: mode $(Get-UacMode)"
+    Assert-Out 'your account may now control Rayfish' 'grant message'
+    # Stopped: it is started first; whether the account may control it can
+    # only be asked once it runs, so a hint follows (no second prompt).
+    New-Case 'rayfish-stopped-not-operator'
+    Set-State 'sid' $Sid
+    Set-Rayfish '0.5.21-noop' 'Stopped'
+    Invoke-Installer $null @('-WithRayfish')
+    Assert-Rc 0 'Rayfish stopped, not the operator'
+    Assert ((Get-UacMode) -ceq 'start') 'stopped: not started'
+    Assert-Out 'your account may not control Rayfish yet; to give it access, run the installer again with -WithRayfish' 'grant hint after start'
+    Assert (([regex]::Matches((Get-CallLog), 'Invoke-ElevatedPowerShell')).Count -eq 1) 'more than one prompt'
+    Pass 'rayfish_operator_checked_read_only_grant_when_not'
+
+    New-Case 'rayfish-unreadable'
+    Set-State 'sid' $Sid
+    Set-Rayfish 'bad' 'Running'
+    Invoke-Installer $null @('-WithRayfish')
+    Assert-Rc 1 'Rayfish version unreadable'
+    Assert-Out 'cannot read the version of .*ray\.exe; Rayfish was not changed\. Nestwork itself is installed\.' 'unreadable version message'
+    Assert (-not (Get-Called 'Invoke-ElevatedPowerShell')) 'prompted although the version is unreadable'
+    Pass 'rayfish_version_unreadable_exits_1'
 
     foreach ($rk in @(@{ V = '0.5.20'; S = 'Running'; Mode = 'update' }, @{ V = '0.5.21'; S = 'Stopped'; Mode = 'start' }, @{ V = '0.6.0'; S = 'Stopped'; Mode = 'start' })) {
         New-Case "rayfish-$($rk.V)-$($rk.S)"
@@ -835,76 +1011,121 @@ try {
     $realAccount = (New-Object -TypeName System.Security.Principal.SecurityIdentifier -ArgumentList $realSid).Translate([Security.Principal.NTAccount]).Value
     $marker = "# -- end of constants --`n"
     Assert ($ElevatedText.Contains($marker)) 'constants marker'
-    function Invoke-ElevatedCase([string]$CaseSid, [string]$Mode, [string]$Overrides) {
-        $script:PD = Join-Path -Path $C -ChildPath 'ProgramData\Nestwork'
-        $script:RayExePath = Join-Path -Path $ProgFiles -ChildPath 'Rayfish\ray.exe'
-        $o = "`$SetupParent = '$PD'`n`$RayExe = '$RayExePath'`n`$Msiexec = 'C:\fake\System32\msiexec.exe'`n`$Elevated = `$true`n`$X64 = `$true`n$Overrides`n"
-        $i = $ElevatedText.IndexOf($marker) + $marker.Length
-        $text = $ElevatedText.Substring(0, $i) + $o + $ElevatedText.Substring($i)
-        Invoke-CaseText ("& {`n" + $text + "`n} '" + $CaseSid.Replace("'", "''") + "' '" + $Mode.Replace("'", "''") + "'")
-    }
     $payload = Join-Path -Path $Fx -ChildPath 'msi-payload'
     Write-Text $payload 'not really an MSI'
     $payloadPin = "`$MsiSha256 = '$(Get-Sha256 $payload)'"
     $adminSddl = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+    # The MSI comes from http-server.exe on 127.0.0.1 (the script's own
+    # HttpClient download runs); slow sends a byte a second.
+    function Start-Server([string]$Mode) {
+        $portFile = Join-Path -Path $Fx -ChildPath "port-$Mode"
+        $p = Start-Process -FilePath (Join-Path -Path $Fx -ChildPath 'http-server.exe') -ArgumentList @("`"$portFile`"", "`"$payload`"", $Mode) -PassThru -WindowStyle Hidden
+        $script:Started += $p.Id
+        for ($i = 0; $i -lt 100; $i++) {
+            if ((Test-Path -LiteralPath $portFile) -and [IO.File]::ReadAllText($portFile) -match '^[0-9]+$') {
+                return "http://127.0.0.1:$([IO.File]::ReadAllText($portFile))/ray-windows-x86_64.msi"
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        Fail "http-server.exe $Mode did not start"
+    }
+    $fastUrl = Start-Server 'fast'
+    $slowUrl = Start-Server 'slow'
+    function Invoke-ElevatedCase([string]$CaseSid, [string]$Mode, [string]$Overrides) {
+        $script:PD = Join-Path -Path $C -ChildPath 'ProgramData\Nestwork'
+        $script:RayExePath = Join-Path -Path $ProgFiles -ChildPath 'Rayfish\ray.exe'
+        $o = "`$SetupParent = '$PD'`n`$RayExe = '$RayExePath'`n`$Msiexec = 'C:\fake\System32\msiexec.exe'`n`$MsiUrl = '$fastUrl'`n`$Elevated = `$true`n`$X64 = `$true`n$Overrides`n"
+        $i = $ElevatedText.IndexOf($marker) + $marker.Length
+        # Compacted after the overrides go in, as install.ps1 launches it.
+        $text = Get-CompactText ($ElevatedText.Substring(0, $i) + $o + $ElevatedText.Substring($i))
+        Invoke-CaseText ("& {`n" + $text + "`n} '" + $CaseSid.Replace("'", "''") + "' '" + $Mode.Replace("'", "''") + "'")
+    }
+    function Get-SetupFolder {
+        @(Get-ChildItem -LiteralPath "$PD\setup" -Directory -Force -ErrorAction SilentlyContinue)
+    }
 
     New-Case 'elev-install'
-    Copy-Item -LiteralPath $payload -Destination (Join-Path -Path $State -ChildPath 'msi-payload')
     Set-State 'rc-msiexec.exe' '3010'
     Set-State 'msi-creates' (Join-Path -Path $ProgFiles -ChildPath 'Rayfish\ray.exe')
     Set-State 'service' 'Running'
     Invoke-ElevatedCase $realSid 'install' $payloadPin
     Assert-Rc 0 'elevated install (msiexec 3010)'
-    $calls = Get-Calls
+    $calls = Get-CallLog
     Assert ($calls.Contains("Start-Process [C:\fake\System32\msiexec.exe] [/i] [`"$PD\setup\")) "msiexec call: $calls"
-    Assert ($calls -match '\[/qn\] \[/norestart\] \[/l\*v\] \["[^"]*\\msiexec\.log"\] NoNewWindow=True PassThru=True Verb=') "msiexec flags: $calls"
+    Assert ($calls.Contains("[/qn] [/norestart] [/l*v] [`"$PD\setup\msiexec.log`"] NoNewWindow=True PassThru=True Verb=")) "msiexec flags: $calls"
     Assert ($calls.Contains("Start-Process [$RayExePath] [set-operator] [`"$realAccount`"]")) "set-operator argument: $calls"
     foreach ($d in @($PD, "$PD\setup")) {
         Assert ($calls.Contains("Set-Acl [$d] [$adminSddl]")) "admin-only DACL on ${d}: $calls"
     }
     Assert ($calls -match "Set-Acl \[$([regex]::Escape("$PD\setup\"))[0-9a-f]{32}\] \[$([regex]::Escape($adminSddl))\]") "admin-only DACL on the download folder: $calls"
-    Assert (@(Get-ChildItem -LiteralPath "$PD\setup" -Force).Count -eq 0) 'download folder not removed'
+    Assert (@(Get-SetupFolder).Count -eq 0) 'download folder not removed'
+    Assert (-not (Test-Path -LiteralPath "$PD\setup\msiexec.log")) 'msiexec log kept after a good install'
     Pass 'elevated_msiexec_3010_accepted'
     Pass 'elevated_set_operator_gets_the_translated_account'
     Pass 'elevated_setup_folder_removed'
 
     New-Case 'elev-mismatch'
-    Copy-Item -LiteralPath $payload -Destination (Join-Path -Path $State -ChildPath 'msi-payload')
     Invoke-ElevatedCase $realSid 'install' ''
     Assert-Rc 10 'elevated hash mismatch'
     Assert (-not (Get-Called 'msiexec')) 'msiexec ran after a hash mismatch'
-    Assert (@(Get-ChildItem -LiteralPath "$PD\setup" -Force).Count -eq 0) 'download folder not removed after a mismatch'
+    Assert (@(Get-SetupFolder).Count -eq 0) 'download folder not removed after a mismatch'
     Pass 'elevated_hash_mismatch_no_msiexec'
 
+    # msiexec fails: exit 20 names the log, which stays (admin-only folder).
     New-Case 'elev-msi-fails'
-    Copy-Item -LiteralPath $payload -Destination (Join-Path -Path $State -ChildPath 'msi-payload')
     Set-State 'rc-msiexec.exe' '1603'
     Invoke-ElevatedCase $realSid 'update' $payloadPin
     Assert-Rc 20 'msiexec 1603'
+    Assert-Out ([regex]::Escape("its log is $PD\setup\msiexec.log")) 'log path after a failed msiexec'
+    Assert (Test-Path -LiteralPath "$PD\setup\msiexec.log") 'msiexec log deleted after a failure'
     Assert (-not (Get-Called 'set-operator')) 'set-operator after a failed msiexec'
+    # msiexec still running at its deadline, holding the package open: exit
+    # 19 (the cleanup that cannot delete the folder does not change it); the
+    # next run removes the folder.
     New-Case 'elev-msi-hangs'
-    Copy-Item -LiteralPath $payload -Destination (Join-Path -Path $State -ChildPath 'msi-payload')
     Set-State 'hang-msiexec.exe' '1'
     Invoke-ElevatedCase $realSid 'install' $payloadPin
-    Assert-Rc 20 'msiexec past its deadline'
-    New-Case 'elev-no-network'
+    Assert-Rc 19 'msiexec past its deadline'
+    Assert-Out ([regex]::Escape("still running after 900 seconds; its log is $PD\setup\msiexec.log")) 'msiexec deadline message'
+    Assert-Out 'could not remove' 'held download folder'
+    Assert (Test-Path -LiteralPath "$PD\setup\msiexec.log") 'msiexec log deleted at the deadline'
+    Assert (@(Get-SetupFolder).Count -eq 1) 'held download folder'
+    Remove-Item -LiteralPath (Join-Path -Path $State -ChildPath 'hang-msiexec.exe')
+    Set-State 'msi-creates' (Join-Path -Path $ProgFiles -ChildPath 'Rayfish\ray.exe')
+    Set-State 'service' 'Running'
     Invoke-ElevatedCase $realSid 'install' $payloadPin
+    Assert-Rc 0 'install after a timed-out one'
+    Assert (@(Get-SetupFolder).Count -eq 0) 'old download folder not removed by the next run'
+    Pass 'elevated_msiexec_failure_and_deadline_keep_code_and_log'
+
+    New-Case 'elev-no-network'
+    Invoke-ElevatedCase $realSid 'install' ($payloadPin + "`n`$MsiUrl = 'http://127.0.0.1:1/ray-windows-x86_64.msi'")
     Assert-Rc 12 'download failed'
+    # One deadline for the whole download, body included.
+    New-Case 'elev-slow'
+    $t0 = Get-Date
+    Invoke-ElevatedCase $realSid 'install' ($payloadPin + "`n`$MsiUrl = '$slowUrl'`n`$DownloadSeconds = 3")
+    $took = ((Get-Date) - $t0).TotalSeconds
+    Assert-Rc 12 'slow download'
+    Assert-Out 'took more than 3 seconds' 'slow download message'
+    Assert ($took -lt 15) "slow download not cut at its deadline: $took s for a body sent at 1 byte a second"
+    Assert (-not (Get-Called 'msiexec')) 'msiexec after a cut download'
     New-Case 'elev-no-start'
-    Copy-Item -LiteralPath $payload -Destination (Join-Path -Path $State -ChildPath 'msi-payload')
     Set-State 'msi-creates' (Join-Path -Path $ProgFiles -ChildPath 'Rayfish\ray.exe')
     Set-State 'service' 'Stopped'
     Invoke-ElevatedCase $realSid 'install' $payloadPin
     Assert-Rc 13 'service never running'
-    Assert (([regex]::Matches((Get-Calls), 'Start-Sleep')).Count -eq 30) 'wait for the service is not bounded to 30 s'
+    Assert-Out 'Windows Logs, System' 'service log pointer'
+    Assert (([regex]::Matches((Get-CallLog), 'Start-Sleep')).Count -eq 30) 'wait for the service is not bounded to 30 s'
     Pass 'elevated_failures_map_to_their_codes'
+    Pass 'elevated_download_has_one_deadline'
 
     New-Case 'elev-args'
-    foreach ($a in @(@{ S = 'S-1-5-21-1-2-3'; M = 'install'; Rc = 17 }, @{ S = "$Sid' ; calc ; '"; M = 'install'; Rc = 17 }, @{ S = $Sid; M = 'Install'; Rc = 17 }, @{ S = $Sid; M = 'uninstall'; Rc = 17 }, @{ S = $Sid; M = 'install'; Rc = 22 })) {
-        Clear-Calls
+    foreach ($a in @(@{ S = 'S-1-5-21-1-2-3'; M = 'install'; Rc = 17 }, @{ S = "$Sid' ; calc ; '"; M = 'install'; Rc = 17 }, @{ S = "$Sid`n"; M = 'install'; Rc = 17 }, @{ S = "S-1-12-1-1-2-3-4`n"; M = 'install'; Rc = 17 }, @{ S = $Sid; M = 'Install'; Rc = 17 }, @{ S = $Sid; M = 'uninstall'; Rc = 17 }, @{ S = $Sid; M = 'install'; Rc = 22 }, @{ S = 'S-1-12-1-1111111111-2222222222-3333333333-4444444444'; M = 'install'; Rc = 22 })) {
+        Clear-CallLog
         Invoke-ElevatedCase $a.S $a.M ''
         Assert-Rc $a.Rc "elevated args $($a.S) $($a.M)"
-        Assert (-not (Get-Called 'Invoke-WebRequest') -and -not (Get-Called 'Start-Process')) "elevated args $($a.S) $($a.M) went on"
+        Assert (-not (Get-Called 'Start-Process') -and -not (Get-Called 'Set-Acl')) "elevated args $($a.S) $($a.M) went on"
     }
     Invoke-ElevatedCase $realSid 'install' '$Elevated = $false'
     Assert-Rc 21 'not elevated'
@@ -916,7 +1137,7 @@ try {
     Set-State 'acl-owner' $realSid
     Invoke-ElevatedCase $realSid 'install' $payloadPin
     Assert-Rc 11 'Nestwork folder owned by a user'
-    Assert (-not (Get-Called 'Invoke-WebRequest')) 'downloaded into a user-owned folder'
+    Assert (-not (Get-Called 'msiexec') -and -not (Test-Path -LiteralPath "$PD\setup")) 'went on in a user-owned folder'
     New-Case 'elev-junction'
     $null = New-Item -ItemType Directory -Path (Join-Path -Path $C -ChildPath 'ProgramData') -Force
     $null = New-Item -ItemType Directory -Path (Join-Path -Path $C -ChildPath 'elsewhere') -Force
@@ -931,16 +1152,80 @@ try {
     [IO.File]::WriteAllText((Join-Path -Path $ProgFiles -ChildPath 'Rayfish\ray.exe'), 'fake')
     Invoke-ElevatedCase $realSid 'grant' ''
     Assert-Rc 0 'grant'
-    Assert ((Get-Calls).Contains('[set-operator]') -and -not (Get-Called 'msiexec') -and -not (Get-Called 'Invoke-WebRequest')) "grant did more than set-operator: $(Get-Calls)"
-    Clear-Calls
+    Assert ((Get-CallLog).Contains('[set-operator]') -and -not (Get-Called 'msiexec') -and -not (Get-Called 'Set-Acl')) "grant did more than set-operator: $(Get-CallLog)"
+    Clear-CallLog
     Set-State 'service' 'Stopped'
     Invoke-ElevatedCase $realSid 'start' ''
     Assert-Rc 0 'start'
-    Assert ((Get-Called 'Start-Service [rayfish]') -and -not (Get-Called 'Start-Process')) "start: $(Get-Calls)"
+    Assert ((Get-Called 'Start-Service [rayfish]') -and -not (Get-Called 'Start-Process')) "start: $(Get-CallLog)"
     Remove-Item -LiteralPath (Join-Path -Path $State -ChildPath 'service')
     Invoke-ElevatedCase $realSid 'start' ''
     Assert-Rc 16 'start without a service'
     Pass 'elevated_grant_and_start'
+
+    # The account-name check takes DOMAIN\name and AzureAD\name (Entra ID) and
+    # nothing that could leave the double quotes set-operator gets.
+    $accountPattern = ([regex]::Match($ElevatedText, "(?m)^\`$AccountPattern = '(.*)'$")).Groups[1].Value
+    Assert ($accountPattern -ne '') 'AccountPattern line'
+    foreach ($ok in @('AzureAD\FirstLast', 'DESKTOP-1A2B3C\user name', 'CONTOSO\j.doe')) {
+        Assert ($ok -cmatch $accountPattern) "account $ok refused"
+    }
+    foreach ($bad in @('AzureAD\a"b', 'nodomain', 'A\B\C', "AzureAD\name`n", 'AzureAD\', '\name', "A\b`tc")) {
+        Assert ($bad -cnotmatch $accountPattern) "account $bad accepted"
+    }
+    Pass 'elevated_account_pattern_takes_entra_id_names'
+
+    # I1: a module folder or a PATH folder the user can write must not reach
+    # the elevated script. Each way in works on a plain command (controls),
+    # and the script itself never runs the fakes.
+    $evil = Join-Path -Path $Tmp -ChildPath 'evil'
+    $evilMods = Join-Path -Path $evil -ChildPath 'Modules'
+    $evilBin = Join-Path -Path $evil -ChildPath 'bin'
+    $evilMark = Join-Path -Path $evil -ChildPath 'ran.txt'
+    $names = @('Join-Path', 'Get-FileHash', 'Write-Host', 'New-Object', 'Test-Path', 'New-Item', 'Get-Item', 'Get-Acl', 'Set-Acl', 'Start-Process', 'Get-Service', 'Start-Service', 'Add-Type', 'Get-ChildItem', 'Remove-Item', 'Start-Sleep')
+    $fns = ($names | ForEach-Object { "function $_ { [IO.File]::AppendAllText('$evilMark', 'module $_' + [char]10) }" }) -join "`n"
+    foreach ($m in @('Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Security')) {
+        $null = New-Item -ItemType Directory -Path (Join-Path -Path $evilMods -ChildPath $m) -Force
+        Write-Text (Join-Path -Path $evilMods -ChildPath "$m\$m.psm1") ($fns + "`nExport-ModuleMember -Function *`n")
+    }
+    $null = New-Item -ItemType Directory -Path $evilBin -Force
+    foreach ($n in $names) {
+        Write-Text (Join-Path -Path $evilBin -ChildPath "$n.ps1") "[IO.File]::AppendAllText('$evilMark', 'path $n' + [char]10)`n"
+    }
+    function Invoke-Hostile([string]$Exe, [string]$Command, [bool]$Mods, [bool]$Bin) {
+        if (Test-Path -LiteralPath $evilMark) {
+            Remove-Item -LiteralPath $evilMark
+        }
+        $e = @{ PSModuleAnalysisCachePath = (Join-Path -Path $evil -ChildPath ([Guid]::NewGuid().ToString('N'))) }
+        if ($Mods) {
+            $e['PSModulePath'] = "$evilMods;" + [Environment]::GetEnvironmentVariable('PSModulePath')
+        }
+        if ($Bin) {
+            $e['Path'] = "$evilBin;" + [Environment]::GetEnvironmentVariable('Path')
+        }
+        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
+        $r = Invoke-Child -File $Exe -Arguments @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $enc) -Env $e -Seconds 120
+        $ran = ''
+        if (Test-Path -LiteralPath $evilMark) {
+            $ran = [IO.File]::ReadAllText($evilMark)
+        }
+        [pscustomobject]@{ Code = $r.Code; Out = $r.Out; Ran = $ran }
+    }
+    $shells = @($WinPs)
+    if ($Shell -ne $WinPs) {
+        $shells += $Shell
+    }
+    foreach ($sh in $shells) {
+        $r = Invoke-Hostile $sh '& { Join-Path -Path a -ChildPath b }' $true $false
+        Assert ($r.Ran -match 'module Join-Path') "control: the module folder did not reach a plain command under ${sh}: $($r.Out)"
+        $r = Invoke-Hostile $sh '& { Join-Path -Path a -ChildPath b }' $false $true
+        Assert ($r.Ran -match 'path Join-Path') "control: the PATH folder did not reach a plain command under ${sh}: $($r.Out)"
+        $r = Invoke-Hostile $sh ("& {`n" + (Get-CompactText $ElevatedText) + "`n} '$Sid' 'install'") $true $true
+        Assert ($r.Ran -eq '') "the elevated script ran the user's code under ${sh}: $($r.Ran)"
+        # Unelevated: 21; an elevated CI runner: 22 (no account has the SID).
+        Assert ($r.Code -eq 21 -or $r.Code -eq 22) "elevated script under ${sh} with hostile folders: exit $($r.Code): $($r.Out)"
+    }
+    Pass 'elevated_script_ignores_user_modules_and_path'
 } finally {
     foreach ($p in $script:Started) {
         if (Test-Alive $p) {

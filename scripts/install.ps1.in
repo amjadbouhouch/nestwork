@@ -4,9 +4,10 @@
 #   irm https://github.com/amjadbouhouch/nestwork/releases/download/v@VERSION@/install.ps1 | iex
 #
 # Options, as environment variables (iex takes no arguments) or as switches:
-#   $env:NESTWORK_WITH_RAYFISH = '1'   -WithRayfish   also install Rayfish (one UAC prompt)
+#   $env:NESTWORK_WITH_RAYFISH = '1'   -WithRayfish   also install Rayfish (x64; one UAC prompt)
 #   $env:NESTWORK_UNINSTALL = '1'      -Uninstall     remove Nestwork; keeps %USERPROFILE%\.nestwork
-#   $env:NESTWORK_PURGE = '1'          -Purge         with -Uninstall: delete %USERPROFILE%\.nestwork too
+#   $env:NESTWORK_PURGE = '1'          -Purge         with -Uninstall: delete %USERPROFILE%\.nestwork too (asks first)
+#   $env:NESTWORK_YES = '1'            -Yes           with -Uninstall -Purge: do not ask
 #   & ([scriptblock]::Create((irm <url of install.ps1>))) -Uninstall
 #
 # Rendered by `scripts/release-steps.sh render-install-ps1` from
@@ -25,6 +26,7 @@
 param(
     [switch]$Uninstall,
     [switch]$Purge,
+    [switch]$Yes,
     [switch]$WithRayfish
 )
 
@@ -47,11 +49,20 @@ function Invoke-NestworkInstaller {
     $ElevatedScript = @'
 @WINDOWS_ELEVATED_SCRIPT@
 '@
-    $SidPattern = '^S-1-5-21-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}\z'
+    # How long to wait for the elevated script: longer than the sum of its
+    # own limits ($DownloadSeconds + $MsiSeconds + $OperatorSeconds +
+    # $ServiceSeconds there; scripts/install-test.ps1 checks the margin).
+    $ElevatedWaitSeconds = 1800
+    # A local, domain or Microsoft Entra ID user; the elevated script checks
+    # the same pattern (scripts/install-test.ps1 compares the two).
+    $SidPattern = '^S-1-(5-21|12-1)-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}\z'
     $VersionPattern = '(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})'
     $Files = @('nestwork.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-LICENSES.html')
-    # Tmp: this run's download folder; Stopped: pids this run stopped.
-    $State = @{ Tmp = ''; Stopped = @() }
+    # Where the elevated script keeps msiexec's log after a failed install.
+    $MsiLog = Join-Path -Path ([Environment]::GetFolderPath('CommonApplicationData')) -ChildPath 'Nestwork\setup\msiexec.log'
+    # Tmp: this run's download folder; Stopped: pids this run stopped;
+    # Engines: how many of them were `nestwork daemon`.
+    $State = @{ Tmp = ''; Stopped = @(); Engines = 0 }
 
     function Show-Line([string]$Text) {
         Write-Host "nestwork-install: $Text"
@@ -116,9 +127,9 @@ function Invoke-NestworkInstaller {
         # variable write, and deleting one that does not exist changes nothing.
         [Environment]::SetEnvironmentVariable('NESTWORK_INSTALLER_NO_SUCH_VARIABLE', $null, 'User')
     }
-    # Starts FilePath elevated (the UAC prompt) and waits at most 20 minutes.
-    # Returns its exit code, 1223 when the prompt was cancelled or refused, -1
-    # when it was still running at the deadline.
+    # Starts FilePath elevated (the UAC prompt) and waits at most
+    # $ElevatedWaitSeconds. Returns its exit code, 1223 when the prompt was
+    # cancelled or refused, -1 when it was still running at the deadline.
     function Invoke-ElevatedPowerShell([string]$FilePath, [string[]]$ArgumentList) {
         $psi = New-Object -TypeName System.Diagnostics.ProcessStartInfo
         $psi.FileName = $FilePath
@@ -135,14 +146,35 @@ function Invoke-NestworkInstaller {
             }
             throw
         }
-        if (-not $p.WaitForExit(1200000)) {
+        if (-not $p.WaitForExit($ElevatedWaitSeconds * 1000)) {
             return -1
         }
         $p.ExitCode
     }
+    # True when the person running this can answer a question: a console
+    # whose input is not redirected (`irm | iex` keeps the console's).
+    function Test-CanAsk {
+        if (-not [Environment]::UserInteractive) {
+            return $false
+        }
+        try {
+            return -not [Console]::IsInputRedirected
+        } catch {
+            return $false
+        }
+    }
+    # The answer typed, or $null when this host cannot read one
+    # (-NonInteractive).
+    function Read-Answer([string]$Prompt) {
+        try {
+            return [string](Read-Host -Prompt $Prompt)
+        } catch {
+            return $null
+        }
+    }
     # <<< system calls
 
-    # 1 when the environment variable Name is 1, 0 when unset or empty.
+    # True when the environment variable Name is 1, false when unset or empty.
     function Read-Flag([string]$Name) {
         $v = [Environment]::GetEnvironmentVariable($Name)
         if ([string]::IsNullOrEmpty($v)) {
@@ -178,9 +210,10 @@ function Invoke-NestworkInstaller {
         0
     }
 
-    # Standard output of FilePath Arguments, '' when it fails or is still
-    # running after Seconds (then it is stopped).
+    # Runs FilePath Arguments for at most Seconds (then it is stopped).
+    # Returns Code (-1: did not start or did not finish), Out and Err.
     function Invoke-Captured([string]$FilePath, [string]$Arguments, [int]$Seconds) {
+        $r = [pscustomobject]@{ Code = -1; Out = ''; Err = '' }
         $psi = New-Object -TypeName System.Diagnostics.ProcessStartInfo
         $psi.FileName = $FilePath
         $psi.Arguments = $Arguments
@@ -191,22 +224,26 @@ function Invoke-NestworkInstaller {
         try {
             $p = [Diagnostics.Process]::Start($psi)
         } catch {
-            return ''
+            return $r
         }
         $out = $p.StandardOutput.ReadToEndAsync()
-        $null = $p.StandardError.ReadToEndAsync()
+        $err = $p.StandardError.ReadToEndAsync()
         if (-not $p.WaitForExit($Seconds * 1000)) {
             try {
                 $p.Kill()
             } catch {
                 Show-Warning "could not stop $FilePath (pid $($p.Id))"
             }
-            return ''
+            return $r
         }
-        if ($p.ExitCode -ne 0 -or -not $out.Wait(5000)) {
-            return ''
+        if ($out.Wait(5000)) {
+            $r.Out = $out.Result
         }
-        $out.Result
+        if ($err.Wait(5000)) {
+            $r.Err = $err.Result
+        }
+        $r.Code = $p.ExitCode
+        $r
     }
 
     # The version nestwork.exe at Path reports, or ''.
@@ -214,8 +251,8 @@ function Invoke-NestworkInstaller {
         if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
             return ''
         }
-        $out = Invoke-Captured -FilePath $Path -Arguments '--version' -Seconds 10
-        if ($out -cmatch "^nestwork ($VersionPattern)\r?\n?$") {
+        $r = Invoke-Captured -FilePath $Path -Arguments '--version' -Seconds 10
+        if ($r.Code -eq 0 -and $r.Out -cmatch "^nestwork ($VersionPattern)\r?\n?$") {
             return $Matches[1]
         }
         ''
@@ -228,7 +265,7 @@ function Invoke-NestworkInstaller {
         [string]::Equals($a2, $b2, [StringComparison]::OrdinalIgnoreCase)
     }
 
-    function Add-UserPathEntry {
+    function Add-UserPathEntry([string]$InstallDir, [string]$Exe) {
         $cur = Read-UserPath
         $value = ''
         $kind = 'ExpandString'
@@ -257,7 +294,7 @@ function Invoke-NestworkInstaller {
     }
 
     # True when an entry was removed.
-    function Remove-UserPathEntry {
+    function Remove-UserPathEntry([string]$InstallDir) {
         $cur = Read-UserPath
         if ($null -eq $cur) {
             return $false
@@ -293,9 +330,10 @@ function Invoke-NestworkInstaller {
         }
     }
 
-    # Stops this user's processes started from the install folder (the
-    # engine, a shell), by pid. A process of another account is left alone.
-    function Stop-InstalledProgram {
+    # Stops this user's processes started from InstallDir (the engine, a
+    # shell), by pid, and counts the engines (`nestwork daemon`) among them.
+    # A process of another account is left alone.
+    function Stop-InstalledProgram([string]$InstallDir) {
         $prefix = $InstallDir + '\'
         $sid = Get-UserSid
         foreach ($p in @(Get-Process)) {
@@ -309,9 +347,11 @@ function Invoke-NestworkInstaller {
                 continue
             }
             $owner = ''
+            $words = @()
             try {
                 $cim = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($p.Id)"
                 $owner = [string](Invoke-CimMethod -InputObject $cim -MethodName GetOwnerSid).Sid
+                $words = @(([string]$cim.CommandLine).Split([char[]]" `t", [StringSplitOptions]::RemoveEmptyEntries))
             } catch {
                 $owner = ''
             }
@@ -322,6 +362,9 @@ function Invoke-NestworkInstaller {
             try {
                 Stop-Process -Id $p.Id -Force
                 $State.Stopped += $p.Id
+                if ($words -ccontains 'daemon') {
+                    $State.Engines++
+                }
             } catch {
                 Show-Warning "could not stop pid $($p.Id): $($_.Exception.Message)"
             }
@@ -332,7 +375,7 @@ function Invoke-NestworkInstaller {
     }
 
     # Old copies of nestwork.exe a running program kept in use last time.
-    function Remove-Leftover {
+    function Remove-Leftover([string]$InstallDir) {
         if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
             return
         }
@@ -346,7 +389,7 @@ function Invoke-NestworkInstaller {
     }
 
     # Download, check, unpack; then stop running copies and swap the files.
-    function Install-Archive {
+    function Install-Archive([string]$InstallDir, [string]$Exe) {
         $archive = "nestwork-v$NestworkVersion-windows-x86_64.zip"
         $State.Tmp = Join-Path -Path (Read-Folder 'TEMP') -ChildPath ('nestwork-' + [Guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $State.Tmp
@@ -373,7 +416,7 @@ function Invoke-NestworkInstaller {
             }
         }
 
-        Stop-InstalledProgram
+        Stop-InstalledProgram $InstallDir
         if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
             $null = New-Item -ItemType Directory -Path $InstallDir -Force
         }
@@ -413,39 +456,71 @@ function Invoke-NestworkInstaller {
         if ((Get-CliVersion $Exe) -cne $NestworkVersion) {
             Show-Warning "$Exe --version does not report $NestworkVersion"
         }
-        if ($State.Stopped.Count -gt 0) {
+        if ($State.Engines -gt 0) {
             Show-Line 'the Nestwork engine was stopped; start it again with: nestwork daemon'
+        }
+        $others = $State.Stopped.Count - $State.Engines
+        if ($others -gt 0) {
+            Show-Line "stopped $others other Nestwork program(s) that ran from $InstallDir"
         }
     }
 
-    # What a non-zero exit of the elevated script means.
+    # What a non-zero exit of the elevated script means; every code the
+    # elevated script uses has a sentence (scripts/install-test.ps1 checks).
     function Get-RayfishFailure([int]$Code) {
         switch ($Code) {
             10 { return 'the Rayfish download does not match the SHA-256 in this installer; Rayfish was not installed' }
             11 { return "$env:ProgramData\Nestwork or its setup folder is a link or is not owned by Administrators or SYSTEM; delete it (as administrator) and run the installer again" }
-            12 { return 'downloading Rayfish failed; check the network connection and run the installer again' }
-            13 { return 'Rayfish was installed but its service did not start; see Event Viewer, Windows Logs, Application' }
-            14 { return 'Rayfish runs, but giving your account access to it failed' }
+            12 { return 'downloading Rayfish failed or took more than 5 minutes; check the network connection and run the installer again' }
+            13 { return 'Rayfish was installed but its service did not start; see Event Viewer, Windows Logs, System' }
+            14 { return 'giving your account access to Rayfish (ray set-operator) failed' }
+            15 { return 'the Rayfish setup stopped on an unexpected error' }
             16 { return 'Rayfish is not installed' }
             17 { return 'the Rayfish setup refused its arguments (a bug in this installer)' }
             18 { return 'Rayfish for Windows installs only on 64-bit Windows x64' }
-            20 { return 'the Rayfish installer (msiexec) failed' }
+            19 { return "the Rayfish installer (msiexec) was still running after 15 minutes; its log is $MsiLog" }
+            20 { return "the Rayfish installer (msiexec) failed; its log is $MsiLog" }
             21 { return 'the Rayfish setup did not run as administrator' }
             22 { return 'Windows could not find your account by its SID' }
             default { return "the Rayfish setup failed (exit $Code)" }
         }
     }
 
+    # Whether this account may control Rayfish, asked without changing
+    # anything: listing a network's invites is not an open read
+    # (rf:src/daemon/ipc_dispatch.rs:15-42), so Rayfish answers anyone but its
+    # operator (and administrators) with "not authorized to control rayfish"
+    # (:136-145) before it looks at the network. False only on that answer.
+    function Test-RayfishOperator([string]$RayExe) {
+        $r = Invoke-Captured -FilePath $RayExe -Arguments 'invite nestwork-operator-check list' -Seconds 10
+        -not ($r.Code -ne 0 -and ($r.Out + $r.Err) -match 'not authorized to control rayfish')
+    }
+
+    # The elevated script as it goes on the command line: without comment
+    # lines, blank lines and indentation (the command line holds it as UTF-16
+    # in base64, 2.7 characters per character, under Windows' 32767). The
+    # script has no here-string or block comment, so this changes no code
+    # (crates/nest-ui/src/install/tests.rs checks; X-WA2 compacts the same).
+    function Get-CompactScript([string]$Text) {
+        $lines = foreach ($l in $Text.Replace("`r`n", "`n").Split("`n")) {
+            $t = $l.TrimStart()
+            if ($t -ne '' -and -not $t.StartsWith('#')) {
+                $t
+            }
+        }
+        $lines -join "`n"
+    }
+
     # -WithRayfish: one UAC prompt, or none when Rayfish is already right.
     # Returns this run's exit code.
-    function Install-RayfishElevated {
+    function Install-RayfishElevated([string]$Arch) {
         if ($Arch -ne 'X64') {
             Show-Error "Rayfish has no Windows installer for $Arch; Rayfish was not installed. Nestwork itself is installed."
             return 1
         }
         $sid = [string](Get-UserSid)
         if ($sid -cnotmatch $SidPattern) {
-            Show-Error "cannot read your Windows account's SID; Rayfish was not installed. Nestwork itself is installed."
+            Show-Error 'your Windows account is not a local, domain or Microsoft Entra ID user account, which Rayfish needs as its operator; Rayfish was not installed. Nestwork itself is installed.'
             return 1
         }
         $pf = $env:ProgramW6432
@@ -457,10 +532,10 @@ function Invoke-NestworkInstaller {
         $haveExe = Test-Path -LiteralPath $rayExe -PathType Leaf
         $mode = 'install'
         if ($haveExe -and $null -ne $svc) {
-            $out = Invoke-Captured -FilePath $rayExe -Arguments '--version' -Seconds 10
-            if ($out -notmatch "^ray ($VersionPattern)[ \r\n]") {
-                Show-Warning "cannot read the version of $rayExe; Rayfish was not changed"
-                return 0
+            $r = Invoke-Captured -FilePath $rayExe -Arguments '--version' -Seconds 10
+            if ($r.Code -ne 0 -or $r.Out -notmatch "^ray ($VersionPattern)[ \r\n]") {
+                Show-Error "cannot read the version of $rayExe; Rayfish was not changed. Nestwork itself is installed."
+                return 1
             }
             $have = $Matches[1]
             $cmp = Compare-Version $have $RayfishVersion
@@ -471,12 +546,16 @@ function Invoke-NestworkInstaller {
                 if ($cmp -gt 0) {
                     Show-Warning "Rayfish $have is newer than $RayfishVersion, the version this installer knows; it is not changed"
                 }
-                if ([string]$svc.Status -eq 'Running') {
+                if ([string]$svc.Status -ne 'Running') {
+                    Show-Line "Rayfish $have is installed but not running; starting it"
+                    $mode = 'start'
+                } elseif (Test-RayfishOperator $rayExe) {
                     Show-Line "Rayfish $have is installed and running"
                     return 0
+                } else {
+                    Show-Line "Rayfish $have is running, but your account may not control it yet"
+                    $mode = 'grant'
                 }
-                Show-Line "Rayfish $have is installed but not running; starting it"
-                $mode = 'start'
             }
         } elseif ($haveExe -or $null -ne $svc) {
             Show-Line "Rayfish is installed only in part; installing Rayfish $RayfishVersion again"
@@ -489,41 +568,67 @@ function Invoke-NestworkInstaller {
             $sys = 'Sysnative'
         }
         $psExe = Join-Path -Path $winDir -ChildPath "$sys\WindowsPowerShell\v1.0\powershell.exe"
-        # LF only, whatever line ends this file was saved with.
-        $command = "& {`n" + $ElevatedScript.Replace("`r`n", "`n") + "`n} '" + $sid + "' '" + $mode + "'"
+        $command = "& {`n" + (Get-CompactScript $ElevatedScript) + "`n} '" + $sid + "' '" + $mode + "'"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $psArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
         if (("`"$psExe`" " + ($psArgs -join ' ')).Length -ge 32767) {
             Show-Error 'the Rayfish setup command is too long for Windows (a bug in this installer); Rayfish was not installed'
             return 1
         }
-        if ($mode -eq 'start') {
-            Show-Line 'Windows asks once for administrator permission to start Rayfish (the prompt names Windows PowerShell)'
-        } else {
-            Show-Line "installing Rayfish $RayfishVersion; Windows asks once for administrator permission (the prompt names Windows PowerShell)"
+        switch ($mode) {
+            'start' { Show-Line 'Windows asks once for administrator permission to start Rayfish (the prompt names Windows PowerShell)' }
+            'grant' { Show-Line 'Windows asks once for administrator permission to give your account access to Rayfish (the prompt names Windows PowerShell)' }
+            default { Show-Line "installing Rayfish $RayfishVersion; Windows asks once for administrator permission (the prompt names Windows PowerShell)" }
         }
         $rc = Invoke-ElevatedPowerShell -FilePath $psExe -ArgumentList $psArgs
         if ($rc -eq 0) {
-            if ($mode -eq 'start') {
-                Show-Line 'Rayfish is running'
-            } else {
-                Show-Line "Rayfish $RayfishVersion is installed and your account may control it"
+            switch ($mode) {
+                'start' {
+                    Show-Line 'Rayfish is running'
+                    if (-not (Test-RayfishOperator $rayExe)) {
+                        Show-Line 'your account may not control Rayfish yet; to give it access, run the installer again with -WithRayfish'
+                    }
+                }
+                'grant' { Show-Line 'your account may now control Rayfish' }
+                default { Show-Line "Rayfish $RayfishVersion is installed and your account may control it" }
             }
             return 0
         }
         if ($rc -eq 1223) {
             Show-Error 'Windows did not get administrator permission (the prompt was closed or answered No); Rayfish was not changed. Nestwork itself is installed. To try again, run the installer again with -WithRayfish.'
         } elseif ($rc -eq -1) {
-            Show-Error 'the Rayfish setup did not finish within 20 minutes. Nestwork itself is installed.'
+            Show-Error "the Rayfish setup did not finish within $($ElevatedWaitSeconds / 60) minutes; it may still be running. Nestwork itself is installed."
         } else {
             Show-Error "$(Get-RayfishFailure $rc). Nestwork itself is installed."
         }
         1
     }
 
-    function Invoke-Uninstall {
+    # -Purge deletes the engine's identity: asked like install.sh --purge,
+    # before anything is removed.
+    function Confirm-Purge([string]$Data, [bool]$DoYes) {
+        if ($DoYes) {
+            return
+        }
+        $no = "-Purge deletes $Data and cannot ask here (no console); add -Yes (or NESTWORK_YES=1) to confirm"
+        if (-not (Test-CanAsk)) {
+            Exit-Installer 1 $no
+        }
+        $answer = Read-Answer "nestwork-install: delete $Data (this machine's engine key, approvals, known peers)? [y/N]"
+        if ($null -eq $answer) {
+            Exit-Installer 1 $no
+        }
+        if (@('y', 'Y', 'yes', 'YES') -cnotcontains $answer.Trim()) {
+            Exit-Installer 1 'not confirmed; nothing was removed'
+        }
+    }
+
+    function Invoke-Uninstall([string]$InstallDir, [bool]$DoPurge, [bool]$DoYes) {
         $data = Join-Path -Path (Read-Folder 'USERPROFILE') -ChildPath '.nestwork'
-        Stop-InstalledProgram
+        if ($DoPurge) {
+            Confirm-Purge $data $DoYes
+        }
+        Stop-InstalledProgram $InstallDir
         $removed = $false
         if (Test-Path -LiteralPath $InstallDir) {
             try {
@@ -534,7 +639,7 @@ function Invoke-NestworkInstaller {
             Show-Line "removed $InstallDir"
             $removed = $true
         }
-        if (Remove-UserPathEntry) {
+        if (Remove-UserPathEntry $InstallDir) {
             Show-Line "removed $InstallDir from your user PATH"
             $removed = $true
         }
@@ -559,16 +664,17 @@ function Invoke-NestworkInstaller {
     function Invoke-Main {
         $DoUninstall = $Uninstall.IsPresent -or (Read-Flag 'NESTWORK_UNINSTALL')
         $DoPurge = $Purge.IsPresent -or (Read-Flag 'NESTWORK_PURGE')
+        $DoYes = $Yes.IsPresent -or (Read-Flag 'NESTWORK_YES')
         $DoRayfish = $WithRayfish.IsPresent -or (Read-Flag 'NESTWORK_WITH_RAYFISH')
         if ($DoUninstall -and $DoRayfish) {
             Exit-Installer 2 '-Uninstall (NESTWORK_UNINSTALL) does not go with -WithRayfish (NESTWORK_WITH_RAYFISH)'
         }
-        if ($DoPurge -and -not $DoUninstall) {
-            Exit-Installer 2 '-Purge (NESTWORK_PURGE) goes with -Uninstall (NESTWORK_UNINSTALL)'
+        if (($DoPurge -or $DoYes) -and -not $DoUninstall) {
+            Exit-Installer 2 '-Purge (NESTWORK_PURGE) and -Yes (NESTWORK_YES) go with -Uninstall (NESTWORK_UNINSTALL)'
         }
-        $Arch = Get-OsArch
-        if ($Arch -ne 'X64' -and $Arch -ne 'Arm64') {
-            Exit-Installer 1 "this processor ($Arch) is not supported: Nestwork for Windows is built for x64, and Windows on ARM64 runs that build"
+        $arch = Get-OsArch
+        if ($arch -ne 'X64' -and $arch -ne 'Arm64') {
+            Exit-Installer 1 "this processor ($arch) is not supported: Nestwork for Windows is built for x64, and Windows on ARM64 runs that build"
         }
         if (Test-Elevated) {
             Exit-Installer 1 'this PowerShell runs as administrator, and Nestwork installs for your own account. Open a normal PowerShell window (not "Run as administrator") and run the installer there. Nothing was changed.'
@@ -576,32 +682,32 @@ function Invoke-NestworkInstaller {
         if ($PSVersionTable.PSVersion.Major -lt 6) {
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         }
-        $InstallDir = Join-Path -Path (Read-Folder 'LOCALAPPDATA') -ChildPath 'Programs\Nestwork'
-        $Exe = Join-Path -Path $InstallDir -ChildPath 'nestwork.exe'
+        $installDir = Join-Path -Path (Read-Folder 'LOCALAPPDATA') -ChildPath 'Programs\Nestwork'
+        $exe = Join-Path -Path $installDir -ChildPath 'nestwork.exe'
 
         if ($DoUninstall) {
-            Invoke-Uninstall
+            Invoke-Uninstall -InstallDir $installDir -DoPurge $DoPurge -DoYes $DoYes
             return 0
         }
-        if ($Arch -eq 'Arm64') {
+        if ($arch -eq 'Arm64') {
             Show-Line 'Windows on ARM: installing the x64 build, which Windows runs by emulation'
         }
-        Remove-Leftover
+        Remove-Leftover $installDir
         $installed = $false
-        $current = Get-CliVersion $Exe
+        $current = Get-CliVersion $exe
         if ($current -ceq $NestworkVersion) {
             Show-Line "Nestwork $NestworkVersion is already installed"
         } else {
             if ($current -and (Compare-Version $NestworkVersion $current) -lt 0) {
                 Show-Warning "Nestwork $current is installed; going back to $NestworkVersion. Settings that only $current knows are dropped when $NestworkVersion rewrites them."
             }
-            Install-Archive
+            Install-Archive -InstallDir $installDir -Exe $exe
             $installed = $true
         }
-        Add-UserPathEntry
+        Add-UserPathEntry -InstallDir $installDir -Exe $exe
         $code = 0
         if ($DoRayfish) {
-            $code = Install-RayfishElevated
+            $code = Install-RayfishElevated -Arch $arch
         }
         if ($installed -and $code -eq 0) {
             Show-Line "Nestwork $NestworkVersion is installed. Next: docs/install.md (https://github.com/amjadbouhouch/nestwork/blob/main/docs/install.md)"

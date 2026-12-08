@@ -8,8 +8,8 @@
 #   on Windows yet (X-W0; plan-xplat §2). install.ps1 (X-W5):
 #   scripts/install-test.ps1 under Windows PowerShell 5.1 and PowerShell 7,
 #   then PSScriptAnalyzer (scripts/ps-lint.ps1) on the template, the
-#   rendered copy the test leaves in target/install-ps1 and the elevated
-#   Rayfish script.
+#   rendered copy the test leaves in target/install-ps1, the elevated
+#   Rayfish script and the test script itself.
 # Every action is pinned to a full commit SHA; the comment names its release.
 name: ci
 
@@ -129,7 +129,7 @@ jobs:
         run: pwsh -NoProfile -NonInteractive -File scripts/install-test.ps1
       - name: PSScriptAnalyzer (scripts/ps-lint.ps1)
         shell: pwsh
-        run: pwsh -NoProfile -NonInteractive -File scripts/ps-lint.ps1 scripts/install.ps1.in target/install-ps1/install.ps1 crates/nest-ui/src/install/rayfish_windows.ps1 scripts/ps-lint.ps1
+        run: pwsh -NoProfile -NonInteractive -File scripts/ps-lint.ps1 scripts/install.ps1.in target/install-ps1/install.ps1 crates/nest-ui/src/install/rayfish_windows.ps1 scripts/ps-lint.ps1 scripts/install-test.ps1
       - name: Rust toolchain
         run: rustup toolchain install && rustc -vV
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

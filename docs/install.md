@@ -162,7 +162,8 @@ Windows 10 or 11 on x64. Windows on ARM64 gets the x64 build (Windows runs it by
 the installer says so); other processors are refused before anything is written. It runs in
 Windows PowerShell 5.1 (built in) and PowerShell 7. Use a **normal** PowerShell window: in a
 window opened with "Run as administrator" it stops and changes nothing, because Nestwork
-installs for your own account.
+installs for your own account. It never asks for administrator rights, except with
+`-WithRayfish`, which asks once (below).
 
 ```powershell
 irm https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.ps1 | iex
@@ -185,13 +186,15 @@ What it does:
   `PATH`, it warns.
 - No Start menu entry, no autostart and no app yet: start the engine with `nestwork daemon`.
 
-Same version already installed: it says so and changes nothing (it only puts the `PATH` entry
-back if it is missing). Upgrade: it stops your own programs that run from
-`%LOCALAPPDATA%\Programs\Nestwork` (the engine, a `nestwork shell`), by process id, replaces
-`nestwork.exe` and tells you to start the engine again with `nestwork daemon`. If such a program
-cannot be stopped, the running file is renamed `nestwork.exe.old`, the new one takes its place,
-and the old file is deleted the next time the installer runs. Downgrade works and warns, as in
-section 3.
+Same version already installed: it says so and does not replace `nestwork.exe`; it only deletes
+old copies left by an earlier upgrade (below) and puts the `PATH` entry back if it is missing.
+Upgrade: it stops your own programs that run from `%LOCALAPPDATA%\Programs\Nestwork` (the
+engine, a `nestwork shell`), by process id, and replaces `nestwork.exe`. If it stopped the
+engine, it tells you to start it again with `nestwork daemon`; for other programs it says how
+many it stopped. If such a program cannot be stopped, the running file is renamed
+`nestwork.exe.old` (or `nestwork-<random>.old` when that name is taken), the new one takes its
+place, and the old file is deleted the next time the installer runs. Downgrade works and warns,
+as in section 3.
 
 Options are switches, or environment variables set before the one-liner (`iex` passes no
 arguments). A variable must be `1` or unset; anything else stops the installer (exit 2):
@@ -200,7 +203,8 @@ arguments). A variable must be `1` or unset; anything else stops the installer (
 |---|---|---|
 | `-WithRayfish` | `$env:NESTWORK_WITH_RAYFISH = '1'` | also installs Rayfish (below) |
 | `-Uninstall` | `$env:NESTWORK_UNINSTALL = '1'` | removes Nestwork |
-| `-Purge` | `$env:NESTWORK_PURGE = '1'` | with `-Uninstall`: also deletes `%USERPROFILE%\.nestwork` |
+| `-Purge` | `$env:NESTWORK_PURGE = '1'` | with `-Uninstall`: also deletes `%USERPROFILE%\.nestwork`, after asking |
+| `-Yes` | `$env:NESTWORK_YES = '1'` | with `-Purge`: deletes without asking |
 
 ```powershell
 & ([scriptblock]::Create((irm https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.ps1))) -WithRayfish
@@ -212,37 +216,58 @@ one-liner never closes the window: its exit code (0 done, 1 error, 2 usage) is i
 
 **Uninstall** (`-Uninstall`): stops your programs that run from the install folder, by process
 id, removes `%LOCALAPPDATA%\Programs\Nestwork` and its `PATH` entry. `%USERPROFILE%\.nestwork`
-stays (engine key, approvals); with `-Purge` it is deleted without a question, and a link inside
-it is removed without touching what it points to. With `NEST_HOME` set, that folder is not
-deleted. Running it again is harmless. Rayfish stays installed; remove it with Settings > Apps >
+stays (engine key, approvals). With `-Purge` it asks first (`[y/N]`; only `y`, `Y`, `yes` or `YES` deletes)
+and removes nothing unless you say yes; where it cannot ask (no console, as in a scheduled
+task), it stops unless you add `-Yes` (or `NESTWORK_YES=1`). A link inside that folder is removed
+without touching what it points to. With `NEST_HOME` set, that folder is not deleted. Running it again is harmless. Rayfish stays installed; remove it with Settings > Apps >
 Installed apps > Rayfish > Uninstall.
 
 **Rayfish** (`-WithRayfish`, x64 only): first, without administrator rights, it looks at
 `%ProgramFiles%\Rayfish\ray.exe` and the `rayfish` service.
 
-- The version this release names, running: nothing to do, no prompt.
+- The version this release names (or a newer one), running, and your account may control it
+  (checked with a read-only `ray invite … list`): nothing to do, no prompt.
+- Running, but your account may not control it yet: the prompt below only runs
+  `ray set-operator <your account>`.
 - An older version: it updates it. A newer version: it warns and leaves it alone (never a
-  downgrade); if that one is stopped, it only starts it.
-- Installed but stopped: it starts it.
+  downgrade).
+- The version this release names or a newer one, installed but stopped: the prompt below only
+  starts the service and waits for it. If your account still may not control it afterwards, it
+  says so; run the installer again with `-WithRayfish` to give it access.
+- `ray.exe` is there but `ray --version` cannot be read: it stops (exit 1) and changes nothing.
 
 Otherwise Windows asks **once** for administrator permission (the prompt names Windows
 PowerShell). The elevated part is a fixed script built into `install.ps1` at release time; it
-gets only your account's SID (checked before and inside it) and what to do. No file of yours is
-run. It:
+gets only your account's SID (local, domain or Microsoft Entra ID; checked before and inside
+it) and one fixed word for what to do. No file of yours is run. To install or update, it:
 
 1. Makes `%ProgramData%\Nestwork\setup\<random>`, which only SYSTEM and Administrators can
    change. If `%ProgramData%\Nestwork` or its `setup` folder already exists as a link, or is
    owned by anyone else, it stops.
-2. Downloads Rayfish's `ray-windows-x86_64.msi` there and checks its pinned SHA-256 (a mismatch
-   installs nothing).
-3. Runs `msiexec /i … /qn /norestart` with a log in that folder (a "restart needed" result
-   counts as done).
+2. Downloads Rayfish's `ray-windows-x86_64.msi` there (at most 5 minutes for the whole
+   download) and checks its pinned SHA-256 (a mismatch installs nothing).
+3. Runs `msiexec /i … /qn /norestart` (at most 15 minutes; a "restart needed" result counts as
+   done). Its log is `%ProgramData%\Nestwork\setup\msiexec.log`: kept, and named in the error,
+   when the install fails or runs out of time; deleted after a good install.
 4. Runs `ray set-operator <your account>`, so your account may control Rayfish, and waits up to
    30 seconds for the service to run.
 5. Deletes the download folder.
 
-If you close the prompt or answer No, it says so and exits 1; Nestwork itself stays installed.
-Run the installer again with `-WithRayfish` to retry.
+The installer waits up to 30 minutes for the elevated part. If you close the prompt or answer
+No, it says so and exits 1; Nestwork itself stays installed. Run the installer again with
+`-WithRayfish` to retry. When something fails, the message says which step (download, checksum,
+msiexec, set-operator, service start; for a service that does not start, look in Event Viewer
+under Windows Logs, System).
+
+What the elevated part protects against, and what it cannot: it runs Windows PowerShell with no
+profile, and before anything else it points its module path at the built-in modules only and
+its program path at `System32` and PowerShell's own folder, so commands or modules placed in
+your own folders cannot run with administrator rights. It cannot protect against a program that
+already runs as your account and waits for the prompt: Windows does not treat the "Yes" prompt
+of an administrator account as a security boundary, and such a program can also reach the
+elevated PowerShell in other ways (for example the `COR_PROFILER` environment variables). If
+you do not trust what runs in your account, do not use `-WithRayfish`; install Rayfish yourself
+as below.
 
 Without `-WithRayfish`, install Rayfish yourself from its release (`ray-windows-x86_64.msi`, the
 version the release notes name), then in PowerShell opened as Administrator:

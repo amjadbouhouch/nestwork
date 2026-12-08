@@ -554,24 +554,44 @@ pub fn root_script() -> String {
 /// It is started as `powershell.exe -NoProfile -NonInteractive
 /// -ExecutionPolicy Bypass -EncodedCommand <base64>`, the base64 holding
 /// exactly `& {\n<script>\n} '<SID>' '<mode>'`: the caller's SID, checked
-/// against `^S-1-5-21-[0-9]{1,10}(-[0-9]{1,10}){3}\z` before and inside the
-/// script, and one of [`WINDOWS_MODES`]. No temp file holds the script, so
-/// nothing can change it between the prompt and the run.
+/// against `^S-1-(5-21|12-1)-[0-9]{1,10}(-[0-9]{1,10}){3}\z` (local, domain or
+/// Entra ID user) before and inside the script, and one of [`WINDOWS_MODES`].
+/// No temp file holds the script, so nothing can change it between the prompt
+/// and the run. Its first lines set `PSModulePath` to `$PSHOME\Modules` and
+/// `PATH` to System32 and `$PSHOME`, so no module or program of the calling
+/// account's runs elevated.
 ///
 /// Its steps (install/update): a download folder
 /// `%ProgramData%\Nestwork\setup\<random>` that only SYSTEM and Administrators
 /// can change (the two parent folders too; an existing parent that is a link,
-/// or is owned by anyone else, stops it), the pinned MSI downloaded there and
-/// checked against [`RAYFISH_ASSETS`]' SHA-256, `msiexec /i … /qn /norestart`
-/// (0 and 3010 succeed), `ray.exe set-operator "<DOMAIN\user>"` with the SID
-/// translated inside the script, then a wait for the `rayfish` service. `grant`:
-/// set-operator only; `start`: `Start-Service rayfish` and the wait. Plain
-/// text: no `{}` or `@…@` placeholder, nothing substituted at build or render
-/// time (a test checks the pin and the version in it).
+/// or is owned by anyone else, stops it), the pinned MSI downloaded there
+/// (one deadline for the whole download) and checked against
+/// [`RAYFISH_ASSETS`]' SHA-256, `msiexec /i … /qn /norestart` (0 and 3010
+/// succeed; its log `setup\msiexec.log` is kept when it fails),
+/// `ray.exe set-operator "<DOMAIN\user>"` with the SID translated inside the
+/// script, then a wait for the `rayfish` service. `grant`: set-operator only;
+/// `start`: `Start-Service rayfish` and the wait. Plain text: no `{}` or
+/// `@…@` placeholder, nothing substituted at build or render time (a test
+/// checks the pin and the version in it).
 pub const WINDOWS_SCRIPT: &str = include_str!("install/rayfish_windows.ps1");
 
 /// The mode words [`WINDOWS_SCRIPT`] takes (as [`Mode::word`]).
 pub const WINDOWS_MODES: [&str; 4] = ["install", "update", "grant", "start"];
+
+/// [`WINDOWS_SCRIPT`] as it goes into the `-EncodedCommand`: without comment
+/// lines, blank lines and indentation, lines joined by `\n`. The command line
+/// holds it as UTF-16 in base64 (2.7 characters per character) under
+/// Windows' 32 767, and the comments are most of the text. The script has no
+/// here-string and no block comment (a test checks), so no code changes.
+/// `install.ps1`'s `Get-CompactScript` does the same.
+pub fn windows_compact(script: &str) -> String {
+    script
+        .lines()
+        .map(str::trim_start)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 // ---------------------------------------------------------------------------
 // The AppleScript wrapper and osascript argv

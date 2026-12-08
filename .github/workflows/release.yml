@@ -375,12 +375,13 @@ jobs:
             "$VERSION" "$RAYFISH" release/files install-inputs/pins.txt install-inputs/rayfish-root.sh
           scripts/release-steps.sh render-install-ps1 scripts/install.ps1.in "$RUNNER_TEMP/install.ps1" \
             "$VERSION" "$RAYFISH" release/files install-inputs/pins.txt install-inputs/rayfish-windows.ps1
-          mv "$RUNNER_TEMP/install.sh" "$RUNNER_TEMP/install.ps1" release/files/
-          dash -n release/files/install.sh
-          bash -n release/files/install.sh
+          # Lint the rendered copies before they join the release files.
+          dash -n "$RUNNER_TEMP/install.sh"
+          bash -n "$RUNNER_TEMP/install.sh"
           command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
-          shellcheck -s sh release/files/install.sh
-          pwsh -NoProfile -NonInteractive -File scripts/ps-lint.ps1 release/files/install.ps1
+          shellcheck -s sh "$RUNNER_TEMP/install.sh"
+          pwsh -NoProfile -NonInteractive -File scripts/ps-lint.ps1 "$RUNNER_TEMP/install.ps1"
+          mv "$RUNNER_TEMP/install.sh" "$RUNNER_TEMP/install.ps1" release/files/
           scripts/release-steps.sh sums release/files > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" release/files/SHA256SUMS
           cat release/files/SHA256SUMS

@@ -145,10 +145,10 @@ irm https://github.com/$repo/releases/latest/download/install.ps1 | iex
 This version exactly: \`irm https://github.com/$repo/releases/download/v$version/install.ps1 | iex\`.
 It installs \`nestwork.exe\` into \`%LOCALAPPDATA%\Programs\Nestwork\` and adds that folder to your user
 PATH. Options are switches, \`& ([scriptblock]::Create((irm <url>))) -WithRayfish\`, or environment
-variables set before the one-liner: \`-WithRayfish\` (\`\$env:NESTWORK_WITH_RAYFISH='1'\`) also
-installs Rayfish after one Windows administrator prompt, \`-Uninstall\` (\`\$env:NESTWORK_UNINSTALL='1'\`)
+variables set before the one-liner: \`-WithRayfish\` (\`\$env:NESTWORK_WITH_RAYFISH='1'\`, x64 only)
+also installs Rayfish after one Windows administrator prompt, \`-Uninstall\` (\`\$env:NESTWORK_UNINSTALL='1'\`)
 removes Nestwork, and \`-Purge\` (\`\$env:NESTWORK_PURGE='1'\`) with it also deletes
-\`%USERPROFILE%\.nestwork\`.
+\`%USERPROFILE%\.nestwork\` after asking (\`-Yes\`, \`\$env:NESTWORK_YES='1'\`, skips the question).
 
 Check a download before you run or unpack it (\`sha256sum\` instead of \`shasum -a 256\` on Linux):
 

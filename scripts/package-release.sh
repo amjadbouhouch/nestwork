@@ -67,7 +67,8 @@ bsdtar_path() {
     esac
     for t in bsdtar tar; do
         command -v "$t" >/dev/null 2>&1 || continue
-        if "$t" --version 2>/dev/null | grep -q bsdtar; then
+        # Not grep -q: under pipefail an early exit could fail the pipe.
+        if "$t" --version 2>/dev/null | grep bsdtar >/dev/null; then
             command -v "$t"
             return 0
         fi
