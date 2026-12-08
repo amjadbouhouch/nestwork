@@ -360,18 +360,29 @@ edeaaff3f1774ad2888673770c6d64097e391bc362d7d6fb34982ddf0efd18cb  b.tar.gz"
 ok sha256sums_sorted_and_checkable
 
 # --- release-steps.sh render-install-ps1 ------------------------------------------
-# The real template and the real elevated script (nest-ui WINDOWS_SCRIPT);
-# archives are the five fixture files above.
+# The real template, the real elevated script (nest-ui WINDOWS_SCRIPT) and
+# L5's real firewall rule scripts; archives are the five fixture files above.
 ps_template="$root/scripts/install.ps1.in"
 elev="$root/crates/nest-ui/src/install/rayfish_windows.ps1"
 msi_pin=$(sed -n "s/^\$MsiSha256 = '\([0-9a-f]*\)'\$/\1/p" "$elev")
 ray_ver=$(sed -n "s/^\$RayVersion = '\([0-9.]*\)'\$/\1/p" "$elev")
 [[ "$msi_pin" =~ ^[0-9a-f]{64}$ && "$ray_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "cannot read the elevated script's pin and version"
 printf 'ray-macos-aarch64 %s\nray-windows-x86_64.msi %s\n' "$h1" "$msi_pin" >"$tmp/pins-win.txt"
+# WINDOWS_RULE_SCRIPT and WINDOWS_RULE_REMOVE as the nest-core examples print
+# them: the lines between `pub const NAME: &str = "\` and `";` (no escapes;
+# crates/nest-ui/src/install/tests.rs checks this reading against the consts).
+rule_const() {
+    awk -v name="$1" '$0 == "pub const " name ": &str = \"\\" { inside = 1; next } inside && $0 == "\";" { exit } inside { print }' \
+        "$root/crates/nest-core/src/services/host_fw.rs"
+}
+rule_const WINDOWS_RULE_SCRIPT >"$tmp/rule-add.ps1"
+rule_const WINDOWS_RULE_REMOVE >"$tmp/rule-remove.ps1"
+[[ "$(head -n 1 "$tmp/rule-add.ps1")" == '& {' && "$(wc -l <"$tmp/rule-remove.ps1")" -eq 1 ]] || fail "cannot read L5's rule scripts"
+rules=("$tmp/rule-add.ps1" "$tmp/rule-remove.ps1")
 win_sum=$(cd "$files" && { sha256sum nestwork-v1.2.3-windows-x86_64.zip 2>/dev/null || shasum -a 256 nestwork-v1.2.3-windows-x86_64.zip; })
 win_sum=${win_sum%% *}
 ps1="$tmp/install.ps1"
-"$steps" render-install-ps1 "$ps_template" "$ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" >/dev/null \
+"$steps" render-install-ps1 "$ps_template" "$ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "${rules[@]}" >/dev/null \
     || fail "render-install-ps1 failed"
 for line in "    \$NestworkVersion = '1.2.3'" \
     "    \$BaseUrl = 'https://github.com/amjadbouhouch/nestwork/releases/download/'" \
@@ -384,37 +395,56 @@ done
 # Golden: the here-string holds the elevated script byte for byte.
 awk '/^    \$ElevatedScript = @'"'"'$/ { inside = 1; next } inside && /^'"'"'@$/ { exit } inside { print }' "$ps1" >"$tmp/elev-out.ps1"
 cmp -s "$tmp/elev-out.ps1" "$elev" || fail "install.ps1 does not carry the elevated script unchanged"
+here() { awk -v start="    \$$1 = @'" '$0 == start { inside = 1; next } inside && /^'"'"'@$/ { exit } inside { print }' "$ps1"; }
+here RuleScript >"$tmp/rule-add-out.ps1"
+here RuleRemove >"$tmp/rule-remove-out.ps1"
+cmp -s "$tmp/rule-add-out.ps1" "$tmp/rule-add.ps1" && cmp -s "$tmp/rule-remove-out.ps1" "$tmp/rule-remove.ps1" \
+    || fail "install.ps1 does not carry the firewall rule scripts unchanged"
 # No test seam: the system-calls block is the template's, no file: base.
 block() { awk '/# >>> system calls/ { inside = 1 } inside { print } /# <<< system calls/ { exit }' "$1"; }
 [[ -n "$(block "$ps_template")" && "$(block "$ps1")" == "$(block "$ps_template")" ]] || fail "install.ps1 system-calls block differs from the template"
 ! grep -qiE 'file:|NWT_' "$ps1" || fail "install.ps1 has a test seam: $(grep -iE 'file:|NWT_' "$ps1")"
 ok render_install_ps1_production_constants
 ok render_install_ps1_carries_the_elevated_script_unchanged
+ok render_install_ps1_carries_the_firewall_rule_scripts_unchanged
 
-"$steps" render-install-ps1-test "file:///C:/nw test/srv/" "$ps_template" "$tmp/t.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" >/dev/null \
+"$steps" render-install-ps1-test "file:///C:/nw test/srv/" "$ps_template" "$tmp/t.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "${rules[@]}" >/dev/null \
     || fail "render-install-ps1-test with a Windows file base"
 grep -qxF "    \$BaseUrl = 'file:///C:/nw test/srv/'" "$tmp/t.ps1" || fail "test base not rendered"
 for base in "https://example.com/x/" "file:///C:/it's/" "file:///C:/x" "http://x/"; do
     expect_fail render_install_ps1_test_base_only_file "not a file:/// directory URL" \
-        "$steps" render-install-ps1-test "$base" "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev"
+        "$steps" render-install-ps1-test "$base" "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "${rules[@]}"
 done
 sed "s/^\$MsiSha256 = .*/\$MsiSha256 = '$h2'/" "$elev" >"$tmp/elev-pin.ps1"
 expect_fail render_install_ps1_needs_the_pin 'does not carry the ray-windows-x86_64.msi pin' \
-    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$tmp/elev-pin.ps1"
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$tmp/elev-pin.ps1" "${rules[@]}"
 expect_fail render_install_ps1_needs_this_rayfish 'is not the elevated Rayfish' \
-    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 v9.9.9 "$files" "$tmp/pins-win.txt" "$elev"
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 v9.9.9 "$files" "$tmp/pins-win.txt" "$elev" "${rules[@]}"
 { cat "$elev"; echo "'@"; } >"$tmp/elev-end.ps1"
 expect_fail render_install_ps1_here_string_end "would end the here-string" \
-    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$tmp/elev-end.ps1"
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$tmp/elev-end.ps1" "${rules[@]}"
 { cat "$elev"; printf '# caf\xc3\xa9\n'; } >"$tmp/elev-utf8.ps1"
 expect_fail render_install_ps1_ascii_only "other than printable ASCII" \
-    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$tmp/elev-utf8.ps1"
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$tmp/elev-utf8.ps1" "${rules[@]}"
 grep -v '^ray-windows' "$tmp/pins-win.txt" >"$tmp/pins-nowin.txt"
 expect_fail render_install_ps1_needs_msi_pin 'no pin for ray-windows-x86_64.msi' \
-    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-nowin.txt" "$elev"
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-nowin.txt" "$elev" "${rules[@]}"
+# The rule scripts must be L5's, whole.
+sed '$d' "$tmp/rule-add.ps1" >"$tmp/rule-cut.ps1"
+expect_fail render_install_ps1_rule_whole_block 'is not one & ' \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "$tmp/rule-cut.ps1" "$tmp/rule-remove.ps1"
+sed 's/Nestwork-Mesh-In/Other-Rule/' "$tmp/rule-add.ps1" >"$tmp/rule-other.ps1"
+expect_fail render_install_ps1_rule_is_l5s 'does not add the firewall rule Nestwork-Mesh-In' \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "$tmp/rule-other.ps1" "$tmp/rule-remove.ps1"
+{ cat "$tmp/rule-remove.ps1"; echo 'Remove-NetFirewallRule -All'; } >"$tmp/unrule-two.ps1"
+expect_fail render_install_ps1_unrule_one_line 'does not remove the firewall rule Nestwork-Mesh-In' \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "$tmp/rule-add.ps1" "$tmp/unrule-two.ps1"
+{ sed '$d' "$tmp/rule-add.ps1"; echo "'@"; echo '}'; } >"$tmp/rule-end.ps1"
+expect_fail render_install_ps1_rule_here_string_end "would end the here-string" \
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "$tmp/rule-end.ps1" "$tmp/rule-remove.ps1"
 mv "$files/nestwork-v1.2.3-windows-x86_64.zip" "$tmp/"
 expect_fail render_install_ps1_needs_the_windows_archive 'want' \
-    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev"
+    "$steps" render-install-ps1 "$ps_template" "$tmp/x.ps1" 1.2.3 "v$ray_ver" "$files" "$tmp/pins-win.txt" "$elev" "${rules[@]}"
 mv "$tmp/nestwork-v1.2.3-windows-x86_64.zip" "$files/"
 [[ ! -e "$tmp/x.ps1" ]] || fail "a refused render left a file"
 ok render_install_ps1_refuses_bad_inputs

@@ -11,8 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows install: `irm https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.ps1 | iex`
   installs `nestwork.exe` for your account, without administrator rights, into
   `%LOCALAPPDATA%\Programs\Nestwork` and adds it to your user PATH. On x64 Windows,
-  `-WithRayfish` also installs Rayfish after one Windows administrator prompt. `-Uninstall`
-  removes Nestwork again; `-Purge` with it also deletes your Nestwork data after asking (`-Yes`
+  `-WithRayfish` also installs Rayfish and the Windows Firewall rule `Nestwork-Mesh-In` after one
+  Windows administrator prompt; without it, the installer prints the rule's script to run once as
+  Administrator. `-Uninstall` removes Nestwork again (and prints the rule's removal); `-Purge` with it also deletes your Nestwork data after asking (`-Yes`
   skips the question).
   Releases now include `nestwork-vX.Y.Z-windows-x86_64.zip` (docs/install.md section 9).
 - Windows: `nestwork` talks to the Rayfish service (status, peers, ping, invites, joins and the

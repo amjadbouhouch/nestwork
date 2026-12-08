@@ -547,15 +547,21 @@ pub fn root_script() -> String {
 
 /// The fixed PowerShell script that installs, updates or starts Rayfish on
 /// Windows x64, or gives an account control of it, run elevated after one UAC
-/// prompt. `install.ps1 -WithRayfish` carries this exact text (the release job
+/// prompt; then it adds the Windows Firewall rule `Nestwork-Mesh-In`.
+/// `install.ps1 -WithRayfish` carries this exact text (the release job
 /// renders it in from `examples/rayfish_windows_script.rs`); the Windows app
 /// will run the same text.
 ///
 /// It is started as `powershell.exe -NoProfile -NonInteractive
 /// -ExecutionPolicy Bypass -EncodedCommand <base64>`, the base64 holding
-/// exactly `& {\n<script>\n} '<SID>' '<mode>'`: the caller's SID, checked
-/// against `^S-1-(5-21|12-1)-[0-9]{1,10}(-[0-9]{1,10}){3}\z` (local, domain or
-/// Entra ID user) before and inside the script, and one of [`WINDOWS_MODES`].
+/// exactly `& {\n<script>\n} '<SID>' '<mode>' {\n<rule>\n}`: the caller's SID,
+/// checked against `^S-1-(5-21|12-1)-[0-9]{1,10}(-[0-9]{1,10}){3}\z` (local,
+/// domain or Entra ID user) before and inside the script, one of
+/// [`WINDOWS_MODES`], and as `<rule>` the fixed text of
+/// `nest_core::services::host_fw::WINDOWS_RULE_SCRIPT` (rendered into
+/// `install.ps1` from `nest-core/examples/windows_rule_script.rs`). The rule
+/// runs only after Rayfish is set up; its failure is exit 23, after the
+/// Rayfish result was printed.
 /// No temp file holds the script, so nothing can change it between the prompt
 /// and the run. Its first lines set `PSModulePath` to `$PSHOME\Modules` and
 /// `PATH` to System32 and `$PSHOME`, so no module or program of the calling

@@ -14,9 +14,13 @@
 # - every case runs in a child PowerShell of the same edition as this script
 #   with LOCALAPPDATA, USERPROFILE, TEMP and ProgramW6432 in a temp folder
 #   whose names have spaces, and with Invoke-WebRequest, Start-Process,
-#   Stop-Process, Get-Service, Start-Service, Get-Acl, Set-Acl and
-#   Start-Sleep shadowed by logging functions ($Prelude). The shadowed
-#   Stop-Process stops only processes this script started, by pid.
+#   Stop-Process, Get-Service, Start-Service, Get-Acl, Set-Acl, Start-Sleep
+#   and Get/New/Set/Remove-NetFirewallRule shadowed by logging functions
+#   ($Prelude; the firewall is a file in the case's state folder). The
+#   shadowed Stop-Process stops only processes this script started, by pid;
+# - L5's firewall rule scripts are read from nest-core's host_fw.rs as the
+#   release job's examples print them (crates/nest-ui/src/install/tests.rs
+#   checks that reading against the constants);
 # Run by .github/workflows/ci.yml (windows job) under both shells:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-test.ps1
 #   pwsh -NoProfile -File scripts/install-test.ps1
@@ -230,6 +234,31 @@ $Pins = Join-Path -Path $Fx -ChildPath 'pins.txt'
 Write-Text $Pins "ray-macos-aarch64 aaac175f41ab7bf7290508676cd6cf9f9b1dac4382f942d3cceab914818ba9fb`nray-windows-x86_64.msi $MsiPin`n"
 [IO.File]::WriteAllText($Pins, [IO.File]::ReadAllText($Pins).TrimStart([char]0xFEFF), [Text.Encoding]::ASCII)
 
+# L5's WINDOWS_RULE_SCRIPT and WINDOWS_RULE_REMOVE: the lines between
+# `pub const NAME: &str = "\` and `";` of host_fw.rs.
+$HostFwLines = [IO.File]::ReadAllText((Join-Path -Path $Root -ChildPath 'crates\nest-core\src\services\host_fw.rs')).Replace("`r`n", "`n").Split("`n")
+function Read-RuleConst([string]$Name) {
+    $i = [array]::IndexOf($HostFwLines, "pub const ${Name}: &str = `"\")
+    Assert ($i -ge 0) "host_fw.rs has no $Name"
+    $text = ''
+    for ($j = $i + 1; $HostFwLines[$j] -cne '";'; $j++) {
+        $text += $HostFwLines[$j] + "`n"
+    }
+    $text
+}
+$RuleText = Read-RuleConst 'WINDOWS_RULE_SCRIPT'
+$UnruleText = Read-RuleConst 'WINDOWS_RULE_REMOVE'
+Assert ($RuleText.StartsWith("& {`n") -and $UnruleText.Contains('Remove-NetFirewallRule')) 'L5 rule scripts'
+$RuleFile = Join-Path -Path $Fx -ChildPath 'rule-add.ps1'
+$UnruleFile = Join-Path -Path $Fx -ChildPath 'rule-remove.ps1'
+[IO.File]::WriteAllText($RuleFile, $RuleText, [Text.Encoding]::ASCII)
+[IO.File]::WriteAllText($UnruleFile, $UnruleText, [Text.Encoding]::ASCII)
+# The rule as the elevated run's third argument, and as printed for the
+# person to paste.
+$RuleArg = " {`n" + $RuleText.TrimEnd("`n") + "`n}"
+$RuleBlock = "Run this once in PowerShell opened as Administrator:`n`n" + $RuleText.TrimEnd("`n") + "`n"
+$UnruleBlock = "Run this once in PowerShell opened as Administrator:`n`n" + $UnruleText.TrimEnd("`n") + "`n"
+
 # The block every test installer carries instead of the system calls.
 $TestBlock = @'
     # >>> system calls (TEST COPY: scripts/install-test.ps1)
@@ -280,6 +309,14 @@ $TestBlock = @'
             return [IO.File]::ReadAllText($f)
         }
         $null
+    }
+    function Get-MeshRuleState {
+        Write-TestCall 'Get-MeshRuleState'
+        $f = Join-Path -Path $env:NWT_STATE -ChildPath 'mesh-rule'
+        if (Test-Path -LiteralPath $f) {
+            return [IO.File]::ReadAllText($f).Trim()
+        }
+        'missing'
     }
     # <<< system calls
 '@
@@ -376,6 +413,73 @@ function global:Start-Sleep {
     param([int]$Seconds)
     Write-TestCall "Start-Sleep [$Seconds]"
 }
+# Windows Firewall's persistent store: one rule per line (JSON) in the file
+# fw. As strict as the NetSecurity cmdlets for what L5's scripts use: only
+# -PolicyStore PersistentStore; -Name that finds nothing is an error (which
+# -ErrorAction SilentlyContinue hides); a second rule of one name is refused.
+function global:Read-FwRule {
+    $f = Join-Path -Path $env:NWT_STATE -ChildPath 'fw'
+    if (Test-Path -LiteralPath $f) {
+        foreach ($l in [IO.File]::ReadAllLines($f)) {
+            if ($l) { $l | ConvertFrom-Json }
+        }
+    }
+}
+function global:Write-FwRule($Rules) {
+    $lines = @($Rules | Where-Object { $null -ne $_ } | ForEach-Object { $_ | ConvertTo-Json -Compress })
+    [IO.File]::WriteAllLines((Join-Path -Path $env:NWT_STATE -ChildPath 'fw'), [string[]]$lines)
+}
+function global:Get-NetFirewallRule {
+    [CmdletBinding()]
+    param([string]$Name, [string]$PolicyStore)
+    Write-TestCall "Get-NetFirewallRule [$Name] [$PolicyStore]"
+    if ($PolicyStore -cne 'PersistentStore') { throw 'test: Get-NetFirewallRule without -PolicyStore PersistentStore' }
+    $all = @(Read-FwRule)
+    if (-not $Name) { return $all }
+    $hit = @($all | Where-Object { $_.Name -eq $Name })
+    if ($hit.Count -eq 0) {
+        Write-Error -Message "No MSFT_NetFirewallRule objects found with property 'Name' equal to '$Name'.  Verify the value of the property and retry." -Category ObjectNotFound
+        return
+    }
+    $hit
+}
+function global:New-NetFirewallRule {
+    [CmdletBinding()]
+    param([string]$Name, [string]$DisplayName, [string]$Group, [string]$PolicyStore, [string]$Direction, [string]$Action, [string]$Enabled, [Alias('Profile')][string]$RuleProfile, [string]$Protocol, [string[]]$LocalAddress, [string[]]$RemoteAddress, [string]$EdgeTraversalPolicy)
+    Write-TestCall "New-NetFirewallRule [$Name] [$Group] [$PolicyStore]"
+    if ($PolicyStore -cne 'PersistentStore') { throw 'test: New-NetFirewallRule without -PolicyStore PersistentStore' }
+    $all = @(Read-FwRule)
+    if (@($all | Where-Object { $_.Name -eq $Name }).Count -gt 0) { throw 'Cannot create a file when that file already exists.' }
+    $r = [pscustomobject]@{ Name = $Name; DisplayName = $DisplayName; Group = $Group; Enabled = $Enabled; Direction = $Direction; Action = $Action; Profile = $RuleProfile; Protocol = $Protocol; LocalAddress = ($LocalAddress -join ','); RemoteAddress = ($RemoteAddress -join ','); EdgeTraversalPolicy = $EdgeTraversalPolicy }
+    Write-FwRule (@($all) + $r)
+    $r
+}
+function global:Set-NetFirewallRule {
+    [CmdletBinding()]
+    param([Parameter(ValueFromPipeline = $true)]$InputObject, [string]$Direction, [string]$Action, [string]$Enabled, [Alias('Profile')][string]$RuleProfile, [string]$Protocol, [string[]]$LocalAddress, [string[]]$RemoteAddress, [string]$EdgeTraversalPolicy)
+    process {
+        Write-TestCall "Set-NetFirewallRule [$($InputObject.Name)]"
+        $all = @(Read-FwRule)
+        foreach ($r in $all) {
+            if ($r.Name -eq $InputObject.Name) {
+                foreach ($k in @($PSBoundParameters.Keys | Where-Object { $_ -ne 'InputObject' })) {
+                    $v = $PSBoundParameters[$k] -join ','
+                    if ($k -eq 'RuleProfile') { $k = 'Profile' }
+                    $r.$k = $v
+                }
+            }
+        }
+        Write-FwRule $all
+    }
+}
+function global:Remove-NetFirewallRule {
+    [CmdletBinding()]
+    param([Parameter(ValueFromPipeline = $true)]$InputObject)
+    process {
+        Write-TestCall "Remove-NetFirewallRule [$($InputObject.Name)]"
+        Write-FwRule @(@(Read-FwRule) | Where-Object { $_.Name -ne $InputObject.Name })
+    }
+}
 '@
 
 # render <out> <version> [base folder]: a test installer.
@@ -384,7 +488,7 @@ function New-Installer([string]$Out, [string]$Version, [string]$Base) {
         $Base = $Srv
     }
     $raw = "$Out.rendered"
-    $null = Invoke-Repo 'release-steps.sh' @('render-install-ps1-test', ('file:///' + (Get-Unix $Base) + '/'), (Get-Unix $Template), (Get-Unix $raw), $Version, "v$RayVer", (Get-Unix (Join-Path -Path $Srv -ChildPath "v$Version")), (Get-Unix $Pins), (Get-Unix $Elevated))
+    $null = Invoke-Repo 'release-steps.sh' @('render-install-ps1-test', ('file:///' + (Get-Unix $Base) + '/'), (Get-Unix $Template), (Get-Unix $raw), $Version, "v$RayVer", (Get-Unix (Join-Path -Path $Srv -ChildPath "v$Version")), (Get-Unix $Pins), (Get-Unix $Elevated), (Get-Unix $RuleFile), (Get-Unix $UnruleFile))
     $text = [IO.File]::ReadAllText($raw)
     $start = $text.IndexOf('    # >>> system calls')
     $endMark = '    # <<< system calls'
@@ -532,6 +636,10 @@ function Get-CompactText([string]$Text) {
 function Get-Decoded([string]$Base64) {
     [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Base64))
 }
+# The last case's output with LF line ends.
+function Get-OutText {
+    $script:Out.Replace("`r`n", "`n")
+}
 
 try {
     Write-Output "# install.ps1 under $Shell ($($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion))"
@@ -544,7 +652,7 @@ try {
     $prodDir = Join-Path -Path $Root -ChildPath 'target\install-ps1'
     $null = New-Item -ItemType Directory -Path $prodDir -Force
     $prod = Join-Path -Path $prodDir -ChildPath 'install.ps1'
-    $null = Invoke-Repo 'release-steps.sh' @('render-install-ps1', (Get-Unix $Template), (Get-Unix $prod), $V, "v$RayVer", (Get-Unix (Join-Path -Path $Srv -ChildPath "v$V")), (Get-Unix $Pins), (Get-Unix $Elevated))
+    $null = Invoke-Repo 'release-steps.sh' @('render-install-ps1', (Get-Unix $Template), (Get-Unix $prod), $V, "v$RayVer", (Get-Unix (Join-Path -Path $Srv -ChildPath "v$V")), (Get-Unix $Pins), (Get-Unix $Elevated), (Get-Unix $RuleFile), (Get-Unix $UnruleFile))
     $prodText = [IO.File]::ReadAllText($prod)
     $tplText = [IO.File]::ReadAllText($Template)
     $block = { param($t) $t.Substring($t.IndexOf('    # >>> system calls'), $t.IndexOf('    # <<< system calls') - $t.IndexOf('    # >>> system calls')) }
@@ -553,6 +661,8 @@ try {
     Assert ($prodText.Contains("    `$BaseUrl = 'https://github.com/amjadbouhouch/nestwork/releases/download/'")) 'release base URL'
     Assert ($prodText.Contains("    `$ArchiveSha256 = '$(Get-Sha256 (Join-Path -Path $Srv -ChildPath "v$V\nestwork-v$V-windows-x86_64.zip"))'")) 'archive hash baked in'
     Assert ($prodText.Contains("    `$ElevatedScript = @'`n" + $ElevatedText + "'@`n")) 'elevated script not carried unchanged'
+    Assert ($prodText.Contains("    `$RuleScript = @'`n" + $RuleText + "'@`n")) 'firewall rule script not carried unchanged'
+    Assert ($prodText.Contains("    `$RuleRemove = @'`n" + $UnruleText + "'@`n")) 'firewall rule removal not carried unchanged'
     foreach ($f in @($prod, (Join-Path -Path $Tmp -ChildPath "install-$V.ps1"))) {
         $tokens = $null
         $errors = $null
@@ -561,6 +671,7 @@ try {
     }
     Pass 'render_release_install_ps1_has_no_test_seam'
     Pass 'render_carries_the_elevated_script_unchanged'
+    Pass 'render_carries_the_firewall_rule_scripts_unchanged'
 
     # The installer and the elevated script agree: the same SID pattern, a
     # sentence for every exit code, an outer wait longer than the inner
@@ -599,13 +710,19 @@ try {
     Assert-Out "Nestwork $V is installed" 'final message'
     Assert (-not (Get-Called 'Invoke-ElevatedPowerShell')) 'UAC launched without -WithRayfish'
     Assert (-not (Get-Called 'Stop-Process')) 'stopped something on a fresh install'
+    # Without -WithRayfish: L5's rule, printed (read-only check first).
+    Assert ((Get-Called 'Get-MeshRuleState') -and (Get-OutText).Contains($RuleBlock)) "rule block not printed on a plain install: $($script:Out)"
+    Assert (-not (Get-Called 'NetFirewallRule')) 'a firewall cmdlet ran on a plain install'
     Pass 'fresh_install_per_user'
     Pass 'paths_with_spaces'
+    Pass 'plain_install_prints_the_rule_block'
 
     Clear-CallLog
+    Set-State 'mesh-rule' 'present'
     $before = Get-Snapshot
     Invoke-Installer
     Assert-Rc 0 'same version'
+    Assert (-not (Get-OutText).Contains($RuleText.TrimEnd("`n"))) 'rule block printed although the rule is there'
     Assert-Out "Nestwork $V is already installed" 'same version'
     Assert-Unchanged $before 'same version changed files'
     Assert (-not (Get-Called 'Invoke-WebRequest') -and -not (Get-Called 'Write-UserPath')) "same version downloaded or wrote PATH: $(Get-CallLog)"
@@ -748,11 +865,21 @@ try {
     Assert (Test-Path -LiteralPath (Join-Path -Path $data -ChildPath 'identity.key')) 'uninstall removed the data'
     Assert-Out 'kept .*\.nestwork' 'kept message'
     Assert-Out 'Rayfish stays installed' 'Rayfish hint'
+    # The rule may be there (unknown): its removal, printed, never run.
+    Set-State 'mesh-rule' 'unknown'
     Invoke-Installer $null @('-Uninstall')
     Assert-Rc 0 'uninstall twice'
     Assert-Out 'Nestwork was not installed here' 'uninstall twice'
+    Assert-Out 'the Windows Firewall rule Nestwork-Mesh-In stays' 'rule removal hint'
+    Assert ((Get-OutText).Contains($UnruleBlock)) "rule removal block not printed: $($script:Out)"
+    Set-State 'mesh-rule' 'missing'
+    Invoke-Installer $null @('-Uninstall')
+    Assert-Rc 0 'uninstall three times'
+    Assert (-not (Get-OutText).Contains($UnruleText.TrimEnd("`n"))) 'removal block printed although no rule is there'
+    Assert (-not (Get-Called 'NetFirewallRule')) 'a firewall cmdlet ran on uninstall'
     Pass 'uninstall_keeps_data'
     Pass 'uninstall_twice_no_error'
+    Pass 'uninstall_prints_the_rule_removal'
 
     New-Case 'purge'
     Invoke-Installer
@@ -878,7 +1005,7 @@ try {
     }
     function Get-UacMode {
         $lines = [IO.File]::ReadAllLines((Join-Path -Path $State -ChildPath 'uac-args'))
-        $m = [regex]::Match((Get-Decoded $lines[6]), "\} '([^']*)' '([a-z]+)'$")
+        $m = [regex]::Match((Get-Decoded $lines[6]), "\n\} '([^']*)' '([a-z]+)' \{\n")
         $m.Groups[2].Value
     }
 
@@ -891,10 +1018,12 @@ try {
     Assert ($lines.Count -eq 7 -and $lines[0] -ceq $psPath) "UAC program: $($lines -join ' | ')"
     Assert ((($lines[1..5]) -join ' ') -ceq ($want -join ' ')) "UAC arguments: $($lines -join ' ')"
     $decoded = Get-Decoded $lines[6]
-    $expect = "& {`n" + (Get-CompactText $ElevatedText) + "`n} '$Sid' 'install'"
-    Assert ($decoded -ceq $expect) 'the encoded command is not exactly the compact fixed script, the SID and the mode'
+    $expect = "& {`n" + (Get-CompactText $ElevatedText) + "`n} '$Sid' 'install'" + $RuleArg
+    Assert ($decoded -ceq $expect) 'the encoded command is not exactly the compact fixed script, the SID, the mode and the rule'
     Assert (("`"$psPath`" " + ($lines[1..6] -join ' ')).Length -lt 30000) 'command line near the 32767 limit'
     Assert-Out "Rayfish $RayVer is installed and your account may control it" 'Rayfish success message'
+    Assert-Out 'Windows Firewall lets your machines in \(rule Nestwork-Mesh-In\)' 'firewall rule message'
+    Assert (-not (Get-OutText).Contains($RuleBlock)) 'rule block printed although the elevated run added it'
     Assert ((Get-InstalledVersion) -ceq "nestwork $V") 'Nestwork not installed with -WithRayfish'
     Pass 'with_rayfish_encoded_command_is_the_fixed_script_sid_and_mode'
 
@@ -916,7 +1045,7 @@ try {
     Invoke-Installer $null @('-WithRayfish')
     Assert-Rc 0 'Entra ID SID'
     $lines = [IO.File]::ReadAllLines((Join-Path -Path $State -ChildPath 'uac-args'))
-    Assert ((Get-Decoded $lines[6]).EndsWith("`n} '$entra' 'install'")) 'Entra ID SID not passed'
+    Assert ((Get-Decoded $lines[6]).Contains("`n} '$entra' 'install' {`n")) 'Entra ID SID not passed'
     Pass 'entra_id_sid_launches'
 
     New-Case 'rayfish-cancel'
@@ -937,8 +1066,22 @@ try {
         Invoke-Installer $null @('-WithRayfish')
         Assert-Rc 1 "elevated exit $($fc.Code)"
         Assert-Out $fc.Text "elevated exit $($fc.Code)"
+        Assert (-not (Get-OutText).Contains($RuleText.TrimEnd("`n"))) "elevated exit $($fc.Code): rule block printed although Rayfish was not set up"
     }
     Pass 'elevated_exit_codes_reported'
+
+    # 23: Rayfish was set up, the rule was not. Both are reported; the rule
+    # block follows so the person can see why and try again.
+    New-Case 'rayfish-rule-fails'
+    Set-State 'sid' $Sid
+    Set-State 'uac-result' '23'
+    Invoke-Installer $null @('-WithRayfish')
+    Assert-Rc 1 'elevated exit 23'
+    Assert-Out "Rayfish $RayVer is installed and your account may control it" 'Rayfish result after a rule failure'
+    Assert-Out 'error: the Windows Firewall rule Nestwork-Mesh-In was not added' 'rule failure message'
+    Assert ((Get-OutText).Contains($RuleBlock)) "rule block after a rule failure: $($script:Out)"
+    Assert ((Get-InstalledVersion) -ceq "nestwork $V") 'Nestwork not installed after a rule failure'
+    Pass 'rule_failure_reported_after_the_rayfish_result'
 
     New-Case 'rayfish-current'
     Set-State 'sid' $Sid
@@ -947,6 +1090,11 @@ try {
     Assert-Rc 0 'Rayfish current'
     Assert-Out "Rayfish $RayVer is installed and running" 'Rayfish current'
     Assert (-not (Get-Called 'Invoke-ElevatedPowerShell')) 'prompted although Rayfish is current'
+    Assert ((Get-OutText).Contains($RuleBlock)) 'no prompt and no rule: the rule block is not printed'
+    Set-State 'mesh-rule' 'present'
+    Invoke-Installer $null @('-WithRayfish')
+    Assert-Rc 0 'Rayfish current, rule present'
+    Assert (-not (Get-OutText).Contains($RuleText.TrimEnd("`n"))) 'rule block printed although the rule is there'
     Pass 'rayfish_at_pinned_version_no_prompt'
 
     # Running, but this account is not its operator: one prompt, grant only.
@@ -1031,14 +1179,45 @@ try {
     }
     $fastUrl = Start-Server 'fast'
     $slowUrl = Start-Server 'slow'
-    function Invoke-ElevatedCase([string]$CaseSid, [string]$Mode, [string]$Overrides) {
+    function Invoke-ElevatedCase([string]$CaseSid, [string]$Mode, [string]$Overrides, [switch]$NoRule) {
         $script:PD = Join-Path -Path $C -ChildPath 'ProgramData\Nestwork'
         $script:RayExePath = Join-Path -Path $ProgFiles -ChildPath 'Rayfish\ray.exe'
         $o = "`$SetupParent = '$PD'`n`$RayExe = '$RayExePath'`n`$Msiexec = 'C:\fake\System32\msiexec.exe'`n`$MsiUrl = '$fastUrl'`n`$Elevated = `$true`n`$X64 = `$true`n$Overrides`n"
         $i = $ElevatedText.IndexOf($marker) + $marker.Length
         # Compacted after the overrides go in, as install.ps1 launches it.
         $text = Get-CompactText ($ElevatedText.Substring(0, $i) + $o + $ElevatedText.Substring($i))
-        Invoke-CaseText ("& {`n" + $text + "`n} '" + $CaseSid.Replace("'", "''") + "' '" + $Mode.Replace("'", "''") + "'")
+        $rule = $RuleArg
+        if ($NoRule) {
+            $rule = ''
+        }
+        Invoke-CaseText ("& {`n" + $text + "`n} '" + $CaseSid.Replace("'", "''") + "' '" + $Mode.Replace("'", "''") + "'" + $rule)
+    }
+    function Get-FwText {
+        $f = Join-Path -Path $State -ChildPath 'fw'
+        if (-not (Test-Path -LiteralPath $f)) {
+            return ''
+        }
+        [IO.File]::ReadAllText($f)
+    }
+    function Get-FwRuleList {
+        $f = Join-Path -Path $State -ChildPath 'fw'
+        if (Test-Path -LiteralPath $f) {
+            foreach ($l in [IO.File]::ReadAllLines($f)) {
+                if ($l) { $l | ConvertFrom-Json }
+            }
+        }
+    }
+    function Set-FwRuleList([object[]]$Rules) {
+        [IO.File]::WriteAllLines((Join-Path -Path $State -ChildPath 'fw'), [string[]]@($Rules | ForEach-Object { $_ | ConvertTo-Json -Compress }))
+    }
+    # The rule L5's script makes, as the fake store keeps it.
+    function Assert-MeshRule([string]$Name) {
+        $mine = @(Get-FwRuleList | Where-Object { $_.Name -eq 'Nestwork-Mesh-In' })
+        Assert ($mine.Count -eq 1) "${Name}: $($mine.Count) rules named Nestwork-Mesh-In: $(Get-FwText)"
+        $r = $mine[0]
+        foreach ($kv in @(@('Group', 'Nestwork'), @('Enabled', 'True'), @('Direction', 'Inbound'), @('Action', 'Allow'), @('Profile', 'Any'), @('Protocol', 'Any'), @('LocalAddress', '200::/7'), @('RemoteAddress', '200::/7'), @('EdgeTraversalPolicy', 'Block'))) {
+            Assert ([string]$r.($kv[0]) -ceq $kv[1]) "${Name}: rule $($kv[0]) is $($r.($kv[0])), want $($kv[1])"
+        }
     }
     function Get-SetupFolder {
         @(Get-ChildItem -LiteralPath "$PD\setup" -Directory -Force -ErrorAction SilentlyContinue)
@@ -1060,7 +1239,11 @@ try {
     Assert ($calls -match "Set-Acl \[$([regex]::Escape("$PD\setup\"))[0-9a-f]{32}\] \[$([regex]::Escape($adminSddl))\]") "admin-only DACL on the download folder: $calls"
     Assert (@(Get-SetupFolder).Count -eq 0) 'download folder not removed'
     Assert (-not (Test-Path -LiteralPath "$PD\setup\msiexec.log")) 'msiexec log kept after a good install'
+    Assert-MeshRule 'elevated install'
+    Assert ($calls.IndexOf('New-NetFirewallRule') -gt $calls.IndexOf('[set-operator]')) "rule added before Rayfish was set up: $calls"
+    Assert-Out '(?s)Rayfish is set up.*the Windows Firewall rule Nestwork-Mesh-In lets your machines in' 'Rayfish result, then the rule'
     Pass 'elevated_msiexec_3010_accepted'
+    Pass 'elevated_rule_added_after_rayfish'
     Pass 'elevated_set_operator_gets_the_translated_account'
     Pass 'elevated_setup_folder_removed'
 
@@ -1068,6 +1251,7 @@ try {
     Invoke-ElevatedCase $realSid 'install' ''
     Assert-Rc 10 'elevated hash mismatch'
     Assert (-not (Get-Called 'msiexec')) 'msiexec ran after a hash mismatch'
+    Assert (-not (Get-Called 'NetFirewallRule')) 'firewall rule touched although Rayfish was not set up'
     Assert (@(Get-SetupFolder).Count -eq 0) 'download folder not removed after a mismatch'
     Pass 'elevated_hash_mismatch_no_msiexec'
 
@@ -1127,6 +1311,10 @@ try {
         Assert-Rc $a.Rc "elevated args $($a.S) $($a.M)"
         Assert (-not (Get-Called 'Start-Process') -and -not (Get-Called 'Set-Acl')) "elevated args $($a.S) $($a.M) went on"
     }
+    Clear-CallLog
+    Invoke-ElevatedCase $realSid 'install' $payloadPin -NoRule
+    Assert-Rc 17 'no rule argument'
+    Assert (-not (Get-Called 'Start-Process') -and -not (Get-Called 'Set-Acl')) 'went on without a rule argument'
     Invoke-ElevatedCase $realSid 'install' '$Elevated = $false'
     Assert-Rc 21 'not elevated'
     Invoke-ElevatedCase $realSid 'install' '$X64 = $false'
@@ -1162,6 +1350,57 @@ try {
     Invoke-ElevatedCase $realSid 'start' ''
     Assert-Rc 16 'start without a service'
     Pass 'elevated_grant_and_start'
+
+    # L5's rule, run by the elevated script after Rayfish (grant: the
+    # shortest Rayfish step). An earlier rule of that name in group Nestwork
+    # is updated in place, never doubled; other rules are not touched.
+    $otherRule = [pscustomobject]@{ Name = 'Some-Other-App'; DisplayName = 'x'; Group = 'Other'; Enabled = 'True'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'; Protocol = 'TCP'; LocalAddress = 'Any'; RemoteAddress = 'Any'; EdgeTraversalPolicy = 'Block' }
+    $oldRule = [pscustomobject]@{ Name = 'Nestwork-Mesh-In'; DisplayName = 'Nestwork: your machines over Rayfish'; Group = 'Nestwork'; Enabled = 'False'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Public'; Protocol = 'TCP'; LocalAddress = 'Any'; RemoteAddress = 'Any'; EdgeTraversalPolicy = 'Allow' }
+    New-Case 'elev-rule-update'
+    $null = New-Item -ItemType Directory -Path (Join-Path -Path $ProgFiles -ChildPath 'Rayfish') -Force
+    [IO.File]::WriteAllText((Join-Path -Path $ProgFiles -ChildPath 'Rayfish\ray.exe'), 'fake')
+    Set-FwRuleList @($otherRule, $oldRule)
+    Invoke-ElevatedCase $realSid 'grant' ''
+    Assert-Rc 0 'earlier rule'
+    Assert-MeshRule 'earlier rule'
+    Assert ((Get-Called 'Set-NetFirewallRule [Nestwork-Mesh-In]') -and -not (Get-Called 'New-NetFirewallRule')) "earlier rule not updated in place: $(Get-CallLog)"
+    Assert (@(Get-FwRuleList).Count -eq 2 -and (Get-FwText).Contains('"Name":"Some-Other-App","DisplayName":"x","Group":"Other"')) "other rules changed: $(Get-FwText)"
+    Clear-CallLog
+    Invoke-ElevatedCase $realSid 'grant' ''
+    Assert-Rc 0 'rule again'
+    Assert-MeshRule 'rule again'
+    Pass 'elevated_rule_updated_in_place_no_duplicate'
+
+    # A rule of that name in another group: the rule step stops with L5's
+    # clear error and changes nothing; Rayfish's result was reported first.
+    New-Case 'elev-rule-other-group'
+    $null = New-Item -ItemType Directory -Path (Join-Path -Path $ProgFiles -ChildPath 'Rayfish') -Force
+    [IO.File]::WriteAllText((Join-Path -Path $ProgFiles -ChildPath 'Rayfish\ray.exe'), 'fake')
+    $squat = [pscustomobject]@{ Name = 'Nestwork-Mesh-In'; DisplayName = 'not ours'; Group = 'Other'; Enabled = 'True'; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'; Protocol = 'Any'; LocalAddress = 'Any'; RemoteAddress = 'Any'; EdgeTraversalPolicy = 'Allow' }
+    Set-FwRuleList @($squat)
+    $before = Get-FwText
+    Invoke-ElevatedCase $realSid 'grant' ''
+    Assert-Rc 23 'rule name owned by another group'
+    Assert-Out '(?s)Rayfish is set up.*the Windows Firewall rule Nestwork-Mesh-In was not added: An unrelated firewall rule owns the Nestwork rule name\.' 'clear error after the Rayfish result'
+    Assert ((Get-Called '[set-operator]') -and (Get-FwText) -ceq $before) "other group's rule changed or Rayfish step skipped: $(Get-FwText)"
+    Assert (-not (Get-Called 'Set-NetFirewallRule') -and -not (Get-Called 'New-NetFirewallRule')) 'rule written over another group'
+    Pass 'elevated_rule_of_another_group_stops_with_a_clear_error'
+
+    # L5's removal, as -Uninstall prints it: twice is no error; a rule of
+    # that name in another group stays.
+    New-Case 'rule-remove'
+    Set-FwRuleList @($otherRule, $oldRule)
+    foreach ($n in 1..2) {
+        Invoke-CaseText ("`$ErrorActionPreference = 'Stop'`n" + $UnruleText)
+        Assert-Rc 0 "removal run $n"
+        Assert (-not ($script:Out -match 'error|No MSFT')) "removal run ${n}: $($script:Out)"
+    }
+    Assert (@(Get-FwRuleList).Count -eq 1 -and -not (Get-FwText).Contains('Nestwork-Mesh-In')) "removal left: $(Get-FwText)"
+    Set-FwRuleList @($squat)
+    Invoke-CaseText ("`$ErrorActionPreference = 'Stop'`n" + $UnruleText)
+    Assert-Rc 0 'removal with another group'
+    Assert ((Get-FwText).Contains('"DisplayName":"not ours"')) "another group's rule removed: $(Get-FwText)"
+    Pass 'rule_removal_twice_no_error_other_group_kept'
 
     # The account-name check takes DOMAIN\name and AzureAD\name (Entra ID) and
     # nothing that could leave the double quotes set-operator gets.
@@ -1220,7 +1459,7 @@ try {
         Assert ($r.Ran -match 'module Join-Path') "control: the module folder did not reach a plain command under ${sh}: $($r.Out)"
         $r = Invoke-Hostile $sh '& { Join-Path -Path a -ChildPath b }' $false $true
         Assert ($r.Ran -match 'path Join-Path') "control: the PATH folder did not reach a plain command under ${sh}: $($r.Out)"
-        $r = Invoke-Hostile $sh ("& {`n" + (Get-CompactText $ElevatedText) + "`n} '$Sid' 'install'") $true $true
+        $r = Invoke-Hostile $sh ("& {`n" + (Get-CompactText $ElevatedText) + "`n} '$Sid' 'install'" + $RuleArg) $true $true
         Assert ($r.Ran -eq '') "the elevated script ran the user's code under ${sh}: $($r.Ran)"
         # Unelevated: 21; an elevated CI runner: 22 (no account has the SID).
         Assert ($r.Code -eq 21 -or $r.Code -eq 22) "elevated script under ${sh} with hostile folders: exit $($r.Code): $($r.Out)"

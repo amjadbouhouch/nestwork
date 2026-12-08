@@ -4,7 +4,7 @@
 #   irm https://github.com/amjadbouhouch/nestwork/releases/download/v@VERSION@/install.ps1 | iex
 #
 # Options, as environment variables (iex takes no arguments) or as switches:
-#   $env:NESTWORK_WITH_RAYFISH = '1'   -WithRayfish   also install Rayfish (x64; one UAC prompt)
+#   $env:NESTWORK_WITH_RAYFISH = '1'   -WithRayfish   also install Rayfish and the firewall rule (x64; one UAC prompt)
 #   $env:NESTWORK_UNINSTALL = '1'      -Uninstall     remove Nestwork; keeps %USERPROFILE%\.nestwork
 #   $env:NESTWORK_PURGE = '1'          -Purge         with -Uninstall: delete %USERPROFILE%\.nestwork too (asks first)
 #   $env:NESTWORK_YES = '1'            -Yes           with -Uninstall -Purge: do not ask
@@ -12,11 +12,12 @@
 #
 # Rendered by `scripts/release-steps.sh render-install-ps1` from
 # scripts/install.ps1.in: the version, the download URL, the SHA-256 of the
-# Windows archive and the elevated Rayfish script are baked in, so this file
-# installs exactly one version and checks its download against that hash. It
-# installs for the current user, without administrator rights, into
-# %LOCALAPPDATA%\Programs\Nestwork; only -WithRayfish asks Windows for
-# administrator permission, once.
+# Windows archive, the elevated Rayfish script and the Windows Firewall rule
+# scripts are baked in, so this file installs exactly one version and checks
+# its download against that hash. It installs for the current user, without
+# administrator rights, into %LOCALAPPDATA%\Programs\Nestwork; only
+# -WithRayfish asks Windows for administrator permission, once. Without it,
+# it prints the firewall rule script to run once as Administrator.
 #
 # Everything is inside one function; the last line calls it, so a download
 # cut short runs nothing.
@@ -49,6 +50,17 @@ function Invoke-NestworkInstaller {
     $ElevatedScript = @'
 @WINDOWS_ELEVATED_SCRIPT@
 '@
+    # The Windows Firewall rule Nestwork-Mesh-In that lets your machines in,
+    # and its removal: WINDOWS_RULE_SCRIPT and WINDOWS_RULE_REMOVE of
+    # crates/nest-core/src/services/host_fw.rs, copied in at render time. The
+    # elevated run gets the first as its rule; otherwise both are printed for
+    # the person to run as Administrator.
+    $RuleScript = @'
+@WINDOWS_RULE_SCRIPT@
+'@
+    $RuleRemove = @'
+@WINDOWS_RULE_REMOVE@
+'@
     # How long to wait for the elevated script: longer than the sum of its
     # own limits ($DownloadSeconds + $MsiSeconds + $OperatorSeconds +
     # $ServiceSeconds there; scripts/install-test.ps1 checks the margin).
@@ -61,8 +73,9 @@ function Invoke-NestworkInstaller {
     # Where the elevated script keeps msiexec's log after a failed install.
     $MsiLog = Join-Path -Path ([Environment]::GetFolderPath('CommonApplicationData')) -ChildPath 'Nestwork\setup\msiexec.log'
     # Tmp: this run's download folder; Stopped: pids this run stopped;
-    # Engines: how many of them were `nestwork daemon`.
-    $State = @{ Tmp = ''; Stopped = @(); Engines = 0 }
+    # Engines: how many of them were `nestwork daemon`; RuleDone: the
+    # elevated run took care of the firewall rule (added it, or said why not).
+    $State = @{ Tmp = ''; Stopped = @(); Engines = 0; RuleDone = $false }
 
     function Show-Line([string]$Text) {
         Write-Host "nestwork-install: $Text"
@@ -171,6 +184,22 @@ function Invoke-NestworkInstaller {
         } catch {
             return $null
         }
+    }
+    # The firewall rule Nestwork-Mesh-In, read only (no administrator rights
+    # needed): 'present' (group Nestwork, enabled), 'missing', or 'unknown'.
+    function Get-MeshRuleState {
+        try {
+            $r = @(Get-NetFirewallRule -Name 'Nestwork-Mesh-In' -PolicyStore PersistentStore -ErrorAction SilentlyContinue)
+        } catch {
+            return 'unknown'
+        }
+        if ($r.Count -eq 0) {
+            return 'missing'
+        }
+        if ($r.Count -eq 1 -and [string]$r[0].Group -ceq 'Nestwork' -and [string]$r[0].Enabled -eq 'True') {
+            return 'present'
+        }
+        'unknown'
     }
     # <<< system calls
 
@@ -482,6 +511,7 @@ function Invoke-NestworkInstaller {
             20 { return "the Rayfish installer (msiexec) failed; its log is $MsiLog" }
             21 { return 'the Rayfish setup did not run as administrator' }
             22 { return 'Windows could not find your account by its SID' }
+            23 { return 'the Windows Firewall rule Nestwork-Mesh-In was not added (most often a rule of that name that Nestwork did not make is in the way)' }
             default { return "the Rayfish setup failed (exit $Code)" }
         }
     }
@@ -509,6 +539,23 @@ function Invoke-NestworkInstaller {
             }
         }
         $lines -join "`n"
+    }
+
+    # Prints a fixed script for the person to run once as Administrator.
+    function Show-AdminBlock([string]$Text) {
+        Show-Line 'Run this once in PowerShell opened as Administrator:'
+        Write-Host ''
+        Write-Host $Text
+        Write-Host ''
+    }
+
+    # The rule that lets your machines in, when this run did not add it.
+    function Show-RuleHint {
+        if ((Get-MeshRuleState) -ceq 'present') {
+            return
+        }
+        Show-Line 'Windows Firewall may stop your machines from reaching this computer; the rule Nestwork-Mesh-In lets them in (inbound, mesh addresses 200::/7 only).'
+        Show-AdminBlock $RuleScript
     }
 
     # -WithRayfish: one UAC prompt, or none when Rayfish is already right.
@@ -568,7 +615,7 @@ function Invoke-NestworkInstaller {
             $sys = 'Sysnative'
         }
         $psExe = Join-Path -Path $winDir -ChildPath "$sys\WindowsPowerShell\v1.0\powershell.exe"
-        $command = "& {`n" + (Get-CompactScript $ElevatedScript) + "`n} '" + $sid + "' '" + $mode + "'"
+        $command = "& {`n" + (Get-CompactScript $ElevatedScript) + "`n} '" + $sid + "' '" + $mode + "' {`n" + $RuleScript + "`n}"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $psArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
         if (("`"$psExe`" " + ($psArgs -join ' ')).Length -ge 32767) {
@@ -576,12 +623,14 @@ function Invoke-NestworkInstaller {
             return 1
         }
         switch ($mode) {
-            'start' { Show-Line 'Windows asks once for administrator permission to start Rayfish (the prompt names Windows PowerShell)' }
-            'grant' { Show-Line 'Windows asks once for administrator permission to give your account access to Rayfish (the prompt names Windows PowerShell)' }
-            default { Show-Line "installing Rayfish $RayfishVersion; Windows asks once for administrator permission (the prompt names Windows PowerShell)" }
+            'start' { Show-Line 'Windows asks once for administrator permission to start Rayfish and add the firewall rule (the prompt names Windows PowerShell)' }
+            'grant' { Show-Line 'Windows asks once for administrator permission to give your account access to Rayfish and add the firewall rule (the prompt names Windows PowerShell)' }
+            default { Show-Line "installing Rayfish $RayfishVersion and the firewall rule; Windows asks once for administrator permission (the prompt names Windows PowerShell)" }
         }
         $rc = Invoke-ElevatedPowerShell -FilePath $psExe -ArgumentList $psArgs
-        if ($rc -eq 0) {
+        # The rule runs only after Rayfish is set up (exit 0 or 23): its
+        # result is reported after Rayfish's.
+        if ($rc -eq 0 -or $rc -eq 23) {
             switch ($mode) {
                 'start' {
                     Show-Line 'Rayfish is running'
@@ -592,8 +641,18 @@ function Invoke-NestworkInstaller {
                 'grant' { Show-Line 'your account may now control Rayfish' }
                 default { Show-Line "Rayfish $RayfishVersion is installed and your account may control it" }
             }
-            return 0
+            $State.RuleDone = $true
+            if ($rc -eq 0) {
+                Show-Line 'Windows Firewall lets your machines in (rule Nestwork-Mesh-In)'
+                return 0
+            }
+            Show-Error "$(Get-RayfishFailure 23). To see why, or to try again:"
+            Show-AdminBlock $RuleScript
+            return 1
         }
+        # Rayfish was not set up: running the installer again with
+        # -WithRayfish does both.
+        $State.RuleDone = $true
         if ($rc -eq 1223) {
             Show-Error 'Windows did not get administrator permission (the prompt was closed or answered No); Rayfish was not changed. Nestwork itself is installed. To try again, run the installer again with -WithRayfish.'
         } elseif ($rc -eq -1) {
@@ -659,6 +718,10 @@ function Invoke-NestworkInstaller {
             Show-Line 'Nestwork was not installed here'
         }
         Show-Line 'Rayfish stays installed. To remove it: Settings > Apps > Installed apps > Rayfish > Uninstall'
+        if ((Get-MeshRuleState) -cne 'missing') {
+            Show-Line 'the Windows Firewall rule Nestwork-Mesh-In stays. To remove it:'
+            Show-AdminBlock $RuleRemove
+        }
     }
 
     function Invoke-Main {
@@ -708,6 +771,9 @@ function Invoke-NestworkInstaller {
         $code = 0
         if ($DoRayfish) {
             $code = Install-RayfishElevated -Arch $arch
+        }
+        if (-not $State.RuleDone) {
+            Show-RuleHint
         }
         if ($installed -and $code -eq 0) {
             Show-Line "Nestwork $NestworkVersion is installed. Next: docs/install.md (https://github.com/amjadbouhouch/nestwork/blob/main/docs/install.md)"

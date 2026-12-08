@@ -46,7 +46,7 @@ A change to any of these is reviewed as High, whatever the slice tier.
 - Trust is skipped: a changed host key or unknown engine key is accepted, or a symlinked path is followed into a secret file.
 - Hostile input (daemon reply, link frame, SFTP name) causes a panic, a hang without timeout, or unbounded memory.
 - The terminal is left in raw mode, or a command reports success when it failed.
-- Root runs anything not verified against the pinned hash, or anything user-controlled besides the numeric uid. On Windows: the elevated `rayfish_windows.ps1` gets anything besides a validated SID and one fixed mode word, loads a module or command from a user-writable folder (its first lines after `param` pin `PSModulePath` and `Path`), or runs anything not verified against the pinned MSI hash.
+- Root runs anything not verified against the pinned hash, or anything user-controlled besides the numeric uid. On Windows: the elevated `rayfish_windows.ps1` gets anything besides a validated SID, one fixed mode word and nest-core's fixed `WINDOWS_RULE_SCRIPT`, loads a module or command from a user-writable folder (its first lines after `param` pin `PSModulePath` and `Path`), or runs anything not verified against the pinned MSI hash.
 - The webview can call more than the typed commands granted to its window, or loads remote content.
 
 ## Checked every time

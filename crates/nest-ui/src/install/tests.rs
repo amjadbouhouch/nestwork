@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+use nest_core::services::host_fw::{WINDOWS_RULE_REMOVE, WINDOWS_RULE_SCRIPT};
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -511,7 +513,10 @@ fn windows_script_is_plain_text_with_no_placeholder() {
             .count(),
         1
     );
-    assert!(s.lines().any(|l| l == "param([string]$Sid, [string]$Mode)"));
+    assert!(
+        s.lines()
+            .any(|l| l == "param([string]$Sid, [string]$Mode, [scriptblock]$Rule)")
+    );
     // The modes the script accepts are WINDOWS_MODES, and only those.
     let words: Vec<String> = WINDOWS_MODES.iter().map(|w| format!("'{w}'")).collect();
     assert!(
@@ -555,7 +560,10 @@ fn windows_script_closes_module_path_and_path_first() {
         .lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .collect();
-    assert_eq!(code[0], "param([string]$Sid, [string]$Mode)");
+    assert_eq!(
+        code[0],
+        "param([string]$Sid, [string]$Mode, [scriptblock]$Rule)"
+    );
     assert_eq!(code[1..3], WINDOWS_LOCKDOWN);
 }
 
@@ -585,7 +593,7 @@ fn windows_compact_drops_only_comments_blanks_and_indentation() {
     for (c, l) in compact.lines().zip(&code) {
         assert_eq!(c, l.trim_start());
     }
-    assert!(compact.starts_with("param([string]$Sid, [string]$Mode)\n"));
+    assert!(compact.starts_with("param([string]$Sid, [string]$Mode, [scriptblock]$Rule)\n"));
     assert!(compact.ends_with("exit 0"));
     assert_eq!(windows_compact("  # c\n\n  a  \n\tb\n# d\n"), "a  \nb");
 }
@@ -596,7 +604,9 @@ fn windows_compact_drops_only_comments_blanks_and_indentation() {
 fn windows_encoded_command_fits_the_command_line_limit() {
     let sid = "S-1-5-21-4294967295-4294967295-4294967295-4294967295";
     let script = windows_compact(WINDOWS_SCRIPT);
-    let text = format!("& {{\n{script}\n}} '{sid}' 'install'");
+    // L5's firewall rule goes in as the third argument.
+    let rule = WINDOWS_RULE_SCRIPT.trim_end_matches('\n');
+    let text = format!("& {{\n{script}\n}} '{sid}' 'install' {{\n{rule}\n}}");
     let utf16_bytes = text.encode_utf16().count() * 2;
     let base64 = utf16_bytes.div_ceil(3) * 4;
     let exe = r"C:\WINDOWS\Sysnative\WindowsPowerShell\v1.0\powershell.exe";
@@ -604,8 +614,35 @@ fn windows_encoded_command_fits_the_command_line_limit() {
         format!("\"{exe}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ")
             .len()
             + base64;
-    // Room left for more (phase 2 adds the firewall rule to the same run).
-    assert!(line < 26_000, "command line {line} characters");
+    assert!(line < 28_000, "command line {line} characters");
+}
+
+/// The rule scripts as `scripts/release-test.sh` and `scripts/install-test.ps1`
+/// read them from host_fw.rs (they run without cargo): the lines between
+/// `pub const NAME: &str = "\` and `";`. That reading gives the constants
+/// exactly, and they fit where install.ps1 puts them (a single-quoted
+/// here-string; the add script as one block argument).
+#[test]
+fn windows_rule_scripts_read_from_source_equal_the_constants() {
+    let source = include_str!("../../../nest-core/src/services/host_fw.rs");
+    let read = |name: &str| {
+        let start = format!("pub const {name}: &str = \"\\");
+        source
+            .lines()
+            .skip_while(|l| *l != start)
+            .skip(1)
+            .take_while(|l| *l != "\";")
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+    };
+    assert_eq!(read("WINDOWS_RULE_SCRIPT"), WINDOWS_RULE_SCRIPT);
+    assert_eq!(read("WINDOWS_RULE_REMOVE"), WINDOWS_RULE_REMOVE);
+    for text in [WINDOWS_RULE_SCRIPT, WINDOWS_RULE_REMOVE] {
+        assert!(text.is_ascii() && !text.contains(['\\', '"']), "{text}");
+        assert!(!text.lines().any(|l| l.starts_with("'@")), "{text}");
+    }
+    assert!(WINDOWS_RULE_SCRIPT.starts_with("& {\n") && WINDOWS_RULE_SCRIPT.ends_with("\n}\n"));
+    assert_eq!(WINDOWS_RULE_REMOVE.lines().count(), 1);
 }
 
 /// Production header, test assignments, production body.

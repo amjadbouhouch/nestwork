@@ -185,6 +185,13 @@ What it does:
   to the current window. New terminals find `nestwork`. If another `nestwork.exe` comes first on
   `PATH`, it warns.
 - No Start menu entry, no autostart and no app yet: start the engine with `nestwork daemon`.
+- Windows Firewall: your machines reach this computer through one rule, `Nestwork-Mesh-In`
+  (inbound, from and to mesh addresses `200::/7` only, every port, no edge traversal). The
+  installer never changes the firewall without administrator rights: with `-WithRayfish` the one
+  administrator prompt adds the rule too (below); otherwise, when the rule is not there (it
+  checks, read only), it prints the fixed script to run once in PowerShell opened as
+  Administrator. `nestwork status` and `nestwork open` print the same script when the firewall
+  may block your machines.
 
 Same version already installed: it says so and does not replace `nestwork.exe`; it only deletes
 old copies left by an earlier upgrade (below) and puts the `PATH` entry back if it is missing.
@@ -201,7 +208,7 @@ arguments). A variable must be `1` or unset; anything else stops the installer (
 
 | Switch | Variable | Does |
 |---|---|---|
-| `-WithRayfish` | `$env:NESTWORK_WITH_RAYFISH = '1'` | also installs Rayfish (below) |
+| `-WithRayfish` | `$env:NESTWORK_WITH_RAYFISH = '1'` | also installs Rayfish and the firewall rule (below) |
 | `-Uninstall` | `$env:NESTWORK_UNINSTALL = '1'` | removes Nestwork |
 | `-Purge` | `$env:NESTWORK_PURGE = '1'` | with `-Uninstall`: also deletes `%USERPROFILE%\.nestwork`, after asking |
 | `-Yes` | `$env:NESTWORK_YES = '1'` | with `-Purge`: deletes without asking |
@@ -219,8 +226,11 @@ id, removes `%LOCALAPPDATA%\Programs\Nestwork` and its `PATH` entry. `%USERPROFI
 stays (engine key, approvals). With `-Purge` it asks first (`[y/N]`; only `y`, `Y`, `yes` or `YES` deletes)
 and removes nothing unless you say yes; where it cannot ask (no console, as in a scheduled
 task), it stops unless you add `-Yes` (or `NESTWORK_YES=1`). A link inside that folder is removed
-without touching what it points to. With `NEST_HOME` set, that folder is not deleted. Running it again is harmless. Rayfish stays installed; remove it with Settings > Apps >
-Installed apps > Rayfish > Uninstall.
+without touching what it points to. With `NEST_HOME` set, that folder is not deleted. Running
+it again is harmless. Rayfish stays installed; remove it with Settings > Apps > Installed apps >
+Rayfish > Uninstall. The firewall rule `Nestwork-Mesh-In` stays too: unless the installer finds
+it gone, it prints the fixed line that removes it (only a rule of that name in group `Nestwork`),
+to run once in PowerShell opened as Administrator; running it twice is harmless.
 
 **Rayfish** (`-WithRayfish`, x64 only): first, without administrator rights, it looks at
 `%ProgramFiles%\Rayfish\ray.exe` and the `rayfish` service.
@@ -252,6 +262,13 @@ it) and one fixed word for what to do. No file of yours is run. To install or up
 4. Runs `ray set-operator <your account>`, so your account may control Rayfish, and waits up to
    30 seconds for the service to run.
 5. Deletes the download folder.
+
+In every case, once Rayfish is set up (installed, updated, started or given to your account),
+the same run adds the firewall rule `Nestwork-Mesh-In`, or updates it in place when an earlier
+run made it (never a second copy). If a rule of that name that Nestwork did not make (another
+group) is in the way, it changes nothing and says so; the installer still reports Rayfish's
+result, then the rule's error and the script to run as Administrator to see why (exit 1). When
+the elevated part fails before Rayfish is set up, the rule is not touched.
 
 The installer waits up to 30 minutes for the elevated part. If you close the prompt or answer
 No, it says so and exits 1; Nestwork itself stays installed. Run the installer again with

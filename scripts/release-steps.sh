@@ -23,9 +23,11 @@
 #                                    the same for tests: archives from a file:// directory,
 #                                    the app folder and the confirmation tty replaced
 #   render-install-ps1 <template> <out> <version> <rayfish-tag> <archives-dir> <pins-file> <elevated-script>
+#                      <rule-script> <rule-remove>
 #                                    write install.ps1 from scripts/install.ps1.in: the version,
-#                                    the release URL, the SHA-256 of the Windows archive and the
-#                                    elevated Rayfish script (checked against the pins)
+#                                    the release URL, the SHA-256 of the Windows archive, the
+#                                    elevated Rayfish script (checked against the pins) and the
+#                                    Windows Firewall rule scripts (nest-core host_fw)
 #   render-install-ps1-test <file-url> <template> <out> <version> ...
 #                                    the same for tests: archives from a file:/// directory
 #
@@ -333,26 +335,35 @@ render_install() {
 }
 
 # render_install_ps1 <base-url> <template> <out> <version> <rayfish-tag>
-#   <archives-dir> <pins-file> <elevated-script>
+#   <archives-dir> <pins-file> <elevated-script> <rule-script> <rule-remove>
 # Every value is checked before it goes between single quotes in install.ps1;
-# the elevated script (nest-ui WINDOWS_SCRIPT) goes in verbatim, inside a
-# single-quoted here-string, and must carry this Rayfish and its MSI pin.
+# the elevated script (nest-ui WINDOWS_SCRIPT) and the firewall rule scripts
+# (nest-core host_fw::WINDOWS_RULE_SCRIPT, WINDOWS_RULE_REMOVE) go in
+# verbatim, each inside a single-quoted here-string; the elevated script must
+# carry this Rayfish and its MSI pin.
 render_install_ps1() {
-    local base=$1 template=$2 out=$3 version=$4 rayfish=$5 dir=$6 pins=$7 script=$8
-    local marker=@WINDOWS_ELEVATED_SCRIPT@ text body f sum name sha extra msi_pin='' left
-    local -a tool
+    local base=$1 template=$2 out=$3 version=$4 rayfish=$5 dir=$6 pins=$7 script=$8 rule=$9 unrule=${10}
+    local text body f sum name sha extra msi_pin='' left m
+    local -a tool markers=(@WINDOWS_ELEVATED_SCRIPT@ @WINDOWS_RULE_SCRIPT@ @WINDOWS_RULE_REMOVE@)
     read -r -a tool <<<"$(sha256_tool)"
     [[ "$version" =~ ^$semver$ ]] || die "bad version '$version'"
     [[ "$rayfish" =~ ^v$semver$ ]] || die "bad Rayfish tag '$rayfish'"
     [[ -f "$template" ]] || die "no template $template"
     [[ -f "$pins" ]] || die "no pins file $pins"
     [[ -f "$script" ]] || die "no elevated script $script"
+    [[ -f "$rule" ]] || die "no firewall rule script $rule"
+    [[ -f "$unrule" ]] || die "no firewall rule removal script $unrule"
     check_archives "$dir" "$version" >/dev/null
-    [[ "$(grep -cx -- "$marker" "$template")" == 1 ]] || die "$template needs exactly one $marker line"
+    for m in "${markers[@]}"; do
+        [[ "$(grep -cx -- "$m" "$template")" == 1 ]] || die "$template needs exactly one $m line"
+    done
     # Windows PowerShell reads a file without a BOM, and irm a download without
     # a charset, as ANSI: ASCII only, and LF (no CR) as in the repository.
-    for f in "$template" "$script"; do
+    for f in "$template" "$script" "$rule" "$unrule"; do
         ! LC_ALL=C grep -q $'[^\t -~]' "$f" || die "$f has a character other than printable ASCII, tab and LF"
+    done
+    for f in "$script" "$rule" "$unrule"; do
+        ! grep -q "^'@" "$f" || die "$f has a line starting with '@ (it would end the here-string)"
     done
 
     shopt -u patsub_replacement 2>/dev/null || true
@@ -373,7 +384,8 @@ render_install_ps1() {
     done <"$pins"
     [[ -n "$msi_pin" ]] || die "$pins has no pin for ray-windows-x86_64.msi"
     left=$(grep -o '@[A-Z0-9_]*@' <<<"$text" | sort -u || true)
-    [[ "$left" == "$marker" ]] || die "$template: placeholders left after rendering: $(tr '\n' ' ' <<<"$left")"
+    [[ "$left" == "$(printf '%s\n' "${markers[@]}" | sort -u)" ]] \
+        || die "$template: placeholders left after rendering: $(tr '\n' ' ' <<<"$left")"
 
     # The elevated script must be nest-ui's for this Rayfish and this pin.
     body=$(<"$script")
@@ -383,11 +395,28 @@ render_install_ps1() {
     grep -qxF "\$MsiUrl = 'https://github.com/rayfish/rayfish/releases/download/$rayfish/ray-windows-x86_64.msi'" "$script" \
         || die "$script does not download the $rayfish MSI"
     grep -qxF "\$MsiSha256 = '$msi_pin'" "$script" || die "$script does not carry the ray-windows-x86_64.msi pin"
-    ! grep -q "^'@" "$script" || die "$script has a line starting with '@ (it would end the here-string)"
-    ! grep -q '@[A-Z0-9_]*@' "$script" || die "$script holds a placeholder"
+    # The rule scripts must be L5's: one `& { ... }` block that adds the rule
+    # Nestwork-Mesh-In, and one line that removes it.
+    [[ "$(head -n 1 "$rule")" == '& {' && "$(tail -n 1 "$rule")" == '}' ]] \
+        || die "$rule is not one & { ... } block"
+    grep -qF "\$name = 'Nestwork-Mesh-In'" "$rule" && grep -qF 'New-NetFirewallRule -Name $name' "$rule" \
+        || die "$rule does not add the firewall rule Nestwork-Mesh-In"
+    [[ "$(wc -l <"$unrule")" -eq 1 ]] && grep -qE "^Get-NetFirewallRule -Name 'Nestwork-Mesh-In' .*\| Remove-NetFirewallRule\$" "$unrule" \
+        || die "$unrule does not remove the firewall rule Nestwork-Mesh-In"
+    for f in "$script" "$rule" "$unrule"; do
+        ! grep -q '@[A-Z0-9_]*@' "$f" || die "$f holds a placeholder"
+    done
 
+    for m in "${markers[@]}"; do
+        case "$m" in
+            @WINDOWS_ELEVATED_SCRIPT@) body=$(<"$script") ;;
+            @WINDOWS_RULE_SCRIPT@) body=$(<"$rule") ;;
+            *) body=$(<"$unrule") ;;
+        esac
+        text="${text%%$'\n'"$m"$'\n'*}"$'\n'"$body"$'\n'"${text#*$'\n'"$m"$'\n'}"
+    done
     f=$(mktemp "$out.XXXXXX")
-    printf '%s\n%s\n%s\n' "${text%%$'\n'"$marker"$'\n'*}" "$body" "${text#*$'\n'"$marker"$'\n'}" >"$f"
+    printf '%s\n' "$text" >"$f"
     chmod 0644 "$f"
     mv -f -- "$f" "$out"
     echo "$out: install.ps1 for v$version"
@@ -441,11 +470,11 @@ case "$cmd" in
         render_install "$1" '=file' "$2" "$3" "${@:4}"
         ;;
     render-install-ps1)
-        (($# == 7)) || usage
+        (($# == 9)) || usage
         render_install_ps1 "$install_base" "$@"
         ;;
     render-install-ps1-test)
-        (($# == 8)) || usage
+        (($# == 10)) || usage
         # Tests only: archives from a local directory (a Windows drive path
         # or a Unix path), never an http(s) URL; no quote can reach the file.
         [[ "$1" =~ ^file:///([A-Za-z]:/)?[A-Za-z0-9._/~\ -]+/$ ]] || die "test base '$1' is not a file:/// directory URL ending in /"

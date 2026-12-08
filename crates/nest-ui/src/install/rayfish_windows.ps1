@@ -1,9 +1,13 @@
 # Nestwork: install, update or start Rayfish 0.5.21 on Windows x64, or give an
-# account control of it. Runs elevated, after one UAC prompt: install.ps1
-# -WithRayfish (and later the Nestwork app) starts
+# account control of it; then add the Windows Firewall rule that lets the mesh
+# in. Runs elevated, after one UAC prompt: install.ps1 -WithRayfish (and later
+# the Nestwork app) starts
 #   powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <base64>
-# where the base64 holds exactly: & { <this text> } '<SID>' '<mode>'.
-# Arguments: <SID> <install|update|grant|start>; every other value is fixed.
+# where the base64 holds exactly:
+#   & { <this text> } '<SID>' '<mode>' { <rule> }
+# Arguments: <SID> <install|update|grant|start>, and <rule>: the fixed text of
+# nest-core's host_fw::WINDOWS_RULE_SCRIPT (rule Nestwork-Mesh-In), copied in
+# at release time like this script. Every other value is fixed.
 # Closed to the calling account: modules (PSModulePath is set to
 # $PSHOME\Modules before the first command, so no module of the user's loads),
 # PATH (set to System32 and $PSHOME before the first command, so no program
@@ -16,8 +20,9 @@
 # folder; 12 download failed or took too long; 13 Rayfish did not start;
 # 14 set-operator failed; 15 unexpected error; 16 Rayfish not installed;
 # 17 bad arguments; 18 not 64-bit Windows x64; 19 msiexec still running at
-# its deadline; 20 msiexec failed; 21 not elevated; 22 no account has that SID.
-param([string]$Sid, [string]$Mode)
+# its deadline; 20 msiexec failed; 21 not elevated; 22 no account has that SID;
+# 23 Rayfish is done but the firewall rule failed.
+param([string]$Sid, [string]$Mode, [scriptblock]$Rule)
 $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 $env:Path = [Environment]::SystemDirectory + ';' + $PSHOME
 Set-StrictMode -Version Latest
@@ -211,6 +216,9 @@ if ($Sid -cnotmatch $SidPattern) {
 if (@('install', 'update', 'grant', 'start') -cnotcontains $Mode) {
     Exit-Setup 17 'unknown mode'
 }
+if ($null -eq $Rule) {
+    Exit-Setup 17 'no firewall rule script'
+}
 try {
     $account = (New-Object -TypeName System.Security.Principal.SecurityIdentifier -ArgumentList $Sid).Translate([Security.Principal.NTAccount]).Value
 } catch {
@@ -244,5 +252,12 @@ try {
         Show-SetupLine "could not remove $Work ($($_.Exception.Message))"
     }
 }
-Show-SetupLine 'done'
+Show-SetupLine 'Rayfish is set up'
+# Only after Rayfish is set up; its result above stands whatever this does.
+try {
+    & $Rule
+} catch {
+    Exit-Setup 23 "the Windows Firewall rule Nestwork-Mesh-In was not added: $($_.Exception.Message)"
+}
+Show-SetupLine 'the Windows Firewall rule Nestwork-Mesh-In lets your machines in'
 exit 0
