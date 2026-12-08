@@ -1,13 +1,17 @@
-//! `nestwork status`. Slice S1; ACCESS column slice L3 (plan-lan-access §2.4).
+//! `nestwork status`. Slice S1; ACCESS column slice L3 (plan-lan-access §2.4);
+//! the host-firewall lines slice L5 (§2.5).
 
 use std::fmt::Write as _;
+use std::net::Ipv6Addr;
 use std::process::ExitCode;
 
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{FirewallList, RESERVED_NETWORK_NAME, RayAdmin};
 use nest_core::ray::{NetworkInfo, Overview};
+use nest_core::services::host_fw;
 use nest_core::services::{self, Access};
 
+use super::open::host_firewall_text;
 use super::peers::{NO_NETWORKS, table};
 
 /// Show this machine, its Rayfish networks, peer counts and which networks
@@ -17,15 +21,30 @@ pub struct Args {}
 
 pub async fn run(_args: Args) -> anyhow::Result<ExitCode> {
     let admin = RayAdmin::from_env();
+    // This computer's own firewall (read only, bounded child processes)
+    // runs meanwhile; when the command fails early, the runtime drops the
+    // task at exit, which kills what it started (`kill_on_drop`).
+    let host = tokio::spawn(host_fw::check());
     // The firewall read (an open read, no operator rights) only fills the
     // ACCESS column: both run at once, each with its own timeout, and a
     // failed firewall read never fails the command.
     let (overview, firewall) = tokio::join!(admin.client().overview(), admin.firewall_list(None));
     let overview = overview?;
     let firewall = firewall.map_err(|e| e.to_string());
+    let host = match host.await {
+        Ok(fw) => {
+            let mesh: Vec<Ipv6Addr> = overview.networks.iter().map(|n| n.my_ipv6).collect();
+            host_firewall_text(&fw, &mesh).await
+        }
+        Err(_) => None,
+    };
     print!(
         "{}",
-        render_text(&overview, firewall.as_ref().map_err(String::as_str))
+        render_text(
+            &overview,
+            firewall.as_ref().map_err(String::as_str),
+            host.as_deref()
+        )
     );
     Ok(ExitCode::SUCCESS)
 }
@@ -127,7 +146,8 @@ fn access_notes(
             quoted(&stale, usize::MAX)
         )),
     }
-    // Slice L5 adds its host-firewall line here.
+    // This computer's own firewall (slice L5) follows these notes in
+    // `render_text`: it does not depend on the Rayfish firewall read.
     notes
 }
 
@@ -155,8 +175,14 @@ pub(crate) fn assert_no_name_in_commands(out: &str, names: &[&str]) {
 
 /// The `status` text. `firewall`: this machine's Rayfish firewall, or why
 /// it could not be read (the ACCESS column is then `?` and no access note
-/// is shown).
-pub fn render_text(o: &Overview, firewall: Result<&FirewallList, &str>) -> String {
+/// is shown). `host`: the lines about this computer's own firewall
+/// (`open::host_firewall_hint`), shown once, after the access notes, when
+/// this machine is on a network.
+pub fn render_text(
+    o: &Overview,
+    firewall: Result<&FirewallList, &str>,
+    host: Option<&str>,
+) -> String {
     let mut out = String::new();
     let me = match o.my_hostname() {
         Some(h) => format!("{} ({})", clean_name(h), o.short_id),
@@ -233,6 +259,10 @@ pub fn render_text(o: &Overview, firewall: Result<&FirewallList, &str>) -> Strin
             out.push('\n');
             out.push_str(&note);
         }
+    }
+    if let Some(h) = host.filter(|_| !o.networks.is_empty()) {
+        out.push('\n');
+        out.push_str(h);
     }
 
     if !o.pending_networks.is_empty() {
@@ -364,7 +394,7 @@ mod tests {
     }
 
     fn render(o: &Overview, f: &FirewallList) -> String {
-        let out = render_text(o, Ok(f));
+        let out = render_text(o, Ok(f), None);
         // Every network name: joined, pending, saved, or from a rule.
         let mut names: Vec<&str> = o.networks.iter().map(|n| n.name.as_str()).collect();
         names.extend(o.pending_networks.iter().map(String::as_str));
@@ -525,7 +555,7 @@ mod tests {
     fn firewall_read_failure_shows_question_mark_and_no_hint() {
         let mut o = overview(vec![net("home", 1, 1), net("work", 2, 0)]);
         o.pending_networks = vec!["club".into()];
-        let out = render_text(&o, Err("Rayfish did not answer in time"));
+        let out = render_text(&o, Err("Rayfish did not answer in time"), None);
         eprintln!("{out}");
         assert_eq!(access_cell(&out, "home"), "?");
         assert_eq!(access_cell(&out, "work"), "?");
@@ -548,8 +578,8 @@ mod tests {
         // No networks: nothing to say about access, the failure is not shown.
         let empty = overview(vec![]);
         assert_eq!(
-            render_text(&empty, Err("x")),
-            render_text(&empty, Ok(&fw(vec![])))
+            render_text(&empty, Err("x"), None),
+            render_text(&empty, Ok(&fw(vec![])), None)
         );
     }
 
@@ -636,6 +666,34 @@ mod tests {
     }
 
     #[test]
+    fn host_firewall_lines_come_once_after_the_access_notes() {
+        let host = "The ufw service is active on this computer and may block your machines.\n";
+        let o = overview(vec![net("home", 1, 1), net("work", 2, 0)]);
+        let f = fw(vec![open_rule("old"), open_rule("home")]);
+        let out = render_text(&o, Ok(&f), Some(host));
+        eprintln!("{out}");
+        assert_eq!(out.matches(host).count(), 1, "{out}");
+        // After the closed note and the left-over note, last.
+        assert!(
+            out.ends_with(&format!(
+                "Remove the rule with `nestwork close <network>`.\n\n{host}"
+            )),
+            "{out}"
+        );
+        // Shown when the Rayfish firewall could not be read too.
+        let out = render_text(&o, Err("Rayfish did not answer in time"), Some(host));
+        assert!(out.ends_with(&format!("\n\n{host}")), "{out}");
+        // Not on any network: nothing to reach here.
+        let empty = overview(vec![]);
+        assert_eq!(
+            render_text(&empty, Ok(&f), Some(host)),
+            render_text(&empty, Ok(&f), None)
+        );
+        // No hint: the text as before.
+        assert!(!render_text(&o, Ok(&f), None).contains("may block"));
+    }
+
+    #[test]
     fn long_names_keep_the_columns_aligned() {
         let long = "n".repeat(70);
         let o = overview(vec![
@@ -645,7 +703,7 @@ mod tests {
             net("club", 4, 0),
         ]);
         let f = fw(vec![suggested("work"), open_rule("club")]);
-        let out = render_text(&o, Ok(&f));
+        let out = render_text(&o, Ok(&f), None);
         eprintln!("{out}");
         let lines: Vec<&str> = out.lines().collect();
         let header = lines.iter().position(|l| l.starts_with("NETWORK")).unwrap();

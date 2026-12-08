@@ -6,7 +6,9 @@
 //! `invite create` also opens the network to its machines once the invite
 //! exists (slice L2, plan-lan-access §2.3), as `nestwork open` does. When
 //! that fails or a deny rule blocks it, the invite still stands: a "not
-//! opened" note goes to standard error and the exit code stays 0.
+//! opened" note goes to standard error and the exit code stays 0. Once
+//! open, a few lines say when this computer's own firewall may still stop
+//! the machines (slice L5).
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -16,7 +18,7 @@ use nest_core::ray::mutate::{
     CreatedInvite, InviteEntry, InviteOptions, RayAdmin, RevokeOutcome, parse_expiry,
 };
 
-use super::open::render_open_after;
+use super::open::{host_firewall_after_open, render_open_after};
 
 /// Create, list or revoke invite codes
 ///
@@ -85,8 +87,11 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             // Already open: the invite alone. The note never holds the code.
             let (stdout, note) = render_open_after("the invite is ready", &network, &opened, false);
             print!("{stdout}");
-            if let Some(note) = note {
-                eprintln!("nestwork: {note}");
+            match note {
+                Some(note) => eprintln!("nestwork: {note}"),
+                // Open (opened now or already): say if this computer's own
+                // firewall may still stop the machines.
+                None => print!("{}", host_firewall_after_open(&admin, None).await),
             }
         }
         Action::List { network } => {

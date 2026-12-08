@@ -101,6 +101,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nestwork share <port>` (one port) and `nestwork open <network>` (every port of a network). An
   allow-all rule for a network this machine has not joined (left over, or still waiting or saved)
   lets no one in now, and `services` does not count it.
+- Windows and Linux: Nestwork checks whether this computer's own firewall may still stop your
+  machines, and says what to do. It checks after `nestwork open` opens a network, after
+  `nestwork join` and `nestwork invite create` when the network is open at the end, and in
+  `nestwork status` when this machine is on a network. The check only reads, without
+  administrator rights, and Nestwork never changes the firewall itself.
+  Windows: when Windows Firewall is on for public networks (Windows counts Rayfish's network as
+  one) and the rule `Nestwork-Mesh-In` is missing or turned off, it prints a fixed script to run
+  once in PowerShell opened as Administrator. The script adds that one rule (inbound, every
+  protocol, from and to mesh addresses `200::/7` only), or updates it if it is there, and stops
+  without changing anything if a rule that is not Nestwork's has that name. If PowerShell may not
+  read the rule, Nestwork asks `netsh`, which cannot tell whether the rule is turned off.
+  Linux: when the ufw or firewalld service is active (for ufw, unless its settings file
+  `/etc/ufw/ufw.conf` says it is turned off), it says the firewall may block your machines (Nestwork can't read the rules without root) and prints the command that lets in
+  Rayfish's network interface: `sudo ufw allow in on rayfish0`, or the `firewall-cmd` commands
+  that put it in the trusted zone. It names the interface that has this machine's mesh address
+  when that name is `rayfish` and a number, else `rayfish0`, with a line on how to check.
+  When a check cannot tell (an error, no answer in time, PowerShell or systemctl missing),
+  nothing is shown. macOS is not checked.
 - macOS app: the setup opens the network it creates or joins, so the machines on it reach every
   service on this Mac that listens on the network, as on a home Wi-Fi; services that listen only
   on 127.0.0.1 stay private. The done screen says so, and how to close it again; when a rule the
