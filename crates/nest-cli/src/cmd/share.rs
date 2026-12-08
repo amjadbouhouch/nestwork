@@ -33,9 +33,10 @@ use nest_core::services::{self, Access, Bind, HostOs, Ipv4Only};
 ///
 /// Adds a Rayfish firewall rule that lets your machines on one network
 /// connect to TCP <PORT> on this machine. The service must listen on all
-/// addresses (::); 0.0.0.0 alone is enough only on Linux and macOS, below
-/// port 32768. Services bound to 127.0.0.1 only are never reachable over
-/// the mesh; reach those with `nestwork forward` from the other machine. Needs operator rights on the Rayfish daemon
+/// addresses (::); one on 0.0.0.0 alone is passed on by Rayfish only on
+/// Linux and macOS, below port 32768. Services bound to 127.0.0.1 only are
+/// never reachable over the mesh; reach those with `nestwork forward` from
+/// the other machine. Needs operator rights on the Rayfish daemon
 /// (`sudo ray set-operator $USER` once per machine).
 #[derive(Debug, clap::Args)]
 pub struct Args {

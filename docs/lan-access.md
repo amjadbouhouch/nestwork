@@ -30,8 +30,9 @@ listens on:
   listen on `::`.
 
 `nestwork services` shows the address of each TCP service in the ADDRESS column (`0.0.0.0` or
-`[::]`). Its MESH column does not know about this limit: it can say `yes` for a service that
-listens on `0.0.0.0` only.
+`[::]`). Its MESH column says `no (IPv4 only)` for a service that listens on `0.0.0.0` only when
+Rayfish does not pass it on (on Windows, or on Linux and macOS from port 32768 up), and a line
+under the table says how to fix it.
 
 A service that listens only on `127.0.0.1` (localhost) stays private. Other machines cannot reach
 it. To use such a service from another machine, run `nestwork forward <machine>:<port>` on that
@@ -177,7 +178,8 @@ other machines can reach each port:
 - `yes (open to "home")`: the port is reachable because `home` is open;
 - `shared: …`: you shared this port with `nestwork share`;
 - `not shared`: other machines cannot reach it;
-- `no (loopback only)`: the service listens only on `127.0.0.1`.
+- `no (loopback only)`: the service listens only on `127.0.0.1`;
+- `no (IPv4 only)`: the service listens only on `0.0.0.0`, and Rayfish does not pass it on (§1).
 
 ## 5. Reach a machine
 
