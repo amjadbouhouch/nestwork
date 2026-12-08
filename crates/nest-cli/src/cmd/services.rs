@@ -132,11 +132,26 @@ fn joined(overview: &Overview, network: &str) -> bool {
 /// or saved): Rayfish lets a rule's network match only peers that share it
 /// with us now (rf:src/firewall.rs:577-583), so nobody comes in through
 /// them. `status` notes the left-over ones. If nothing else opens the port,
-/// it is [`Reach::NotShared`]. `os`: this machine's ([`HostOs::current`]).
-fn mesh_reach(s: &Service, overview: &Overview, fw: &FirewallList, os: HostOs) -> Reach {
+/// it is [`Reach::NotShared`]. One [`Reach`] per service, in order. `os`:
+/// this machine's ([`HostOs::current`]).
+fn mesh_reaches(
+    services: &[Service],
+    overview: &Overview,
+    fw: &FirewallList,
+    os: HostOs,
+) -> Vec<Reach> {
     let mesh_ips: Vec<Ipv6Addr> = overview.networks.iter().map(|n| n.my_ipv6).collect();
     let any_net = services::has_network_named_any(overview);
-    match services::reach(s, fw, &mesh_ips, any_net, os) {
+    services
+        .iter()
+        .map(|s| joined_only(services::reach(s, fw, &mesh_ips, any_net, os), overview))
+        .collect()
+}
+
+/// [`mesh_reaches`] for one service: drop allow-all rules of networks this
+/// machine has not joined.
+fn joined_only(reach: Reach, overview: &Overview) -> Reach {
+    match reach {
         Reach::Shared(rules) => {
             let rules: Vec<FirewallRule> = rules
                 .into_iter()
@@ -181,14 +196,14 @@ fn open_label(rule: &FirewallRule, fw: &FirewallList, overview: &Overview) -> Op
     Some(format!("open to {name}"))
 }
 
-fn mesh_text(s: &Service, overview: &Overview, fw: &FirewallList, os: HostOs) -> String {
-    match mesh_reach(s, overview, fw, os) {
+fn mesh_text(reach: &Reach, overview: &Overview, fw: &FirewallList) -> String {
+    match reach {
         Reach::Open => "yes (firewall allows all)".into(),
         Reach::Shared(rules) => {
             // Every allow-all rule of an open network folds into one entry.
             let mut open: Vec<String> = Vec::new();
             let mut scopes: Vec<String> = Vec::new();
-            for r in &rules {
+            for r in rules {
                 match open_label(r, fw, overview) {
                     Some(label) if !open.contains(&label) => open.push(label),
                     Some(_) => {}
@@ -210,6 +225,25 @@ fn mesh_text(s: &Service, overview: &Overview, fw: &FirewallList, os: HostOs) ->
     }
 }
 
+/// Why your machines cannot reach a program that listens on IPv4 only
+/// ([`Reach::Ipv4Only`]): one sentence, also used by `share`.
+pub(crate) fn ipv4_only_reason(why: Ipv4Only) -> String {
+    match why {
+        Ipv4Only::NotPassedOn => "Your machines reach only programs that listen on IPv6.".into(),
+        Ipv4Only::HighPort => format!(
+            "Rayfish does not pass programs that listen on IPv4 only (0.0.0.0) on to your \
+             machines on ports from {} up.",
+            services::V4_BRIDGE_PORT_LIMIT
+        ),
+    }
+}
+
+/// The fix for [`ipv4_only_reason`], without a closing period: `program`
+/// keeps `0.0.0.0` (IPv4 clients) and adds `::`. Also used by `share`.
+pub(crate) fn ipv4_only_fix(program: &str) -> String {
+    format!("Make {program} also listen on `::` (IPv6)")
+}
+
 /// The one line under the table for the rows that read `no (IPv4 only)`:
 /// why, and the fix. `rows`: those services, with why. The process names
 /// are this machine's own (cleaned by the scan), never peer text.
@@ -220,17 +254,11 @@ fn ipv4_only_hint(rows: &[(&Service, Ipv4Only)]) -> Option<String> {
         (1, None) => "this program".to_owned(),
         _ => "these programs".to_owned(),
     };
-    let fix = format!("Make {program} listen on all addresses (`::`), then check again.");
-    Some(match why {
-        Ipv4Only::NotPassedOn => {
-            format!("Your machines reach only programs that listen on IPv6. {fix}")
-        }
-        Ipv4Only::HighPort => format!(
-            "Rayfish does not pass programs that listen on IPv4 only (0.0.0.0) on to your \
-             machines on ports from {} up. {fix}",
-            services::V4_BRIDGE_PORT_LIMIT
-        ),
-    })
+    Some(format!(
+        "{} {}, then check again.",
+        ipv4_only_reason(*why),
+        ipv4_only_fix(&program)
+    ))
 }
 
 /// The local table plus hints. `mesh`: Rayfish status and firewall, when
@@ -246,47 +274,43 @@ pub fn render_local(
         out.push_str("Nothing listens on TCP here (that this user can see).\n");
         return out;
     }
+    let reaches: Option<Vec<Reach>> = mesh.map(|(o, fw)| mesh_reaches(services, o, fw, os));
     let rows: Vec<Vec<String>> = services
         .iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(i, s)| {
             vec![
                 s.port.to_string(),
                 s.bind.to_string(),
                 addr_text(&s.addrs),
                 s.process_label().unwrap_or_else(|| "-".into()),
-                match mesh {
-                    Some((o, fw)) => mesh_text(s, o, fw, os),
-                    None => "?".into(),
+                match (mesh, &reaches) {
+                    (Some((o, fw)), Some(r)) => mesh_text(&r[i], o, fw),
+                    _ => "?".into(),
                 },
             ]
         })
         .collect();
+    let reaches = reaches.unwrap_or_default();
     out.push_str(&super::table(
         &["PORT", "BIND", "ADDRESS", "PROCESS", "MESH"],
         &rows,
     ));
-    let not_shared = mesh.is_some_and(|(o, fw)| {
-        services
-            .iter()
-            .any(|s| mesh_reach(s, o, fw, os) == Reach::NotShared)
-    });
-    if not_shared {
+    if reaches.contains(&Reach::NotShared) {
         // A placeholder, never a network name, inside the command.
         out.push_str(
             "\nOpen one port to your machines with `nestwork share <port>`, or every port \
              of a network with `nestwork open <network>`.\n",
         );
     }
-    let ipv4_only: Vec<(&Service, Ipv4Only)> = match mesh {
-        Some((o, fw)) => services
-            .iter()
-            .filter_map(|s| match mesh_reach(s, o, fw, os) {
-                Reach::Ipv4Only(why) => Some((s, why)),
-                _ => None,
-            })
-            .collect(),
-        None => Vec::new(),
-    };
+    let ipv4_only: Vec<(&Service, Ipv4Only)> = services
+        .iter()
+        .zip(&reaches)
+        .filter_map(|(s, r)| match r {
+            Reach::Ipv4Only(why) => Some((s, *why)),
+            _ => None,
+        })
+        .collect();
     if let Some(hint) = ipv4_only_hint(&ipv4_only) {
         let _ = writeln!(out, "\n{hint}");
     }
@@ -665,10 +689,10 @@ mod tests {
     }
 
     const WINDOWS_HINT: &str = "\nYour machines reach only programs that listen on IPv6. Make \
-         \"python\" listen on all addresses (`::`), then check again.\n";
+         \"python\" also listen on `::` (IPv6), then check again.\n";
     const HIGH_PORT_HINT: &str = "\nRayfish does not pass programs that listen on IPv4 only \
-         (0.0.0.0) on to your machines on ports from 32768 up. Make \"python\" listen on all \
-         addresses (`::`), then check again.\n";
+         (0.0.0.0) on to your machines on ports from 32768 up. Make \"python\" also listen on \
+         `::` (IPv6), then check again.\n";
 
     /// Windows: an IPv4-only program is not reachable, whatever the firewall
     /// says; one hint names it. `::` and dual-stack rows are unchanged.
@@ -709,12 +733,12 @@ mod tests {
         assert_eq!(mesh_cell(&out, 8001), "no (IPv4 only)");
         assert_eq!(out.matches("Your machines reach only").count(), 1, "{out}");
         assert!(
-            out.contains("Make these programs listen on all addresses (`::`)"),
+            out.contains("Make these programs also listen on `::` (IPv6), then check again."),
             "{out}"
         );
         let out = render_local(&[v4_only(8001, None)], Some((&o, &f)), HostOs::Windows);
         assert!(
-            out.contains("Make this program listen on all addresses (`::`)"),
+            out.contains("Make this program also listen on `::` (IPv6), then check again."),
             "{out}"
         );
     }

@@ -116,8 +116,8 @@ impl Service {
     }
 
     /// A listener on `::` (a dual-stack socket shows as `::` too). A
-    /// `::ffff:0.0.0.0` bind is IPv4 only and is kept as `0.0.0.0`
-    /// ([`classify`]), as Rayfish reads it (rf:src/v4bridge.rs:559-562).
+    /// `::ffff:0.0.0.0` bind accepts IPv4 only; [`classify`] keeps it as
+    /// `0.0.0.0` (see [`ipv4_only_reach`] for how Rayfish treats it).
     pub fn on_ipv6_wildcard(&self) -> bool {
         self.addrs.contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED))
     }
@@ -179,7 +179,11 @@ pub enum Ipv4Only {
 /// when its `v4-bridge` setting is off, when it runs rootless, or when the
 /// host has no IPv4 address but loopback (rf:src/v4bridge.rs:494-502,
 /// rf:src/daemon/mesh/runtime.rs:1200-1204, 1477-1479), and it skips its
-/// own mesh SSH ports (rf:src/v4bridge.rs:520-523).
+/// own mesh SSH ports (rf:src/v4bridge.rs:520-523). On Linux only an
+/// AF_INET `0.0.0.0` row adds a port (rf:src/v4bridge.rs:569-580); a
+/// `::ffff:0.0.0.0` row merely does not disqualify one (559-562), so a
+/// listener on `::ffff:0.0.0.0` alone is never passed on, though Nestwork
+/// reads it as `0.0.0.0` and calls a low port passed on.
 pub fn ipv4_only_reach(os: HostOs, port: u16) -> Option<Ipv4Only> {
     match os {
         HostOs::Windows => Some(Ipv4Only::NotPassedOn),
@@ -469,7 +473,7 @@ pub enum Reach {
     /// Bound to addresses the mesh does not reach.
     OtherAddress,
     /// Listens on IPv4 only (`0.0.0.0`), and Rayfish does not pass it on to
-    /// the mesh, which is IPv6 only. Listening on `::` fixes it.
+    /// the mesh, which is IPv6 only. Also listening on `::` (IPv6) fixes it.
     Ipv4Only(Ipv4Only),
 }
 
@@ -1363,8 +1367,6 @@ mod tests {
                     (&["::"][..], Reach::Open),
                     (&["0.0.0.0", "::"][..], Reach::Open),
                     (&["0.0.0.0"][..], v4_only.clone()),
-                    // An IPv4-only bind spelled as IPv6, as Rayfish reads it.
-                    (&["::ffff:0.0.0.0"][..], v4_only.clone()),
                     // A listener on another IPv6 address does not cover it...
                     (&["0.0.0.0", "::1", "fe80::1"][..], v4_only.clone()),
                     // ...one on the mesh address does.

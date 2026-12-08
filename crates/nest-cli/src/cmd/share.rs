@@ -29,12 +29,14 @@ use nest_core::ray::mutate::{FirewallList, FirewallRule, PortProtocol, RayAdmin,
 use nest_core::ray::{NetworkInfo, Overview};
 use nest_core::services::{self, Access, Bind, HostOs, Ipv4Only};
 
+use super::services::{ipv4_only_fix, ipv4_only_reason};
+
 /// Open a local port to your networks (firewall allow rule)
 ///
 /// Adds a Rayfish firewall rule that lets your machines on one network
-/// connect to TCP <PORT> on this machine. The service must listen on all
-/// addresses (::); one on 0.0.0.0 alone is passed on by Rayfish only on
-/// Linux and macOS, below port 32768. Services bound to 127.0.0.1 only are
+/// connect to TCP <PORT> on this machine. The service must listen on ::
+/// (IPv6), alone or beside 0.0.0.0; one on 0.0.0.0 alone is passed on by
+/// Rayfish only on Linux and macOS, below port 32768. Services bound to 127.0.0.1 only are
 /// never reachable over the mesh; reach those with `nestwork forward` from
 /// the other machine. Needs operator rights on the Rayfish daemon
 /// (`sudo ray set-operator $USER` once per machine).
@@ -127,16 +129,11 @@ fn open_for_port<'a>(
 /// The note for a port whose program listens on IPv4 only (`0.0.0.0`) and
 /// that Rayfish does not pass on (`services::ipv4_only_reach`).
 fn ipv4_only_note(port: u16, why: Ipv4Only) -> String {
-    let because = match why {
-        Ipv4Only::NotPassedOn => "your machines reach only programs that listen on IPv6".to_owned(),
-        Ipv4Only::HighPort => format!(
-            "Rayfish does not pass that on to your machines from port {} up",
-            services::V4_BRIDGE_PORT_LIMIT
-        ),
-    };
     format!(
-        "Note: port {port} listens on IPv4 only (0.0.0.0), and {because}; the rule alone \
-         will not make it reachable. Make the program listen on all addresses (`::`)."
+        "Note: port {port} listens on IPv4 only (0.0.0.0). {} The rule alone will not make it \
+         reachable. {}.",
+        ipv4_only_reason(why),
+        ipv4_only_fix("the program")
     )
 }
 
@@ -175,8 +172,8 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
                 "port {port} listens on loopback only ({}), and Rayfish never exposes \
                  loopback services to the mesh, so a firewall rule would not help. \
                  Nothing was changed. From the other machine, run \
-                 `nestwork forward {}:{port}` instead, or make the service listen on \
-                 all addresses (`::`)",
+                 `nestwork forward {}:{port}` instead, or make the service also listen on \
+                 `::` (IPv6)",
                 service
                     .map(|s| s
                         .addrs
@@ -429,15 +426,15 @@ mod tests {
     fn ipv4_only_note_texts() {
         assert_eq!(
             ipv4_only_note(8000, Ipv4Only::NotPassedOn),
-            "Note: port 8000 listens on IPv4 only (0.0.0.0), and your machines reach only \
-             programs that listen on IPv6; the rule alone will not make it reachable. Make the \
-             program listen on all addresses (`::`)."
+            "Note: port 8000 listens on IPv4 only (0.0.0.0). Your machines reach only \
+             programs that listen on IPv6. The rule alone will not make it reachable. Make the \
+             program also listen on `::` (IPv6)."
         );
         assert_eq!(
             ipv4_only_note(40000, Ipv4Only::HighPort),
-            "Note: port 40000 listens on IPv4 only (0.0.0.0), and Rayfish does not pass that \
-             on to your machines from port 32768 up; the rule alone will not make it \
-             reachable. Make the program listen on all addresses (`::`)."
+            "Note: port 40000 listens on IPv4 only (0.0.0.0). Rayfish does not pass programs \
+             that listen on IPv4 only (0.0.0.0) on to your machines on ports from 32768 up. The \
+             rule alone will not make it reachable. Make the program also listen on `::` (IPv6)."
         );
     }
 }

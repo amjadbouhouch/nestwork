@@ -130,11 +130,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lets the port in, and lists an allow rule whose port Nestwork cannot read as one that may still
   let it in.
 - Owner decision (2026-12-08): the subcommand list fixed by slice S0 gains `open` and `close`.
-- `nestwork services` shows MESH `no (IPv4 only)`, with one line on how to fix it (listen on all
-  addresses, `::`), for a TCP port that listens on `0.0.0.0` with no `::` or mesh-address listener
+- `nestwork services` shows MESH `no (IPv4 only)`, with one line on how to fix it (also listen on
+  `::`, IPv6), for a TCP port that listens on `0.0.0.0` with no `::` or mesh-address listener
   beside it, when Rayfish does not pass it on to the mesh: always on Windows, and on Linux and
-  macOS from port 32768 up (below 32768 it reads as before; Rayfish passes those on). `nestwork
-  share <port>` adds a note for such a port.
+  macOS from port 32768 up (below 32768 it reads as before; Rayfish's v4bridge passes those on
+  when it runs). `nestwork share <port>` adds a note for such a port.
 
 ### Upgrading
 - Networks joined or created with v0.1.0 stay as they were: nothing opens by itself. Run
