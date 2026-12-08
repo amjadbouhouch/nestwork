@@ -32,9 +32,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another account owns, and prints the `icacls` command that fixes it. For a folder that command
   also fixes what is inside, so one command repairs a home made by an earlier Windows build. A
   file inside that grants access to another account directly is named on the next run with its
-  own command. Taking back a file or folder another account owns (for example one made from a terminal run as
-  Administrator) needs a terminal opened as Administrator; or move it away and Nestwork makes a
-  new one (for the home or the identity key: a new identity that every peer must approve again).
+  own command. Taking back a file or folder another account owns (for example one made from a
+  terminal run as Administrator) needs a terminal opened as Administrator; or move it away and
+  Nestwork makes a new one (for the home or the identity key: a new identity that every peer
+  must approve again).
+- Core for opening a network to your machines (no command uses it yet): one Rayfish rule per
+  network lets the machines on it reach every service here, as on a home network. Before adding
+  it, Nestwork reads the firewall once; if an inbound deny rule applies to a machine on that
+  network today (on the network, on every network, or on another network one of its machines
+  also shares with this one), it adds nothing unless asked to. A deny rule added after that read,
+  or one on a network that a machine joining later shares, is not seen. When asked to go ahead,
+  a deny rule on that same network for every protocol, with no port and no peer given, is deleted
+  by Rayfish (it has the new rule's selector), and closing does not bring it back; other deny
+  rules stay, after the new rule. Closing removes only rules of exactly the shape Nestwork adds,
+  also for a network this machine has left.
 
 ## [0.1.0] - 2026-12-07
 

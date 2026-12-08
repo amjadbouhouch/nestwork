@@ -628,6 +628,42 @@ impl FakeRay {
         })
     }
 
+    /// Seed one firewall rule of any shape, placed where Rayfish puts a rule
+    /// of that origin:
+    /// - [`FakeOrigin::Local`] as `FirewallAdd` installs it: a rule with the
+    ///   same selector (direction, protocol, port, peer, network; not action
+    ///   or origin) is dropped and the new rule goes first
+    ///   (rf:src/daemon/mesh/firewall.rs:89-100, rf:src/firewall.rs:206-212).
+    ///   A network the node is not on is kept, as Rayfish keeps it
+    ///   (rf:src/daemon/mesh/firewall.rs:69-77): the "left network" case
+    ///   (Rayfish keeps rules on leave, rf:src/daemon/network_registry.rs:958-970,
+    ///   1048-1062).
+    /// - [`FakeOrigin::Network`] as materialized suggestions are installed:
+    ///   appended last (`replace_network_rules`, rf:src/firewall.rs:330-334).
+    ///
+    /// Panics on a rule Rayfish cannot hold (see [`FakeRule`]).
+    pub fn add_rule(&self, rule: FakeRule) -> &Self {
+        let rule = rule.checked();
+        self.edit_rules(|rules| {
+            if rule.origin.is_none() {
+                rules.retain(|r| !r.same_selector(&rule));
+                rules.insert(0, rule);
+            } else {
+                rules.push(rule);
+            }
+        })
+    }
+
+    /// Replace the whole rule list, in this order, as Rayfish loads
+    /// `firewall.toml` at start: parsed as written, no same-selector merge
+    /// (rf:src/firewall.rs:931-939, rf:src/daemon/mesh/bootstrap.rs:549-552).
+    /// A hand-edited file can so hold rules `FirewallAdd` would have merged.
+    /// Panics on a rule Rayfish cannot hold (see [`FakeRule`]).
+    pub fn load_rules(&self, rules: Vec<FakeRule>) -> &Self {
+        let rules: Vec<FakeFwRule> = rules.into_iter().map(FakeRule::checked).collect();
+        self.edit_rules(|r| *r = rules)
+    }
+
     /// `ray firewall default allow|deny` and `ray firewall off|on`: Rayfish
     /// sets these through its config, not an IPC firewall message
     /// (rf:src/cli/firewall.rs:372-387); `FirewallShow` reports them
@@ -1112,6 +1148,126 @@ impl FakeFwRule {
                 .map_or_else(|| "any".into(), |p| p[..10].to_owned()),
             network: self.network.clone().unwrap_or_else(|| "any".into()),
             suggested_by: self.origin.clone(),
+        }
+    }
+}
+
+/// Where a seeded rule came from: Rayfish's `RuleOrigin`
+/// (rf:src/firewall.rs:155-175). The mesh SSH passthrough (`Ssh`) has its
+/// own helper, [`FakeRay::add_ssh_passthrough_rule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeOrigin {
+    /// Added on this machine (`FirewallAdd`); `FirewallShow` gives
+    /// `suggested_by: None` (rf:src/firewall.rs:1215-1219).
+    Local,
+    /// Installed from network `net`'s suggestions; shown
+    /// `suggested_by: Some(net)`.
+    Network(String),
+}
+
+/// A firewall rule for [`FakeRay::add_rule`], with the fields of Rayfish's
+/// `FirewallRule` (rf:src/firewall.rs:230-245) and only values it can hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeRule {
+    pub direction: Direction,
+    pub action: FwAction,
+    pub protocol: Protocol,
+    /// `None`: no port filter, shown `*`. `Some((a, b))`: ports `a..=b`
+    /// with `a <= b` (rf:src/firewall.rs:957-963), shown `a` or `a-b`; so
+    /// `--port '*'` = `(0, 65535)` shows `0-65535`
+    /// (rf:src/firewall.rs:1209-1213).
+    pub port: Option<(u16, u16)>,
+    /// `None`: any peer. Else a full id (64 hex), shown as its first 10
+    /// characters (`fmt_short`, rf:src/firewall.rs:1198-1199).
+    pub peer: Option<String>,
+    /// `None`: every network, shown `any` (rf:src/firewall.rs:1214).
+    pub network: Option<String>,
+    pub origin: FakeOrigin,
+}
+
+impl FakeRule {
+    /// `direction action protocol`, no port, peer or network filter, local.
+    pub fn new(direction: Direction, action: FwAction, protocol: Protocol) -> Self {
+        Self {
+            direction,
+            action,
+            protocol,
+            port: None,
+            peer: None,
+            network: None,
+            origin: FakeOrigin::Local,
+        }
+    }
+
+    /// The rule `FirewallAdd { In, Allow, Any, port: None, peer: None,
+    /// network: Some(network) }` installs: shown `in allow any * any
+    /// <network>`, local.
+    pub fn open(network: &str) -> Self {
+        Self::new(Direction::In, FwAction::Allow, Protocol::Any).network(network)
+    }
+
+    /// Ports `start..=end`.
+    pub fn ports(mut self, start: u16, end: u16) -> Self {
+        self.port = Some((start, end));
+        self
+    }
+
+    /// One peer, by full id (64 hex).
+    pub fn peer(mut self, id: &str) -> Self {
+        self.peer = Some(id.to_owned());
+        self
+    }
+
+    pub fn network(mut self, network: &str) -> Self {
+        self.network = Some(network.to_owned());
+        self
+    }
+
+    /// Installed from `network`'s suggestions.
+    pub fn suggested_by(mut self, network: &str) -> Self {
+        self.origin = FakeOrigin::Network(network.to_owned());
+        self
+    }
+
+    /// Panics unless Rayfish can hold this rule; returns the stored form.
+    fn checked(self) -> FakeFwRule {
+        if let Some((a, b)) = self.port {
+            assert!(a <= b, "start port ({a}) must be <= end port ({b})");
+        }
+        if let Some(p) = &self.peer {
+            assert!(
+                p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()),
+                "a rule's peer is a full id (64 hex), got {p:?}"
+            );
+        }
+        let origin = match self.origin {
+            FakeOrigin::Local => None,
+            FakeOrigin::Network(net) => {
+                // `materialize_suggestions`: inbound, scoped to the suggesting
+                // network (rf:src/firewall.rs:1166-1174); `icmp`/`any` carry no
+                // port, `tcp`/`udp` always one (rf:src/firewall.rs:1003-1033).
+                assert_eq!(self.direction, Direction::In, "suggested rules are inbound");
+                assert_eq!(
+                    self.network.as_deref(),
+                    Some(net.as_str()),
+                    "a suggested rule is scoped to the network that suggested it"
+                );
+                assert_eq!(
+                    self.port.is_none(),
+                    matches!(self.protocol, Protocol::Icmp | Protocol::Any),
+                    "suggested icmp/any rules have no port; tcp/udp rules have one"
+                );
+                Some(net)
+            }
+        };
+        FakeFwRule {
+            direction: self.direction,
+            action: self.action,
+            protocol: self.protocol,
+            port: self.port,
+            peer: self.peer,
+            network: self.network,
+            origin,
         }
     }
 }
@@ -2917,6 +3073,145 @@ mod tests {
             error_of(&ray, IpcMessage::FirewallRemove { index: 0 }).await,
             NOT_OPERATOR_MESSAGE
         );
+    }
+
+    /// `FirewallAdd` of the open rule (no port, no peer, a network) and
+    /// `add_rule` give the same rule and the same view.
+    #[tokio::test]
+    async fn open_rule_from_firewall_add_matches_add_rule() {
+        let ray = FakeRay::start();
+        ray.set_roster(roster());
+        let add = || IpcMessage::FirewallAdd {
+            direction: Direction::In,
+            action: FwAction::Allow,
+            protocol: Protocol::Any,
+            port: None,
+            peer: None,
+            network: Some("home".into()),
+        };
+        assert_eq!(ok_of(ask(&ray, add()).await.unwrap()), "1 rule added");
+        let sent = ray.firewall_rules();
+        let view = |r: &FirewallRuleView| {
+            (
+                r.direction,
+                r.action,
+                r.protocol,
+                r.port.clone(),
+                r.peer.clone(),
+                r.network.clone(),
+                r.suggested_by.clone(),
+            )
+        };
+        let want = (
+            Direction::In,
+            FwAction::Allow,
+            Protocol::Any,
+            "*".to_owned(),
+            "any".to_owned(),
+            "home".to_owned(),
+            None,
+        );
+        assert_eq!(view(&sent[0]), want);
+        // Same selector again: replaced in place of a duplicate
+        // (rf:src/daemon/mesh/firewall.rs:98-99).
+        ask(&ray, add()).await.unwrap();
+        assert_eq!(ray.firewall_rules().len(), 2, "open rule + seeded ICMP");
+
+        let seeded = FakeRay::start();
+        seeded.add_rule(FakeRule::open("home"));
+        assert_eq!(view(&seeded.firewall_rules()[0]), want);
+        assert_eq!(seeded.firewall_rules()[1].protocol, Protocol::Icmp);
+
+        // A network this node is not on: Rayfish keeps the rule and says so
+        // (rf:src/daemon/mesh/firewall.rs:69-77, 104-108).
+        let left = IpcMessage::FirewallAdd {
+            direction: Direction::In,
+            action: FwAction::Allow,
+            protocol: Protocol::Any,
+            port: None,
+            peer: None,
+            network: Some("gone".into()),
+        };
+        assert_eq!(
+            ok_of(ask(&ray, left).await.unwrap()),
+            "1 rule added (note: not currently on network 'gone')"
+        );
+        assert_eq!(ray.firewall_rules()[0].network, "gone");
+    }
+
+    #[test]
+    fn add_rule_places_and_shows_like_rayfish() {
+        let ray = FakeRay::start();
+        ray.add_rule(FakeRule::open("home").ports(0, u16::MAX))
+            .add_rule(
+                FakeRule::new(Direction::In, FwAction::Deny, Protocol::Tcp)
+                    .ports(22, 22)
+                    .peer(&endpoint_hex(7)),
+            )
+            .add_rule(FakeRule::open("lab").suggested_by("lab"))
+            .add_rule(
+                FakeRule::new(Direction::In, FwAction::Allow, Protocol::Tcp)
+                    .ports(8000, 9000)
+                    .network("lab")
+                    .suggested_by("lab"),
+            );
+        let shown: Vec<String> = ray
+            .firewall_rules()
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} {} {} {} {} {} {:?}",
+                    r.direction, r.action, r.protocol, r.port, r.peer, r.network, r.suggested_by
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                // Local rules go first, newest first.
+                format!("in deny tcp 22 {} any None", short_hex(7)),
+                "in allow any 0-65535 any home None".to_owned(),
+                "in allow icmp * any any None".to_owned(),
+                // Suggested rules are appended.
+                "in allow any * any lab Some(\"lab\")".to_owned(),
+                "in allow tcp 8000-9000 any lab Some(\"lab\")".to_owned(),
+            ]
+        );
+        // Port `0-65535` and no port are different selectors: both stay.
+        ray.add_rule(FakeRule::new(Direction::In, FwAction::Deny, Protocol::Any).network("home"));
+        assert_eq!(ray.firewall_rules().len(), 6);
+        ray.add_rule(FakeRule::open("home"));
+        let rules = ray.firewall_rules();
+        // Same selector, other action: the deny-all is replaced.
+        assert_eq!(rules.len(), 6, "deny-all on home replaced by the open rule");
+        assert_eq!(
+            (rules[0].action, rules[0].port.as_str()),
+            (FwAction::Allow, "*")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "start port (9) must be <= end port (8)")]
+    fn add_rule_refuses_a_backwards_range() {
+        FakeRay::start().add_rule(FakeRule::open("home").ports(9, 8));
+    }
+
+    #[test]
+    #[should_panic(expected = "full id (64 hex)")]
+    fn add_rule_refuses_a_short_peer() {
+        FakeRay::start().add_rule(FakeRule::open("home").peer("desktop"));
+    }
+
+    #[test]
+    #[should_panic(expected = "scoped to the network that suggested it")]
+    fn add_rule_refuses_a_suggestion_for_another_network() {
+        FakeRay::start().add_rule(FakeRule::open("home").suggested_by("lab"));
+    }
+
+    #[test]
+    #[should_panic(expected = "suggested icmp/any rules have no port")]
+    fn add_rule_refuses_a_suggested_any_rule_with_a_port() {
+        FakeRay::start().add_rule(FakeRule::open("lab").ports(0, 10).suggested_by("lab"));
     }
 
     // -- S-M1 --------------------------------------------------------------
