@@ -124,3 +124,27 @@ pub fn render(outcome: &JoinOutcome) -> String {
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joined_but_not_opened_exits_3_when_rayfish_stopped_else_1() {
+        let stopped = Err(NestError::RayUnavailable {
+            socket: "/var/run/rayfish.sock".into(),
+        });
+        assert_eq!(open_failure_code(&stopped), 3);
+        let not_operator = Err(NestError::RayPermission {
+            hint: "sudo ray set-operator".into(),
+        });
+        assert_eq!(open_failure_code(&not_operator), 1);
+        // The coordinator chose the name: not this command's usage error.
+        let bad_name = Err(NestError::Usage("invalid network name".into()));
+        assert_eq!(open_failure_code(&bad_name), 1);
+        assert_eq!(
+            open_failure_code(&Ok(OpenOutcome::BlockedByDeny(vec![]))),
+            1
+        );
+    }
+}

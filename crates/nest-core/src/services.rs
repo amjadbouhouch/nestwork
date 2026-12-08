@@ -342,28 +342,38 @@ pub fn is_mesh_ssh_rule(rule: &FirewallRule) -> bool {
         && rule.network == RESERVED_NETWORK_NAME
 }
 
+/// The port text `spec` may cover `port`: [`rule_port_covers`], or a text
+/// Nestwork cannot read (then it may cover anything).
+fn port_may_cover(spec: &str, port: u16) -> bool {
+    let readable = spec == "*"
+        || match spec.split_once('-') {
+            Some((a, b)) => a.parse::<u16>().is_ok() && b.parse::<u16>().is_ok(),
+            None => spec.parse::<u16>().is_ok(),
+        };
+    !readable || rule_port_covers(spec, port)
+}
+
 /// `rule` denies inbound TCP to some ports that may include `port`: a port
 /// text Nestwork cannot read counts as covering it. For "is the port surely
-/// open" questions, where a deny that may apply must not be missed (unlike
-/// [`still_open`], which errs the other way and keeps listing).
+/// open" questions, where a deny that may apply must not be missed. (In
+/// [`still_open`] an unreadable deny does not end the search, so it keeps
+/// listing: the safe direction there.)
 pub fn may_deny_inbound_tcp(rule: &FirewallRule, port: u16) -> bool {
-    let readable = rule.port == "*"
-        || match rule.port.split_once('-') {
-            Some((a, b)) => a.parse::<u16>().is_ok() && b.parse::<u16>().is_ok(),
-            None => rule.port.parse::<u16>().is_ok(),
-        };
     rule.direction == "in"
         && rule.action == "deny"
         && (rule.protocol == "tcp" || rule.protocol == "any")
-        && (!readable || rule_port_covers(&rule.port, port))
+        && port_may_cover(&rule.port, port)
 }
 
-/// `rule` allows inbound TCP to `port` (from some peer, on some network).
-pub fn allows_inbound_tcp(rule: &FirewallRule, port: u16) -> bool {
+/// `rule` allows inbound TCP to some ports that may include `port` (from
+/// some peer, on some network): a port text Nestwork cannot read counts as
+/// covering it, so [`still_open`] lists the rule rather than miss what still
+/// lets machines in.
+pub fn may_allow_inbound_tcp(rule: &FirewallRule, port: u16) -> bool {
     rule.direction == "in"
         && rule.action == "allow"
         && (rule.protocol == "tcp" || rule.protocol == "any")
-        && rule_port_covers(&rule.port, port)
+        && port_may_cover(&rule.port, port)
 }
 
 /// What a mesh peer can do with a local service.
@@ -614,8 +624,9 @@ fn denies_inbound_tcp(rule: &FirewallRule, port: u16) -> bool {
 
 /// What may still let inbound TCP to `f.port` in, for the traffic `f`
 /// describes (its network and peer, when given). Rules are first-match: a
-/// deny rule covering the whole scope ends the search. Conservative: an
-/// allow rule that overlaps the scope at all is listed.
+/// deny rule covering the whole scope ends the search (only one whose port
+/// Nestwork can read). Conservative: an allow rule that overlaps the scope
+/// at all is listed, also one whose port Nestwork cannot read.
 pub fn still_open(list: &FirewallList, f: &UnshareFilter<'_>) -> Vec<StillOpen> {
     if list.disabled {
         return vec![StillOpen::FirewallOff];
@@ -633,7 +644,7 @@ pub fn still_open(list: &FirewallList, f: &UnshareFilter<'_>) -> Vec<StillOpen> 
             skipped.get_or_insert((rule, out.len()));
             continue;
         }
-        if allows_inbound_tcp(rule, f.port) && overlaps_scope(rule, f) {
+        if may_allow_inbound_tcp(rule, f.port) && overlaps_scope(rule, f) {
             out.push(StillOpen::Rule(rule.clone()));
         }
     }
@@ -1971,8 +1982,36 @@ mod tests {
             ..d("8080")
         };
         assert!(!may_deny_inbound_tcp(&udp, 8080));
-        // `rule_port_covers` errs the other way, for `still_open`.
+        // `rule_port_covers` alone reads it as not covering.
         assert!(!rule_port_covers("??", 8080));
+    }
+
+    #[test]
+    fn still_open_lists_an_allow_rule_whose_port_it_cannot_read() {
+        let f = UnshareFilter {
+            port: 3000,
+            ..Default::default()
+        };
+        let odd = rule(1, "??", "any", "any");
+        assert!(may_allow_inbound_tcp(&odd, 3000));
+        assert!(may_allow_inbound_tcp(
+            &rule(1, "2000-4000", "any", "any"),
+            3000
+        ));
+        assert!(!may_allow_inbound_tcp(&rule(1, "22", "any", "any"), 3000));
+        assert_eq!(
+            still_open(&list(vec![odd.clone()]), &f),
+            vec![StillOpen::Rule(odd.clone())]
+        );
+        // An unreadable deny before it does not end the search either.
+        let odd_deny = FirewallRule {
+            action: "deny".into(),
+            ..rule(0, "??", "any", "any")
+        };
+        assert_eq!(
+            still_open(&list(vec![odd_deny, odd.clone()]), &f),
+            vec![StillOpen::Rule(odd)]
+        );
     }
 
     #[test]

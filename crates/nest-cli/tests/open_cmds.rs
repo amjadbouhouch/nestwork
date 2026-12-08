@@ -632,27 +632,43 @@ fn add_sample() -> RayMessage {
 #[test]
 fn open_sends_the_rule_when_open_only_by_suggestion_default_or_firewall_off() {
     type Seed = fn(&FakeRay);
-    let cases: [(&str, Seed, &str); 3] = [
+    const KEEPS: &str = "the new rule keeps it that way if that changes.\n";
+    let cases: [(&str, Seed, String); 3] = [
         (
             "suggestion",
             |r| {
                 r.add_rule(FakeRule::open("home").suggested_by("home"));
             },
-            "because of the network's own suggestion (rule 1);",
+            // Same selector as the open rule: Rayfish deleted it
+            // (rf:src/daemon/mesh/firewall.rs:97-98), so it is not "kept".
+            "They could already reach every service here, because of the network's own \
+             suggestion (rule 1). That rule had the same shape as this machine's open rule, \
+             so Rayfish replaced it with the open rule: the suggestion is gone, and `nestwork \
+             close` does not bring it back. It comes back if the network sends it again: \
+             Rayfish then adds it at the end of the list if this machine accepts that \
+             network's suggestions automatically, else it waits for review (`ray firewall \
+             pending <network>`).\n"
+                .to_owned(),
         ),
         (
             "default allow",
             |r| {
                 r.set_firewall_defaults(true, false);
             },
-            "because this machine's firewall lets every network in by default;",
+            format!(
+                "They could already reach every service here, because this machine's firewall \
+                 lets every network in by default; {KEEPS}"
+            ),
         ),
         (
             "firewall off",
             |r| {
                 r.set_firewall_defaults(false, true);
             },
-            "because the Rayfish firewall is off;",
+            format!(
+                "They could already reach every service here, because the Rayfish firewall is \
+                 off; {KEEPS}"
+            ),
         ),
     ];
     for (what, seed, says) in cases {
@@ -661,12 +677,12 @@ fn open_sends_the_rule_when_open_only_by_suggestion_default_or_firewall_off() {
         let out = run(&ray, &["open"]);
         assert_eq!(out.status.code(), Some(0), "{what}: {}", stderr(&out));
         let text = stdout(&out);
+        assert!(text.contains(&says), "{what}: {text}");
         assert!(
-            text.contains(&format!(
-                "They could already reach every service here, {says} the new rule keeps it \
-                 that way if that changes.\n"
-            )),
-            "{what}: {text}"
+            !ray.firewall_rules()
+                .iter()
+                .any(|r| r.suggested_by.is_some()),
+            "{what}: the suggestion should be gone"
         );
         assert!(
             text.contains("can now reach every service"),

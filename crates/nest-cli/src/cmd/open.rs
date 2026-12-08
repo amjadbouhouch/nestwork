@@ -70,9 +70,10 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
 }
 
 /// What an open did, for `open`, `join` and `invite create`: `Opened` →
-/// what Rayfish did, what let the machines in before, the deny rules
-/// removed or overridden, and the [`warning`]; `AlreadyOpen` → one line,
-/// why. `BlockedByDeny` is an error ([`blocked_text`]).
+/// what Rayfish did, what let the machines in before (and that the
+/// network's own suggestion was replaced, when it was), the rules removed
+/// or overridden, and the [`warning`]; `AlreadyOpen` → one line, why.
+/// `BlockedByDeny` is an error ([`blocked_text`]).
 pub fn render_open(network: &str, outcome: &OpenOutcome) -> String {
     let net = clean_name(network);
     let mut out = String::new();
@@ -88,23 +89,49 @@ pub fn render_open(network: &str, outcome: &OpenOutcome) -> String {
                 "Opened {net:?} to its machines (Rayfish: {}).",
                 clean_message(message)
             );
-            if let Some(before) = was_open.as_ref().and_then(was_open_text) {
+            // The network's own suggestion with the open rule's selector:
+            // Rayfish deleted it (rf:src/daemon/mesh/firewall.rs:97-98).
+            let gone_suggestion = match was_open {
+                Some(Access::OpenBySuggestion { rule }) => {
+                    replaced.iter().find(|r| r.index == rule.index)
+                }
+                _ => None,
+            };
+            if let Some(rule) = gone_suggestion {
+                // rf:src/firewall.rs:330-334: suggestions are installed again
+                // at the end of the list (auto-accept) or queued for review.
+                let _ = writeln!(
+                    out,
+                    "They could already reach every service here, because of the network's \
+                     own suggestion (rule {}). That rule had the same shape as this machine's \
+                     open rule, so Rayfish replaced it with the open rule: the suggestion is \
+                     gone, and `nestwork close` does not bring it back. It comes back if the \
+                     network sends it again: Rayfish then adds it at the end of the list if \
+                     this machine accepts that network's suggestions automatically, else it \
+                     waits for review (`ray firewall pending <network>`).",
+                    rule.index
+                );
+            } else if let Some(before) = was_open.as_ref().and_then(was_open_text) {
                 let _ = writeln!(
                     out,
                     "They could already reach every service here, because {before}; the new \
                      rule keeps it that way if that changes."
                 );
             }
-            if !replaced.is_empty() {
+            let removed: Vec<&FirewallRule> = replaced
+                .iter()
+                .filter(|r| gone_suggestion.is_none_or(|g| g.index != r.index))
+                .collect();
+            if !removed.is_empty() {
                 let _ = writeln!(
                     out,
                     "Removed (the open rule took its place; `nestwork close` does not bring \
                      it back):"
                 );
-                for r in replaced {
+                for r in &removed {
                     let _ = writeln!(out, "  - {}", describe(r));
                 }
-                if replaced.iter().any(|r| r.suggested_by.is_some()) {
+                if removed.iter().any(|r| r.suggested_by.is_some()) {
                     // rf:src/firewall.rs:330-334: suggestions are installed
                     // again at the end of the list (auto-accept) or queued.
                     let _ = writeln!(
@@ -220,17 +247,16 @@ pub fn render_open_after(
 }
 
 /// What to do after an open failed with `e`, as "\n<line>": the retry for
-/// errors a retry can fix (deadline, Rayfish not running or busy, operator
-/// rights, a firewall that changed meanwhile), the rename step for a name
-/// Nestwork refuses (`ray rename`, rf:src/cli/args.rs:514-525), else
-/// nothing.
+/// errors a retry can fix (a deadline, Rayfish not running, operator rights,
+/// a firewall that changed meanwhile), the rename step for a name Nestwork
+/// refuses (`ray rename`, rf:src/cli/args.rs:514-525), else nothing.
+/// (`RayManagedByApp` comes only from `Up`/`Down`, never from an open.)
 pub fn failed_open_hint(network: &str, e: &NestError) -> String {
     let net = clean_name(network);
     match e {
         NestError::Timeout { .. }
         | NestError::RayUnavailable { .. }
         | NestError::RayPermission { .. }
-        | NestError::RayManagedByApp
         | NestError::Changed(_) => {
             format!("\nTry again with `nestwork open <network>` (network {net:?}).")
         }
@@ -431,7 +457,8 @@ mod tests {
 
     #[test]
     fn opened_says_what_let_the_machines_in_before() {
-        let mut suggested = rule(2, "allow", "any", "*", "home");
+        // Port 0-65535: not the open rule's selector, so the suggestion stays.
+        let mut suggested = rule(2, "allow", "any", "0-65535", "home");
         suggested.suggested_by = Some("home".into());
         for (before, says) in [
             (
@@ -453,6 +480,53 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn opened_says_the_networks_suggestion_was_replaced() {
+        // The suggested allow-all has the open rule's selector: Rayfish
+        // deleted it, so it is not "kept", and it is not listed twice.
+        let mut suggested = rule(1, "allow", "any", "*", "home");
+        suggested.suggested_by = Some("home".into());
+        let text = render_open(
+            "home",
+            &opened(
+                vec![suggested.clone()],
+                vec![],
+                Some(Access::OpenBySuggestion { rule: suggested }),
+            ),
+        );
+        assert_eq!(
+            text,
+            format!(
+                "Opened \"home\" to its machines (Rayfish: 1 rule added).\n\
+                 They could already reach every service here, because of the network's own \
+                 suggestion (rule 1). That rule had the same shape as this machine's open \
+                 rule, so Rayfish replaced it with the open rule: the suggestion is gone, and \
+                 `nestwork close` does not bring it back. It comes back if the network sends \
+                 it again: Rayfish then adds it at the end of the list if this machine accepts \
+                 that network's suggestions automatically, else it waits for review (`ray \
+                 firewall pending <network>`).\n{}",
+                warning("home")
+            )
+        );
+
+        // A suggested deny replaced under --override-deny is still listed.
+        let mut allow = rule(1, "allow", "any", "*", "home");
+        allow.suggested_by = Some("home".into());
+        let mut deny = rule(3, "deny", "any", "*", "home");
+        deny.suggested_by = Some("home".into());
+        let text = render_open(
+            "home",
+            &opened(
+                vec![allow.clone(), deny],
+                vec![],
+                Some(Access::OpenBySuggestion { rule: allow }),
+            ),
+        );
+        assert!(text.contains("Rayfish replaced it"), "{text}");
+        assert_eq!(text.matches("  - ").count(), 1, "{text}");
+        assert!(text.contains("  - deny all traffic"), "{text}");
     }
 
     #[test]

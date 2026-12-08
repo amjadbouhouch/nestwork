@@ -37,7 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A network open only because the network suggested it, because the inbound default is allow, or
   because the Rayfish firewall is off gets the rule all the same (with the same deny check), and
   `open` says what let the machines in before and that the rule keeps the network open if that
-  changes.
+  changes. A network's own suggestion to let every machine in has the same shape as that rule, so
+  Rayfish replaces it: `open` says the suggestion is gone, that `nestwork close` does not bring it
+  back, and that it comes back if the network sends it again (at the end of the list when this
+  machine accepts that network's suggestions automatically, else waiting for review).
 - `nestwork close [<network>]` removes that rule again, also for a network this machine has left,
   then lists what still lets that network's machines in (port shares, rules a network suggested,
   rules for every network or for another network they share, an inbound default of allow, the
@@ -62,11 +65,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deny rule applies to a machine on that network today (on the network, on every network, or on
   another network one of its machines also shares with this one), it adds nothing unless asked
   to. A deny rule added after that read, or one on a network that a machine joining later shares,
-  is not seen. When asked to go ahead, a deny rule on that same network for every protocol, with
-  no port and no peer given, is deleted by Rayfish (it has the new rule's selector), and closing
-  does not bring it back, but one the network suggested comes back when Rayfish next applies that
-  network's suggestions (after the new rule, or waiting for review again); other deny rules stay,
-  after the new rule. Closing removes only rules of exactly the shape Nestwork adds, also for a
+  is not seen. Every rule with the new rule's selector (that network, every protocol, no port and
+  no peer given) is deleted by Rayfish, and each is reported except an older copy of the same
+  rule: an allow rule the network suggested is replaced at once, a deny rule only when asked to go
+  ahead. Closing brings none of
+  them back, but one the network suggested comes back when Rayfish next applies that network's
+  suggestions (after the new rule, or waiting for review again); other deny rules stay, after the
+  new rule. Closing removes only rules of exactly the shape Nestwork adds, also for a
   network this machine has left.
 
 ### Changed
@@ -76,7 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before that rule may cover the port for one of them. A network open only by its own suggestion,
   an inbound default of allow or a firewall that is off still gets the share, so it stays when
   that changes. `nestwork unshare <port>` names `nestwork close` when the rule `open` adds still
-  lets the port in.
+  lets the port in, and lists an allow rule whose port Nestwork cannot read as one that may still
+  let it in.
 - Owner decision (2026-12-08): the subcommand list fixed by slice S0 gains `open` and `close`.
 
 ### Upgrading

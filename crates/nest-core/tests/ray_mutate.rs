@@ -1432,19 +1432,23 @@ async fn open_network_sends_nothing_when_open_by_a_local_rule() {
 /// disabled firewall: those can change without the user (a suggestion is
 /// replaced from the network, rf:src/firewall.rs:330-334), so the open rule
 /// is still sent, with the same deny check as for a closed network, and
-/// `was_open` says what let the machines in before.
+/// `was_open` says what let the machines in before. The network's suggested
+/// allow-all has the open rule's selector, so Rayfish deletes it
+/// (rf:src/daemon/mesh/firewall.rs:97-98): it is reported in `replaced`.
 #[tokio::test]
 async fn open_network_sends_the_rule_when_open_only_in_a_way_that_may_not_last() {
     use ray_proto::{Action::Deny, Direction::In, Protocol::Tcp};
     type Seed = fn(&FakeRay);
     type Want = fn(&Access) -> bool;
-    let cases: [(&str, Seed, Want); 3] = [
+    // (what, seed, was_open, the open rule replaces the suggestion)
+    let cases: [(&str, Seed, Want, bool); 3] = [
         (
             "suggested by the network",
             |r| {
                 r.add_rule(FakeRule::open("home").suggested_by("home"));
             },
             |a| matches!(a, Access::OpenBySuggestion { rule } if rule.suggested_by.as_deref() == Some("home")),
+            true,
         ),
         (
             "default allow",
@@ -1452,6 +1456,7 @@ async fn open_network_sends_the_rule_when_open_only_in_a_way_that_may_not_last()
                 r.set_firewall_defaults(true, false);
             },
             |a| *a == Access::DefaultAllow,
+            false,
         ),
         (
             "firewall off",
@@ -1459,13 +1464,25 @@ async fn open_network_sends_the_rule_when_open_only_in_a_way_that_may_not_last()
                 r.set_firewall_defaults(false, true);
             },
             |a| *a == Access::FirewallOff,
+            false,
         ),
     ];
-    for (what, seed, want) in cases {
+    for (what, seed, want, replaces) in cases {
         // No deny rule: sent at once.
         let ray = fake();
         seed(&ray);
         let a = admin(&ray);
+        let check_replaced = |replaced: &[FirewallRule], before: &Access| {
+            if replaces {
+                let Access::OpenBySuggestion { rule } = before else {
+                    panic!("{what}: {before:?}")
+                };
+                assert_eq!(replaced, std::slice::from_ref(rule), "{what}");
+                assert_eq!(replaced[0].action, "allow", "{what}");
+            } else {
+                assert!(replaced.is_empty(), "{what}: {replaced:?}");
+            }
+        };
         match a.open_network("home", false).await.unwrap() {
             OpenOutcome::Opened {
                 replaced,
@@ -1474,11 +1491,18 @@ async fn open_network_sends_the_rule_when_open_only_in_a_way_that_may_not_last()
                 ..
             } => {
                 assert!(want(&before), "{what}: {before:?}");
-                assert!(replaced.is_empty() && overridden.is_empty(), "{what}");
+                check_replaced(&replaced, &before);
+                assert!(overridden.is_empty(), "{what}");
             }
             other => panic!("{what}: {other:?}"),
         }
         assert_open_rule_sent(&fw_changes(&ray), "home");
+        // Rayfish (and the fake) deleted the suggestion: same selector.
+        let left = a.firewall_list(None).await.unwrap();
+        assert!(
+            !left.rules.iter().any(|r| r.suggested_by.is_some()),
+            "{what}: {left:?}"
+        );
         // Now open by the local rule: nothing more is sent.
         assert!(matches!(
             a.open_network("home", false).await.unwrap(),
@@ -1508,7 +1532,7 @@ async fn open_network_sends_the_rule_when_open_only_in_a_way_that_may_not_last()
                 ..
             } => {
                 assert!(want(&before), "{what}: {before:?}");
-                assert!(replaced.is_empty(), "{what}");
+                check_replaced(&replaced, &before);
                 assert_eq!(overridden, denies, "{what}");
             }
             other => panic!("{what}: {other:?}"),
@@ -1640,7 +1664,8 @@ async fn open_network_ignores_deny_rules_no_member_meets_and_outbound() {
 
 /// I2: an old open rule behind a deny-all on `home`, opened with
 /// `override_deny`. The new rule has the same selector as both: Rayfish
-/// deletes both and puts the new rule first; the deny-all is `replaced`.
+/// deletes both and puts the new rule first; the deny-all is `replaced`
+/// (the old open rule is not: the new one is the same).
 /// Closing does not bring it back: with default allow, `home` ends wider
 /// than before.
 #[tokio::test]
