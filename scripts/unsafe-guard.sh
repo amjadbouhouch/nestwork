@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Enforce the one unsafe_code exception (AGENTS.md):
-#   1. no file under crates/ mentions unsafe_code, except clip/concealed.rs;
+# Enforce the two unsafe_code exceptions (AGENTS.md):
+#   1. no file under crates/ mentions unsafe_code, except clip/concealed.rs
+#      (macOS pasteboard) and identity/winacl.rs (Windows DACLs), by exact path;
 #   2. every crates/*/Cargo.toml inherits workspace lints ([lints] workspace = true);
 #   3. root Cargo.toml sets unsafe_code = "deny" and nothing else touches it;
 #   4. .cargo/ (rustflags) does not mention unsafe_code.
@@ -11,7 +12,9 @@ set -euo pipefail
 root=${1:-"$(dirname "$0")/.."}
 cd "$root"
 
-exception='crates/nest-core/src/clip/concealed.rs'
+# One exact path per line (grep -F: each line is a pattern; -x: whole line).
+exceptions='crates/nest-core/src/clip/concealed.rs
+crates/nest-core/src/identity/winacl.rs'
 # Lint names: match `_` or `-`, any case.
 pattern='unsafe[-_]code'
 fail=0
@@ -21,9 +24,9 @@ complain() {
 }
 
 # 1. Any mention (attribute, cfg_attr, expect/warn/allow, Cargo [lints], build.rs, ...).
-hits=$(grep -rliE --exclude-dir=target "$pattern" crates | grep -vxF "$exception" || true)
+hits=$(grep -rliE --exclude-dir=target "$pattern" crates | grep -vxF "$exceptions" || true)
 if [ -n "$hits" ]; then
-  complain "unsafe_code may only be mentioned in $exception; found in:"
+  complain "unsafe_code may only be mentioned in ${exceptions//$'\n'/ and }; found in:"
   echo "$hits" >&2
 fi
 

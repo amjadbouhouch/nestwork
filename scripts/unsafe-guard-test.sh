@@ -18,6 +18,13 @@ fresh() {
 run_guard() { "$repo/scripts/unsafe-guard.sh" "$tmp/repo" 2>&1; }
 
 fresh
+# The clean tree holds both exceptions, each allowing unsafe_code, and passes.
+for allowed in crates/nest-core/src/clip/concealed.rs crates/nest-core/src/identity/winacl.rs; do
+  if ! grep -qF '#![allow(unsafe_code)]' "$tmp/repo/$allowed"; then
+    echo "unsafe guard self-test: $allowed does not allow unsafe_code; update this test" >&2
+    exit 1
+  fi
+done
 if ! out=$(run_guard); then
   echo "unsafe guard self-test: clean tree rejected:" >&2
   echo "$out" >&2
@@ -28,6 +35,7 @@ failures=0
 # name|file (relative to repo)|mode (append|replace)|text
 while IFS='|' read -r name file mode text; do
   fresh
+  mkdir -p "$(dirname "$tmp/repo/$file")"
   case "$mode" in
     append) printf '%b\n' "$text" >> "$tmp/repo/$file" ;;
     replace) printf '%b\n' "$text" > "$tmp/repo/$file" ;;
@@ -53,6 +61,10 @@ member drops lints table|crates/nest-cli/Cargo.toml|replace|[package]\nname = "n
 member lints not workspace|crates/nest-testkit/Cargo.toml|replace|[package]\nname = "nest-testkit"\n[lints]\nworkspace = false
 root lint relaxed|Cargo.toml|replace|[workspace.lints.rust]\nunsafe_code = "warn"
 rustflags override|.cargo/config.toml|append|[build]\nrustflags = ["-A", "unsafe-code"]
+sibling of an exception|crates/nest-core/src/identity/acl.rs|append|#![allow(unsafe_code)]
+third exception file|crates/nest-core/src/identity/winacl2.rs|replace|#![allow(unsafe_code)]
+exception name in another crate|crates/nest-cli/src/identity/winacl.rs|replace|#![allow(unsafe_code)]
+exception name in another dir|crates/nest-core/src/winacl.rs|replace|#![allow(unsafe_code)]
 EOF
 
 if [ "$failures" -ne 0 ]; then
