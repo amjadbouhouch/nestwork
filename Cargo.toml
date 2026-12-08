@@ -46,6 +46,11 @@ same-file = "1.0.6"
 # its safe `raw::register_format` / `raw::is_format_avail` / `raw::seq_num`.
 # Same version arboard already pulls in (Cargo.lock); approved in plan-xplat §1.2.
 clipboard-win = "5.5.0"
+# X-W6, Windows only: the protected DACL of private dirs and files
+# (identity/winacl.rs, the second unsafe exception; plan-xplat §5, Q3 = A).
+# Already in Cargo.lock via ray-proto and interprocess; only the features
+# its calls need.
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 # S8, macOS only: read the pasteboard types to skip password-manager copies
 # and its change count (clip/concealed.rs), inside an autorelease pool. Same
 # versions arboard already pulls in (Cargo.lock); only the features those
