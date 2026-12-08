@@ -747,12 +747,16 @@ mod tests {
         };
         let bytes = rmp_serde::to_vec_named(&not_ours).unwrap();
         for body in [b"\xc1garbage".to_vec(), Vec::new(), bytes] {
-            std::fs::write(&path, &body).unwrap();
+            crate::identity::private_fs::write_private_file_atomic(&path, &body).unwrap();
             let msg = PipeRecord::read(&path).unwrap_err().to_string();
             assert!(msg.contains("damaged"), "{msg}");
             assert!(!msg.contains("server"), "file text is not echoed: {msg}");
         }
-        std::fs::write(&path, vec![0x90; MAX_RECORD as usize + 1]).unwrap();
+        crate::identity::private_fs::write_private_file_atomic(
+            &path,
+            &vec![0x90; MAX_RECORD as usize + 1],
+        )
+        .unwrap();
         let msg = PipeRecord::read(&path).unwrap_err().to_string();
         assert!(msg.contains("too large"), "{msg}");
         std::fs::remove_file(&path).unwrap();
@@ -796,7 +800,7 @@ mod tests {
             );
         }
         for body in bodies {
-            std::fs::write(&path, &body).unwrap();
+            crate::identity::private_fs::write_private_file_atomic(&path, &body).unwrap();
             let msg = PipeRecord::read(&path).unwrap_err().to_string();
             assert!(msg.contains("damaged"), "{} bytes: {msg}", body.len());
         }
@@ -807,7 +811,7 @@ mod tests {
             proof: vec![7; PROOF_LEN],
         })
         .unwrap();
-        std::fs::write(&path, &ok).unwrap();
+        crate::identity::private_fs::write_private_file_atomic(&path, &ok).unwrap();
         let rec = PipeRecord::read(&path).unwrap().unwrap();
         assert!(rec.proof.matches(&[7; PROOF_LEN]));
     }

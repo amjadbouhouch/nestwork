@@ -15,10 +15,12 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `crates/nest-core/src/term.rs` | remote shell = full control of a machine |
 | `crates/nest-core/src/forward.rs` | opens local listeners into remote services |
 | `crates/nest-core/src/identity.rs` | private key storage |
+| `crates/nest-core/src/identity/winacl.rs` | unsafe code (Windows): creates private dirs/files with a DACL, reads it back |
+| `crates/nest-core/src/identity/acl.rs` | decides whether a Windows DACL is private (0600/0700 twin); parses OS bytes |
 | `crates/nest-core/src/approvals.rs` | who may use clipboard and services |
 | `crates/nest-core/src/link/**` | engine-to-engine auth; parses hostile input |
 | `crates/nest-core/src/control/**` | local control boundary |
-| `crates/nest-core/src/clip/concealed.rs` | the only unsafe code; password-manager skip |
+| `crates/nest-core/src/clip/concealed.rs` | unsafe code (macOS pasteboard); password-manager skip |
 | `crates/nest-core/src/clip/sync.rs` | moves possibly-secret text between machines |
 | `crates/nest-cli/src/cmd/shell.rs` | raw terminal mode and escape handling |
 | `Cargo.toml` | dependency pins (supply chain: `ray-proto` git tag, Tauri, qrcode) |

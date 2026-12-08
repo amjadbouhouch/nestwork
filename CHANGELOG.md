@@ -26,6 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own window (mintty) may not pass key presses to it. Copies a password manager marks private are
   not synced, and text Nestwork puts on the clipboard (received clipboard text) stays out of
   Windows clipboard history, cloud sync and clipboard monitors.
+- Windows: Nestwork's home, `run/` and secret files (identity key, approvals, known peers) get
+  their own permissions when created: only you and the system can open them, and they no longer
+  inherit from your profile folder. Nestwork refuses any of them that others can open, or that
+  another account owns, and prints the `icacls` command that fixes it. For a folder that command
+  also fixes what is inside, so one command repairs a home made by an earlier Windows build. A
+  file inside that grants access to another account directly is named on the next run with its
+  own command. Taking back a file or folder another account owns (for example one made from a
+  terminal run as Administrator) needs a terminal opened as Administrator; or move it away and
+  Nestwork makes a new one (for the home or the identity key: a new identity that every peer
+  must approve again).
 - Core for opening a network to your machines (no command uses it yet): one Rayfish rule per
   network lets the machines on it reach every service here, as on a home network. Before adding
   it, Nestwork reads the firewall once; if an inbound deny rule applies to a machine on that
