@@ -31,8 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inherit from your profile folder. Nestwork refuses any of them that others can open, or that
   another account owns, and prints the `icacls` command that fixes it. For a folder that command
   also fixes what is inside, so one command repairs a home made by an earlier Windows build. A
-  file that was itself given to another account is named on the next run with its own command.
-  Taking back a file or folder another account owns (for example one made from a terminal run as
+  file inside that grants access to another account directly is named on the next run with its
+  own command. Taking back a file or folder another account owns (for example one made from a terminal run as
   Administrator) needs a terminal opened as Administrator; or move it away and Nestwork makes a
   new one (for the home or the identity key: a new identity that every peer must approve again).
 

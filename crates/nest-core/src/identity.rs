@@ -2141,6 +2141,46 @@ mod tests {
             run_fix(&msg);
             Identity::load(&paths).unwrap();
             private_fs::check_private_dir(paths.home()).unwrap();
+            // What the one fix leaves (icacls orders entries its own way, so
+            // compared as sets): the file in it gets exactly the entries of
+            // Nestwork's file descriptor; the home the dir's access in four
+            // entries, us and SYSTEM each once plain and once `(OI)(CI)`
+            // (the plain grants are what `/T` gives the files).
+            let full = |flags: u8| {
+                [me().to_string(), Sid::local_system().to_string()]
+                    .map(|sid| (flags, sid, acl::FILE_ALL_ACCESS))
+            };
+            let mut want_home = [full(0), full(3)].concat();
+            want_home.sort();
+            assert_eq!(allow_set(&security_of(paths.home())), want_home);
+            let file = allow_set(&security_of(&paths.identity_key()));
+            assert_eq!(file, allow_set(&expected(ObjectKind::File)));
+            let mut want_file = full(0).to_vec();
+            want_file.sort();
+            assert_eq!(file, want_file);
+        }
+
+        /// `info`'s allow entries as a sorted `(flags, sid, mask)` set,
+        /// after asserting it is owned by us with a protected, allow-only
+        /// DACL.
+        fn allow_set(info: &SecurityInfo) -> Vec<(u8, String, u32)> {
+            assert_eq!(info.owner.as_ref(), Some(me()), "{info:?}");
+            let acl::Dacl::Present {
+                protected: true,
+                aces,
+            } = &info.dacl
+            else {
+                panic!("{info:?}");
+            };
+            let mut set: Vec<_> = aces
+                .iter()
+                .map(|a| match &a.kind {
+                    acl::AceKind::Allow { sid, mask } => (a.flags, sid.to_string(), *mask),
+                    other => panic!("{other:?} in {info:?}"),
+                })
+                .collect();
+            set.sort();
+            set
         }
 
         /// Must work 5 (live half; the pure decision is in acl.rs). Windows
@@ -2253,9 +2293,18 @@ mod tests {
             drop(private_fs::open_lock_file(&lock).unwrap());
         }
 
-        /// S5: a DACL that lets no one in (here SYSTEM only) is private, but
-        /// this account cannot open it: the error names the path and how to
-        /// look at its permissions, after the rename retries.
+        /// S5: a DACL that lets this account in no further than its
+        /// permissions (here SYSTEM only, plus an explicit deny of reading
+        /// for us) is private, but this account cannot open the file: the
+        /// error names the path and how to look at its permissions, after
+        /// the rename retries.
+        ///
+        /// The deny ACE is what keeps an elevated administrator out (CI's
+        /// runner account): group membership never outweighs a deny. Only a
+        /// process that may read any file (backup privilege enabled, as
+        /// Nestwork's own opens request backup semantics) gets past it; then
+        /// there is nothing to refuse and the test says so and stops. On a
+        /// standard account, as on a developer's machine, it always runs.
         #[test]
         fn file_this_account_cannot_open_names_the_path() {
             let (_t, paths) = home();
@@ -2270,14 +2319,60 @@ mod tests {
                     "*S-1-5-18:F",
                     "/remove:g",
                     &mine,
+                    "/deny",
+                    &format!("{mine}:(RD)"),
                 ],
             );
+            let restore = || {
+                icacls(&key, &["/remove:d", &mine]);
+                icacls(&key, &["/grant:r", &format!("{mine}:F")]);
+            };
+            // The same open Nestwork makes (read, backup semantics, no
+            // reparse) and a plain one, so CI's log shows what got in.
+            let ours = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    private_fs::FILE_FLAG_BACKUP_SEMANTICS
+                        | private_fs::FILE_FLAG_OPEN_REPARSE_POINT,
+                )
+                .open(&key);
+            let plain = std::fs::File::open(&key);
+            if ours.is_ok() || plain.is_ok() {
+                let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+                let privs = Command::new(Path::new(&root).join(r"System32\whoami.exe"))
+                    .arg("/priv")
+                    .output()
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .filter(|l| l.contains("Backup") || l.contains("Restore"))
+                            .map(str::trim)
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    });
+                // Straight to stderr: libtest hides `eprintln!` of a passing
+                // test, and CI's log must show why this one did not run.
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "file_this_account_cannot_open_names_the_path skipped: this \
+                     account can open any file (elevated, backup privilege); the \
+                     test needs a standard account. Account {}; our open: {:?}; \
+                     plain open: {:?}; privileges: {privs:?}; the file's DACL: {:?}",
+                    me(),
+                    ours.map(drop),
+                    plain.map(drop),
+                    security_of(&key).dacl,
+                );
+                restore();
+                return;
+            }
             let msg = Identity::load(&paths).unwrap_err().to_string();
             let shown = key.display().to_string();
             assert!(msg.contains(&format!("cannot open {shown}")), "{msg}");
             assert!(msg.contains(&format!(r#"icacls "{shown}""#)), "{msg}");
             // The owner may still change the DACL: put ours back.
-            icacls(&key, &["/grant:r", &format!("{mine}:F")]);
+            restore();
             Identity::load(&paths).unwrap();
         }
 

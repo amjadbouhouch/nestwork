@@ -176,8 +176,8 @@ pub(crate) fn descriptor_of(file: &File) -> io::Result<Vec<u8>> {
 /// path (`std::path::absolute`: `/` to `\`, `.` and `..`, trailing dots and
 /// spaces), so it names the object std's own opens of the same path reach.
 /// Then `C:\…` becomes `\\?\C:\…` and `\\server\share\…` becomes
-/// `\\?\UNC\server\share\…`; a path already in device form (`\\?\`, `\\.\`,
-/// `\??\`) is kept as it is.
+/// `\\?\UNC\server\share\…`; a path already in device form (`\\?\`, `\\.\`)
+/// is kept as it is. (An NT path, `\??\…`, is relative to std: refused.)
 fn verbatim_wide(path: &Path) -> io::Result<Vec<u16>> {
     let refuse = |why: &str| {
         Err(io::Error::new(
@@ -202,7 +202,7 @@ fn verbatim_wide(path: &Path) -> io::Result<Vec<u16>> {
                 && *c == u16::from(b':')
                 && *s == u16::from(b'\\'))
     };
-    let mut out = if [r"\\?\", r"\\.\", r"\??\"]
+    let mut out = if [r"\\?\", r"\\.\"]
         .iter()
         .any(|p| full.starts_with(&utf16(p)))
     {
@@ -357,7 +357,8 @@ mod tests {
 
     /// I2: drive and UNC paths get the verbatim prefix after the same
     /// normalization Win32 applies to a plain path; device paths are kept;
-    /// relative paths and NULs are refused before any call.
+    /// relative paths (std counts an NT `\??\` path as one) and NULs are
+    /// refused before any call.
     #[test]
     fn paths_become_verbatim() {
         assert_eq!(verbatim(r"C:\a\b").unwrap(), r"\\?\C:\a\b");
@@ -367,7 +368,7 @@ mod tests {
         assert_eq!(verbatim(r"\\srv\share\a").unwrap(), r"\\?\UNC\srv\share\a");
         assert_eq!(verbatim(r"\\?\C:\a\..\b").unwrap(), r"\\?\C:\a\..\b");
         assert_eq!(verbatim(r"\\.\C:\a").unwrap(), r"\\.\C:\a");
-        for bad in ["a", r"a\b", r"\a", "C:a", "C:\\a\0b"] {
+        for bad in ["a", r"a\b", r"\a", "C:a", "C:\\a\0b", r"\??\C:\a"] {
             let err = verbatim(bad).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
         }

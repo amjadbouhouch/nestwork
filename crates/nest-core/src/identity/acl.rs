@@ -414,8 +414,10 @@ pub(crate) fn private_descriptor(me: &Sid, kind: ObjectKind) -> PrivateDescripto
 ///   not on the dir) keeps it, and the next run names that file with its
 ///   own fix. A dir's grants come twice, plain and `(OI)(CI)`: with `/T`,
 ///   an `(OI)(CI)` grant alone leaves files with an empty DACL, and a plain
-///   one alone leaves dirs that pass nothing on; together they give dirs and
-///   files exactly what [`private_descriptor`] gives them (measured).
+///   one alone leaves dirs that pass nothing on. Together they give files
+///   exactly what [`private_descriptor`] gives them, and dirs the same
+///   access in four entries (each SID plain and `(OI)(CI)`), which is just
+///   as private (tested: `plain_dir_home_is_refused`).
 pub(crate) fn refusal_message(
     path: &Path,
     kind: ObjectKind,
