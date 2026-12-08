@@ -2,8 +2,9 @@
 //!
 //! Without a peer: the TCP ports listening on this machine and whether your
 //! other machines can reach each one over the mesh (bind address plus this
-//! machine's Rayfish firewall). Works without Rayfish; the MESH column is
-//! then `?`.
+//! machine's Rayfish firewall; a port that is reachable because its network
+//! is open to every port shows `yes (open to "<name>")`). Works without
+//! Rayfish; the MESH column is then `?`.
 //!
 //! With a peer: that machine's list over nest-link, asked by the running
 //! engine (`nestwork daemon`) like `clip pull`: the peer answers approved
@@ -19,7 +20,7 @@ use nest_core::control::ControlClient;
 use nest_core::link::DialOptions;
 use nest_core::ray::Overview;
 use nest_core::ray::model::clean_name;
-use nest_core::ray::mutate::{FirewallList, FirewallRule, RayAdmin};
+use nest_core::ray::mutate::{FirewallList, FirewallRule, RESERVED_NETWORK_NAME, RayAdmin};
 use nest_core::services::{self, Bind, Reach, RemoteService, Service};
 
 /// List listening services on this machine or a peer
@@ -103,14 +104,98 @@ fn rule_scope(rule: &FirewallRule, overview: &Overview) -> String {
     format!("{who} on {net}")
 }
 
-fn mesh_text(s: &Service, overview: &Overview, fw: &FirewallList) -> String {
+/// In, allow, every protocol, every port (`*`, or `0-65535` from
+/// `--port '*'`), any peer, any origin: a rule that lets a network's
+/// machines reach every port here (the shape `services::network_access`
+/// counts as open).
+fn allows_everything(rule: &FirewallRule) -> bool {
+    rule.direction == "in"
+        && rule.action == "allow"
+        && rule.protocol == "any"
+        && (rule.port == "*" || rule.port == "0-65535")
+        && rule.peer == "any"
+}
+
+/// This machine has joined `network` (`Overview.networks`).
+fn joined(overview: &Overview, network: &str) -> bool {
+    overview.networks.iter().any(|n| n.name == network)
+}
+
+/// [`services::reach`] without allow-all rules for a network this machine
+/// has not joined (left over after `ray leave`, or a network still waiting
+/// or saved): Rayfish lets a rule's network match only peers that share it
+/// with us now (rf:src/firewall.rs:577-583), so nobody comes in through
+/// them. `status` notes the left-over ones. If nothing else opens the port,
+/// it is [`Reach::NotShared`].
+fn mesh_reach(s: &Service, overview: &Overview, fw: &FirewallList) -> Reach {
     let mesh_ips: Vec<Ipv6Addr> = overview.networks.iter().map(|n| n.my_ipv6).collect();
     let any_net = services::has_network_named_any(overview);
     match services::reach(s, fw, &mesh_ips, any_net) {
+        Reach::Shared(rules) => {
+            let rules: Vec<FirewallRule> = rules
+                .into_iter()
+                .filter(|r| {
+                    !allows_everything(r)
+                        || r.network == RESERVED_NETWORK_NAME
+                        || joined(overview, &r.network)
+                })
+                .collect();
+            if rules.is_empty() {
+                Reach::NotShared
+            } else {
+                Reach::Shared(rules)
+            }
+        }
+        other => other,
+    }
+}
+
+/// The MESH words for an allow-all `rule` that opens its network
+/// ([`services::network_access`]): `open to "home"` when a rule this machine
+/// added opens it ([`services::Access::local_rule`]: what `nestwork open` adds and
+/// `nestwork close` removes, or an allow-all for every network); with
+/// `, suggested by the network` when the rule that opens it is the
+/// coordinator's suggestion instead ([`services::Access::OpenBySuggestion`], `status`
+/// says `open (suggested by the network)`; `close` does not remove it).
+/// `None` for any other rule, a rule shown on `any`, or a network that a
+/// deny rule keeps closed; those read as `shared: ...`. Firewall off and
+/// default allow never get here: [`services::reach`] gives [`Reach::Open`].
+fn open_label(rule: &FirewallRule, fw: &FirewallList, overview: &Overview) -> Option<String> {
+    if !allows_everything(rule) || rule.network == RESERVED_NETWORK_NAME {
+        return None;
+    }
+    let name = format!("{:?}", clean_name(&rule.network));
+    let access = services::network_access(fw, &rule.network, overview);
+    if !access.is_open() {
+        return None;
+    }
+    if access.local_rule().is_none() && access.rule().is_some() {
+        return Some(format!("open to {name}, suggested by the network"));
+    }
+    Some(format!("open to {name}"))
+}
+
+fn mesh_text(s: &Service, overview: &Overview, fw: &FirewallList) -> String {
+    match mesh_reach(s, overview, fw) {
         Reach::Open => "yes (firewall allows all)".into(),
         Reach::Shared(rules) => {
-            let scopes: Vec<String> = rules.iter().map(|r| rule_scope(r, overview)).collect();
-            format!("shared: {}", scopes.join("; "))
+            // Every allow-all rule of an open network folds into one entry.
+            let mut open: Vec<String> = Vec::new();
+            let mut scopes: Vec<String> = Vec::new();
+            for r in &rules {
+                match open_label(r, fw, overview) {
+                    Some(label) if !open.contains(&label) => open.push(label),
+                    Some(_) => {}
+                    None => scopes.push(rule_scope(r, overview)),
+                }
+            }
+            match (open.is_empty(), scopes.is_empty()) {
+                (true, _) => format!("shared: {}", scopes.join("; ")),
+                (false, true) => format!("yes ({})", open.join("; ")),
+                (false, false) => {
+                    format!("yes ({}); shared: {}", open.join("; "), scopes.join("; "))
+                }
+            }
         }
         Reach::NotShared => "not shared".into(),
         Reach::LoopbackOnly => "no (loopback only)".into(),
@@ -146,13 +231,16 @@ pub fn render_local(services: &[Service], mesh: Option<(&Overview, &FirewallList
         &rows,
     ));
     let not_shared = mesh.is_some_and(|(o, fw)| {
-        services.iter().any(|s| {
-            let ips: Vec<Ipv6Addr> = o.networks.iter().map(|n| n.my_ipv6).collect();
-            services::reach(s, fw, &ips, services::has_network_named_any(o)) == Reach::NotShared
-        })
+        services
+            .iter()
+            .any(|s| mesh_reach(s, o, fw) == Reach::NotShared)
     });
     if not_shared {
-        out.push_str("\nOpen a port to your machines with `nestwork share <port>`.\n");
+        // A placeholder, never a network name, inside the command.
+        out.push_str(
+            "\nOpen one port to your machines with `nestwork share <port>`, or every port \
+             of a network with `nestwork open <network>`.\n",
+        );
     }
     if services.iter().any(|s| s.bind == Bind::Loopback) {
         let id = mesh.map_or_else(|| "<this machine>".to_owned(), |(o, _)| o.short_id.clone());
@@ -245,5 +333,272 @@ mod tests {
             out.contains("nestwork forward <this machine>:<port>"),
             "{out}"
         );
+    }
+
+    fn overview(networks: &[&str]) -> Overview {
+        Overview {
+            endpoint_id: "8a88e3dd74".repeat(6) + "abcd",
+            short_id: "8a88e3dd74".into(),
+            active: true,
+            daemon_version: "0.5.21".into(),
+            networks: networks
+                .iter()
+                .zip(1u16..)
+                .map(|(n, i)| nest_core::ray::NetworkInfo {
+                    name: (*n).into(),
+                    role: "member".into(),
+                    my_ipv6: Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, i, 1),
+                    my_hostname: None,
+                    peers: 1,
+                    online: 1,
+                    incompatible: None,
+                    pending_requests: 0,
+                })
+                .collect(),
+            pending_networks: vec![],
+            inactive_networks: vec![],
+            machines: vec![],
+        }
+    }
+
+    fn rule(protocol: &str, port: &str, network: &str) -> FirewallRule {
+        FirewallRule {
+            index: 0,
+            direction: "in".into(),
+            action: "allow".into(),
+            protocol: protocol.into(),
+            port: port.into(),
+            peer: "any".into(),
+            network: network.into(),
+            suggested_by: None,
+        }
+    }
+
+    /// The coordinator's allow-all suggestion for `network`.
+    fn suggested(network: &str) -> FirewallRule {
+        FirewallRule {
+            suggested_by: Some(network.into()),
+            ..open_rule(network)
+        }
+    }
+
+    /// `in deny any * any <network>`.
+    fn deny_all(network: &str) -> FirewallRule {
+        FirewallRule {
+            action: "deny".into(),
+            ..open_rule(network)
+        }
+    }
+
+    /// The open rule (`in allow any * any <network>`).
+    fn open_rule(network: &str) -> FirewallRule {
+        rule("any", "*", network)
+    }
+
+    /// Rayfish's defaults (inbound deny) with `rules` in this order.
+    fn fw(mut rules: Vec<FirewallRule>) -> FirewallList {
+        for (i, r) in rules.iter_mut().enumerate() {
+            r.index = i;
+        }
+        FirewallList {
+            default_inbound: "deny".into(),
+            default_outbound: "allow".into(),
+            reject: false,
+            disabled: false,
+            rules,
+        }
+    }
+
+    fn wildcard(port: u16) -> Service {
+        Service {
+            port,
+            bind: Bind::Wildcard,
+            addrs: vec!["::".parse().unwrap()],
+            processes: vec!["python".into()],
+        }
+    }
+
+    fn loopback(port: u16) -> Service {
+        Service {
+            port,
+            bind: Bind::Loopback,
+            addrs: vec!["127.0.0.1".parse().unwrap()],
+            processes: vec!["postgres".into()],
+        }
+    }
+
+    fn mesh_cell(out: &str, port: u16) -> String {
+        let header = out.lines().next().unwrap();
+        let col = header.find("MESH").unwrap();
+        let row = out
+            .lines()
+            .find(|l| l.starts_with(&format!("{port} ")))
+            .unwrap_or_else(|| panic!("no row for {port}:\n{out}"));
+        row[col..].to_owned()
+    }
+
+    #[test]
+    fn open_network_shows_open_to_its_name() {
+        let o = overview(&["home", "work"]);
+        let services = [wildcard(8000), wildcard(9000), loopback(5432)];
+        let cases = [
+            (fw(vec![open_rule("home")]), r#"yes (open to "home")"#),
+            (
+                fw(vec![open_rule("home"), open_rule("work")]),
+                r#"yes (open to "home"; open to "work")"#,
+            ),
+            (
+                fw(vec![rule("any", "0-65535", "home")]),
+                r#"yes (open to "home")"#,
+            ),
+            (
+                fw(vec![suggested("home")]),
+                r#"yes (open to "home", suggested by the network)"#,
+            ),
+            (
+                fw(vec![open_rule("home"), suggested("work")]),
+                r#"yes (open to "home"; open to "work", suggested by the network)"#,
+            ),
+            // S1: every allow-all rule of an open network folds into one entry.
+            (
+                fw(vec![open_rule("home"), suggested("home")]),
+                r#"yes (open to "home")"#,
+            ),
+            (
+                fw(vec![open_rule("home"), rule("any", "0-65535", "home")]),
+                r#"yes (open to "home")"#,
+            ),
+            // A deny-all before it keeps "home" closed: no "open" wording.
+            (
+                fw(vec![deny_all("home"), open_rule("home")]),
+                r#"shared: any peer on "home""#,
+            ),
+            (
+                fw(vec![rule("tcp", "8000", "work"), open_rule("home")]),
+                r#"yes (open to "home"); shared: any peer on "work""#,
+            ),
+            // Not the open rule: as before.
+            (
+                fw(vec![rule("tcp", "8000", "home")]),
+                r#"shared: any peer on "home""#,
+            ),
+            (
+                fw(vec![open_rule("any")]),
+                "shared: any peer on any network",
+            ),
+        ];
+        for (f, want) in cases {
+            let out = render_local(&services, Some((&o, &f)));
+            eprintln!("{out}");
+            assert_eq!(mesh_cell(&out, 8000), want, "{f:?}");
+            assert_eq!(mesh_cell(&out, 5432), "no (loopback only)");
+            assert!(
+                out.contains("use `nestwork forward 8a88e3dd74:<port>`."),
+                "{out}"
+            );
+            crate::cmd::status::assert_no_name_in_commands(&out, &["home", "work", "gone"]);
+        }
+    }
+
+    /// The mesh SSH rule (`ray firewall ssh on`) is known by its shape
+    /// (`services::is_mesh_ssh_rule`), never by the name "ssh": a network
+    /// called `ssh` opened by its own suggestion still reads as open.
+    #[test]
+    fn mesh_ssh_rule_and_a_network_named_ssh() {
+        let o = overview(&["home", "ssh"]);
+        let ssh = FirewallRule {
+            protocol: "tcp".into(),
+            port: "22".into(),
+            suggested_by: Some("ssh".into()),
+            ..open_rule("any")
+        };
+        assert!(services::is_mesh_ssh_rule(&ssh));
+        let f = fw(vec![open_rule("home"), ssh]);
+        let out = render_local(&[wildcard(22), wildcard(8000)], Some((&o, &f)));
+        eprintln!("{out}");
+        assert_eq!(
+            mesh_cell(&out, 22),
+            r#"yes (open to "home"); shared: any peer on any network"#
+        );
+        assert_eq!(mesh_cell(&out, 8000), r#"yes (open to "home")"#);
+
+        let f = fw(vec![suggested("ssh")]);
+        assert!(!services::is_mesh_ssh_rule(&f.rules[0]));
+        let out = render_local(&[wildcard(8000)], Some((&o, &f)));
+        assert_eq!(
+            mesh_cell(&out, 8000),
+            r#"yes (open to "ssh", suggested by the network)"#
+        );
+        crate::cmd::status::assert_no_name_in_commands(&out, &["home", "ssh"]);
+    }
+
+    /// I2: an open rule left for a network this machine is not on lets
+    /// nobody in (Rayfish matches only peers that share the network with us,
+    /// rf:src/firewall.rs:577-583): MESH shows nothing for it.
+    #[test]
+    fn left_over_open_rule_is_not_reachable() {
+        let mut o = overview(&["home"]);
+        let services = [wildcard(8000)];
+        let hint = "`nestwork share <port>`";
+
+        let f = fw(vec![open_rule("gone")]);
+        let out = render_local(&services, Some((&o, &f)));
+        eprintln!("{out}");
+        assert_eq!(mesh_cell(&out, 8000), "not shared");
+        assert!(out.contains(hint), "{out}");
+
+        // Beside a real share, only the share shows.
+        let f = fw(vec![open_rule("gone"), rule("tcp", "8000", "home")]);
+        let out = render_local(&services, Some((&o, &f)));
+        assert_eq!(mesh_cell(&out, 8000), r#"shared: any peer on "home""#);
+
+        // Beside an open network, only that one.
+        let f = fw(vec![open_rule("gone"), open_rule("home")]);
+        let out = render_local(&services, Some((&o, &f)));
+        assert_eq!(mesh_cell(&out, 8000), r#"yes (open to "home")"#);
+
+        // Waiting or saved networks have no machines in yet either.
+        o.pending_networks = vec!["gone".into()];
+        let f = fw(vec![open_rule("gone")]);
+        let out = render_local(&services, Some((&o, &f)));
+        assert_eq!(mesh_cell(&out, 8000), "not shared");
+        crate::cmd::status::assert_no_name_in_commands(&out, &["home", "gone"]);
+    }
+
+    #[test]
+    fn hint_names_share_and_open() {
+        let o = overview(&["home", "work"]);
+        // 9000 is shared on `work` only; 8000 is not shared at all.
+        let f = fw(vec![open_rule("home"), rule("tcp", "9000", "work")]);
+        let services = [wildcard(9000), loopback(5432)];
+        let out = render_local(&services, Some((&o, &f)));
+        eprintln!("{out}");
+        assert!(!out.contains("nestwork share"), "all reachable:\n{out}");
+
+        let f = fw(vec![rule("tcp", "9000", "work")]);
+        let services = [wildcard(8000), wildcard(9000), loopback(5432)];
+        let out = render_local(&services, Some((&o, &f)));
+        eprintln!("{out}");
+        assert_eq!(mesh_cell(&out, 8000), "not shared");
+        assert!(
+            out.contains(
+                "\nOpen one port to your machines with `nestwork share <port>`, or every \
+                 port of a network with `nestwork open <network>`.\n"
+            ),
+            "{out}"
+        );
+        crate::cmd::status::assert_no_name_in_commands(&out, &["home", "work", "gone"]);
+    }
+
+    #[test]
+    fn network_named_any_beside_an_open_network() {
+        // A rule shown on `any` may be the network `any` only: not "open".
+        let o = overview(&["any", "home"]);
+        let f = fw(vec![open_rule("home")]);
+        let out = render_local(&[wildcard(8000)], Some((&o, &f)));
+        assert_eq!(mesh_cell(&out, 8000), r#"yes (open to "home")"#);
+        let f = fw(vec![open_rule("any")]);
+        let out = render_local(&[wildcard(8000)], Some((&o, &f)));
+        assert_eq!(mesh_cell(&out, 8000), "shared: any peer on any network");
     }
 }
