@@ -22,9 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Windows clipboard history, cloud sync and clipboard monitors.
 - Windows: Nestwork's home, `run/` and secret files (identity key, approvals, known peers) get
   their own permissions when created: only you and the system can open them, and they no longer
-  inherit from your profile folder. Nestwork refuses any of them that others can open, and prints
-  the `icacls` command that makes them private again (for a home made by an earlier Windows
-  build, the command printed for the home repairs everything in it).
+  inherit from your profile folder. Nestwork refuses any of them that others can open, or that
+  another account owns, and prints the `icacls` command that fixes it. For a folder that command
+  also fixes what is inside, so one command repairs a home made by an earlier Windows build. A
+  file that was itself given to another account is named on the next run with its own command.
+  Taking back a file or folder another account owns (for example one made from a terminal run as
+  Administrator) needs a terminal opened as Administrator; or move it away and Nestwork makes a
+  new one (for the home or the identity key: a new identity that every peer must approve again).
 
 ## [0.1.0] - 2026-12-07
 

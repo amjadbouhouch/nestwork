@@ -323,9 +323,18 @@ fn base32_decode(s: &str, len: usize) -> Option<Vec<u8>> {
 ///   with other permissions, not even for a moment. Opening a private dir or
 ///   file reads the owner and DACL from the open handle and refuses another
 ///   owner, an inheriting DACL or any grant to another SID, with an `icacls`
-///   fix (recursive for a dir, so it also repairs a home made by a build
-///   before X-W6). Nothing is tightened in place: a secret that was open to
-///   others may have been read or replaced, so the user decides.
+///   fix (recursive for a dir: one command repairs a home made by a build
+///   before X-W6, whose entries are all inherited; a file inside given
+///   access directly is named on the next run with its own fix). Another
+///   owner's fix needs a terminal opened as Administrator. Nothing is
+///   tightened in place: a secret that was open to others may have been
+///   read or replaced, so the user decides.
+/// - A dir's ACEs are inheritable (`(OI)(CI)`), so a file another program
+///   creates in the home without a descriptor is private too, in a home
+///   Nestwork created or repaired with the printed fix. Nestwork's own
+///   files never rely on that: each is created with its own descriptor.
+/// - Paths given to Windows directly are absolute and passed in verbatim
+///   form (`\\?\`), so long homes work as they do through std.
 /// - Boundary: every private dir must also be inside the user's profile
 ///   (`%USERPROFILE%`, [`std::env::home_dir`]). No component between the
 ///   profile and the dir may be a reparse point (symlink, junction or any
@@ -394,7 +403,7 @@ pub(crate) mod private_fs {
     pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     /// `FILE_FLAG_BACKUP_SEMANTICS` (winbase.h): needed to open a directory.
     #[cfg(windows)]
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    pub(crate) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     /// `FILE_ATTRIBUTE_REPARSE_POINT` (winnt.h).
     #[cfg(windows)]
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -448,7 +457,7 @@ pub(crate) mod private_fs {
 
     /// The descriptor Nestwork creates its dirs or files with (module docs).
     #[cfg(windows)]
-    fn private_descriptor(kind: ObjectKind) -> Result<Vec<u8>> {
+    fn private_descriptor(kind: ObjectKind) -> Result<acl::PrivateDescriptor> {
         Ok(acl::private_descriptor(current_sid()?, kind))
     }
 
@@ -554,7 +563,7 @@ pub(crate) mod private_fs {
     }
 
     /// What a path is right now, without following it: its metadata and its
-    /// identity, taken together. [`open_checked`] then opens only that object.
+    /// identity, taken together. [`open_same_object_unchecked`] then opens only that object.
     #[derive(Debug)]
     pub(crate) struct Pre {
         meta: Metadata,
@@ -648,13 +657,39 @@ pub(crate) mod private_fs {
 
     /// Open `path` read-only without following a link, and make sure it is
     /// the object `pre` (from [`lstat`]) described.
-    pub(crate) fn open_checked(path: &Path, pre: &Pre) -> Result<File> {
+    ///
+    /// Unchecked: it reads no permissions (mode, owner, Windows DACL). Its
+    /// callers check those on the handle it returns ([`check_dir`] here;
+    /// [`read_private_file`] does the same after [`open_if_unchanged`]).
+    /// Visible only inside `identity` (and its tests) for that reason.
+    pub(super) fn open_same_object_unchecked(path: &Path, pre: &Pre) -> Result<File> {
         open_if_unchanged(path, pre)?.ok_or_else(|| changed(path))
     }
 
-    /// [`open_checked`], but `None` (not an error) when `path` now names
-    /// another object than `pre`, or nothing: a writer replaced it by rename
-    /// (or removed it) between the [`lstat`] and the open.
+    /// Windows: "Access is denied" from an open names the path and a fixed
+    /// hint. A DACL that lets no one in (empty, or SYSTEM only) is private,
+    /// so the permission check passes it, but this account cannot open it.
+    /// The kind stays `PermissionDenied`, so [`read_private_file`] still
+    /// treats it as a rename in progress ([`busy`]) until its last attempt.
+    /// Unix: the error as it is.
+    fn open_error(path: &Path, e: std::io::Error) -> NestError {
+        if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied {
+            NestError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot open {p}: {e}. Your account may have no access to it; see its \
+                     permissions with: icacls \"{p}\"",
+                    p = path.display()
+                ),
+            ))
+        } else {
+            NestError::Io(e)
+        }
+    }
+
+    /// [`open_same_object_unchecked`], but `None` (not an error) when `path`
+    /// now names another object than `pre`, or nothing: a writer replaced it
+    /// by rename (or removed it) between the [`lstat`] and the open.
     fn open_if_unchanged(path: &Path, pre: &Pre) -> Result<Option<File>> {
         let mut opts = OpenOptions::new();
         opts.read(true);
@@ -668,7 +703,7 @@ pub(crate) mod private_fs {
                 return match fs::symlink_metadata(path) {
                     Ok(m) if is_link(&m) => Err(symlink_refused(path)),
                     Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    _ => Err(NestError::Io(e)),
+                    _ => Err(open_error(path, e)),
                 };
             }
         };
@@ -808,7 +843,7 @@ pub(crate) mod private_fs {
             check_inside_profile(dir)?;
         }
         // The dir itself, opened without following links, must be the one checked.
-        let opened = open_checked(dir, &pre)?;
+        let opened = open_same_object_unchecked(dir, &pre)?;
         // Windows: its permissions, read from that open handle.
         #[cfg(windows)]
         check_acl(&opened, dir, ObjectKind::Dir)?;
@@ -900,7 +935,9 @@ pub(crate) mod private_fs {
                     busy_pause(attempt);
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                // Windows: a no-access open is refused too when this account
+                // has no access at all; name the path (S5).
+                Err(e) => return Err(open_error(path, e)),
             };
             // Refuse non-regular files before opening: opening a FIFO would block.
             if !pre.meta.is_file() {
@@ -1496,7 +1533,7 @@ mod tests {
             return;
         }
         std::fs::rename(&link, &path).unwrap();
-        let msg = private_fs::open_checked(&path, &pre)
+        let msg = private_fs::open_same_object_unchecked(&path, &pre)
             .unwrap_err()
             .to_string();
         assert!(msg.contains("symlink"), "{msg}");
@@ -1513,7 +1550,7 @@ mod tests {
         #[cfg(unix)]
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::rename(&other, &path).unwrap();
-        let msg = private_fs::open_checked(&path, &pre)
+        let msg = private_fs::open_same_object_unchecked(&path, &pre)
             .unwrap_err()
             .to_string();
         assert!(msg.contains("changed"), "{msg}");
@@ -1817,7 +1854,7 @@ mod tests {
             // name may linger until that handle closes.
             std::fs::rename(&dir, paths.home().join("aside")).unwrap();
             junction(&real_dir(&t), &dir);
-            let msg = private_fs::open_checked(&dir, &pre)
+            let msg = private_fs::open_same_object_unchecked(&dir, &pre)
                 .unwrap_err()
                 .to_string();
             assert!(msg.contains("junction"), "{msg}");
@@ -1912,8 +1949,10 @@ mod tests {
         fn security_of(path: &Path) -> SecurityInfo {
             let f = std::fs::OpenOptions::new()
                 .read(true)
-                // FILE_FLAG_BACKUP_SEMANTICS (dirs) | FILE_FLAG_OPEN_REPARSE_POINT.
-                .custom_flags(0x0200_0000 | 0x0020_0000)
+                .custom_flags(
+                    private_fs::FILE_FLAG_BACKUP_SEMANTICS
+                        | private_fs::FILE_FLAG_OPEN_REPARSE_POINT,
+                )
                 .open(path)
                 .unwrap();
             acl::parse_descriptor(&winacl::descriptor_of(&f).unwrap()).unwrap()
@@ -1925,7 +1964,7 @@ mod tests {
 
         /// What Nestwork gives a dir or file it creates.
         fn expected(kind: ObjectKind) -> SecurityInfo {
-            acl::parse_descriptor(&acl::private_descriptor(me(), kind)).unwrap()
+            acl::parse_descriptor(acl::private_descriptor(me(), kind).as_bytes()).unwrap()
         }
 
         /// Everyone (`S-1-1-0`) and Users (`S-1-5-32-545`).
@@ -2123,7 +2162,9 @@ mod tests {
                     .to_string();
             assert!(msg.contains(&format!("is owned by {}", me())), "{msg}");
             assert!(msg.contains("not by you (S-1-5-18)"), "{msg}");
-            assert!(!msg.contains("icacls"), "{msg}");
+            // I3: the fix takes it back from an Administrator terminal.
+            assert!(msg.contains("terminal opened as Administrator"), "{msg}");
+            assert!(msg.contains(r#"/setowner "*S-1-5-18", then"#), "{msg}");
         }
 
         /// Must work 6 (live): a deny ACE takes access away, so it never
@@ -2152,13 +2193,123 @@ mod tests {
             std::fs::write(&loose, [7u8; 32]).unwrap();
             icacls(&loose, &["/grant", &format!("{EVERYONE}:R")]);
             std::fs::rename(&loose, &path).unwrap();
-            let msg = private_fs::open_checked(&path, &pre)
+            let msg = private_fs::open_same_object_unchecked(&path, &pre)
                 .unwrap_err()
                 .to_string();
             assert!(msg.contains("changed"), "{msg}");
             // A fresh read opens the new object and judges its own DACL.
             let msg = Identity::load(&paths).unwrap_err().to_string();
             assert!(msg.contains("S-1-1-0"), "{msg}");
+        }
+
+        /// Must work 8 (S1), at the level of the check itself: `check_acl`
+        /// judges the object behind the `File` it is given, whatever the path
+        /// names by then. There is no seam between the open and the check
+        /// in `read_private_file` without a test-only hook in production
+        /// code, so this proves the property the code relies on: the check
+        /// takes the handle (`GetKernelObjectSecurity` on it), never a path.
+        #[test]
+        fn acl_check_judges_the_open_handle_not_the_path() {
+            let (t, paths) = home();
+            Identity::load_or_create(&paths).unwrap();
+            let path = paths.identity_key();
+            let check = |f: &std::fs::File| {
+                private_fs::check_acl_for(f, &path, ObjectKind::File, me())
+                    .map_err(|e| e.to_string())
+            };
+            // A handle to the private file, then a loose file at its path.
+            let private = std::fs::File::open(&path).unwrap();
+            let aside = t.path().join("aside.key");
+            std::fs::rename(&path, &aside).unwrap();
+            let loose = t.path().join("loose.key");
+            std::fs::write(&loose, [7u8; 32]).unwrap();
+            icacls(&loose, &["/grant", &format!("{EVERYONE}:R")]);
+            std::fs::rename(&loose, &path).unwrap();
+            check(&private).unwrap();
+            // And the reverse: a handle to the loose file, the private one
+            // back at the path.
+            let opened_loose = std::fs::File::open(&path).unwrap();
+            std::fs::rename(&path, &loose).unwrap();
+            std::fs::rename(&aside, &path).unwrap();
+            let msg = check(&opened_loose).unwrap_err();
+            // Everyone, plus what the temp dir passed on to it.
+            assert!(msg.contains("lets other accounts in (S-1-1-0"), "{msg}");
+            // Loosened while open: the check reads the object's DACL now.
+            icacls(&path, &["/grant", &format!("{USERS}:R")]);
+            let msg = check(&private).unwrap_err();
+            assert!(msg.contains("S-1-5-32-545"), "{msg}");
+        }
+
+        /// S3: an existing lock file that others can open is refused, with a
+        /// fix (Unix tightens its mode instead; module docs).
+        #[test]
+        fn loose_lock_file_is_refused() {
+            let (_t, paths) = home();
+            private_fs::ensure_private_dir(paths.home()).unwrap();
+            let lock = paths.approvals_lock();
+            drop(private_fs::open_lock_file(&lock).unwrap());
+            icacls(&lock, &["/grant", &format!("{EVERYONE}:R")]);
+            let msg = private_fs::open_lock_file(&lock).unwrap_err().to_string();
+            assert!(msg.contains("lets other accounts in (S-1-1-0)"), "{msg}");
+            run_fix(&msg);
+            drop(private_fs::open_lock_file(&lock).unwrap());
+        }
+
+        /// S5: a DACL that lets no one in (here SYSTEM only) is private, but
+        /// this account cannot open it: the error names the path and how to
+        /// look at its permissions, after the rename retries.
+        #[test]
+        fn file_this_account_cannot_open_names_the_path() {
+            let (_t, paths) = home();
+            Identity::load_or_create(&paths).unwrap();
+            let key = paths.identity_key();
+            let mine = format!("*{}", me());
+            icacls(
+                &key,
+                &[
+                    "/inheritance:r",
+                    "/grant:r",
+                    "*S-1-5-18:F",
+                    "/remove:g",
+                    &mine,
+                ],
+            );
+            let msg = Identity::load(&paths).unwrap_err().to_string();
+            let shown = key.display().to_string();
+            assert!(msg.contains(&format!("cannot open {shown}")), "{msg}");
+            assert!(msg.contains(&format!(r#"icacls "{shown}""#)), "{msg}");
+            // The owner may still change the DACL: put ours back.
+            icacls(&key, &["/grant:r", &format!("{mine}:F")]);
+            Identity::load(&paths).unwrap();
+        }
+
+        /// I2: a home deeper than MAX_PATH (260) is created, its key written
+        /// and read back, and everything passes the DACL check.
+        #[test]
+        fn long_home_path_works() {
+            let t = tempfile::tempdir().unwrap();
+            let mut home = t.path().to_path_buf();
+            for i in 0..5 {
+                home.push(format!("{i}{}", "h".repeat(59)));
+            }
+            assert!(home.as_os_str().len() > 300, "{}", home.display());
+            let paths = Paths::at(home).unwrap();
+            let id = Identity::load_or_create(&paths).unwrap();
+            assert_eq!(
+                Identity::load(&paths).unwrap().public_key(),
+                id.public_key()
+            );
+            assert!(paths.identity_key().as_os_str().len() > 300);
+            assert_eq!(security_of(paths.home()), expected(ObjectKind::Dir));
+            assert_eq!(
+                security_of(&paths.identity_key()),
+                expected(ObjectKind::File)
+            );
+            private_fs::write_private_file_atomic(&paths.approvals(), b"x").unwrap();
+            assert_eq!(
+                private_fs::read_private_file(&paths.approvals(), 4).unwrap(),
+                b"x"
+            );
         }
     }
 }

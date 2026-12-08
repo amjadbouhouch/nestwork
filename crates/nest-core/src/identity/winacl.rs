@@ -36,7 +36,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::acl::Sid;
+use super::acl::{PrivateDescriptor, Sid};
 
 /// Largest security descriptor or token buffer accepted (a DACL is at most
 /// 64 KiB; owner, group and SACL add less than that).
@@ -51,10 +51,15 @@ impl Aligned {
         Self(vec![0; bytes.div_ceil(8)])
     }
 
+    /// Length in bytes.
+    fn byte_len(&self) -> usize {
+        self.0.len() * 8
+    }
+
     /// Length in bytes, as the OS is told (at most [`MAX_BUFFER`]).
     fn len_u32(&self) -> u32 {
         // MAX_BUFFER fits in a u32; callers never ask for more.
-        (self.0.len() * 8) as u32
+        self.byte_len() as u32
     }
 
     fn as_mut_ptr(&mut self) -> *mut c_void {
@@ -82,15 +87,15 @@ fn query(mut call: impl FnMut(&mut Aligned, &mut u32) -> bool) -> io::Result<(Al
     for _ in 0..2 {
         let mut needed = 0u32;
         if call(&mut buf, &mut needed) {
-            let filled = (needed as usize).min(buf.0.len() * 8);
+            let filled = (needed as usize).min(buf.byte_len());
             // Some calls leave `needed` at 0 on success: the whole buffer.
-            let filled = if filled == 0 { buf.0.len() * 8 } else { filled };
+            let filled = if filled == 0 { buf.byte_len() } else { filled };
             return Ok((buf, filled));
         }
         let err = io::Error::last_os_error();
         let size = needed as usize;
         if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
-            || size <= buf.0.len() * 8
+            || size <= buf.byte_len()
             || size > MAX_BUFFER
         {
             return Err(err);
@@ -162,22 +167,63 @@ pub(crate) fn descriptor_of(file: &File) -> io::Result<Vec<u8>> {
     Ok(buf.to_bytes(filled))
 }
 
-/// A NUL-terminated UTF-16 copy of `path`; refuses an embedded NUL.
-fn wide(path: &Path) -> io::Result<Vec<u16>> {
-    let mut w: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if w.contains(&0) {
-        return Err(io::Error::new(
+/// The NUL-terminated UTF-16 name that [`CreateFileW`] and
+/// [`CreateDirectoryW`] get for `path`: its verbatim form, which works at
+/// any length (std uses it for long paths). Safe code.
+///
+/// `path` must be absolute (they all come from `Paths`); a relative one is
+/// refused, not guessed. It is first normalized as Win32 does for a plain
+/// path (`std::path::absolute`: `/` to `\`, `.` and `..`, trailing dots and
+/// spaces), so it names the object std's own opens of the same path reach.
+/// Then `C:\…` becomes `\\?\C:\…` and `\\server\share\…` becomes
+/// `\\?\UNC\server\share\…`; a path already in device form (`\\?\`, `\\.\`,
+/// `\??\`) is kept as it is.
+fn verbatim_wide(path: &Path) -> io::Result<Vec<u16>> {
+    let refuse = |why: &str| {
+        Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "path contains a NUL character",
-        ));
+            format!("{}: {why}", path.display()),
+        ))
+    };
+    if path.as_os_str().encode_wide().any(|c| c == 0) {
+        return refuse("path contains a NUL character");
     }
-    w.push(0);
-    Ok(w)
+    if !path.is_absolute() {
+        return refuse("not an absolute path");
+    }
+    let full: Vec<u16> = std::path::absolute(path)?
+        .as_os_str()
+        .encode_wide()
+        .collect();
+    let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let is_drive = |w: &[u16]| {
+        matches!(w, [d, c, s, ..]
+            if u8::try_from(*d).is_ok_and(|d| d.is_ascii_alphabetic())
+                && *c == u16::from(b':')
+                && *s == u16::from(b'\\'))
+    };
+    let mut out = if [r"\\?\", r"\\.\", r"\??\"]
+        .iter()
+        .any(|p| full.starts_with(&utf16(p)))
+    {
+        full
+    } else if let Some(rest) = full.strip_prefix(utf16(r"\\").as_slice()) {
+        [utf16(r"\\?\UNC\").as_slice(), rest].concat()
+    } else if is_drive(&full) {
+        [utf16(r"\\?\"), full].concat()
+    } else {
+        return refuse("not a drive or UNC path");
+    };
+    out.push(0);
+    Ok(out)
 }
 
 /// `SECURITY_ATTRIBUTES` pointing at `sd` (a copy, aligned), not inheritable.
-/// The returned buffer must outlive every use of the attributes.
-fn attributes(sd: &[u8]) -> (Aligned, SECURITY_ATTRIBUTES) {
+/// The returned buffer must outlive every use of the attributes. Only a
+/// [`PrivateDescriptor`] is accepted: `acl` built it, so every offset in it
+/// points inside it (tested there); no caller can hand Windows other bytes.
+fn attributes(sd: &PrivateDescriptor) -> (Aligned, SECURITY_ATTRIBUTES) {
+    let sd = sd.as_bytes();
     let mut buf = Aligned::new(sd.len());
     for (word, chunk) in buf.0.iter_mut().zip(sd.chunks(8)) {
         let mut b = [0u8; 8];
@@ -192,11 +238,11 @@ fn attributes(sd: &[u8]) -> (Aligned, SECURITY_ATTRIBUTES) {
     (buf, sa)
 }
 
-/// Create the directory `path` with the self-relative descriptor `sd`, so it
-/// never exists with other permissions. Its parent must exist.
+/// Create the directory `path` (absolute, any length) with the descriptor
+/// `sd`, so it never exists with other permissions. Its parent must exist.
 /// `AlreadyExists` when something is there.
-pub(crate) fn create_dir(path: &Path, sd: &[u8]) -> io::Result<()> {
-    let name = wide(path)?;
+pub(crate) fn create_dir(path: &Path, sd: &PrivateDescriptor) -> io::Result<()> {
+    let name = verbatim_wide(path)?;
     let (_sd_buf, sa) = attributes(sd);
     // SAFETY: `name` is NUL-terminated and alive for the call; `sa` points
     // at `_sd_buf`, a descriptor that stays alive until the end of this
@@ -219,12 +265,13 @@ pub(crate) enum Create {
     AlwaysReadWrite,
 }
 
-/// Open or create the file `path` with the self-relative descriptor `sd`
-/// applied at creation, so it never exists with other permissions. A
-/// reparse point is opened itself, never followed (the caller refuses it).
-/// Sharing is std's default (read, write, delete), so renames over it work.
-pub(crate) fn create_file(path: &Path, sd: &[u8], how: Create) -> io::Result<File> {
-    let name = wide(path)?;
+/// Open or create the file `path` (absolute, any length) with the
+/// descriptor `sd` applied at creation, so it never exists with other
+/// permissions. A reparse point is opened itself, never followed (the
+/// caller refuses it). Sharing is std's default (read, write, delete), so
+/// renames over it work.
+pub(crate) fn create_file(path: &Path, sd: &PrivateDescriptor, how: Create) -> io::Result<File> {
+    let name = verbatim_wide(path)?;
     let (_sd_buf, sa) = attributes(sd);
     let (access, disposition) = match how {
         Create::NewForWrite => (GENERIC_WRITE, CREATE_NEW),
@@ -275,7 +322,7 @@ mod tests {
         let path = t.path().join("f");
         let f = create_file(&path, &sd, Create::NewForWrite).unwrap();
         let got = acl::parse_descriptor(&descriptor_of(&f).unwrap()).unwrap();
-        assert_eq!(got, acl::parse_descriptor(&sd).unwrap());
+        assert_eq!(got, acl::parse_descriptor(sd.as_bytes()).unwrap());
         assert_eq!(acl::judge(&got, &me), Verdict::Private);
         // CREATE_NEW: a second create fails, whatever is there.
         let err = create_file(&path, &sd, Create::NewForWrite).unwrap_err();
@@ -293,23 +340,58 @@ mod tests {
         create_dir(&path, &sd).unwrap();
         let err = create_dir(&path, &sd).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        // FILE_FLAG_BACKUP_SEMANTICS: needed to open a directory.
+        // Backup semantics: needed to open a directory.
         let dir = std::os::windows::fs::OpenOptionsExt::custom_flags(
             std::fs::OpenOptions::new().read(true),
-            0x0200_0000,
+            windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS,
         )
         .open(&path)
         .unwrap();
         let got = acl::parse_descriptor(&descriptor_of(&dir).unwrap()).unwrap();
-        assert_eq!(got, acl::parse_descriptor(&sd).unwrap());
+        assert_eq!(got, acl::parse_descriptor(sd.as_bytes()).unwrap());
     }
 
-    /// A NUL inside a path is refused before any call.
+    fn verbatim(p: &str) -> io::Result<String> {
+        verbatim_wide(Path::new(p)).map(|w| String::from_utf16(&w[..w.len() - 1]).unwrap())
+    }
+
+    /// I2: drive and UNC paths get the verbatim prefix after the same
+    /// normalization Win32 applies to a plain path; device paths are kept;
+    /// relative paths and NULs are refused before any call.
     #[test]
-    fn nul_in_path_is_refused() {
+    fn paths_become_verbatim() {
+        assert_eq!(verbatim(r"C:\a\b").unwrap(), r"\\?\C:\a\b");
+        assert_eq!(verbatim(r"C:/a/./x/../b").unwrap(), r"\\?\C:\a\b");
+        // Win32 drops trailing dots and spaces of a plain path; so do we.
+        assert_eq!(verbatim(r"C:\a\b. .").unwrap(), r"\\?\C:\a\b");
+        assert_eq!(verbatim(r"\\srv\share\a").unwrap(), r"\\?\UNC\srv\share\a");
+        assert_eq!(verbatim(r"\\?\C:\a\..\b").unwrap(), r"\\?\C:\a\..\b");
+        assert_eq!(verbatim(r"\\.\C:\a").unwrap(), r"\\.\C:\a");
+        for bad in ["a", r"a\b", r"\a", "C:a", "C:\\a\0b"] {
+            let err = verbatim(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
         let me = current_user_sid().unwrap();
         let sd = acl::private_descriptor(&me, ObjectKind::File);
-        let err = create_file(Path::new("a\0b"), &sd, Create::NewForWrite).unwrap_err();
+        let err = create_file(Path::new("rel"), &sd, Create::NewForWrite).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!Path::new("rel").exists());
+    }
+
+    /// I2: a file and a dir deeper than MAX_PATH (260) are created.
+    #[test]
+    fn long_paths_are_created() {
+        let t = tempfile::tempdir().unwrap();
+        let me = current_user_sid().unwrap();
+        let mut dir = t.path().to_path_buf();
+        for i in 0..5 {
+            dir.push(format!("{i}{}", "d".repeat(59)));
+            create_dir(&dir, &acl::private_descriptor(&me, ObjectKind::Dir)).unwrap();
+        }
+        let file = dir.join("f".repeat(60));
+        assert!(file.as_os_str().len() > 330, "{}", file.display());
+        let sd = acl::private_descriptor(&me, ObjectKind::File);
+        drop(create_file(&file, &sd, Create::NewForWrite).unwrap());
+        assert!(std::fs::metadata(&file).unwrap().is_file());
     }
 }

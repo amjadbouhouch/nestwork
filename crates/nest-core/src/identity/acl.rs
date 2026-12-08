@@ -338,11 +338,26 @@ pub(crate) enum ObjectKind {
     File,
 }
 
+/// A self-relative security descriptor built by [`private_descriptor`]: the
+/// only thing `winacl` hands to Windows as security attributes. Windows
+/// follows the offsets inside it, so arbitrary bytes there would make it
+/// read outside the buffer; the field is private to this module, so no
+/// other code can build one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrivateDescriptor(Vec<u8>);
+
+impl PrivateDescriptor {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// The descriptor Nestwork creates its dirs and files with: owner `me`; a
 /// protected DACL granting full access to `me` and LocalSystem, and nothing
-/// else. On a dir both ACEs are inherited by what is created in it, so even
-/// a file made there without a descriptor stays private.
-pub(crate) fn private_descriptor(me: &Sid, kind: ObjectKind) -> Vec<u8> {
+/// else. On a dir both ACEs are also inherited by what is created in it, so
+/// a file another program makes there without a descriptor is private too
+/// (also after the dir fix of [`refusal_message`], which sets the same ACEs).
+pub(crate) fn private_descriptor(me: &Sid, kind: ObjectKind) -> PrivateDescriptor {
     let flags = match kind {
         ObjectKind::Dir => INHERIT_TO_CHILDREN,
         ObjectKind::File => 0,
@@ -382,15 +397,25 @@ pub(crate) fn private_descriptor(me: &Sid, kind: ObjectKind) -> Vec<u8> {
     for ace in aces {
         sd.extend_from_slice(&ace);
     }
-    sd
+    PrivateDescriptor(sd)
 }
 
 /// The error text for a refused `path`, or `None` when `verdict` is
 /// [`Verdict::Private`]. The fix contains only the path and SIDs (never
-/// peer-supplied text). For a dir the fix is recursive (`/T`): it also
-/// repairs what is inside, e.g. a whole home made before Nestwork set
-/// permissions itself. Its grants carry no inheritance flags on purpose:
-/// with `/T`, `icacls` would leave files with an empty DACL otherwise.
+/// peer-supplied text).
+///
+/// - Not ours: taking it back needs a terminal opened as Administrator
+///   (`/setowner`, recursive for a dir), or moving it away.
+/// - Loose: `/inheritance:r` drops inherited entries, `/grant:r` sets ours,
+///   `/remove:g` drops the other SIDs found on `path` itself. For a dir the
+///   fix is recursive (`/T`), so it also repairs what is inside: every entry
+///   inherited from the profile goes, which is all a home made by a build
+///   before X-W6 has. A file inside that was given access directly (to a SID
+///   not on the dir) keeps it, and the next run names that file with its
+///   own fix. A dir's grants come twice, plain and `(OI)(CI)`: with `/T`,
+///   an `(OI)(CI)` grant alone leaves files with an empty DACL, and a plain
+///   one alone leaves dirs that pass nothing on; together they give dirs and
+///   files exactly what [`private_descriptor`] gives them (measured).
 pub(crate) fn refusal_message(
     path: &Path,
     kind: ObjectKind,
@@ -403,9 +428,15 @@ pub(crate) fn refusal_message(
             let owner = owner
                 .as_ref()
                 .map_or_else(|| "no one".to_string(), ToString::to_string);
+            let recursive = if kind == ObjectKind::Dir { " /T" } else { "" };
             return Some(format!(
-                "{} is owned by {owner}, not by you ({me}); Nestwork refuses to use it",
-                path.display()
+                "{p} is owned by {owner}, not by you ({me}); Nestwork refuses to use it. \
+                 To take it back, run from a terminal opened as Administrator: \
+                 icacls \"{p}\" /setowner \"*{me}\"{recursive}, then run Nestwork again \
+                 (it names anything else to fix). Or move it out of the way and Nestwork \
+                 creates a new one, losing what it held (for the home or identity.key: a new \
+                 identity that every peer must approve again)",
+                p = path.display()
             ));
         }
         Verdict::Loose(l) => l,
@@ -433,11 +464,14 @@ pub(crate) fn refusal_message(
         ObjectKind::Dir => "it must be private",
         ObjectKind::File => "it holds secrets and must be private",
     };
-    let mut fix = format!(
-        "icacls \"{}\" /inheritance:r /grant:r \"*{me}:F\" \"*{}:F\"",
-        path.display(),
-        Sid::local_system()
-    );
+    let system = Sid::local_system();
+    let mut fix = format!("icacls \"{}\" /inheritance:r /grant:r", path.display());
+    for sid in [me, &system] {
+        fix.push_str(&format!(" \"*{sid}:F\""));
+        if kind == ObjectKind::Dir {
+            fix.push_str(&format!(" \"*{sid}:(OI)(CI)F\""));
+        }
+    }
     if !loose.others.is_empty() {
         fix.push_str(" /remove:g");
         for sid in &loose.others {
@@ -575,7 +609,8 @@ mod tests {
     fn private_descriptor_round_trips_and_is_private() {
         for (kind, flags) in [(ObjectKind::Dir, 0x03), (ObjectKind::File, 0)] {
             let sd = private_descriptor(&me(), kind);
-            let parsed = parse_descriptor(&sd).unwrap();
+            let sd = sd.as_bytes();
+            let parsed = parse_descriptor(sd).unwrap();
             let expected = info(
                 Some(me()),
                 true,
@@ -647,22 +682,35 @@ mod tests {
         );
     }
 
-    /// Must work 5 (decision): another owner, or none, is refused without a fix.
+    /// Must work 5 (decision): another owner, or none, is refused; the fix
+    /// takes it back from an Administrator terminal (recursive for a dir) or
+    /// moves it away, and names only the path and our SID.
     #[test]
     fn other_owner_is_refused() {
         let other = sid("S-1-5-21-1000-2000-3000-1002");
-        for owner in [Some(other), Some(Sid::local_system()), None] {
+        let admins = sid("S-1-5-32-544");
+        for owner in [Some(other), Some(admins), Some(Sid::local_system()), None] {
             let i = info(owner.clone(), true, vec![allow(&me(), FILE_ALL_ACCESS)]);
             let v = judge(&i, &me());
             assert_eq!(v, Verdict::NotOwned { owner });
-            let msg = refusal_message(Path::new("C:/h/identity.key"), ObjectKind::File, &me(), &v)
-                .unwrap();
-            assert!(
-                msg.contains("not by you (S-1-5-21-1000-2000-3000-1001)"),
-                "{msg}"
-            );
-            assert!(!msg.contains("icacls"), "{msg}");
         }
+        let v = Verdict::NotOwned {
+            owner: Some(sid("S-1-5-32-544")),
+        };
+        let file = Path::new(r"C:\Users\u\.nestwork\identity.key");
+        let msg = refusal_message(file, ObjectKind::File, &me(), &v).unwrap();
+        assert_eq!(
+            msg,
+            r#"C:\Users\u\.nestwork\identity.key is owned by S-1-5-32-544, not by you (S-1-5-21-1000-2000-3000-1001); Nestwork refuses to use it. To take it back, run from a terminal opened as Administrator: icacls "C:\Users\u\.nestwork\identity.key" /setowner "*S-1-5-21-1000-2000-3000-1001", then run Nestwork again (it names anything else to fix). Or move it out of the way and Nestwork creates a new one, losing what it held (for the home or identity.key: a new identity that every peer must approve again)"#
+        );
+        let dir = Path::new(r"C:\Users\u\.nestwork");
+        let none = Verdict::NotOwned { owner: None };
+        let msg = refusal_message(dir, ObjectKind::Dir, &me(), &none).unwrap();
+        assert!(msg.contains("is owned by no one"), "{msg}");
+        assert!(
+            msg.contains(r#"/setowner "*S-1-5-21-1000-2000-3000-1001" /T, then"#),
+            "{msg}"
+        );
     }
 
     /// Must work 6: deny ACEs and empty grants never count as more access.
@@ -762,7 +810,9 @@ mod tests {
     /// "private" verdict.
     #[test]
     fn malformed_descriptors_are_errors() {
-        let good = private_descriptor(&me(), ObjectKind::File);
+        let good = private_descriptor(&me(), ObjectKind::File)
+            .as_bytes()
+            .to_vec();
         // Every truncation is an error.
         for len in 0..good.len() {
             assert!(parse_descriptor(&good[..len]).is_err(), "len {len}");
@@ -828,7 +878,13 @@ mod tests {
         let msg = refusal_message(dir, ObjectKind::Dir, &me(), &only_inherits).unwrap();
         assert!(msg.contains("it must be private"), "{msg}");
         assert!(!msg.contains("/remove"), "{msg}");
-        assert!(msg.ends_with(r#""*S-1-5-18:F" /T"#), "{msg}");
+        // A dir's grants come plain and (OI)(CI) (see refusal_message).
+        assert!(
+            msg.ends_with(
+                r#"Fix: icacls "C:\Users\u\.nestwork" /inheritance:r /grant:r "*S-1-5-21-1000-2000-3000-1001:F" "*S-1-5-21-1000-2000-3000-1001:(OI)(CI)F" "*S-1-5-18:F" "*S-1-5-18:(OI)(CI)F" /T"#
+            ),
+            "{msg}"
+        );
         assert_eq!(
             refusal_message(dir, ObjectKind::Dir, &me(), &Verdict::Private),
             None
