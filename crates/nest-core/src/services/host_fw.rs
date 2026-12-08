@@ -1,11 +1,12 @@
 //! This computer's own firewall: read-only checks and the fixed Windows
-//! rule. Slice L5 (plan-lan-access §1.4, §2.5).
+//! rule. Slice L5 (plan-lan-access §1.4, §2.5). High review for the two
+//! script constants: the installer (X-W5) runs them elevated.
 //!
 //! An open network (`nestwork open`) lets other machines through Rayfish's
 //! firewall, but the computer's own firewall may still stop them:
 //! - **Windows:** Windows Defender Firewall. Rayfish adds host rules only for
-//!   mesh SSH and pings; the Rayfish adapter gets the Public profile. The
-//!   one rule that lets the mesh in is [`RULE_NAME`], added by
+//!   mesh SSH and pings; Windows usually gives the Rayfish adapter the Public
+//!   profile. The one rule that lets the mesh in is [`RULE_NAME`], added by
 //!   [`WINDOWS_RULE_SCRIPT`] (removed by [`WINDOWS_RULE_REMOVE`]). Nestwork
 //!   never runs either: it prints the add script for the user to run in an
 //!   elevated PowerShell, and the installer (X-W5) runs the same text.
@@ -17,18 +18,17 @@
 //!
 //! Every check is read only and unelevated: each child process is run by
 //! absolute path, with no stdin, a deadline ([`DEADLINE`]; Windows
-//! [`WINDOWS_DEADLINE`]), an output cap and `kill_on_drop`, from async code
-//! (no blocking on a runtime thread). When a check cannot tell, the answer
-//! is "unknown" and no hint is shown.
+//! [`WINDOWS_DEADLINE`] each and [`WINDOWS_TOTAL`] for the whole check), an
+//! output cap and `kill_on_drop`, from async code (no blocking on a runtime
+//! thread). When a check cannot tell, the answer is "unknown" and no hint is
+//! shown ([`HostFirewall::advice`]).
 //!
 //! Tests never touch the real firewall: in a build with `test-boundary`,
 //! [`check`] and [`interface`] read only from the shim directory named by
 //! [`HOST_FW_TEST_ENV`], and do nothing when it is unset.
 
-use std::ffi::OsString;
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
@@ -37,8 +37,9 @@ use tokio::io::AsyncReadExt;
 pub const RULE_NAME: &str = "Nestwork-Mesh-In";
 /// The rule's display name: what Windows Security and `netsh` show.
 pub const RULE_DISPLAY_NAME: &str = "Nestwork: your machines over Rayfish";
-/// The rule's group: the add script updates or the removal script deletes a
-/// rule named [`RULE_NAME`] only when it is in this group.
+/// The rule's group (compared case-sensitively): the add script updates and
+/// the removal script deletes a rule named [`RULE_NAME`] only when it is in
+/// this group.
 pub const RULE_GROUP: &str = "Nestwork";
 
 /// Adds (or updates in place) the one Windows Firewall rule that lets the
@@ -63,7 +64,7 @@ $ErrorActionPreference = 'Stop'
 $name = 'Nestwork-Mesh-In'
 $rules = @(Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object { $_.Name -eq $name })
 if ($rules.Count -gt 1) { throw 'Multiple firewall rules own the Nestwork rule name.' }
-if ($rules.Count -eq 1 -and $rules[0].Group -ne 'Nestwork') { throw 'An unrelated firewall rule owns the Nestwork rule name.' }
+if ($rules.Count -eq 1 -and $rules[0].Group -cne 'Nestwork') { throw 'An unrelated firewall rule owns the Nestwork rule name.' }
 $p = @{ Direction = 'Inbound'; Action = 'Allow'; Enabled = 'True'; Profile = 'Any'; Protocol = 'Any'; LocalAddress = '200::/7'; RemoteAddress = '200::/7'; EdgeTraversalPolicy = 'Block' }
 if ($rules.Count -eq 1) { $rules[0] | Set-NetFirewallRule @p } else { New-NetFirewallRule -Name $name -DisplayName 'Nestwork: your machines over Rayfish' -Group 'Nestwork' -PolicyStore PersistentStore @p | Out-Null }
 }
@@ -73,7 +74,7 @@ if ($rules.Count -eq 1) { $rules[0] | Set-NetFirewallRule @p } else { New-NetFir
 /// [`RULE_GROUP`]; nothing (and no error) when it is not there. Needs an
 /// elevated PowerShell. Fixed text.
 pub const WINDOWS_RULE_REMOVE: &str = "\
-Get-NetFirewallRule -Name 'Nestwork-Mesh-In' -PolicyStore PersistentStore -ErrorAction SilentlyContinue | Where-Object { $_.Group -eq 'Nestwork' } | Remove-NetFirewallRule
+Get-NetFirewallRule -Name 'Nestwork-Mesh-In' -PolicyStore PersistentStore -ErrorAction SilentlyContinue | Where-Object { $_.Group -ceq 'Nestwork' } | Remove-NetFirewallRule
 ";
 
 /// The read-only check (`powershell -Command`): prints one line,
@@ -81,7 +82,7 @@ Get-NetFirewallRule -Name 'Nestwork-Mesh-In' -PolicyStore PersistentStore -Error
 /// - `rule`: `present` (in group [`RULE_GROUP`], enabled), `disabled`,
 ///   `other` (another group owns the name), `missing` (the query's own
 ///   not-found error, by its error id), `error` (anything else, e.g. access
-///   denied: [`check_windows`] then asks `netsh`).
+///   denied: the check then asks `netsh`).
 /// - `public`: Windows Firewall on the Public profile, effective policy, as
 ///   a number (`1` on, `0` off); from the firewall COM object when
 ///   `Get-NetFirewallProfile` fails; `-1` when neither answers.
@@ -89,7 +90,7 @@ Get-NetFirewallRule -Name 'Nestwork-Mesh-In' -PolicyStore PersistentStore -Error
 /// Numbers and error ids only, never localized words.
 pub const WINDOWS_CHECK_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; $rule = 'error'; \
 try { $r = @(Get-NetFirewallRule -Name 'Nestwork-Mesh-In' -PolicyStore PersistentStore); \
-if ($r.Count -ne 1 -or $r[0].Group -ne 'Nestwork') { $rule = 'other' } \
+if ($r.Count -ne 1 -or $r[0].Group -cne 'Nestwork') { $rule = 'other' } \
 elseif ([int]$r[0].Enabled -eq 1) { $rule = 'present' } else { $rule = 'disabled' } } \
 catch { if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { $rule = 'missing' } }; \
 $public = -1; \
@@ -98,9 +99,11 @@ catch { try { $public = [int](New-Object -ComObject HNetCfg.FwPolicy2).FirewallE
 'nestwork-host-fw rule=' + $rule + ' public=' + $public";
 
 /// The first word of the check's answer line.
+#[cfg(any(windows, test))]
 const MARKER: &str = "nestwork-host-fw";
 
-/// Deadline for each child process of a check (Linux: systemctl).
+/// Deadline for each child process of a check (Linux: systemctl) and for a
+/// file read.
 pub const DEADLINE: Duration = Duration::from_secs(5);
 
 /// Deadline for each Windows child (PowerShell, netsh). The check script
@@ -108,7 +111,17 @@ pub const DEADLINE: Duration = Duration::from_secs(5);
 /// module), too close to [`DEADLINE`] for a busy machine.
 pub const WINDOWS_DEADLINE: Duration = Duration::from_secs(8);
 
-/// Most bytes read from a child's standard output; more means "unknown".
+/// The whole Windows check, PowerShell and the `netsh` fallback together:
+/// `netsh` gets only what PowerShell left.
+pub const WINDOWS_TOTAL: Duration = Duration::from_secs(10);
+
+/// `netsh` is not started with less time left than this.
+#[cfg(windows)]
+const MIN_NETSH: Duration = Duration::from_secs(1);
+
+/// Most bytes read from a child's standard output; more means "unknown"
+/// (except for the rule listing, which needs only its start).
+#[cfg(any(windows, target_os = "linux", all(test, unix)))]
 const MAX_OUTPUT: u64 = 64 * 1024;
 
 /// Most bytes read from `/proc/net/if_inet6` (about 1000 addresses) or
@@ -123,8 +136,8 @@ pub const UFW_CONF: &str = "/etc/ufw/ufw.conf";
 /// by the real PowerShell with `-File` (for the `netsh` fallback with
 /// `netsh` and netsh's arguments after it). Linux: `systemctl`, a shell
 /// script run by `/bin/sh` with systemctl's arguments, `ufw.conf` and
-/// `if_inet6`.
-/// Unset in a test build: no check at all. Ignored by other builds.
+/// `if_inet6`. Unset in a test build: no check at all.
+#[cfg(any(test, feature = "test-boundary"))]
 pub const HOST_FW_TEST_ENV: &str = "NEST_TEST_HOST_FW";
 
 /// What the check of this computer's firewall found.
@@ -136,15 +149,30 @@ pub enum HostFirewall {
     Linux(LinuxFirewall),
 }
 
+/// What to tell the user (see [`HostFirewall::advice`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Advice {
+    /// Windows: run [`WINDOWS_RULE_SCRIPT`] once as Administrator.
+    WindowsRule,
+    /// Linux: let the mesh interface in, in each firewall that is active.
+    Linux { ufw: bool, firewalld: bool },
+}
+
 impl HostFirewall {
-    /// Whether to tell the user: Windows → the rule is missing (or off) and
-    /// Windows Firewall is on for the Public profile; Linux → ufw or
-    /// firewalld is active. Never when a check could not tell.
-    pub fn may_block(&self) -> bool {
+    /// The one place that decides whether to tell the user: Windows → the
+    /// rule is missing (or off) and Windows Firewall is on for the Public
+    /// profile; Linux → ufw or firewalld is active. `None` otherwise, also
+    /// whenever a check could not tell.
+    pub fn advice(&self) -> Option<Advice> {
         match self {
-            Self::NotChecked => false,
-            Self::Windows(w) => w.may_block(),
-            Self::Linux(l) => l.ufw == Unit::Active || l.firewalld == Unit::Active,
+            Self::NotChecked => None,
+            Self::Windows(w) => (w.rule == RuleState::Missing && w.public_on == Some(true))
+                .then_some(Advice::WindowsRule),
+            Self::Linux(l) => {
+                let ufw = l.ufw == Unit::Active;
+                let firewalld = l.firewalld == Unit::Active;
+                (ufw || firewalld).then_some(Advice::Linux { ufw, firewalld })
+            }
         }
     }
 }
@@ -167,15 +195,9 @@ pub enum RuleState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowsFirewall {
     pub rule: RuleState,
-    /// Windows Firewall on for the Public profile (the one the Rayfish
-    /// adapter gets); `None` when unknown.
+    /// Windows Firewall on for the Public profile (the one Windows usually
+    /// gives the Rayfish adapter); `None` when unknown.
     pub public_on: Option<bool>,
-}
-
-impl WindowsFirewall {
-    pub fn may_block(&self) -> bool {
-        self.rule == RuleState::Missing && self.public_on == Some(true)
-    }
 }
 
 /// `systemctl is-active <unit>`.
@@ -221,37 +243,44 @@ impl Interface {
 }
 
 /// A program and its first arguments; a check appends the rest.
+#[cfg(any(windows, target_os = "linux", all(test, unix)))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Program {
-    pub exe: PathBuf,
-    pub args: Vec<OsString>,
+pub(crate) struct Program {
+    pub(crate) exe: PathBuf,
+    pub(crate) args: Vec<std::ffi::OsString>,
 }
 
+#[cfg(any(windows, target_os = "linux", all(test, unix)))]
 impl Program {
-    pub fn new(exe: impl Into<PathBuf>, args: &[&str]) -> Self {
+    pub(crate) fn new(exe: impl Into<PathBuf>, args: &[&str]) -> Self {
         Self {
             exe: exe.into(),
-            args: args.iter().map(OsString::from).collect(),
+            args: args.iter().map(std::ffi::OsString::from).collect(),
         }
     }
 }
 
 /// How [`check_windows`] asks.
+#[cfg(windows)]
 #[derive(Debug, Clone)]
-pub struct WindowsProbe {
+pub(crate) struct WindowsProbe {
     /// Runs [`WINDOWS_CHECK_SCRIPT`] (nothing appended).
-    pub powershell: Program,
+    pub(crate) powershell: Program,
     /// `netsh.exe`; the check appends `advfirewall …`.
-    pub netsh: Program,
-    pub deadline: Duration,
+    pub(crate) netsh: Program,
+    /// For each child.
+    pub(crate) deadline: Duration,
+    /// For the whole check.
+    pub(crate) total: Duration,
 }
 
+#[cfg(windows)]
 impl WindowsProbe {
     /// The real ones: `%SystemRoot%\System32\WindowsPowerShell\v1.0\
     /// powershell.exe -NoProfile -NonInteractive -Command <check>` and
     /// `%SystemRoot%\System32\netsh.exe`, by absolute path (`C:\Windows`
     /// when `SystemRoot` is missing or not absolute).
-    pub fn system() -> Self {
+    pub(crate) fn system() -> Self {
         let root = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -269,15 +298,17 @@ impl WindowsProbe {
             ),
             netsh: Program::new(sys.join("netsh.exe"), &[]),
             deadline: WINDOWS_DEADLINE,
+            total: WINDOWS_TOTAL,
         }
     }
 
     /// Shims (tests): `shim` run by the real PowerShell with `-File`; the
     /// netsh fallback runs it with `netsh` and netsh's arguments.
-    pub fn shim(shim: &Path) -> Self {
+    #[cfg(any(test, feature = "test-boundary"))]
+    pub(crate) fn shim(shim: &Path) -> Self {
         let system = Self::system();
         let file = |extra: &[&str]| {
-            let mut args: Vec<OsString> = [
+            let mut args: Vec<std::ffi::OsString> = [
                 "-NoProfile",
                 "-NonInteractive",
                 "-ExecutionPolicy",
@@ -285,10 +316,10 @@ impl WindowsProbe {
                 "-File",
             ]
             .iter()
-            .map(OsString::from)
+            .map(std::ffi::OsString::from)
             .collect();
             args.push(shim.into());
-            args.extend(extra.iter().map(OsString::from));
+            args.extend(extra.iter().map(std::ffi::OsString::from));
             Program {
                 exe: system.powershell.exe.clone(),
                 args,
@@ -297,24 +328,26 @@ impl WindowsProbe {
         Self {
             powershell: file(&[]),
             netsh: file(&["netsh"]),
-            deadline: WINDOWS_DEADLINE,
+            ..system
         }
     }
 }
 
 /// How [`check_linux`] asks.
+#[cfg(any(target_os = "linux", all(test, unix)))]
 #[derive(Debug, Clone)]
-pub struct LinuxProbe {
+pub(crate) struct LinuxProbe {
     /// systemctl; `None` = not on this machine (nothing checked).
-    pub systemctl: Option<Program>,
+    pub(crate) systemctl: Option<Program>,
     /// ufw's settings file ([`UFW_CONF`]).
-    pub ufw_conf: PathBuf,
-    pub deadline: Duration,
+    pub(crate) ufw_conf: PathBuf,
+    pub(crate) deadline: Duration,
 }
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
 impl LinuxProbe {
     /// `/usr/bin/systemctl`, else `/bin/systemctl`, else none.
-    pub async fn system() -> Self {
+    pub(crate) async fn system() -> Self {
         let mut systemctl = None;
         for p in ["/usr/bin/systemctl", "/bin/systemctl"] {
             if tokio::fs::metadata(p).await.is_ok_and(|m| m.is_file()) {
@@ -331,7 +364,8 @@ impl LinuxProbe {
 
     /// Shims (tests): the shell script `script`, run by `/bin/sh`, and the
     /// file `ufw_conf`.
-    pub fn shim(script: &Path, ufw_conf: &Path) -> Self {
+    #[cfg(any(test, feature = "test-boundary"))]
+    pub(crate) fn shim(script: &Path, ufw_conf: &Path) -> Self {
         Self {
             systemctl: Some(Program {
                 exe: "/bin/sh".into(),
@@ -343,33 +377,48 @@ impl LinuxProbe {
     }
 }
 
-/// Check this computer's firewall (Windows, Linux; macOS: [`HostFirewall::NotChecked`]).
-/// In a `test-boundary` build, only the shims in [`HOST_FW_TEST_ENV`].
+/// Check this computer's firewall: [`check_system`].
+#[cfg(not(feature = "test-boundary"))]
 pub async fn check() -> HostFirewall {
-    #[cfg(feature = "test-boundary")]
+    check_system().await
+}
+
+/// Check this computer's firewall, in a `test-boundary` build: only the
+/// shims in [`HOST_FW_TEST_ENV`]; without them, nothing.
+#[cfg(feature = "test-boundary")]
+pub async fn check() -> HostFirewall {
     let Some(dir) = test_dir() else {
         return HostFirewall::NotChecked;
     };
     #[cfg(windows)]
     {
-        #[cfg(feature = "test-boundary")]
-        let probe = WindowsProbe::shim(&dir.join("shim.ps1"));
-        #[cfg(not(feature = "test-boundary"))]
-        let probe = WindowsProbe::system();
-        HostFirewall::Windows(check_windows(&probe).await)
+        HostFirewall::Windows(check_windows(&WindowsProbe::shim(&dir.join("shim.ps1"))).await)
     }
     #[cfg(target_os = "linux")]
     {
-        #[cfg(feature = "test-boundary")]
         let probe = LinuxProbe::shim(&dir.join("systemctl"), &dir.join("ufw.conf"));
-        #[cfg(not(feature = "test-boundary"))]
-        let probe = LinuxProbe::system().await;
         HostFirewall::Linux(check_linux(&probe).await)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        #[cfg(feature = "test-boundary")]
         let _ = dir;
+        HostFirewall::NotChecked
+    }
+}
+
+/// The real check of this computer (Windows, Linux; macOS:
+/// [`HostFirewall::NotChecked`]), whatever the build. Read only.
+pub async fn check_system() -> HostFirewall {
+    #[cfg(windows)]
+    {
+        HostFirewall::Windows(check_windows(&WindowsProbe::system()).await)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        HostFirewall::Linux(check_linux(&LinuxProbe::system().await).await)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
         HostFirewall::NotChecked
     }
 }
@@ -423,7 +472,7 @@ async fn read_small(path: &Path) -> Option<String> {
 /// `mesh`, if its name is `rayfish` + 1-3 digits. Lines:
 /// `<32 hex address> <ifindex> <prefix> <scope> <flags> <name>`. A cut last
 /// line (the read cap) does not parse and is skipped.
-pub fn parse_if_inet6(text: &str, mesh: &[Ipv6Addr]) -> Interface {
+pub(crate) fn parse_if_inet6(text: &str, mesh: &[Ipv6Addr]) -> Interface {
     for line in text.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         let [addr, _, _, _, _, name] = fields[..] else {
@@ -447,14 +496,15 @@ pub fn parse_if_inet6(text: &str, mesh: &[Ipv6Addr]) -> Interface {
 }
 
 /// `^rayfish[0-9]{1,3}$` (Rayfish names its TUN `rayfish%d`, rf:src/tun.rs:468).
-pub fn is_rayfish_name(name: &str) -> bool {
+pub(crate) fn is_rayfish_name(name: &str) -> bool {
     name.strip_prefix("rayfish")
         .is_some_and(|d| (1..=3).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// ufw and firewalld, asked at once; an active ufw whose settings file
 /// says `ENABLED=no` counts as [`Unit::Inactive`].
-pub async fn check_linux(probe: &LinuxProbe) -> LinuxFirewall {
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(crate) async fn check_linux(probe: &LinuxProbe) -> LinuxFirewall {
     let Some(systemctl) = &probe.systemctl else {
         return LinuxFirewall {
             ufw: Unit::Unknown,
@@ -462,7 +512,7 @@ pub async fn check_linux(probe: &LinuxProbe) -> LinuxFirewall {
         };
     };
     let ask = |unit: &'static str| async move {
-        match run(systemctl, &["is-active", unit], probe.deadline).await {
+        match run(systemctl, &["is-active", unit], probe.deadline, false).await {
             Some(r) => parse_is_active(r.code, &r.out),
             None => Unit::Unknown,
         }
@@ -481,7 +531,8 @@ pub async fn check_linux(probe: &LinuxProbe) -> LinuxFirewall {
 
 /// `ENABLED=` in ufw's settings file (`yes`/`no`, maybe quoted; the last
 /// one counts, as when the shell sources it); `None` without one.
-pub fn ufw_enabled(conf: &str) -> Option<bool> {
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn ufw_enabled(conf: &str) -> Option<bool> {
     let mut enabled = None;
     for line in conf.lines().map(str::trim) {
         let Some(value) = line.strip_prefix("ENABLED=") else {
@@ -500,7 +551,8 @@ pub fn ufw_enabled(conf: &str) -> Option<bool> {
 /// `systemctl is-active` output (not localized): `active` with exit 0 is
 /// [`Unit::Active`]; `inactive`, `failed`, `unknown` are
 /// [`Unit::Inactive`]; anything else is [`Unit::Unknown`].
-pub fn parse_is_active(code: Option<i32>, out: &[u8]) -> Unit {
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_is_active(code: Option<i32>, out: &[u8]) -> Unit {
     let text = String::from_utf8_lossy(out);
     match text.lines().next().map(str::trim) {
         Some("active") if code == Some(0) => Unit::Active,
@@ -510,13 +562,17 @@ pub fn parse_is_active(code: Option<i32>, out: &[u8]) -> Unit {
 }
 
 /// The rule and the Public profile, by PowerShell; when PowerShell cannot
-/// read the rule (e.g. access denied) but the profile is on, by `netsh`.
-pub async fn check_windows(probe: &WindowsProbe) -> WindowsFirewall {
+/// read the rule (e.g. access denied) but the profile is on, by `netsh`,
+/// with whatever time is left of `probe.total`.
+#[cfg(windows)]
+pub(crate) async fn check_windows(probe: &WindowsProbe) -> WindowsFirewall {
+    let start = tokio::time::Instant::now();
     let unknown = WindowsFirewall {
         rule: RuleState::Unknown,
         public_on: None,
     };
-    let Some(ran) = run(&probe.powershell, &[], probe.deadline).await else {
+    let first = probe.deadline.min(probe.total);
+    let Some(ran) = run(&probe.powershell, &[], first, false).await else {
         return unknown;
     };
     let Some(report) = parse_powershell(&ran.out) else {
@@ -526,8 +582,16 @@ pub async fn check_windows(probe: &WindowsProbe) -> WindowsFirewall {
         PsRule::Present => RuleState::Present,
         PsRule::Missing | PsRule::Disabled => RuleState::Missing,
         PsRule::Other => RuleState::Unknown,
-        // Only worth asking when the answer could matter.
-        PsRule::Error if report.public_on == Some(true) => netsh_rule(probe).await,
+        // Only worth asking when the answer could matter, and when there
+        // is time left.
+        PsRule::Error if report.public_on == Some(true) => {
+            let left = probe.total.saturating_sub(start.elapsed());
+            if left < MIN_NETSH {
+                RuleState::Unknown
+            } else {
+                netsh_rule(probe, probe.deadline.min(left)).await
+            }
+        }
         PsRule::Error => RuleState::Unknown,
     };
     WindowsFirewall {
@@ -538,26 +602,57 @@ pub async fn check_windows(probe: &WindowsProbe) -> WindowsFirewall {
 
 /// The rule by `netsh`, by display name (netsh's `name=` is the display
 /// name). Its "no rule" answer is a localized sentence, so "missing" also
-/// needs proof that netsh can read the firewall at all: the Public profile
-/// read answering with success.
-async fn netsh_rule(probe: &WindowsProbe) -> RuleState {
+/// needs proof that this user can list rules with netsh right now: the
+/// start of `show rule name=all dir=in` ([`listing_proof`]). Both run at
+/// once, each within `deadline`.
+#[cfg(windows)]
+async fn netsh_rule(probe: &WindowsProbe, deadline: Duration) -> RuleState {
     let name = format!("name={RULE_DISPLAY_NAME}");
     let rule_args = ["advfirewall", "firewall", "show", "rule", name.as_str()];
-    let profile_args = ["advfirewall", "show", "publicprofile", "state"];
-    let (rule, profile) = tokio::join!(
-        run(&probe.netsh, &rule_args, probe.deadline),
-        run(&probe.netsh, &profile_args, probe.deadline),
+    let list_args = [
+        "advfirewall",
+        "firewall",
+        "show",
+        "rule",
+        "name=all",
+        "dir=in",
+    ];
+    let (rule, list) = tokio::join!(
+        run(&probe.netsh, &rule_args, deadline, false),
+        run(&probe.netsh, &list_args, deadline, true),
     );
-    let netsh_reads = profile.is_some_and(|p| p.code == Some(0));
+    let lists = list.is_some_and(|l| listing_proof(l.code, l.cut, &l.out));
     match rule {
-        Some(r) => parse_netsh(r.code, &r.out, netsh_reads),
+        Some(r) => parse_netsh(r.code, &r.out, lists),
         None => RuleState::Unknown,
     }
 }
 
+/// Whether `netsh advfirewall firewall show rule name=all dir=in` listed
+/// rules: it ended with exit 0 or was cut at the output cap, and it shows a
+/// rule block, a line of dashes (20 or more) followed by a `key: value`
+/// line. Error messages have no such line. Any language.
+#[cfg(any(windows, test))]
+pub(crate) fn listing_proof(code: Option<i32>, cut: bool, out: &[u8]) -> bool {
+    if !(code == Some(0) || cut) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(out);
+    let mut lines = text.lines().map(str::trim);
+    let dashes = lines
+        .by_ref()
+        .any(|l| l.len() >= 20 && l.bytes().all(|b| b == b'-'));
+    dashes
+        && lines.any(|l| {
+            l.split_once(':')
+                .is_some_and(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+        })
+}
+
 /// What [`WINDOWS_CHECK_SCRIPT`] says about the rule.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PsRule {
+pub(crate) enum PsRule {
     Present,
     Disabled,
     Other,
@@ -566,15 +661,17 @@ pub enum PsRule {
 }
 
 /// [`WINDOWS_CHECK_SCRIPT`]'s answer.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PsReport {
-    pub rule: PsRule,
-    pub public_on: Option<bool>,
+pub(crate) struct PsReport {
+    pub(crate) rule: PsRule,
+    pub(crate) public_on: Option<bool>,
 }
 
 /// The `nestwork-host-fw rule=… public=…` line; `None` without one (the
 /// script failed, or something else answered).
-pub fn parse_powershell(out: &[u8]) -> Option<PsReport> {
+#[cfg(any(windows, test))]
+pub(crate) fn parse_powershell(out: &[u8]) -> Option<PsReport> {
     let text = String::from_utf8_lossy(out);
     let line = text
         .lines()
@@ -612,15 +709,17 @@ pub fn parse_powershell(out: &[u8]) -> Option<PsReport> {
 /// `netsh advfirewall firewall show rule name=<display name>` output, in
 /// any language, by values only (keys and yes/no answers are localized):
 /// - exit 0 with a value [`RULE_DISPLAY_NAME`] (the rule name) and a value
-///   [`RULE_GROUP`] (its group) → [`RuleState::Present`]; without the group
-///   (another rule has the display name) → [`RuleState::Unknown`];
-/// - exit 1 with one line and no `key: value` line ("no rules match"),
-///   when `netsh_reads` (netsh read the profile) → [`RuleState::Missing`];
+///   exactly [`RULE_GROUP`] (its group) → [`RuleState::Present`]; without
+///   the group (another rule has the display name) → [`RuleState::Unknown`];
+/// - exit 1 with one line and no `key: value` line ("no rules match"), when
+///   `lists` (the same user just listed rules with netsh,
+///   [`listing_proof`]) → [`RuleState::Missing`];
 /// - anything else → [`RuleState::Unknown`].
 ///
 /// Whether the rule is enabled is not read: netsh says it with a localized
 /// word.
-pub fn parse_netsh(code: Option<i32>, out: &[u8], netsh_reads: bool) -> RuleState {
+#[cfg(any(windows, test))]
+pub(crate) fn parse_netsh(code: Option<i32>, out: &[u8], lists: bool) -> RuleState {
     let text = String::from_utf8_lossy(out);
     let lines: Vec<&str> = text
         .lines()
@@ -630,9 +729,9 @@ pub fn parse_netsh(code: Option<i32>, out: &[u8], netsh_reads: bool) -> RuleStat
     match code {
         Some(0) => {
             // Values after the first ':' (keys hold none; values may: the
-            // display name, IPv6 ranges).
-            // Every block netsh shows is a rule with that display name; the
-            // group line is in the block (not verbose: no description).
+            // display name, IPv6 ranges). Every block netsh shows is a rule
+            // with that display name; the group line is in the block (not
+            // verbose: no description).
             let values: Vec<&str> = lines
                 .iter()
                 .filter_map(|l| l.split_once(':'))
@@ -644,23 +743,38 @@ pub fn parse_netsh(code: Option<i32>, out: &[u8], netsh_reads: bool) -> RuleStat
                 RuleState::Unknown
             }
         }
-        Some(1) if netsh_reads && lines.len() == 1 && !lines[0].contains(':') => RuleState::Missing,
+        Some(1) if lists && lines.len() == 1 && !lines[0].contains(':') => RuleState::Missing,
         _ => RuleState::Unknown,
     }
 }
 
-/// A finished child: exit code and standard output.
+/// A child's exit code and standard output.
+#[cfg(any(windows, target_os = "linux", all(test, unix)))]
 #[derive(Debug)]
 struct Ran {
+    /// `None` when killed (or cut).
     code: Option<i32>,
     out: Vec<u8>,
+    /// Output reached [`MAX_OUTPUT`]; the child was killed there. Only the
+    /// Windows rule listing keeps such a run.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    cut: bool,
 }
 
 /// Run `program` + `extra`: no stdin, stdout read up to [`MAX_OUTPUT`],
 /// stderr dropped, the whole run within `deadline`. `None` when it could
-/// not start, overran the deadline or the cap, or failed to read; the child
-/// is killed then (`kill_on_drop`), and nothing waits for it.
-async fn run(program: &Program, extra: &[&str], deadline: Duration) -> Option<Ran> {
+/// not start, overran the deadline, or failed to read, and when it overran
+/// the cap unless `keep_start` (then the first [`MAX_OUTPUT`] bytes, `cut`).
+/// The child is killed whenever it is not done (`kill_on_drop`), and
+/// nothing waits for it.
+#[cfg(any(windows, target_os = "linux", all(test, unix)))]
+async fn run(
+    program: &Program,
+    extra: &[&str],
+    deadline: Duration,
+    keep_start: bool,
+) -> Option<Ran> {
+    use std::process::Stdio;
     let mut cmd = tokio::process::Command::new(&program.exe);
     cmd.args(&program.args)
         .args(extra)
@@ -686,12 +800,18 @@ async fn run(program: &Program, extra: &[&str], deadline: Duration) -> Option<Ra
         let mut out = Vec::new();
         stdout.take(MAX_OUTPUT + 1).read_to_end(&mut out).await?;
         if out.len() as u64 > MAX_OUTPUT {
-            return Ok(None);
+            out.truncate(MAX_OUTPUT as usize);
+            return Ok(keep_start.then_some(Ran {
+                code: None,
+                out,
+                cut: true,
+            }));
         }
         let status = child.wait().await?;
         std::io::Result::Ok(Some(Ran {
             code: status.code(),
             out,
+            cut: false,
         }))
     };
     match tokio::time::timeout(deadline, work).await {

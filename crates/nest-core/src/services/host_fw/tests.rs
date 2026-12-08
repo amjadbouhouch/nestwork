@@ -12,14 +12,14 @@ $ErrorActionPreference = 'Stop'
 $name = 'Nestwork-Mesh-In'
 $rules = @(Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object { $_.Name -eq $name })
 if ($rules.Count -gt 1) { throw 'Multiple firewall rules own the Nestwork rule name.' }
-if ($rules.Count -eq 1 -and $rules[0].Group -ne 'Nestwork') { throw 'An unrelated firewall rule owns the Nestwork rule name.' }
+if ($rules.Count -eq 1 -and $rules[0].Group -cne 'Nestwork') { throw 'An unrelated firewall rule owns the Nestwork rule name.' }
 $p = @{ Direction = 'Inbound'; Action = 'Allow'; Enabled = 'True'; Profile = 'Any'; Protocol = 'Any'; LocalAddress = '200::/7'; RemoteAddress = '200::/7'; EdgeTraversalPolicy = 'Block' }
 if ($rules.Count -eq 1) { $rules[0] | Set-NetFirewallRule @p } else { New-NetFirewallRule -Name $name -DisplayName 'Nestwork: your machines over Rayfish' -Group 'Nestwork' -PolicyStore PersistentStore @p | Out-Null }
 }
 "#;
 
 const GOLDEN_RULE_REMOVE: &str = "Get-NetFirewallRule -Name 'Nestwork-Mesh-In' -PolicyStore \
-PersistentStore -ErrorAction SilentlyContinue | Where-Object { $_.Group -eq 'Nestwork' } | \
+PersistentStore -ErrorAction SilentlyContinue | Where-Object { $_.Group -ceq 'Nestwork' } | \
 Remove-NetFirewallRule\n";
 
 /// Every `$variable` in `script`.
@@ -99,6 +99,23 @@ fn scripts_have_nothing_to_fill_in_and_read_no_outside_input() {
             "${v} used but not set"
         );
     }
+}
+
+#[test]
+fn group_is_compared_case_sensitively() {
+    // A rule in group `NESTWORK` is not ours: -ceq / -cne, never -eq / -ne.
+    for s in [
+        WINDOWS_RULE_SCRIPT,
+        WINDOWS_RULE_REMOVE,
+        WINDOWS_CHECK_SCRIPT,
+    ] {
+        for loose in [".Group -eq", ".Group -ne", ".Group -ieq", ".Group -ine"] {
+            assert!(!s.contains(loose), "{loose} in {s}");
+        }
+    }
+    assert!(WINDOWS_RULE_SCRIPT.contains("$rules[0].Group -cne 'Nestwork'"));
+    assert!(WINDOWS_RULE_REMOVE.contains("$_.Group -ceq 'Nestwork'"));
+    assert!(WINDOWS_CHECK_SCRIPT.contains("$r[0].Group -cne 'Nestwork'"));
 }
 
 #[test]
@@ -295,7 +312,7 @@ fn netsh_answers_in_english_and_french() {
             RuleState::Missing,
         ),
         (Some(1), &fr_missing, true, RuleState::Missing),
-        // Missing only when netsh could read the profile too.
+        // Missing only when the same user just listed rules with netsh.
         (Some(1), &fr_missing, false, RuleState::Unknown),
         // Another rule with our display name, in another group.
         (Some(0), other_group.as_bytes(), true, RuleState::Unknown),
@@ -330,6 +347,88 @@ fn netsh_answers_in_english_and_french() {
             String::from_utf8_lossy(out)
         );
     }
+}
+
+/// The start of `netsh advfirewall firewall show rule name=all dir=in`,
+/// French, cut at the output cap in the middle of a block.
+fn netsh_fr_listing_cut() -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(b"\r\nNom de la r\x8Agle :                     Microsoft Store\r\n");
+    v.extend_from_slice(
+        b"----------------------------------------------------------------------\r\n",
+    );
+    v.extend_from_slice(b"Activ\x82 :                              Oui\r\n");
+    v.extend_from_slice(b"Direction :                           Actif\r\n");
+    v.extend_from_slice(b"Profiles :                            Domaine,Pri");
+    v
+}
+
+#[test]
+fn rule_listing_proof() {
+    let fr_cut = netsh_fr_listing_cut();
+    let cases: [(Option<i32>, bool, &[u8], bool); 9] = [
+        // A whole listing (English), or its start cut at the cap (French).
+        (Some(0), false, NETSH_EN_PRESENT.as_bytes(), true),
+        (None, true, &fr_cut, true),
+        // Refused: one line, no block, whatever the exit code.
+        (
+            Some(1),
+            false,
+            b"\r\nThe requested operation requires elevation (Run as administrator).\r\n\r\n",
+            false,
+        ),
+        (
+            Some(0),
+            false,
+            b"\r\nImpossible de contacter le service de pare-feu.\r\n",
+            false,
+        ),
+        // A colon in an error is not a block: no line of dashes before it.
+        (
+            Some(0),
+            false,
+            b"Error: 0x80070005\r\nAccess is denied.\r\n",
+            false,
+        ),
+        // Dashes but nothing after them, or a short dash line.
+        (
+            Some(0),
+            false,
+            b"Rule Name: x\r\n------------------------\r\n",
+            false,
+        ),
+        (
+            Some(0),
+            false,
+            b"Rule Name: x\r\n-----\r\nEnabled: Yes\r\n",
+            false,
+        ),
+        // A block, but netsh failed or was killed before the cap.
+        (Some(1), false, NETSH_EN_PRESENT.as_bytes(), false),
+        (None, false, &fr_cut, false),
+    ];
+    for (code, cut, out, want) in cases {
+        assert_eq!(
+            listing_proof(code, cut, out),
+            want,
+            "{code:?} {cut}\n{}",
+            String::from_utf8_lossy(out)
+        );
+    }
+}
+
+/// Get-NetFirewallRule refused, `netsh show rule` refused too with one
+/// line and no colon, the profile read fine: no "missing" claim.
+#[test]
+fn rule_listing_refused_profile_read_ok_is_unknown() {
+    let refused = b"\r\nThe requested operation requires elevation (Run as administrator).\r\n";
+    let lists = listing_proof(Some(1), false, refused);
+    assert!(!lists);
+    assert_eq!(parse_netsh(Some(1), refused, lists), RuleState::Unknown);
+    assert_eq!(
+        parse_netsh(Some(1), &netsh_fr_missing(), lists),
+        RuleState::Unknown
+    );
 }
 
 #[test]
@@ -428,28 +527,32 @@ fn ufw_settings_file() {
 }
 
 #[test]
-fn hint_only_when_the_check_says_so() {
+fn advice_only_when_the_check_says_so() {
     let win = |rule, public_on| HostFirewall::Windows(WindowsFirewall { rule, public_on });
     let cases = [
-        (win(RuleState::Missing, Some(true)), true),
-        (win(RuleState::Missing, Some(false)), false),
-        (win(RuleState::Missing, None), false),
-        (win(RuleState::Present, Some(true)), false),
-        (win(RuleState::Unknown, Some(true)), false),
-        (win(RuleState::Unknown, None), false),
-        (HostFirewall::NotChecked, false),
+        (
+            win(RuleState::Missing, Some(true)),
+            Some(Advice::WindowsRule),
+        ),
+        (win(RuleState::Missing, Some(false)), None),
+        (win(RuleState::Missing, None), None),
+        (win(RuleState::Present, Some(true)), None),
+        (win(RuleState::Unknown, Some(true)), None),
+        (win(RuleState::Unknown, None), None),
+        (HostFirewall::NotChecked, None),
     ];
     for (fw, want) in cases {
-        assert_eq!(fw.may_block(), want, "{fw:?}");
+        assert_eq!(fw.advice(), want, "{fw:?}");
     }
     for ufw in [Unit::Active, Unit::Inactive, Unit::Unknown] {
         for firewalld in [Unit::Active, Unit::Inactive, Unit::Unknown] {
             let fw = HostFirewall::Linux(LinuxFirewall { ufw, firewalld });
-            assert_eq!(
-                fw.may_block(),
-                ufw == Unit::Active || firewalld == Unit::Active,
-                "{fw:?}"
-            );
+            let (u, f) = (ufw == Unit::Active, firewalld == Unit::Active);
+            let want = (u || f).then_some(Advice::Linux {
+                ufw: u,
+                firewalld: f,
+            });
+            assert_eq!(fw.advice(), want, "{fw:?}");
         }
     }
 }
@@ -519,13 +622,13 @@ mod unix {
                 firewalld: Unit::Inactive
             }
         );
-        assert!(HostFirewall::Linux(fw).may_block());
+        assert!(HostFirewall::Linux(fw).advice().is_some());
     }
 
     #[tokio::test]
     async fn both_inactive_means_no_hint() {
         let fw = check_linux(&sh("echo inactive; exit 3", DEADLINE)).await;
-        assert!(!HostFirewall::Linux(fw).may_block(), "{fw:?}");
+        assert_eq!(HostFirewall::Linux(fw).advice(), None, "{fw:?}");
     }
 
     #[tokio::test]
@@ -538,7 +641,7 @@ mod unix {
         let fw = check_linux(&probe).await;
         assert_eq!(fw.ufw, Unit::Unknown);
         assert_eq!(fw.firewalld, Unit::Unknown);
-        assert!(!HostFirewall::Linux(fw).may_block());
+        assert_eq!(HostFirewall::Linux(fw).advice(), None);
         // A path that does not exist: cannot start, unknown.
         let probe = LinuxProbe {
             systemctl: Some(Program::new("/nonexistent/systemctl", &[])),
@@ -633,6 +736,11 @@ mod windows {
         WindowsProbe::system().powershell.exe
     }
 
+    /// Whether the check's answer would show the hint.
+    fn hint(fw: WindowsFirewall) -> bool {
+        HostFirewall::Windows(fw).advice().is_some()
+    }
+
     /// A probe whose PowerShell and netsh are the script `body`.
     fn shim(dir: &Path, body: &str, deadline: Duration) -> WindowsProbe {
         let path = dir.join("shim.ps1");
@@ -660,10 +768,11 @@ mod windows {
                 "-Command",
                 WINDOWS_CHECK_SCRIPT
             ]
-            .map(OsString::from)
+            .map(std::ffi::OsString::from)
         );
         assert!(p.netsh.exe.ends_with(r"System32\netsh.exe"));
         assert!(p.netsh.exe.is_absolute());
+        assert_eq!((p.deadline, p.total), (WINDOWS_DEADLINE, WINDOWS_TOTAL));
     }
 
     #[tokio::test]
@@ -682,7 +791,7 @@ mod windows {
                 public_on: Some(true)
             }
         );
-        assert!(fw.may_block());
+        assert!(hint(fw));
     }
 
     #[tokio::test]
@@ -702,9 +811,13 @@ mod windows {
         ] {
             let fw = check_windows(&shim(dir.path(), body, WINDOWS_DEADLINE)).await;
             assert_eq!(fw, WindowsFirewall { rule, public_on });
-            assert!(!fw.may_block(), "{fw:?}");
+            assert!(!hint(fw), "{fw:?}");
         }
     }
+
+    /// The rule listing a netsh shim prints for `name=all dir=in`.
+    const LISTING: &str = "if ($args -contains 'name=all') { if ($args[-1] -ne 'dir=in') { exit 8 }; \
+         'Nom de la regle :   Microsoft Store'; ('-' * 70); 'Active :   Oui'; 'Ok.'; exit 0 }";
 
     /// Get-NetFirewallRule denied: netsh answers (here in French words).
     #[tokio::test]
@@ -713,7 +826,7 @@ mod windows {
         let body = |rule_exit: u8, rule_text: &str| {
             format!(
                 "if ($args[0] -ne 'netsh') {{ 'nestwork-host-fw rule=error public=1'; exit 0 }}\n\
-                 if ($args -contains 'publicprofile') {{ 'Etat   Actif'; 'Ok.'; exit 0 }}\n\
+                 {LISTING}\n\
                  if ($args[-1] -ne 'name=Nestwork: your machines over Rayfish') {{ exit 7 }}\n\
                  {rule_text}\nexit {rule_exit}\n"
             )
@@ -724,7 +837,7 @@ mod windows {
         );
         let fw = check_windows(&shim(dir.path(), &missing, WINDOWS_DEADLINE)).await;
         assert_eq!(fw.rule, RuleState::Missing, "{fw:?}");
-        assert!(fw.may_block());
+        assert!(hint(fw));
 
         let present = body(
             0,
@@ -733,14 +846,53 @@ mod windows {
         );
         let fw = check_windows(&shim(dir.path(), &present, WINDOWS_DEADLINE)).await;
         assert_eq!(fw.rule, RuleState::Present, "{fw:?}");
-        assert!(!fw.may_block());
+        assert!(!hint(fw));
 
-        // netsh cannot read the profile either: no claim.
-        let no_proof = missing.replace("{ 'Etat   Actif'; 'Ok.'; exit 0 }", "{ 'Erreur'; exit 1 }");
+        // netsh may not list rules either (one line, no colon): no claim.
+        let no_proof = missing.replace(
+            LISTING,
+            "if ($args -contains 'name=all') { 'Operation refusee.'; exit 1 }",
+        );
         assert_ne!(no_proof, missing);
         let fw = check_windows(&shim(dir.path(), &no_proof, WINDOWS_DEADLINE)).await;
         assert_eq!(fw.rule, RuleState::Unknown, "{fw:?}");
-        assert!(!fw.may_block());
+        assert!(!hint(fw));
+    }
+
+    /// PowerShell and netsh together stay within `total`: netsh gets only
+    /// what is left, and none when too little is.
+    #[tokio::test]
+    async fn the_whole_check_stays_within_its_total() {
+        let dir = tempfile::tempdir().unwrap();
+        // netsh hangs: cut when the total runs out, not at its own 8 s.
+        let body = "if ($args[0] -eq 'netsh') { Start-Sleep -Seconds 60 }\n\
+                    'nestwork-host-fw rule=error public=1'";
+        let probe = WindowsProbe {
+            total: Duration::from_secs(4),
+            ..shim(dir.path(), body, WINDOWS_DEADLINE)
+        };
+        let start = Instant::now();
+        let fw = check_windows(&probe).await;
+        let took = start.elapsed();
+        assert_eq!(fw.rule, RuleState::Unknown, "{fw:?}");
+        // Without the total: about 8 s (netsh's own deadline) or more.
+        assert!(took < Duration::from_secs(7), "{took:?}");
+
+        // PowerShell used up the total: netsh is not started at all.
+        let ran = dir.path().join("netsh-ran");
+        let body = format!(
+            "if ($args[0] -eq 'netsh') {{ New-Item -ItemType File -Path '{}' | Out-Null; exit 0 }}\n\
+             Start-Sleep -Milliseconds 2500\n\
+             'nestwork-host-fw rule=error public=1'",
+            ran.display()
+        );
+        let probe = WindowsProbe {
+            total: Duration::from_secs(3),
+            ..shim(dir.path(), &body, WINDOWS_DEADLINE)
+        };
+        let fw = check_windows(&probe).await;
+        assert_eq!(fw.rule, RuleState::Unknown, "{fw:?}");
+        assert!(!ran.exists(), "netsh ran with under 1 s left");
     }
 
     #[tokio::test]
@@ -764,6 +916,7 @@ mod windows {
             powershell: Program::new(r"C:\nonexistent\powershell.exe", &["-Command", "x"]),
             netsh: Program::new(r"C:\nonexistent\netsh.exe", &[]),
             deadline: WINDOWS_DEADLINE,
+            total: WINDOWS_TOTAL,
         };
         let fw = check_windows(&probe).await;
         assert_eq!(
@@ -773,7 +926,7 @@ mod windows {
                 public_on: None
             }
         );
-        assert!(!HostFirewall::Windows(fw).may_block());
+        assert!(!hint(fw));
     }
 
     #[tokio::test]
@@ -788,7 +941,7 @@ mod windows {
         let fw = check_windows(&probe).await;
         let took = start.elapsed();
         assert_eq!(fw.rule, RuleState::Unknown);
-        assert!(!fw.may_block());
+        assert!(!hint(fw));
         // Without the deadline this takes 60 s.
         assert!(took < Duration::from_secs(30), "{took:?}");
     }
@@ -802,15 +955,21 @@ mod windows {
         ] {
             let fw = check_windows(&shim(dir.path(), body, Duration::from_secs(20))).await;
             assert_eq!(fw.rule, RuleState::Unknown, "{body}");
-            assert!(!fw.may_block());
+            assert!(!hint(fw));
         }
     }
 
+    /// Longest a harness run may take; then it is killed and the test fails.
+    const HARNESS_DEADLINE: Duration = Duration::from_secs(60);
+
     /// Runs `harness` (PowerShell) with the real PowerShell; its stdout.
+    /// Killed (and the test failed) past [`HARNESS_DEADLINE`].
     fn run_harness(dir: &Path, harness: &str, args: &[&str]) -> String {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
         let path = dir.join("harness.ps1");
         std::fs::write(&path, harness).unwrap();
-        let out = std::process::Command::new(powershell())
+        let mut child = Command::new(powershell())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -820,15 +979,37 @@ mod windows {
             ])
             .arg(&path)
             .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
-        assert!(
-            out.status.success(),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        // Read both pipes on their own threads, so a full pipe never blocks
+        // the child; the threads end when the child ends or is killed.
+        let read = |mut pipe: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        };
+        let out = read(Box::new(child.stdout.take().unwrap()));
+        let err = read(Box::new(child.stderr.take().unwrap()));
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > HARNESS_DEADLINE {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("PowerShell harness still running after {HARNESS_DEADLINE:?}; killed");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let stdout = String::from_utf8_lossy(&out.join().unwrap()).replace("\r\n", "\n");
+        let stderr = String::from_utf8_lossy(&err.join().unwrap()).into_owned();
+        assert!(status.success(), "{stdout}\n{stderr}");
         stdout
     }
 
@@ -866,6 +1047,7 @@ function Get-NetFirewallRule {
     'none'    { }
     'ours'    { [pscustomobject]@{ Name = 'Nestwork-Mesh-In'; Group = 'Nestwork'; Enabled = 1 } }
     'foreign' { [pscustomobject]@{ Name = 'Nestwork-Mesh-In'; Group = 'Other'; Enabled = 1 } }
+    'upper'   { [pscustomobject]@{ Name = 'Nestwork-Mesh-In'; Group = 'NESTWORK'; Enabled = 1 } }
     'two'     { [pscustomobject]@{ Name = 'Nestwork-Mesh-In'; Group = 'Nestwork' }; [pscustomobject]@{ Name = 'Nestwork-Mesh-In'; Group = 'Nestwork' } }
     'others'  { [pscustomobject]@{ Name = 'Something-Else'; Group = 'Nestwork' } }
   }
@@ -934,6 +1116,11 @@ $calls | ForEach-Object { $_ }
                 "foreign",
                 "An unrelated firewall rule owns the Nestwork rule name.",
             ),
+            // Group names differ by case only: not ours either.
+            (
+                "upper",
+                "An unrelated firewall rule owns the Nestwork rule name.",
+            ),
             ("two", "Multiple firewall rules own the Nestwork rule name."),
         ] {
             let out = run_shadowed(WINDOWS_RULE_SCRIPT, case);
@@ -953,8 +1140,10 @@ $calls | ForEach-Object { $_ }
             "ok\nget -Name Nestwork-Mesh-In -PolicyStore PersistentStore -ErrorAction \
              SilentlyContinue\nremove Nestwork\n"
         );
-        let out = run_shadowed(WINDOWS_RULE_REMOVE, "foreign");
-        assert!(!out.contains("remove"), "{out}");
+        for case in ["foreign", "upper"] {
+            let out = run_shadowed(WINDOWS_RULE_REMOVE, case);
+            assert!(!out.contains("remove"), "{case}: {out}");
+        }
         let out = run_shadowed(WINDOWS_RULE_REMOVE, "none");
         assert!(out.starts_with("ok\n") && !out.contains("remove"), "{out}");
     }
@@ -966,6 +1155,7 @@ function Get-NetFirewallRule {
     'present'  { [pscustomobject]@{ Name = 'Nestwork-Mesh-In'; Group = 'Nestwork'; Enabled = 1 } }
     'disabled' { [pscustomobject]@{ Name = 'Nestwork-Mesh-In'; Group = 'Nestwork'; Enabled = 2 } }
     'foreign'  { [pscustomobject]@{ Name = 'Nestwork-Mesh-In'; Group = 'Other'; Enabled = 1 } }
+    'upper'    { [pscustomobject]@{ Name = 'Nestwork-Mesh-In'; Group = 'NESTWORK'; Enabled = 1 } }
     'missing'  { Write-Error -Message 'x' -ErrorId 'CmdletizationQuery_NotFound_InstanceID' -Category ObjectNotFound }
     'denied'   { Write-Error -Message 'x' -ErrorId 'HRESULT 0x80041003' -Category PermissionDenied }
     'nocmd'    { Write-Error -Message 'x' -ErrorId 'CommandNotFoundException' -Category ObjectNotFound }
@@ -988,6 +1178,7 @@ foreach ($n in 'Get-NetFirewallRule','Get-NetFirewallProfile','New-Object') {
             ("present", "rule=present public=1"),
             ("disabled", "rule=disabled public=1"),
             ("foreign", "rule=other public=1"),
+            ("upper", "rule=other public=1"),
             ("missing", "rule=missing public=1"),
             // Not the query's not-found: an error, not "missing".
             ("nocmd", "rule=error public=1"),

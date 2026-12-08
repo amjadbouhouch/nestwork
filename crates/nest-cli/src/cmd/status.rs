@@ -21,22 +21,30 @@ pub struct Args {}
 
 pub async fn run(_args: Args) -> anyhow::Result<ExitCode> {
     let admin = RayAdmin::from_env();
-    // This computer's own firewall (read only, bounded child processes)
-    // runs meanwhile; when the command fails early, the runtime drops the
-    // task at exit, which kills what it started (`kill_on_drop`).
-    let host = tokio::spawn(host_fw::check());
-    // The firewall read (an open read, no operator rights) only fills the
-    // ACCESS column: both run at once, each with its own timeout, and a
-    // failed firewall read never fails the command.
-    let (overview, firewall) = tokio::join!(admin.client().overview(), admin.firewall_list(None));
-    let overview = overview?;
+    // The Rayfish firewall read (an open read, no operator rights) only
+    // fills the ACCESS column and runs alongside the overview; a failed
+    // firewall read never fails the command. This computer's own firewall
+    // (read only, bounded child processes) is checked only when this
+    // machine is on a network, so after the overview, still alongside the
+    // firewall read.
+    let first = async {
+        let overview = admin.client().overview().await?;
+        let advice = if overview.networks.is_empty() {
+            None
+        } else {
+            host_fw::check().await.advice()
+        };
+        anyhow::Ok((overview, advice))
+    };
+    let (first, firewall) = tokio::join!(first, admin.firewall_list(None));
+    let (overview, advice) = first?;
     let firewall = firewall.map_err(|e| e.to_string());
-    let host = match host.await {
-        Ok(fw) => {
+    let host = match advice {
+        Some(advice) => {
             let mesh: Vec<Ipv6Addr> = overview.networks.iter().map(|n| n.my_ipv6).collect();
-            host_firewall_text(&fw, &mesh).await
+            Some(host_firewall_text(advice, &mesh).await)
         }
-        Err(_) => None,
+        None => None,
     };
     print!(
         "{}",

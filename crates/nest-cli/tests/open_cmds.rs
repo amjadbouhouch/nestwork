@@ -944,7 +944,7 @@ fn open_shows_the_host_firewall_hint_only_when_the_check_says_so() {
         }
         assert_hint(&text, shown);
         assert_no_name_in_commands(&text, &["home"]);
-        if shown {
+        if shown && hint_line().is_some() {
             // After the warning, set apart by a blank line.
             assert!(text.contains("(network \"home\").\n\n"), "{text}");
         }
@@ -1046,5 +1046,37 @@ fn status_shows_the_host_firewall_hint_once() {
         assert_hint(&text, shown);
         // ("work" is inside "network": substring check, so "home" only.)
         assert_no_name_in_commands(&text, &["home"]);
+    }
+}
+
+#[test]
+fn status_checks_the_host_firewall_only_on_a_network() {
+    for (status, on_a_network) in [(FakeStatus::new(1), false), (two_networks(), true)] {
+        let shims = FwShims::new(Fw::Blocks);
+        let dir = shims.dir();
+        // Each shim leaves a `ran` file next to itself when it runs.
+        let ps = std::fs::read_to_string(dir.join("shim.ps1")).unwrap();
+        std::fs::write(
+            dir.join("shim.ps1"),
+            format!("New-Item -ItemType File -Force -Path (Join-Path $PSScriptRoot 'ran') | Out-Null\n{ps}"),
+        )
+        .unwrap();
+        let sh = std::fs::read_to_string(dir.join("systemctl")).unwrap();
+        std::fs::write(
+            dir.join("systemctl"),
+            format!(": > \"${{0%/*}}/ran\"\n{sh}"),
+        )
+        .unwrap();
+        let ray = daemon(status);
+        let out = run_with_fw(ray.socket(), &["status"], None, Some(&dir));
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let ran = dir.join("ran").exists();
+        assert_eq!(
+            ran,
+            on_a_network && hint_line().is_some(),
+            "{}",
+            stdout(&out)
+        );
+        assert_hint(&stdout(&out), on_a_network);
     }
 }

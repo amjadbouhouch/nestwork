@@ -25,7 +25,7 @@ use nest_core::NestError;
 use nest_core::ray::Overview;
 use nest_core::ray::model::{clean_message, clean_name};
 use nest_core::ray::mutate::{FirewallRule, OpenOutcome, RayAdmin};
-use nest_core::services::host_fw::{self, HostFirewall, Interface, Unit};
+use nest_core::services::host_fw::{self, Advice, Interface};
 use nest_core::services::{self, Access};
 
 use super::share::pick_network;
@@ -81,69 +81,59 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
 
 /// After `open`, `join` or `invite create` opened a network (or found it
 /// open): the [`host_firewall_hint`] after a blank line, or "" when the
-/// check says nothing (or cannot tell). `mesh`: this machine's mesh address
-/// when known; else, only when the Linux hint needs the interface, the
-/// addresses come from Rayfish (none if that read fails: the hint then says
-/// how to check the name).
+/// check gives no advice (also when it cannot tell). `mesh`: this machine's
+/// mesh address when known; else, only for a Linux hint (which names the
+/// interface), the addresses come from Rayfish (none if that read fails:
+/// the hint then says how to check the name).
 pub async fn host_firewall_after_open(admin: &RayAdmin, mesh: Option<Ipv6Addr>) -> String {
-    let fw = host_fw::check().await;
-    if !fw.may_block() {
+    let Some(advice) = host_fw::check().await.advice() else {
         return String::new();
-    }
-    let mesh: Vec<Ipv6Addr> = match (mesh, &fw) {
+    };
+    let mesh: Vec<Ipv6Addr> = match (mesh, advice) {
         (Some(a), _) => vec![a],
-        (None, HostFirewall::Linux(_)) => admin
+        (None, Advice::Linux { .. }) => admin
             .client()
             .overview()
             .await
             .map(|o| o.networks.iter().map(|n| n.my_ipv6).collect())
             .unwrap_or_default(),
-        (None, _) => Vec::new(),
+        (None, Advice::WindowsRule) => Vec::new(),
     };
-    match host_firewall_text(&fw, &mesh).await {
-        Some(hint) => format!("\n{hint}"),
-        None => String::new(),
-    }
+    format!("\n{}", host_firewall_text(advice, &mesh).await)
 }
 
-/// [`host_firewall_hint`] for `fw`, with the Linux interface looked up by
-/// `mesh` (this machine's mesh addresses) only when a Linux hint shows.
-pub async fn host_firewall_text(fw: &HostFirewall, mesh: &[Ipv6Addr]) -> Option<String> {
-    if !fw.may_block() {
-        return None;
-    }
-    let iface = match fw {
-        HostFirewall::Linux(_) => host_fw::interface(mesh).await,
-        _ => Interface::Unchecked,
+/// [`host_firewall_hint`] for `advice`, with the Linux interface looked up
+/// by `mesh` (this machine's mesh addresses).
+pub async fn host_firewall_text(advice: Advice, mesh: &[Ipv6Addr]) -> String {
+    let iface = match advice {
+        Advice::Linux { .. } => host_fw::interface(mesh).await,
+        Advice::WindowsRule => Interface::Unchecked,
     };
-    host_firewall_hint(fw, &iface)
+    host_firewall_hint(advice, &iface)
 }
 
 /// What to say when this computer's own firewall may stop the machines
-/// ([`HostFirewall::may_block`]); `None` otherwise, also when the check
-/// could not tell. Fixed text: no network name, nothing from other machines;
-/// the only variable part is the Linux interface name, which is
-/// `rayfish` + 1-3 digits or the literal `rayfish0`.
-pub fn host_firewall_hint(fw: &HostFirewall, iface: &Interface) -> Option<String> {
-    if !fw.may_block() {
-        return None;
-    }
+/// (`HostFirewall::advice` decides when). Fixed text: no network name,
+/// nothing from other machines; the only variable part is the Linux
+/// interface name, which is `rayfish` + 1-3 digits or the literal
+/// `rayfish0`.
+pub fn host_firewall_hint(advice: Advice, iface: &Interface) -> String {
     let mut out = String::new();
-    match fw {
-        HostFirewall::Windows(_) => {
-            out.push_str(
+    match advice {
+        Advice::WindowsRule => {
+            let _ = write!(
+                out,
                 "Windows Firewall may block your machines: it is on for public networks \
-                 (Rayfish's network is one), and its Nestwork-Mesh-In rule, which lets them \
-                 in, is missing or turned off.\n\
+                 (Windows usually counts Rayfish's network as public), and its {} rule, \
+                 which lets them in, is missing or turned off.\n\
                  To add the rule, run this once in PowerShell opened as Administrator:\n\n",
+                host_fw::RULE_NAME
             );
             for line in host_fw::WINDOWS_RULE_SCRIPT.lines() {
                 let _ = writeln!(out, "    {line}");
             }
         }
-        HostFirewall::Linux(l) => {
-            let ufw = l.ufw == Unit::Active;
-            let firewalld = l.firewalld == Unit::Active;
+        Advice::Linux { ufw, firewalld } => {
             let which = match (ufw, firewalld) {
                 (true, true) => "The ufw and firewalld services are",
                 (true, false) => "The ufw service is",
@@ -174,9 +164,8 @@ pub fn host_firewall_hint(fw: &HostFirewall, iface: &Interface) -> Option<String
                 );
             }
         }
-        HostFirewall::NotChecked => return None,
     }
-    Some(out)
+    out
 }
 
 /// What an open did, for `open`, `join` and `invite create`: `Opened` →
@@ -781,26 +770,17 @@ mod tests {
         assert!(!warning("home").contains("Windows"), "{}", warning("home"));
     }
 
-    use nest_core::services::host_fw::{LinuxFirewall, RuleState, WindowsFirewall};
-
-    fn windows(rule: RuleState, public_on: Option<bool>) -> HostFirewall {
-        HostFirewall::Windows(WindowsFirewall { rule, public_on })
-    }
-
-    fn linux(ufw: Unit, firewalld: Unit) -> HostFirewall {
-        HostFirewall::Linux(LinuxFirewall { ufw, firewalld })
-    }
+    const LINUX_UFW: Advice = Advice::Linux {
+        ufw: true,
+        firewalld: false,
+    };
 
     #[test]
     fn windows_hint_has_the_fixed_script() {
-        let hint = host_firewall_hint(
-            &windows(RuleState::Missing, Some(true)),
-            &Interface::Unchecked,
-        )
-        .unwrap();
+        let hint = host_firewall_hint(Advice::WindowsRule, &Interface::Unchecked);
         let mut want = "Windows Firewall may block your machines: it is on for public networks \
-             (Rayfish's network is one), and its Nestwork-Mesh-In rule, which lets them in, is \
-             missing or turned off.\n\
+             (Windows usually counts Rayfish's network as public), and its Nestwork-Mesh-In \
+             rule, which lets them in, is missing or turned off.\n\
              To add the rule, run this once in PowerShell opened as Administrator:\n\n"
             .to_owned();
         for line in host_fw::WINDOWS_RULE_SCRIPT.lines() {
@@ -823,21 +803,29 @@ mod tests {
     fn linux_hints_name_the_checked_interface() {
         let iface = Interface::Checked("rayfish3".into());
         assert_eq!(
-            host_firewall_hint(&linux(Unit::Active, Unit::Inactive), &iface).unwrap(),
+            host_firewall_hint(LINUX_UFW, &iface),
             "The ufw service is active on this computer and may block your machines \
              (Nestwork can't read firewall rules without root).\n\
              To let them in, run:\n    \
              sudo ufw allow in on rayfish3\n"
         );
+        let firewalld = Advice::Linux {
+            ufw: false,
+            firewalld: true,
+        };
         assert_eq!(
-            host_firewall_hint(&linux(Unit::Unknown, Unit::Active), &iface).unwrap(),
+            host_firewall_hint(firewalld, &iface),
             "The firewalld service is active on this computer and may block your machines \
              (Nestwork can't read firewall rules without root).\n\
              To let them in, run:\n    \
              sudo firewall-cmd --permanent --zone=trusted --add-interface=rayfish3 && sudo \
              firewall-cmd --reload\n"
         );
-        let both = host_firewall_hint(&linux(Unit::Active, Unit::Active), &iface).unwrap();
+        let both = Advice::Linux {
+            ufw: true,
+            firewalld: true,
+        };
+        let both = host_firewall_hint(both, &iface);
         assert!(
             both.starts_with("The ufw and firewalld services are active"),
             "{both}"
@@ -855,8 +843,7 @@ mod tests {
 
     #[test]
     fn linux_hint_falls_back_to_rayfish0_and_says_how_to_check() {
-        let hint = host_firewall_hint(&linux(Unit::Active, Unit::Inactive), &Interface::Unchecked)
-            .unwrap();
+        let hint = host_firewall_hint(LINUX_UFW, &Interface::Unchecked);
         assert!(
             hint.ends_with(
                 "    sudo ufw allow in on rayfish0\n\
@@ -867,44 +854,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn no_hint_unless_the_check_says_it_may_block() {
-        for fw in [
-            HostFirewall::NotChecked,
-            windows(RuleState::Present, Some(true)),
-            windows(RuleState::Missing, Some(false)),
-            windows(RuleState::Missing, None),
-            windows(RuleState::Unknown, Some(true)),
-            windows(RuleState::Unknown, None),
-            linux(Unit::Inactive, Unit::Inactive),
-            linux(Unit::Unknown, Unit::Unknown),
-            linux(Unit::Inactive, Unit::Unknown),
-        ] {
-            for iface in [Interface::Unchecked, Interface::Checked("rayfish0".into())] {
-                assert_eq!(host_firewall_hint(&fw, &iface), None, "{fw:?}");
-            }
-        }
-    }
-
     /// The real check of this computer, read only and unelevated, printed
     /// with its hint: `cargo test -p nest-cli real_host_firewall_check --
     /// --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "reads this computer's real firewall (read only, never elevated); run by hand"]
     async fn real_host_firewall_check() {
-        #[cfg(windows)]
-        let fw =
-            HostFirewall::Windows(host_fw::check_windows(&host_fw::WindowsProbe::system()).await);
-        #[cfg(target_os = "linux")]
-        let fw =
-            HostFirewall::Linux(host_fw::check_linux(&host_fw::LinuxProbe::system().await).await);
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let fw = HostFirewall::NotChecked;
+        let fw = host_fw::check_system().await;
         let iface = host_fw::interface_from(std::path::Path::new("/proc/net/if_inet6"), &[]).await;
         eprintln!("check: {fw:?}");
         eprintln!(
             "hint:\n{}",
-            host_firewall_hint(&fw, &iface).unwrap_or_else(|| "(none)\n".into())
+            fw.advice()
+                .map_or_else(|| "(none)\n".into(), |a| host_firewall_hint(a, &iface))
         );
     }
 
@@ -913,11 +875,14 @@ mod tests {
         // The hints take no network name at all; none of the fixed words is
         // one either (a network may be called `home` or `rayfish0`, but the
         // interface name comes from this machine, checked).
-        for fw in [
-            windows(RuleState::Missing, Some(true)),
-            linux(Unit::Active, Unit::Active),
+        for advice in [
+            Advice::WindowsRule,
+            Advice::Linux {
+                ufw: true,
+                firewalld: true,
+            },
         ] {
-            let hint = host_firewall_hint(&fw, &Interface::Unchecked).unwrap();
+            let hint = host_firewall_hint(advice, &Interface::Unchecked);
             assert_no_name_in_commands(&hint);
             assert!(!hint.contains(HOSTILE), "{hint}");
         }

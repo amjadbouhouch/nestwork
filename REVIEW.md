@@ -26,6 +26,8 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `Cargo.toml` | dependency pins (supply chain: `ray-proto` git tag, Tauri, qrcode) |
 | `crates/nest-ui/src/install.rs` | the script root runs; pinned Rayfish binary hashes |
 | `crates/nest-app/src/privileged.rs` | runs that script with administrator privileges |
+| `crates/nest-core/src/services/host_fw.rs` | the Windows firewall-rule scripts an elevated PowerShell runs (user, `install.ps1`); spawns read-only checks |
+| `crates/nest-core/examples/windows_rule_*.rs` | print those scripts for the installer |
 | `crates/nest-app/src/commands/**` | webview → Rust boundary (invite codes, approvals) |
 | `crates/nest-app/build.rs` | `APP_COMMANDS`: which commands need a capability grant |
 | `crates/nest-app/tauri.conf.json` | CSP, local-only frontend |
