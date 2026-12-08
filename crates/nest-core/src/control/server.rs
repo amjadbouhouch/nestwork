@@ -23,8 +23,11 @@
 //!
 //! Windows (X-W1): the control endpoint is a named pipe ([`bind_pipe`],
 //! `transport::pipe`): random name, first-instance flag, a DACL for the
-//! current user and SYSTEM, remote clients rejected, and `{ name, pid }` in
-//! `run/control.pipe`. The DACL replaces the per-connection uid check. The same
+//! current user and SYSTEM, remote clients rejected, and `{ name, pid, proof }`
+//! in `run/control.pipe`. The DACL replaces the per-connection uid check. Every
+//! accepted connection is first sent the engine's proof ([`serve_control`],
+//! busy notices too), so a client knows it reached this engine before it
+//! sends anything (`transport::pipe::Proof`). The same
 //! [`accept_loop`], connection cap, frame caps and timeouts serve it. No link
 //! socket yet (X-W3): [`bind_socket`] returns `Unsupported`. The locks and
 //! `run/` checks work as on Unix, with Windows' private-dir rules
@@ -48,6 +51,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Paths;
+#[cfg(windows)]
+use crate::control::transport::pipe::Proof;
 use crate::control::transport::{Listener, Stream};
 use crate::control::{
     ControlError, ControlRequest, ControlResponse, MAX_REQUEST, MAX_RESPONSE, frame_bytes,
@@ -446,12 +451,12 @@ pub async fn bind_socket(path: &Path) -> Result<BoundSocket> {
 }
 
 /// Windows: create the control pipe `name` (first instance, our DACL,
-/// `transport::pipe`), then write `{ name, our pid }` to
+/// `transport::pipe`), then write `{ name, our pid, proof }` to
 /// [`Paths::control_pipe`] (`run/` already prepared). Refused when the pipe
 /// exists already. The record is written only once the pipe exists, so a
 /// client that reads it finds the pipe.
 #[cfg(windows)]
-pub async fn bind_pipe(paths: &Paths, name: &str) -> Result<BoundSocket> {
+pub async fn bind_pipe(paths: &Paths, name: &str, proof: Proof) -> Result<BoundSocket> {
     use crate::control::transport::pipe::PipeRecord;
 
     let listener = Listener::bind(name).await?;
@@ -459,6 +464,7 @@ pub async fn bind_pipe(paths: &Paths, name: &str) -> Result<BoundSocket> {
     let record = PipeRecord {
         name: name.to_owned(),
         pid: std::process::id(),
+        proof,
     };
     let at = path.clone();
     tokio::task::spawn_blocking(move || record.write(&at))
@@ -569,14 +575,14 @@ const BUSY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// synchronous `try_write` (as on Unix) always gets `WouldBlock`. At most
 /// [`BUSY_WRITERS`] notices at once, each for at most [`BUSY_WRITE_TIMEOUT`];
 /// beyond that the connection is just closed. The task is in the accept
-/// loop's set, so a shutdown aborts it.
+/// loop's set, so a shutdown aborts it. (Generic so a test can hand it a
+/// writer that never finishes; tokio copies a pipe write and completes it
+/// at once.)
 #[cfg(windows)]
-fn send_busy_later(
-    stream: Stream,
-    bytes: &[u8],
-    writers: &Arc<Semaphore>,
-    tasks: &mut JoinSet<()>,
-) {
+fn send_busy_later<S>(stream: S, bytes: &[u8], writers: &Arc<Semaphore>, tasks: &mut JoinSet<()>)
+where
+    S: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let Ok(writer) = writers.clone().try_acquire_owned() else {
         return;
     };
@@ -594,9 +600,25 @@ pub(crate) fn busy_frame() -> Vec<u8> {
     frame_bytes(&ControlResponse::Error(ControlError::busy()), MAX_RESPONSE).unwrap_or_default()
 }
 
+/// Windows: what a refused control connection is sent: the proof (as on
+/// every connection), then the "busy" answer.
+#[cfg(windows)]
+pub(crate) fn busy_reply(proof: &Proof) -> Vec<u8> {
+    [proof.as_bytes().as_slice(), &busy_frame()].concat()
+}
+
+/// Windows: send the engine's proof, first thing on a control connection.
+/// `false`: not sent within `timeout` (the connection is then closed).
+#[cfg(windows)]
+async fn send_proof(stream: &mut Stream, proof: &Proof, timeout: Duration) -> bool {
+    let write = tokio::io::AsyncWriteExt::write_all(stream, proof.as_bytes());
+    matches!(tokio::time::timeout(timeout, write).await, Ok(Ok(())))
+}
+
 /// Serve one control connection: request → [`Engine::handle`] → response,
 /// until EOF, a read timeout, or a frame that is oversize or does not decode
-/// (then the connection is closed without a reply).
+/// (then the connection is closed without a reply). Windows: the engine's
+/// proof goes out first.
 pub(crate) async fn serve_control(
     mut stream: Stream,
     engine: Engine,
@@ -604,6 +626,11 @@ pub(crate) async fn serve_control(
     stats: Arc<ServerStats>,
 ) {
     let _active = engine.activity();
+    #[cfg(windows)]
+    if !send_proof(&mut stream, engine.control_proof(), limits.write_timeout).await {
+        tracing::debug!("control: proof not sent in time; closing");
+        return;
+    }
     loop {
         let body = match tokio::time::timeout(
             limits.read_timeout,
@@ -1019,13 +1046,18 @@ mod windows_tests {
         private_fs::ensure_private_dir(paths.home()).unwrap();
         prepare_run_dir_owned(&paths.run_dir(), private_fs::current_owner()).unwrap();
         let name = random_name().unwrap();
-        let b = bind_pipe(&paths, &name).await.unwrap();
+        let proof = Proof::random().unwrap();
+        let b = bind_pipe(&paths, &name, proof).await.unwrap();
         let rec = PipeRecord::read(&paths.control_pipe()).unwrap().unwrap();
         assert_eq!(rec.name, name);
         assert_eq!(rec.pid, std::process::id());
+        assert!(rec.proof.matches(proof.as_bytes()));
 
         // The same name again: refused, and the record is not touched.
-        let err = bind_pipe(&paths, &name).await.unwrap_err().to_string();
+        let err = bind_pipe(&paths, &name, Proof::random().unwrap())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("another process already has a pipe"), "{err}");
         assert_eq!(
             PipeRecord::read(&paths.control_pipe()).unwrap(),
@@ -1037,6 +1069,7 @@ mod windows_tests {
         let newer = PipeRecord {
             name: random_name().unwrap(),
             pid: rec.pid,
+            proof: Proof::random().unwrap(),
         };
         newer.write(&paths.control_pipe()).unwrap();
         file.remove().await;
@@ -1044,5 +1077,63 @@ mod windows_tests {
         rec.write(&paths.control_pipe()).unwrap();
         b.close().await;
         assert!(!paths.control_pipe().exists());
+    }
+    /// S1: at most `BUSY_WRITERS` "busy" notices are written at once, each
+    /// cut at `BUSY_WRITE_TIMEOUT`; extra connections are closed at once.
+    /// The writers here never finish (a 1-byte buffer nobody reads), which a
+    /// pipe write does not show: tokio completes it at once.
+    #[tokio::test]
+    async fn busy_writers_are_capped_and_cut_at_their_timeout() {
+        use tokio::io::AsyncReadExt;
+
+        let writers = Arc::new(Semaphore::new(BUSY_WRITERS));
+        let mut tasks = JoinSet::new();
+        let notice = vec![0x42u8; 64];
+        let mut clients = Vec::new();
+        let t = std::time::Instant::now();
+        for _ in 0..BUSY_WRITERS + 4 {
+            let (server_end, client_end) = tokio::io::duplex(1);
+            send_busy_later(server_end, &notice, &writers, &mut tasks);
+            clients.push(client_end);
+        }
+        assert_eq!(tasks.len(), BUSY_WRITERS, "one writer per allowed notice");
+        assert_eq!(writers.available_permits(), 0);
+
+        // The extras were closed without a byte.
+        for c in &mut clients[BUSY_WRITERS..] {
+            let mut b = [0u8; 1];
+            let n = tokio::time::timeout(Duration::from_millis(500), c.read(&mut b))
+                .await
+                .expect("an extra connection was kept open")
+                .unwrap();
+            assert_eq!(n, 0, "an extra connection got a notice");
+        }
+        // The writers are still at it (well before their timeout).
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            t.elapsed() < BUSY_WRITE_TIMEOUT,
+            "slow machine: {:?}",
+            t.elapsed()
+        );
+        assert_eq!(tasks.len(), BUSY_WRITERS);
+        assert!(tasks.try_join_next().is_none(), "a writer ended early");
+
+        // Each is cut at its timeout, and the slots are free again.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await
+        .expect("a busy writer outlived its timeout");
+        assert!(t.elapsed() >= BUSY_WRITE_TIMEOUT, "{:?}", t.elapsed());
+        assert!(t.elapsed() < BUSY_WRITE_TIMEOUT * 3, "{:?}", t.elapsed());
+        assert_eq!(writers.available_permits(), BUSY_WRITERS);
+        for c in &mut clients[..BUSY_WRITERS] {
+            let mut got = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), c.read_to_end(&mut got))
+                .await
+                .expect("a cut writer kept its connection")
+                .unwrap();
+            assert!(got.len() < notice.len(), "the write was not cut");
+        }
     }
 }

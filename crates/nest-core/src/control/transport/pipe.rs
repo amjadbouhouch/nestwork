@@ -16,21 +16,29 @@
 //! - **remote clients rejected** (`accept_remote: false` →
 //!   `PIPE_REJECT_REMOTE_CLIENTS`, `named_pipe/listener/create_instance.rs`
 //!   `pipe_mode`);
-//! - **who serves it**: the engine writes `{ name, pid }` to `run/control.pipe`
-//!   (msgpack named map, private file, [`PipeRecord`]). A client opens only a
-//!   pipe whose name passes [`is_valid_name`] (always local: `\\.\pipe\`, so
-//!   never an SMB path) and sends nothing until
-//!   [`Stream::server_process_id`] equals that pid (`control::client`). A
-//!   process that took the name of a dead engine is not the pid in the file.
+//! - **who serves it**: the engine writes `{ name, pid, proof }` to
+//!   `run/control.pipe` (msgpack named map, private file, [`PipeRecord`]);
+//!   `proof` is 32 random bytes per start ([`Proof`]). On every connection the
+//!   engine first sends the proof (`server::serve_control`, and before a busy
+//!   notice). A client opens only a pipe whose name passes [`is_valid_name`]
+//!   (always local: `\\.\pipe\`, so never an SMB path) and sends nothing until
+//!   the pipe's server pid ([`Stream::server_process_id`]) equals the record's
+//!   and the first 32 bytes it reads equal the record's proof
+//!   (`control::client`). Only the user can read the record, so a process that
+//!   took a dead engine's pipe name, even one that got the dead engine's pid
+//!   (Windows reuses pids), cannot send the proof.
 //!
 //! The DACL is the boundary on the server side: there is no per-connection
 //! uid check as on Unix (`server::Boundary::allows`).
 //!
-//! Client impersonation: `interprocess` opens the client end without
-//! `SECURITY_SQOS_PRESENT`, so a server could impersonate the client once the
-//! client has written to the pipe. The client writes only after the pid check;
-//! and without `SeImpersonatePrivilege` a server of another user gets only an
-//! identification-level token.
+//! Client impersonation: the client end is opened with std's
+//! `security_qos_flags(SECURITY_IDENTIFICATION)` ([`Stream::connect`]; std adds
+//! `SECURITY_SQOS_PRESENT`), as tokio's named pipe client does by default. The
+//! token a pipe server can take from the client is captured at open time, so
+//! this is what keeps any server (whatever its privileges) from acting as the
+//! user: it may learn who the client is, not act as it. `interprocess`'s own
+//! client open sets no quality of service (the default is impersonation), so
+//! it is not used for clients.
 //!
 //! Flushing: `interprocess`'s `flush` (and its drop of a stream with unflushed
 //! writes) calls `FlushFileBuffers`, which blocks a thread until the other end
@@ -42,13 +50,14 @@
 
 use std::borrow::Cow;
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use interprocess::ConnectWaitMode;
 use interprocess::os::windows::named_pipe::tokio::{DuplexPipeStream, PipeListener};
 use interprocess::os::windows::named_pipe::{PipeListenerOptions, PipeMode, pipe_mode};
 use interprocess::os::windows::security_descriptor::SecurityDescriptor;
@@ -71,6 +80,15 @@ const ERROR_ACCESS_DENIED: i32 = 5;
 /// `ERROR_PIPE_BUSY` (winerror.h): the pipe exists and has no free instance.
 const ERROR_PIPE_BUSY: i32 = 231;
 
+/// `FILE_FLAG_OVERLAPPED` (winbase.h): tokio drives the client end with
+/// overlapped I/O.
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+/// `SECURITY_IDENTIFICATION` (winbase.h, `SecurityIdentification << 16`):
+/// the pipe server may identify the client, not impersonate it.
+const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+/// Pause between two opens of a busy pipe (all instances taken).
+const BUSY_RETRY: Duration = Duration::from_millis(10);
+
 /// `CREATE_NO_WINDOW` (winbase.h): run `whoami.exe` without a console window
 /// (the engine may run without one).
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -79,11 +97,12 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WHOAMI_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most `whoami.exe` output read (one CSV line is under 300 bytes).
 const MAX_WHOAMI_OUTPUT: u64 = 4096;
-/// Longest SID string (`SECURITY_MAX_SID_STRING_CHARACTERS`, 187, with margin
-/// for nothing: longer is refused).
+/// Longest SID string accepted: `SECURITY_MAX_SID_STRING_CHARACTERS` (187,
+/// winnt.h), the longest any valid SID can print as. Anything longer is not
+/// a SID and is refused before it reaches [`sddl`].
 const MAX_SID_LEN: usize = 187;
 
-/// Largest `run/control.pipe` read (the record is under 100 bytes).
+/// Largest `run/control.pipe` read (the record is under 200 bytes).
 pub(crate) const MAX_RECORD: u64 = 1024;
 
 /// A fresh pipe name: [`PIPE_PREFIX`] + 16 random bytes in hex.
@@ -302,9 +321,11 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// Open the engine pipe `name`, waiting at most `timeout` for a free
-    /// instance. Refuses a name that is not an engine pipe name. `NotFound`:
-    /// no such pipe (no engine). Nothing is written.
+    /// Open the engine pipe `name` as a client that the server may identify
+    /// but not impersonate (module docs), retrying a busy pipe until
+    /// `timeout` (then `TimedOut`). Refuses a name that is not an engine pipe
+    /// name. `NotFound`: no such pipe (no engine); `PermissionDenied`: its
+    /// DACL shuts us out. Nothing is written.
     pub async fn connect(name: &str, timeout: Duration) -> io::Result<Self> {
         if !is_valid_name(name) {
             return Err(io::Error::new(
@@ -312,16 +333,29 @@ impl Stream {
                 invalid_name(name).to_string(),
             ));
         }
-        let path = U16CString::from_str(name)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipe name has a NUL"))?;
-        // `Timeout` bounds the blocking wait for a busy pipe too (a
-        // `spawn_blocking` loop around `WaitNamedPipeW`), not just this future.
-        let inner = DuplexPipeStream::<pipe_mode::Bytes>::connect_by_path_with_wait_mode(
-            path.as_ucstr(),
-            ConnectWaitMode::Timeout(timeout),
-        )
-        .await?;
-        Ok(Self { inner })
+        let deadline = Instant::now() + timeout;
+        loop {
+            // `CreateFileW` on a pipe does not wait: a busy pipe fails at once.
+            match open_client(name) {
+                Ok(file) => {
+                    let inner =
+                        DuplexPipeStream::<pipe_mode::Bytes>::try_from(OwnedHandle::from(file))
+                            .map_err(|e| io::Error::other(format!("cannot use the pipe: {e}")))?;
+                    return Ok(Self { inner });
+                }
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("the pipe stayed busy for {timeout:?}"),
+                        ));
+                    }
+                    tokio::time::sleep(left.min(BUSY_RETRY)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Process id of the server end (the engine, for a client).
@@ -341,6 +375,17 @@ impl Stream {
         let mut r = &self.inner;
         let _ = r.read(&mut b).await;
     }
+}
+
+/// Open the client end of pipe `name`: read and write, overlapped (for
+/// tokio), identification-only quality of service. Safe std API.
+fn open_client(name: &str) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(name)
 }
 
 impl Drop for Stream {
@@ -380,7 +425,50 @@ impl AsyncWrite for Stream {
     }
 }
 
-/// `run/control.pipe`: which pipe the engine serves and its pid.
+/// Bytes in a [`Proof`].
+pub const PROOF_LEN: usize = 32;
+
+/// What the engine sends first on every connection to show it wrote the
+/// record: 32 random bytes per engine start, stored only in the private
+/// record. Never logged or shown (its `Debug` hides it).
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Proof([u8; PROOF_LEN]);
+
+impl Proof {
+    /// A fresh proof from the OS random source.
+    pub fn random() -> Result<Self> {
+        let mut b = [0u8; PROOF_LEN];
+        os_random(&mut b)?;
+        Ok(Self(b))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; PROOF_LEN] {
+        &self.0
+    }
+
+    /// Does `got` equal this proof? Constant time: every byte is looked at
+    /// whatever the first difference.
+    pub fn matches(&self, got: &[u8; PROOF_LEN]) -> bool {
+        let diff = self
+            .0
+            .iter()
+            .zip(got.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        std::hint::black_box(diff) == 0
+    }
+}
+
+impl std::fmt::Debug for Proof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Proof(..)")
+    }
+}
+
+/// `run/control.pipe`: which pipe the engine serves, its pid and its proof.
+///
+/// `proof` is required (no `#[serde(default)]`): a record without it, or with
+/// another length, is damaged. Records exist only from this version on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipeRecord {
     /// The pipe's name ([`is_valid_name`]).
@@ -388,6 +476,8 @@ pub struct PipeRecord {
     /// The engine's process id; the client requires the pipe's server pid
     /// to be this one.
     pub pid: u32,
+    /// What the engine sends first on every connection ([`Proof`]).
+    pub proof: Proof,
 }
 
 impl PipeRecord {
@@ -624,12 +714,22 @@ mod tests {
         let rec = PipeRecord {
             name: random_name().unwrap(),
             pid: 42,
+            proof: Proof::random().unwrap(),
         };
         rec.write(&path).unwrap();
         assert_eq!(PipeRecord::read(&path).unwrap(), Some(rec.clone()));
         // A msgpack named map.
         let raw = std::fs::read(&path).unwrap();
         assert!(raw.windows(4).any(|w| w == b"name"), "{raw:?}");
+        // The proof is never shown.
+        let shown = format!("{rec:?}");
+        assert!(shown.contains("Proof(..)"), "{shown}");
+        let hex: String = rec.proof.as_bytes()[..4]
+            .iter()
+            .map(|b| format!("{b}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(!shown.contains(&hex), "{shown}");
         PipeRecord::remove_if_named(&path, &random_name().unwrap());
         assert!(path.exists(), "another engine's record stays");
         PipeRecord::remove_if_named(&path, &rec.name);
@@ -643,6 +743,7 @@ mod tests {
         let not_ours = PipeRecord {
             name: r"\\server\pipe\x".into(),
             pid: 1,
+            proof: Proof::random().unwrap(),
         };
         let bytes = rmp_serde::to_vec_named(&not_ours).unwrap();
         for body in [b"\xc1garbage".to_vec(), Vec::new(), bytes] {
@@ -658,5 +759,192 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let msg = PipeRecord::read(&path).unwrap_err().to_string();
         assert!(msg.contains("not a regular file"), "{msg}");
+    }
+    /// I2 (d): a record without the proof, or with a proof of another
+    /// length, is damaged: never a record to trust with the pid alone.
+    #[test]
+    fn record_without_a_proof_or_with_a_wrong_length_is_damaged() {
+        #[derive(Serialize)]
+        struct Old {
+            name: String,
+            pid: u32,
+        }
+        #[derive(Serialize)]
+        struct Odd {
+            name: String,
+            pid: u32,
+            proof: Vec<u8>,
+        }
+        let (_t, run) = run_dir();
+        let path = run.join("control.pipe");
+        let name = random_name().unwrap();
+        let mut bodies = vec![
+            rmp_serde::to_vec_named(&Old {
+                name: name.clone(),
+                pid: 1,
+            })
+            .unwrap(),
+        ];
+        for len in [0, 1, PROOF_LEN - 1, PROOF_LEN + 1, 64] {
+            bodies.push(
+                rmp_serde::to_vec_named(&Odd {
+                    name: name.clone(),
+                    pid: 1,
+                    proof: vec![7; len],
+                })
+                .unwrap(),
+            );
+        }
+        for body in bodies {
+            std::fs::write(&path, &body).unwrap();
+            let msg = PipeRecord::read(&path).unwrap_err().to_string();
+            assert!(msg.contains("damaged"), "{} bytes: {msg}", body.len());
+        }
+        // The control: the same shape with 32 bytes reads.
+        let ok = rmp_serde::to_vec_named(&Odd {
+            name: name.clone(),
+            pid: 1,
+            proof: vec![7; PROOF_LEN],
+        })
+        .unwrap();
+        std::fs::write(&path, &ok).unwrap();
+        let rec = PipeRecord::read(&path).unwrap().unwrap();
+        assert!(rec.proof.matches(&[7; PROOF_LEN]));
+    }
+
+    #[test]
+    fn proofs_are_random_and_match_only_themselves() {
+        let a = Proof::random().unwrap();
+        let b = Proof::random().unwrap();
+        assert_ne!(a.as_bytes(), b.as_bytes());
+        assert!(a.matches(a.as_bytes()));
+        assert!(!a.matches(b.as_bytes()));
+        for i in [0, 17, PROOF_LEN - 1] {
+            let mut near = *a.as_bytes();
+            near[i] ^= 1;
+            assert!(!a.matches(&near), "one bit off at {i}");
+        }
+        assert_eq!(format!("{a:?}"), "Proof(..)");
+    }
+
+    /// The pipe server, on a thread of its own (impersonation is per
+    /// thread): accept one client, read its one byte, impersonate it, and
+    /// open `probe` as the client. Returns that open's OS error, if any.
+    fn impersonating_server(name: &str, probe: PathBuf) -> std::thread::JoinHandle<Option<i32>> {
+        use std::io::Read as _;
+
+        let mut opts = PipeListenerOptions::new();
+        opts.path = Cow::Owned(U16CString::from_str(name).unwrap());
+        opts.mode = PipeMode::Bytes;
+        opts.accept_remote = false;
+        let listener = opts.create_duplex::<pipe_mode::Bytes>().unwrap();
+        std::thread::spawn(move || {
+            let mut conn = listener.accept().unwrap();
+            // A server impersonates the sender of the last message it read.
+            let mut b = [0u8; 1];
+            conn.read_exact(&mut b).unwrap();
+            let guard = conn.impersonate_client().unwrap();
+            let opened = std::fs::File::open(&probe);
+            drop(guard);
+            opened.err().map(|e| e.raw_os_error().unwrap_or(-1))
+        })
+    }
+
+    /// I1: what a pipe server can do with our client end. With the
+    /// identification level ([`open_client`]) it can impersonate us only to
+    /// learn who we are: opening a file as us fails with
+    /// `ERROR_BAD_IMPERSONATION_LEVEL`. The control: `interprocess`'s own
+    /// client open (no quality of service) lets the same server open the
+    /// file as us. Our own user and a file in our temp dir: nothing leaves
+    /// this account.
+    #[test]
+    fn a_pipe_server_can_identify_our_client_but_not_act_as_it() {
+        use std::io::Write as _;
+
+        use interprocess::os::windows::named_pipe::DuplexPipeStream as SyncStream;
+
+        /// `ERROR_BAD_IMPERSONATION_LEVEL` (winerror.h).
+        const ERROR_BAD_IMPERSONATION_LEVEL: i32 = 1346;
+
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let probe = t.path().join("probe");
+        std::fs::write(&probe, b"x").unwrap();
+
+        // Ours: identification only.
+        let name = random_name().unwrap();
+        let server = impersonating_server(&name, probe.clone());
+        let mut ours = open_client(&name).unwrap();
+        ours.write_all(b"?").unwrap();
+        assert_eq!(
+            server.join().unwrap(),
+            Some(ERROR_BAD_IMPERSONATION_LEVEL),
+            "the server acted as our client"
+        );
+
+        // The control: interprocess's client, impersonation level.
+        let name = random_name().unwrap();
+        let server = impersonating_server(&name, probe.clone());
+        let mut theirs =
+            SyncStream::<pipe_mode::Bytes>::connect_by_path(U16CString::from_str(&name).unwrap())
+                .unwrap();
+        theirs.write_all(b"?").unwrap();
+        assert_eq!(
+            server.join().unwrap(),
+            None,
+            "the control should let the server open the file as us"
+        );
+    }
+
+    /// I1: `Stream::connect` uses the identification-level open and still
+    /// carries bytes both ways (tokio, overlapped).
+    #[tokio::test]
+    async fn connect_round_trips_over_the_identification_level_open() {
+        let name = random_name().unwrap();
+        let l = Listener::bind(&name).await.unwrap();
+        let (c, s) = tokio::join!(Stream::connect(&name, Duration::from_secs(2)), l.accept());
+        let (mut c, (mut s, ())) = (c.unwrap(), s.unwrap());
+        c.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+        s.write_all(b"pong").await.unwrap();
+        c.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"pong");
+        assert_eq!(c.server_process_id().unwrap(), std::process::id());
+        assert_eq!(s.client_process_id().unwrap(), std::process::id());
+    }
+
+    /// I1: a pipe with no free instance is retried until the deadline, then
+    /// `TimedOut` (which the client reports as a timeout); an instance that
+    /// frees up within the deadline is taken.
+    #[tokio::test]
+    async fn busy_pipe_is_retried_until_the_deadline() {
+        let name = random_name().unwrap();
+        let l = Listener::bind(&name).await.unwrap();
+        // The only instance: taken by a client the engine has not accepted.
+        let _first = Stream::connect(&name, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let wait = Duration::from_millis(300);
+        let t = Instant::now();
+        let err = Stream::connect(&name, wait).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(t.elapsed() >= wait, "gave up early: {:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+
+        // `accept` takes the first client and makes the next instance.
+        let second = tokio::spawn({
+            let name = name.clone();
+            async move { Stream::connect(&name, Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!second.is_finished(), "the pipe was not busy");
+        let _accepted = l.accept().await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(second.is_ok(), "{second:?}");
     }
 }

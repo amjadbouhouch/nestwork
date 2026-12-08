@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows: the Nestwork engine runs (`nestwork daemon`), and `nestwork engine status`, `pending`,
   `approve`, `deny`, `revoke` and `machines` talk to it. Only your own Windows account can reach
   it: its control pipe has a random name, admits only you (and SYSTEM), refuses network clients,
-  and the commands check that the pipe really belongs to your engine before sending anything.
+  and the commands check that the pipe really belongs to your engine (it must send a secret from
+  your private run directory) before sending anything; no pipe server can act as you.
   Clipboard and services with other machines are not on Windows yet.
 - Windows terminal and clipboard: in `nestwork shell`, arrows, Home/End, function keys, Ctrl and
   Alt keys and any Unicode text reach the remote shell as a Unix terminal sends them, window

@@ -2,9 +2,10 @@
 //! Windows twins of the control-boundary tests in `engine.rs` and
 //! `engine_view.rs` (Unix sockets there). No Rayfish, no network, no admin.
 //!
-//! The client-side checks (impostor pid, stale or damaged `run/control.pipe`)
-//! are unit tests in `control/client.rs`; the pipe itself (DACL, remote
-//! clients, first instance) in `control/transport/pipe.rs`.
+//! The client-side checks (impostor pid or proof, stale or damaged
+//! `run/control.pipe`) are unit tests in `control/client.rs`; the pipe itself
+//! (DACL, remote clients, first instance, identification-level client) in
+//! `control/transport/pipe.rs`.
 
 #![cfg(windows)]
 
@@ -12,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use nest_core::NestError;
-use nest_core::control::transport::pipe::{Listener, PIPE_PREFIX, Stream, random_name};
+use nest_core::control::transport::pipe::{Listener, PIPE_PREFIX, PROOF_LEN, Stream, random_name};
 use nest_core::control::{ControlClient, ControlRequest, ControlResponse};
 use nest_core::engine::{Engine, EngineHandle};
 use nest_core::link::codec::{decode, encode};
@@ -36,12 +37,32 @@ fn frame(body: &[u8]) -> Vec<u8> {
     v
 }
 
-/// A raw connection to `engine`'s pipe.
+/// The pipe record as the client reads it (msgpack named map).
+#[derive(serde::Deserialize)]
+struct Record {
+    name: String,
+    pid: u32,
+    proof: Vec<u8>,
+}
+
+fn record(engine: &Engine) -> Record {
+    decode(&std::fs::read(engine.paths().control_pipe()).unwrap()).unwrap()
+}
+
+/// A raw connection to `engine`'s pipe, past the engine's proof (checked:
+/// the first 32 bytes are the record's).
 async fn connect(engine: &Engine) -> Stream {
     let name = engine.control_endpoint().to_str().unwrap().to_owned();
-    Stream::connect(&name, Duration::from_secs(5))
+    let mut s = Stream::connect(&name, Duration::from_secs(5))
         .await
-        .unwrap()
+        .unwrap();
+    let mut proof = [0u8; PROOF_LEN];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut proof))
+        .await
+        .expect("no proof from the engine")
+        .unwrap();
+    assert_eq!(proof.as_slice(), record(engine).proof.as_slice());
+    s
 }
 
 /// Read until EOF (or 5 s); returns what arrived.
@@ -65,15 +86,12 @@ async fn recv(s: &mut Stream) -> ControlResponse {
     decode(&body).unwrap()
 }
 
-/// The pipe record's pid, as the client reads it (msgpack named map).
+/// The pipe record's pid; its name is the engine's pipe and its proof 32
+/// bytes.
 fn record_pid(e: &TestEngine) -> u32 {
-    #[derive(serde::Deserialize)]
-    struct Record {
-        name: String,
-        pid: u32,
-    }
-    let r: Record = decode(&std::fs::read(e.paths().control_pipe()).unwrap()).unwrap();
+    let r = record(e.engine());
     assert_eq!(r.name, e.engine().control_endpoint().to_str().unwrap());
+    assert_eq!(r.proof.len(), PROOF_LEN);
     r.pid
 }
 
@@ -89,7 +107,7 @@ async fn status_and_pending_round_trip_over_the_pipe() {
     assert_eq!(st.fingerprint, e.fingerprint());
     assert_eq!(st.pid, std::process::id());
     assert_eq!(st.control_socket.to_str(), Some(name.as_str()));
-    assert!(st.link_socket.as_os_str().is_empty(), "no link socket yet");
+    assert_eq!(st.link_socket, None, "no link socket yet");
     assert!(!st.rayfish.reachable, "no Rayfish in tests");
     assert_eq!((st.approved, st.pending), (0, 0));
     assert!(c.pending().await.unwrap().is_empty());
@@ -302,6 +320,71 @@ async fn the_33rd_concurrent_control_connection_is_refused_cleanly() {
     })
     .await;
     ControlClient::new(e.paths()).status().await.unwrap();
+}
+
+/// S1: a burst of extra connections over the cap (8 at once, more than the
+/// 4 "busy" writers): each is refused (busy, or closed before the proof),
+/// none is read, and the engine keeps serving the 32 and new clients.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_over_the_cap_is_refused_and_the_engine_stays_responsive() {
+    let home = TempHome::new().unwrap();
+    let e = TestEngine::start_with(home, "a", |c| {
+        c.control.read_timeout = Duration::from_secs(30);
+    })
+    .await
+    .unwrap();
+    let engine = e.engine().clone();
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(connect(&engine).await);
+    }
+    until("32 connections served", || {
+        engine.active_control_connections() == 32
+    })
+    .await;
+    let requests = engine.control_stats().requests.load(Ordering::Relaxed);
+
+    let mut burst = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let paths = e.paths().clone();
+        burst.spawn(async move { ControlClient::new(&paths).status().await });
+    }
+    let mut busy = 0;
+    while let Some(r) = burst.join_next().await {
+        let msg = r.unwrap().unwrap_err().to_string();
+        if msg.contains("busy") {
+            busy += 1;
+        } else {
+            // No writer slot: closed before the proof.
+            assert!(msg.contains("did not prove"), "{msg}");
+        }
+    }
+    assert!(busy >= 1, "no extra connection was told busy");
+    assert_eq!(
+        engine.control_stats().refused_busy.load(Ordering::Relaxed),
+        8
+    );
+    assert_eq!(
+        engine.control_stats().requests.load(Ordering::Relaxed),
+        requests,
+        "a refused connection was read"
+    );
+
+    // The 32 still work, and a new client is served once they leave.
+    let body = encode(&ControlRequest::Status).unwrap();
+    for s in &mut held {
+        s.write_all(&frame(&body)).await.unwrap();
+        let resp = recv(s).await;
+        assert!(matches!(resp, ControlResponse::Status(_)), "{resp:?}");
+    }
+    drop(held);
+    until("connections closed", || {
+        engine.active_control_connections() == 0
+    })
+    .await;
+    let t = Instant::now();
+    ControlClient::new(e.paths()).status().await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }
 
 /// A long-poll whose client left frees its slot at once, not at the cap

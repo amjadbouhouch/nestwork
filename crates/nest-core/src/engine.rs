@@ -35,14 +35,16 @@ use tokio_util::sync::CancellationToken;
 use crate::approvals::{ApprovalStore, Approvals, MAX_ENDPOINT_ID_LEN, MAX_NAME_LEN, clean};
 use crate::clip::{self, ClipOptions, ClipReport, ClipSettings, ClipStatus, ClipSync};
 use crate::config::Paths;
-#[cfg(windows)]
-use crate::control::server::bind_pipe;
-#[cfg(unix)]
-use crate::control::server::bind_socket;
 use crate::control::server::{
     AcceptConfig, BoundSocket, Boundary, InstanceLock, Limits, ServerStats, accept_loop,
-    busy_frame, prepare_run_dir_owned, serve_control,
+    prepare_run_dir_owned, serve_control,
 };
+#[cfg(windows)]
+use crate::control::server::{bind_pipe, busy_reply};
+#[cfg(unix)]
+use crate::control::server::{bind_socket, busy_frame};
+#[cfg(windows)]
+use crate::control::transport::pipe::Proof;
 use crate::control::{
     ControlError, ControlErrorCode, ControlRequest, ControlResponse, MAX_RESPONSE,
 };
@@ -81,8 +83,11 @@ pub struct EngineStatus {
     pub uptime_secs: u64,
     #[serde(default)]
     pub control_socket: PathBuf,
-    #[serde(default)]
-    pub link_socket: PathBuf,
+    /// The nest-link socket; `None` when the engine has none (Windows until
+    /// X-W3). Left out of the map when `None`, so an older CLI reading a
+    /// Unix engine still gets the path it expects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_socket: Option<PathBuf>,
     #[serde(default)]
     pub rayfish: RayfishState,
     /// Approved engines (`nestwork machines`).
@@ -558,6 +563,10 @@ struct Inner {
     /// Where clients reach us: the control socket (Unix) or the pipe's
     /// name (Windows).
     control_endpoint: PathBuf,
+    /// Windows: what the engine sends first on every control connection
+    /// (`control::transport::pipe::Proof`). Never logged.
+    #[cfg(windows)]
+    control_proof: Proof,
     identity: Arc<Identity>,
     approvals: ApprovalsApi,
     ray: RayClient,
@@ -691,10 +700,16 @@ impl Engine {
         let pipe_name = config.boundary.control_pipe_name()?;
         #[cfg(windows)]
         let control_endpoint = PathBuf::from(&pipe_name);
+        // What this engine sends first on every control connection
+        // (`transport::pipe::Proof`); new per start, kept in the record only.
+        #[cfg(windows)]
+        let control_proof = Proof::random()?;
         let engine = Engine {
             inner: Arc::new(Inner {
                 paths: paths.clone(),
                 control_endpoint,
+                #[cfg(windows)]
+                control_proof,
                 identity,
                 approvals: ApprovalsApi::new(store),
                 ray: config.ray.clone(),
@@ -723,7 +738,7 @@ impl Engine {
         #[cfg(unix)]
         let control = bind_socket(&paths.control_socket()).await?;
         #[cfg(windows)]
-        let control = bind_pipe(&paths, &pipe_name).await?;
+        let control = bind_pipe(&paths, &pipe_name, control_proof).await?;
         #[cfg(unix)]
         let link: Option<BoundSocket> = match bind_socket(&paths.link_socket()).await {
             Ok(l) => Some(l),
@@ -754,7 +769,10 @@ impl Engine {
                 what: "control",
                 boundary: config.boundary.clone(),
                 max_connections: config.control.max_connections,
+                #[cfg(unix)]
                 busy_reply: Some(busy_frame()),
+                #[cfg(windows)]
+                busy_reply: Some(busy_reply(&control_proof)),
                 stats: stats.clone(),
             },
             cancel.clone(),
@@ -832,6 +850,12 @@ impl Engine {
     /// control pipe's name (Windows, `\\.\pipe\nestwork-…`).
     pub fn control_endpoint(&self) -> &Path {
         &self.inner.control_endpoint
+    }
+
+    /// Windows: this engine's proof (`control::server::serve_control`).
+    #[cfg(windows)]
+    pub(crate) fn control_proof(&self) -> &Proof {
+        &self.inner.control_proof
     }
 
     /// The info this engine claims in link handshakes right now.
@@ -957,11 +981,11 @@ impl Engine {
             pid: std::process::id(),
             uptime_secs: self.inner.started.elapsed().as_secs(),
             control_socket: self.inner.control_endpoint.clone(),
-            // Windows: no link socket yet (X-W3); empty.
+            // Windows: no link socket yet (X-W3).
             #[cfg(unix)]
-            link_socket: self.inner.paths.link_socket(),
+            link_socket: Some(self.inner.paths.link_socket()),
             #[cfg(windows)]
-            link_socket: PathBuf::new(),
+            link_socket: None,
             rayfish,
             approved: d.approved.len(),
             pending: d.pending.len(),
@@ -1340,6 +1364,40 @@ mod tests {
     use crate::link::codec::{decode, encode};
     use crate::ray::model::{MAX_TEXT_CHARS, NetworkInfo};
     use crate::ray::{Conn, MachineNetwork, Online};
+
+    /// `link_socket` on the wire: a path stays a plain string (what a
+    /// v0.1.0 CLI, whose field is a `PathBuf`, reads), `None` is left out of
+    /// the map, and a map without it reads as `None`.
+    #[test]
+    fn status_link_socket_wire_format_stays_readable() {
+        #[derive(Deserialize)]
+        struct V010 {
+            link_socket: PathBuf,
+        }
+        let s = EngineStatus {
+            fingerprint: "nest:AAAA-BBBB-CCCC-DDDD-EEEE".into(),
+            version: "0.1.0".into(),
+            pid: 42,
+            uptime_secs: 1,
+            control_socket: "/h/run/control.sock".into(),
+            link_socket: Some("/h/run/link.sock".into()),
+            rayfish: RayfishState::default(),
+            approved: 0,
+            pending: 0,
+        };
+        let bytes = encode(&s).unwrap();
+        let old: V010 = decode(&bytes).unwrap();
+        assert_eq!(old.link_socket, PathBuf::from("/h/run/link.sock"));
+        assert_eq!(decode::<EngineStatus>(&bytes).unwrap(), s);
+
+        let none = EngineStatus {
+            link_socket: None,
+            ..s
+        };
+        let bytes = encode(&none).unwrap();
+        assert!(!bytes.windows(11).any(|w| w == b"link_socket"), "{bytes:?}");
+        assert_eq!(decode::<EngineStatus>(&bytes).unwrap(), none);
+    }
 
     fn machine(i: usize, hostname: String, networks: usize) -> Machine {
         Machine {

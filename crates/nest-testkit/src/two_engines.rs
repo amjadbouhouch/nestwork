@@ -214,7 +214,8 @@ impl TwoEngines {
 /// immediate restart could see `EngineAlreadyRunning` (seen on macOS CI).
 /// Waiting here, not retrying the start, keeps the home: a failed start
 /// would consume it.
-pub async fn wait_for_lock_free(paths: &Paths) {
+#[cfg(unix)]
+async fn wait_for_lock_free(paths: &Paths) {
     let lock = paths.engine_lock();
     for _ in 0..100 {
         let free = std::fs::OpenOptions::new()

@@ -6,11 +6,13 @@
 //! uid, so a request (which may name a fingerprint to approve) never goes to
 //! someone else's listener.
 //!
-//! Windows (X-W1): the engine serves a named pipe whose name and pid are in
-//! `run/control.pipe` (`transport::pipe`). The client reads that record (a
-//! private file: reparse points refused, read capped), opens only that local
-//! pipe, and sends nothing unless the pipe's server process is the pid in the
-//! record: a pipe someone else made under a dead engine's name is refused.
+//! Windows (X-W1): the engine serves a named pipe whose name, pid and proof
+//! are in `run/control.pipe` (`transport::pipe`). The client reads that record
+//! (a private file: reparse points refused, read capped), opens only that
+//! local pipe (identification level: the server cannot act as us), and sends
+//! nothing unless the pipe's server process is the pid in the record and the
+//! first 32 bytes the pipe sends are the record's proof: a pipe someone else
+//! made under a dead engine's name is refused.
 
 use std::io::ErrorKind;
 #[cfg(unix)]
@@ -25,6 +27,8 @@ use crate::clip::{ClipReport, ClipStatus};
 use crate::config::Paths;
 use crate::control::ControlError;
 use crate::control::transport::Stream;
+#[cfg(windows)]
+use crate::control::transport::pipe::PROOF_LEN;
 use crate::control::{
     ControlErrorCode, ControlRequest, ControlResponse, MAX_REQUEST, MAX_RESPONSE, read_frame,
     write_frame,
@@ -89,52 +93,72 @@ impl ControlClient {
         let Some(record) = record else {
             return Err(self.unavailable());
         };
+        // One deadline for the open and the proof.
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         let timed_out = || NestError::Timeout {
             op: "connecting to the engine".into(),
             after: CONNECT_TIMEOUT,
         };
-        // `Stream::connect` bounds its own blocking wait by CONNECT_TIMEOUT;
+        // `Stream::connect` stops retrying a busy pipe at CONNECT_TIMEOUT;
         // the outer timeout is the second fence.
-        let stream = match tokio::time::timeout(
-            CONNECT_TIMEOUT + Duration::from_secs(1),
-            Stream::connect(&record.name, CONNECT_TIMEOUT),
-        )
-        .await
+        let mut stream =
+            match tokio::time::timeout_at(deadline, Stream::connect(&record.name, CONNECT_TIMEOUT))
+                .await
+            {
+                Ok(Ok(s)) => s,
+                // The engine that wrote the record is gone with its pipe.
+                Ok(Err(e)) if e.kind() == ErrorKind::NotFound => return Err(self.unavailable()),
+                Ok(Err(e)) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    return Err(timed_out());
+                }
+                // A pipe under that name whose DACL shuts us out is not our engine's.
+                Ok(Err(e)) if e.kind() == ErrorKind::PermissionDenied => {
+                    return Err(self.not_our_engine(&record, NotOurs::Refused));
+                }
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => return Err(timed_out()),
+            };
+        // Second fence: the pid. `None`: the engine already closed its end
+        // (e.g. busy), so there is no server to ask; the proof decides.
+        let server = stream.server_process_id().ok();
+        if let Some(pid) = server
+            && pid != record.pid
         {
-            Ok(Ok(s)) => s,
-            // The engine that wrote the record is gone with its pipe.
-            Ok(Err(e)) if e.kind() == ErrorKind::NotFound => return Err(self.unavailable()),
-            Ok(Err(e)) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                return Err(timed_out());
-            }
-            // A pipe under that name whose DACL shuts us out is not our engine's.
-            Ok(Err(e)) if e.kind() == ErrorKind::PermissionDenied => {
-                return Err(self.not_our_engine(&record, None));
-            }
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => return Err(timed_out()),
-        };
-        match stream.server_process_id() {
-            Ok(pid) if pid == record.pid => Ok(stream),
-            Ok(pid) => Err(self.not_our_engine(&record, Some(pid))),
-            // The engine already closed (e.g. busy): no server to ask. As on
-            // macOS, nothing is sent and only fixed text is shown.
-            Err(_) => Err(closed_early(stream).await),
+            return Err(self.not_our_engine(&record, NotOurs::Pid(pid)));
+        }
+        // The proof, before we write anything. A short read, a timeout or
+        // other bytes: not the engine that wrote the record.
+        let mut got = [0u8; PROOF_LEN];
+        let read = tokio::time::timeout_at(
+            deadline,
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut got),
+        )
+        .await;
+        if !matches!(read, Ok(Ok(_))) || !record.proof.matches(&got) {
+            return Err(self.not_our_engine(&record, NotOurs::NoProof));
+        }
+        match server {
+            Some(_) => Ok(stream),
+            // The engine closed after its proof (busy). As on macOS, nothing
+            // is sent and only fixed text is shown.
+            None => Err(closed_early(stream).await),
         }
     }
 
-    /// The pipe named in the record is served by another process than the
-    /// engine that wrote it (or refuses us). The name is checked hex, the
-    /// pids are numbers: nothing in the hint comes from that process.
+    /// The pipe named in the record is not the engine that wrote it: served
+    /// by another process, refusing us, or not sending the record's proof.
+    /// The name is checked hex, the pids are numbers: nothing in the hint
+    /// comes from that process.
     #[cfg(windows)]
     fn not_our_engine(
         &self,
         record: &crate::control::transport::pipe::PipeRecord,
-        served_by: Option<u32>,
+        why: NotOurs,
     ) -> NestError {
-        let who = match served_by {
-            Some(pid) => format!("is served by process {pid}, not by that engine"),
-            None => "refuses you, so it is not that engine's".to_owned(),
+        let who = match why {
+            NotOurs::Pid(pid) => format!("is served by process {pid}, not by that engine"),
+            NotOurs::Refused => "refuses you, so it is not that engine's".to_owned(),
+            NotOurs::NoProof => "did not prove it is that engine's".to_owned(),
         };
         NestError::Config(format!(
             "{} names the engine's pipe {} (engine process {}), but that pipe {who}; \
@@ -426,6 +450,18 @@ impl ControlClient {
     }
 }
 
+/// Why a recorded pipe is not the engine's ([`ControlClient::not_our_engine`]).
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+enum NotOurs {
+    /// Served by this other process.
+    Pid(u32),
+    /// Its DACL shuts us out.
+    Refused,
+    /// Its first 32 bytes were not the record's proof (or did not come in time).
+    NoProof,
+}
+
 fn closed_without_reply() -> NestError {
     NestError::Protocol("the engine closed the connection without a reply".into())
 }
@@ -465,7 +501,7 @@ mod windows_tests {
     use tokio::io::AsyncReadExt;
 
     use super::*;
-    use crate::control::transport::pipe::{Listener, PipeRecord, random_name};
+    use crate::control::transport::pipe::{Listener, PipeRecord, Proof, random_name};
 
     /// A home with a private `run/` (inside the profile: the temp dir is).
     fn home() -> (tempfile::TempDir, Paths) {
@@ -500,6 +536,7 @@ mod windows_tests {
         PipeRecord {
             name: random_name().unwrap(),
             pid: other_pid(),
+            proof: Proof::random().unwrap(),
         }
         .write(&paths.control_pipe())
         .unwrap();
@@ -519,6 +556,7 @@ mod windows_tests {
         PipeRecord {
             name: name.clone(),
             pid: dead,
+            proof: Proof::random().unwrap(),
         }
         .write(&paths.control_pipe())
         .unwrap();
@@ -544,6 +582,142 @@ mod windows_tests {
         assert!(heard.await.unwrap().is_empty(), "the impostor got bytes");
     }
 
+    /// A record naming pipe `name`, served by this process (what an impostor
+    /// that got a dead engine's pid looks like), with a fresh proof.
+    fn record_for_us(paths: &Paths, name: &str) -> Proof {
+        let proof = Proof::random().unwrap();
+        PipeRecord {
+            name: name.to_owned(),
+            pid: std::process::id(),
+            proof,
+        }
+        .write(&paths.control_pipe())
+        .unwrap();
+        proof
+    }
+
+    /// An impostor on `name` that first writes `opening`, then records every
+    /// byte the client sends until it closes (or 10 s).
+    fn impostor(name: &str, opening: Vec<u8>) -> tokio::task::JoinHandle<Vec<u8>> {
+        let name = name.to_owned();
+        let (bound_tx, bound_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            let l = Listener::bind(&name).await.unwrap();
+            bound_tx.send(()).unwrap();
+            let (mut s, ()) = l.accept().await.unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut s, &opening)
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got)).await;
+            got
+        });
+        bound_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        task
+    }
+
+    /// I2 (a): the right name and pid (Windows reuses pids) but not the
+    /// proof: refused with fixed text, and the impostor gets no byte.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn impostor_with_the_right_pid_but_a_wrong_proof_gets_nothing() {
+        let (_t, paths) = home();
+        let name = random_name().unwrap();
+        let proof = record_for_us(&paths, &name);
+        let mut guess = *proof.as_bytes();
+        guess[31] ^= 0x80;
+        let heard = impostor(&name, guess.to_vec());
+        let err = ControlClient::new(&paths)
+            .approve("nest:AAAA-BBBB-CCCC-DDDD-EEEE", None)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, NestError::Config(_)), "{msg}");
+        assert!(msg.contains("did not prove it is that engine's"), "{msg}");
+        assert!(msg.contains("start `nestwork daemon` again"), "{msg}");
+        assert!(heard.await.unwrap().is_empty(), "the impostor got bytes");
+    }
+
+    /// I2 (b): an impostor that sends nothing: the client waits only until
+    /// its connect deadline, then refuses, having sent nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn impostor_that_sends_nothing_is_refused_at_the_deadline() {
+        let (_t, paths) = home();
+        let name = random_name().unwrap();
+        record_for_us(&paths, &name);
+        let heard = impostor(&name, Vec::new());
+        let t = std::time::Instant::now();
+        let msg = ControlClient::new(&paths)
+            .status()
+            .await
+            .unwrap_err()
+            .to_string();
+        let took = t.elapsed();
+        assert!(msg.contains("did not prove it is that engine's"), "{msg}");
+        assert!(
+            took >= CONNECT_TIMEOUT - Duration::from_millis(100),
+            "{took:?}"
+        );
+        assert!(took < CONNECT_TIMEOUT + Duration::from_secs(2), "{took:?}");
+        assert!(heard.await.unwrap().is_empty(), "the client sent bytes");
+    }
+
+    /// Also refused: a proof cut short (the impostor knows a prefix).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proof_cut_short_is_refused() {
+        let (_t, paths) = home();
+        let name = random_name().unwrap();
+        let proof = record_for_us(&paths, &name);
+        let heard = impostor(&name, proof.as_bytes()[..31].to_vec());
+        let msg = ControlClient::new(&paths)
+            .status()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("did not prove it is that engine's"), "{msg}");
+        assert!(heard.await.unwrap().is_empty(), "the client sent bytes");
+    }
+
+    /// I2 (c): a busy engine sends its proof, then the busy answer, and
+    /// closes: the client checks the proof and shows our own busy text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn busy_answer_after_the_proof_reaches_the_client() {
+        let (_t, paths) = home();
+        let name = random_name().unwrap();
+        let proof = record_for_us(&paths, &name);
+        let l = Listener::bind(&name).await.unwrap();
+        let engine = tokio::spawn(async move {
+            let (mut s, ()) = l.accept().await.unwrap();
+            let reply = crate::control::server::busy_reply(&proof);
+            tokio::io::AsyncWriteExt::write_all(&mut s, &reply)
+                .await
+                .unwrap();
+            // Dropped: closed without reading, as `accept_loop` does.
+        });
+        let err = ControlClient::new(&paths).status().await.unwrap_err();
+        engine.await.unwrap();
+        let want = ControlError::busy().into_nest().to_string();
+        assert_eq!(err.to_string(), want);
+
+        // The control: the same answer without the proof is refused.
+        let name = random_name().unwrap();
+        record_for_us(&paths, &name);
+        let l = Listener::bind(&name).await.unwrap();
+        let engine = tokio::spawn(async move {
+            let (mut s, ()) = l.accept().await.unwrap();
+            let reply = crate::control::server::busy_frame();
+            tokio::io::AsyncWriteExt::write_all(&mut s, &reply)
+                .await
+                .unwrap();
+        });
+        let msg = ControlClient::new(&paths)
+            .status()
+            .await
+            .unwrap_err()
+            .to_string();
+        engine.await.unwrap();
+        assert!(msg.contains("did not prove it is that engine's"), "{msg}");
+    }
+
     /// The record is the only source of the pipe name: a name that is not a
     /// local engine pipe (e.g. an SMB path) is never opened.
     #[tokio::test]
@@ -556,6 +730,7 @@ mod windows_tests {
             let bytes = rmp_serde::to_vec_named(&PipeRecord {
                 name: name.into(),
                 pid: 1,
+                proof: Proof::random().unwrap(),
             })
             .unwrap();
             std::fs::write(paths.control_pipe(), bytes).unwrap();
@@ -613,6 +788,7 @@ mod windows_tests {
         PipeRecord {
             name: random_name().unwrap(),
             pid: 1,
+            proof: Proof::random().unwrap(),
         }
         .write(&paths.run_dir().join("elsewhere"))
         .unwrap();

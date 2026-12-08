@@ -38,6 +38,10 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     }
 }
 
+/// What `engine status` and `daemon` show for the link socket of an engine
+/// that has none (Windows until X-W3).
+pub const NO_LINK: &str = "none (nest-link is not yet on Windows)";
+
 /// The `engine status` text.
 pub fn render_status(s: &EngineStatus) -> String {
     let mut out = String::new();
@@ -50,11 +54,13 @@ pub fn render_status(s: &EngineStatus) -> String {
     );
     let _ = writeln!(out, "Fingerprint:  {}", s.fingerprint);
     let _ = writeln!(out, "Control:      {}", s.control_socket.display());
-    if s.link_socket.as_os_str().is_empty() {
-        // A Windows engine has no link socket yet (X-W3).
-        let _ = writeln!(out, "Link:         none (nest-link is not yet on Windows)");
-    } else {
-        let _ = writeln!(out, "Link:         {}", s.link_socket.display());
+    match &s.link_socket {
+        Some(link) => {
+            let _ = writeln!(out, "Link:         {}", link.display());
+        }
+        None => {
+            let _ = writeln!(out, "Link:         {NO_LINK}");
+        }
     }
     let r = &s.rayfish;
     if r.reachable {
@@ -179,7 +185,7 @@ mod tests {
             pid: 42,
             uptime_secs: 125,
             control_socket: "/h/run/control.sock".into(),
-            link_socket: "/h/run/link.sock".into(),
+            link_socket: Some("/h/run/link.sock".into()),
             rayfish: RayfishState::default(),
             approved: 2,
             pending: 1,
@@ -190,7 +196,7 @@ mod tests {
     fn status_without_a_link_socket_says_so() {
         let mut s = status();
         s.control_socket = r"\\.\pipe\nestwork-0123456789abcdef0123456789abcdef".into();
-        s.link_socket = std::path::PathBuf::new();
+        s.link_socket = None;
         let t = render_status(&s);
         assert!(t.contains(r"Control:      \\.\pipe\nestwork-0123"), "{t}");
         assert!(

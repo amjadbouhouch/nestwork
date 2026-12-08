@@ -45,7 +45,7 @@ pub async fn run(_args: Args) -> anyhow::Result<ExitCode> {
     #[cfg(unix)]
     println!("  link:        {}", paths.link_socket().display());
     #[cfg(windows)]
-    println!("  link:        none (nest-link is not yet on Windows)");
+    println!("  link:        {}", super::engine::NO_LINK);
     println!("Press Ctrl-C to stop.");
     tokio::select! {
         _ = interrupt.recv() => {}
