@@ -17,6 +17,8 @@ accepted = [
     "BSL-1.0",
     "CDLA-Permissive-2.0",
     "MPL-2.0",
+    # Public-domain-like, no notice required (doctest-file, recvmsg: via interprocess on Windows).
+    "0BSD",
 ]
 # Our own crates (publish = false) are covered by LICENSE-MIT/LICENSE-APACHE.
 private = { ignore = true }
