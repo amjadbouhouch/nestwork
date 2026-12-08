@@ -6,8 +6,11 @@
 //! uid, so a request (which may name a fingerprint to approve) never goes to
 //! someone else's listener.
 //!
-//! Windows (X-W0): no control socket yet; [`ControlClient::connect`] returns
-//! `Unsupported` (exit 2 in the CLI). X-W1 brings the pipe client.
+//! Windows (X-W1): the engine serves a named pipe whose name and pid are in
+//! `run/control.pipe` (`transport::pipe`). The client reads that record (a
+//! private file: reparse points refused, read capped), opens only that local
+//! pipe, and sends nothing unless the pipe's server process is the pid in the
+//! record: a pipe someone else made under a dead engine's name is refused.
 
 use std::io::ErrorKind;
 #[cfg(unix)]
@@ -20,7 +23,6 @@ use tokio::net::UnixStream;
 
 use crate::clip::{ClipReport, ClipStatus};
 use crate::config::Paths;
-#[cfg(unix)]
 use crate::control::ControlError;
 use crate::control::transport::Stream;
 use crate::control::{
@@ -29,7 +31,6 @@ use crate::control::{
 };
 use crate::engine::{EngineEntry, EngineStatus, EngineView};
 use crate::error::{NestError, Result};
-#[cfg(unix)]
 use crate::identity::private_fs;
 use crate::link::codec::decode;
 use crate::services::RemoteService;
@@ -44,11 +45,10 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const WATCH_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Handle on the engine's control socket. Cheap; holds no connection.
-// Windows (X-W0): the paths are used only by the Unix connect until X-W1.
-#[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct ControlClient {
     run_dir: PathBuf,
+    /// `run/control.sock` (Unix) or the pipe record `run/control.pipe` (Windows).
     socket: PathBuf,
     reply_timeout: Duration,
 }
@@ -57,23 +57,92 @@ impl ControlClient {
     pub fn new(paths: &Paths) -> Self {
         Self {
             run_dir: paths.run_dir(),
-            socket: paths.control_socket(),
+            socket: crate::control::server::control_path(paths),
             reply_timeout: REPLY_TIMEOUT,
         }
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
     fn unavailable(&self) -> NestError {
         NestError::EngineUnavailable {
             socket: self.socket.clone(),
         }
     }
 
-    /// Windows (X-W0): no control socket yet.
+    /// Open a checked connection to the engine's pipe. `EngineUnavailable`
+    /// when no engine runs (no `run/`, no record, or its pipe is gone).
     #[cfg(windows)]
     pub async fn connect(&self) -> Result<Stream> {
-        Err(NestError::Unsupported(
-            crate::control::transport::ENGINE_NOT_YET,
+        use crate::control::transport::pipe::PipeRecord;
+
+        let run_dir = self.run_dir.clone();
+        let record = self.socket.clone();
+        let record = tokio::task::spawn_blocking(move || -> Result<Option<PipeRecord>> {
+            match private_fs::check_private_subdir(&run_dir) {
+                Ok(_) => {}
+                Err(NestError::NotFound { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            PipeRecord::read(&record)
+        })
+        .await
+        .map_err(|e| NestError::Io(std::io::Error::other(format!("control check: {e}"))))??;
+        let Some(record) = record else {
+            return Err(self.unavailable());
+        };
+        let timed_out = || NestError::Timeout {
+            op: "connecting to the engine".into(),
+            after: CONNECT_TIMEOUT,
+        };
+        // `Stream::connect` bounds its own blocking wait by CONNECT_TIMEOUT;
+        // the outer timeout is the second fence.
+        let stream = match tokio::time::timeout(
+            CONNECT_TIMEOUT + Duration::from_secs(1),
+            Stream::connect(&record.name, CONNECT_TIMEOUT),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            // The engine that wrote the record is gone with its pipe.
+            Ok(Err(e)) if e.kind() == ErrorKind::NotFound => return Err(self.unavailable()),
+            Ok(Err(e)) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(timed_out());
+            }
+            // A pipe under that name whose DACL shuts us out is not our engine's.
+            Ok(Err(e)) if e.kind() == ErrorKind::PermissionDenied => {
+                return Err(self.not_our_engine(&record, None));
+            }
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err(timed_out()),
+        };
+        match stream.server_process_id() {
+            Ok(pid) if pid == record.pid => Ok(stream),
+            Ok(pid) => Err(self.not_our_engine(&record, Some(pid))),
+            // The engine already closed (e.g. busy): no server to ask. As on
+            // macOS, nothing is sent and only fixed text is shown.
+            Err(_) => Err(closed_early(stream).await),
+        }
+    }
+
+    /// The pipe named in the record is served by another process than the
+    /// engine that wrote it (or refuses us). The name is checked hex, the
+    /// pids are numbers: nothing in the hint comes from that process.
+    #[cfg(windows)]
+    fn not_our_engine(
+        &self,
+        record: &crate::control::transport::pipe::PipeRecord,
+        served_by: Option<u32>,
+    ) -> NestError {
+        let who = match served_by {
+            Some(pid) => format!("is served by process {pid}, not by that engine"),
+            None => "refuses you, so it is not that engine's".to_owned(),
+        };
+        NestError::Config(format!(
+            "{} names the engine's pipe {} (engine process {}), but that pipe {who}; \
+             refusing to talk to it. If the engine stopped, start `nestwork daemon` again \
+             (it picks a new pipe name)",
+            self.socket.display(),
+            record.name,
+            record.pid
         ))
     }
 
@@ -362,11 +431,11 @@ fn closed_without_reply() -> NestError {
 }
 
 /// The engine closed the connection before we could check its uid (macOS
-/// `getpeereid` → ENOTCONN). Read what it may have left, but show only fixed
-/// local text: a `Busy` code becomes our own busy message, anything else
-/// "closed without a reply". Text from an unverified peer is never printed.
-#[cfg(unix)]
-async fn closed_early(mut stream: UnixStream) -> NestError {
+/// `getpeereid` → ENOTCONN; Windows: no server pid any more). Read what it may
+/// have left, but show only fixed local text: a `Busy` code becomes our own
+/// busy message, anything else "closed without a reply". Text from an
+/// unverified peer is never printed.
+async fn closed_early(mut stream: Stream) -> NestError {
     match tokio::time::timeout(
         Duration::from_secs(1),
         read_frame(&mut stream, MAX_RESPONSE),
@@ -385,4 +454,187 @@ async fn closed_early(mut stream: UnixStream) -> NestError {
 
 fn unexpected() -> NestError {
     NestError::Protocol("unexpected reply from the engine".into())
+}
+
+/// Windows: what the client does before it sends anything (X-W1). The
+/// engine-level tests are in `tests/engine_pipe.rs`.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::process::{Command, Stdio};
+
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+    use crate::control::transport::pipe::{Listener, PipeRecord, random_name};
+
+    /// A home with a private `run/` (inside the profile: the temp dir is).
+    fn home() -> (tempfile::TempDir, Paths) {
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let paths = Paths::at(t.path().join("home")).unwrap();
+        private_fs::ensure_private_dir(paths.home()).unwrap();
+        private_fs::ensure_private_dir(&paths.run_dir()).unwrap();
+        (t, paths)
+    }
+
+    /// Another pid than ours: what a dead engine's record names.
+    fn other_pid() -> u32 {
+        std::process::id() + 4
+    }
+
+    #[tokio::test]
+    async fn no_run_dir_or_no_record_is_engine_unavailable() {
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let paths = Paths::at(t.path().join("home")).unwrap();
+        let err = ControlClient::new(&paths).status().await.unwrap_err();
+        assert!(matches!(err, NestError::EngineUnavailable { .. }), "{err}");
+        let (_t, paths) = home();
+        let err = ControlClient::new(&paths).status().await.unwrap_err();
+        assert!(matches!(err, NestError::EngineUnavailable { .. }), "{err}");
+        assert!(err.to_string().contains("control.pipe"), "{err}");
+    }
+
+    /// A killed engine leaves its record; its pipe is gone with it.
+    #[tokio::test]
+    async fn stale_record_whose_pipe_is_gone_is_engine_unavailable() {
+        let (_t, paths) = home();
+        PipeRecord {
+            name: random_name().unwrap(),
+            pid: other_pid(),
+        }
+        .write(&paths.control_pipe())
+        .unwrap();
+        let t = std::time::Instant::now();
+        let err = ControlClient::new(&paths).status().await.unwrap_err();
+        assert!(matches!(err, NestError::EngineUnavailable { .. }), "{err}");
+        assert!(t.elapsed() < CONNECT_TIMEOUT, "{:?}", t.elapsed());
+    }
+
+    /// Someone took a dead engine's pipe name: its pid is not the engine's,
+    /// so the client sends nothing and says why.
+    #[tokio::test]
+    async fn impostor_on_the_recorded_pipe_name_gets_nothing() {
+        let (_t, paths) = home();
+        let name = random_name().unwrap();
+        let dead = other_pid();
+        PipeRecord {
+            name: name.clone(),
+            pid: dead,
+        }
+        .write(&paths.control_pipe())
+        .unwrap();
+        let impostor = Listener::bind(&name).await.unwrap();
+        let heard = tokio::spawn(async move {
+            let (mut s, ()) = impostor.accept().await.unwrap();
+            let mut got = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut got)).await;
+            got
+        });
+        let err = ControlClient::new(&paths)
+            .approve("nest:AAAA-BBBB-CCCC-DDDD-EEEE", None)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, NestError::Config(_)), "{msg}");
+        assert!(
+            msg.contains(&format!("served by process {}", std::process::id())),
+            "{msg}"
+        );
+        assert!(msg.contains(&format!("engine process {dead}")), "{msg}");
+        assert!(msg.contains("start `nestwork daemon` again"), "{msg}");
+        assert!(heard.await.unwrap().is_empty(), "the impostor got bytes");
+    }
+
+    /// The record is the only source of the pipe name: a name that is not a
+    /// local engine pipe (e.g. an SMB path) is never opened.
+    #[tokio::test]
+    async fn record_naming_another_kind_of_pipe_is_refused_unopened() {
+        let (_t, paths) = home();
+        for name in [
+            r"\server\pipe\nestwork-0123456789abcdef0123456789abcdef",
+            r"\.\pipe\x",
+        ] {
+            let bytes = rmp_serde::to_vec_named(&PipeRecord {
+                name: name.into(),
+                pid: 1,
+            })
+            .unwrap();
+            std::fs::write(paths.control_pipe(), bytes).unwrap();
+            let msg = ControlClient::new(&paths)
+                .status()
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains("damaged"), "{msg}");
+            assert!(msg.contains("nestwork daemon"), "{msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn garbage_or_oversized_record_is_refused_without_panic() {
+        let (_t, paths) = home();
+        for (body, want) in [
+            (b"\xff\x00garbage".to_vec(), "damaged"),
+            (vec![b'x'; 1024 * 1024], "too large"),
+        ] {
+            std::fs::write(paths.control_pipe(), body).unwrap();
+            let msg = ControlClient::new(&paths)
+                .status()
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains(want), "{msg}");
+        }
+    }
+
+    /// A junction is a reparse point that needs no privilege to make; a file
+    /// symlink is checked too when this account may make one.
+    #[tokio::test]
+    async fn record_that_is_a_reparse_point_is_refused() {
+        let (t, paths) = home();
+        let real = t.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(paths.control_pipe())
+            .arg(&real)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed: {status}");
+        let msg = ControlClient::new(&paths)
+            .status()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("junction"), "{msg}");
+        std::fs::remove_dir(paths.control_pipe()).unwrap();
+
+        let target = t.path().join("record");
+        PipeRecord {
+            name: random_name().unwrap(),
+            pid: 1,
+        }
+        .write(&paths.run_dir().join("elsewhere"))
+        .unwrap();
+        std::fs::rename(paths.run_dir().join("elsewhere"), &target).unwrap();
+        match std::os::windows::fs::symlink_file(&target, paths.control_pipe()) {
+            Ok(()) => {}
+            // ERROR_PRIVILEGE_NOT_HELD: no symlinks for this account.
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                assert!(
+                    std::env::var_os("NW_REQUIRE_SYMLINKS").is_none(),
+                    "NW_REQUIRE_SYMLINKS is set but this account may not make symlinks: {e}"
+                );
+                eprintln!("skipped the symlink part: {e}");
+                return;
+            }
+            Err(e) => panic!("symlink: {e}"),
+        }
+        let msg = ControlClient::new(&paths)
+            .status()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("symlink"), "{msg}");
+    }
 }

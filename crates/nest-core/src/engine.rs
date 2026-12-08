@@ -7,7 +7,9 @@
 //!   only while something uses the engine (a control connection is open or a
 //!   link session is active);
 //! - `run/control.sock` (local control, see [`crate::control`]) and
-//!   `run/link.sock` (nest-link, served by [`LinkServer`]).
+//!   `run/link.sock` (nest-link, served by [`LinkServer`]). Windows: a
+//!   named pipe recorded in `run/control.pipe` instead of the control socket,
+//!   and no link socket yet (X-W3).
 //!
 //! - a state version for menus ([`Engine::view`], [`Engine::watch`]): bumped
 //!   only when what a menu shows changed (the polled overview, the Rayfish
@@ -20,7 +22,7 @@
 //! engine is running (the file lock makes that safe).
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,8 +35,12 @@ use tokio_util::sync::CancellationToken;
 use crate::approvals::{ApprovalStore, Approvals, MAX_ENDPOINT_ID_LEN, MAX_NAME_LEN, clean};
 use crate::clip::{self, ClipOptions, ClipReport, ClipSettings, ClipStatus, ClipSync};
 use crate::config::Paths;
+#[cfg(windows)]
+use crate::control::server::bind_pipe;
+#[cfg(unix)]
+use crate::control::server::bind_socket;
 use crate::control::server::{
-    AcceptConfig, Boundary, InstanceLock, Limits, ServerStats, accept_loop, bind_socket,
+    AcceptConfig, BoundSocket, Boundary, InstanceLock, Limits, ServerStats, accept_loop,
     busy_frame, prepare_run_dir_owned, serve_control,
 };
 use crate::control::{
@@ -549,6 +555,9 @@ struct LinkState {
 
 struct Inner {
     paths: Paths,
+    /// Where clients reach us: the control socket (Unix) or the pipe's
+    /// name (Windows).
+    control_endpoint: PathBuf,
     identity: Arc<Identity>,
     approvals: ApprovalsApi,
     ray: RayClient,
@@ -611,14 +620,11 @@ impl Engine {
     /// uid; another engine holding the lock (`EngineAlreadyRunning`); a live
     /// socket at either path.
     ///
-    /// Windows (X-W0): `Unsupported` before anything is touched; the control
-    /// pipe and the link transport come with X-W1/X-W3.
+    /// Windows: the control endpoint is a named pipe with a random name
+    /// (`control::server::bind_pipe`; refused if the name is taken), and the
+    /// engine runs without a link socket (nest-link comes with X-W3), which
+    /// it logs.
     pub async fn start(config: EngineConfig) -> Result<EngineHandle> {
-        if cfg!(windows) {
-            return Err(NestError::Unsupported(
-                crate::control::transport::ENGINE_NOT_YET,
-            ));
-        }
         let paths = config.paths.clone();
         let owner = config.boundary.owner_uid;
         let (lock, identity, clip_settings) = {
@@ -679,9 +685,16 @@ impl Engine {
             ..EngineView::default()
         }));
         let cancel = CancellationToken::new();
+        #[cfg(unix)]
+        let control_endpoint = paths.control_socket();
+        #[cfg(windows)]
+        let pipe_name = config.boundary.control_pipe_name()?;
+        #[cfg(windows)]
+        let control_endpoint = PathBuf::from(&pipe_name);
         let engine = Engine {
             inner: Arc::new(Inner {
                 paths: paths.clone(),
+                control_endpoint,
                 identity,
                 approvals: ApprovalsApi::new(store),
                 ray: config.ray.clone(),
@@ -707,13 +720,25 @@ impl Engine {
             }),
         };
 
+        #[cfg(unix)]
         let control = bind_socket(&paths.control_socket()).await?;
-        let link = match bind_socket(&paths.link_socket()).await {
-            Ok(l) => l,
+        #[cfg(windows)]
+        let control = bind_pipe(&paths, &pipe_name).await?;
+        #[cfg(unix)]
+        let link: Option<BoundSocket> = match bind_socket(&paths.link_socket()).await {
+            Ok(l) => Some(l),
             Err(e) => {
                 control.close().await;
                 return Err(e);
             }
+        };
+        #[cfg(windows)]
+        let link: Option<BoundSocket> = {
+            tracing::info!(
+                "{}; the engine runs without it",
+                crate::control::transport::LINK_NOT_YET
+            );
+            None
         };
         let mut tasks = Vec::new();
         let mut socket_tasks = Vec::new();
@@ -741,33 +766,35 @@ impl Engine {
             file.remove().await;
         }));
 
-        let e = engine.clone();
-        let accept = accept_loop(
-            link.listener,
-            AcceptConfig {
-                what: "link",
-                boundary: config.boundary.clone(),
-                max_connections: config.max_link_connections,
-                busy_reply: None,
-                stats: engine.inner.link_stats.clone(),
-            },
-            cancel.clone(),
-            move |stream| {
-                let e = e.clone();
-                async move {
-                    let _active = e.activity();
-                    let server = e.link_server().await;
-                    if let Err(err) = server.serve(stream).await {
-                        tracing::debug!(error = %err, "link: connection ended");
+        if let Some(link) = link {
+            let e = engine.clone();
+            let accept = accept_loop(
+                link.listener,
+                AcceptConfig {
+                    what: "link",
+                    boundary: config.boundary.clone(),
+                    max_connections: config.max_link_connections,
+                    busy_reply: None,
+                    stats: engine.inner.link_stats.clone(),
+                },
+                cancel.clone(),
+                move |stream| {
+                    let e = e.clone();
+                    async move {
+                        let _active = e.activity();
+                        let server = e.link_server().await;
+                        if let Err(err) = server.serve(stream).await {
+                            tracing::debug!(error = %err, "link: connection ended");
+                        }
                     }
-                }
-            },
-        );
-        let file = link.file;
-        socket_tasks.push(tokio::spawn(async move {
-            accept.await;
-            file.remove().await;
-        }));
+                },
+            );
+            let file = link.file;
+            socket_tasks.push(tokio::spawn(async move {
+                accept.await;
+                file.remove().await;
+            }));
+        }
 
         tasks.push(tokio::spawn(poll_loop(engine.clone(), cancel.clone())));
         tasks.push(tokio::spawn(clip::watcher::run(
@@ -799,6 +826,12 @@ impl Engine {
 
     pub fn approvals(&self) -> &ApprovalsApi {
         &self.inner.approvals
+    }
+
+    /// Where clients reach this engine: its control socket (Unix) or its
+    /// control pipe's name (Windows, `\\.\pipe\nestwork-…`).
+    pub fn control_endpoint(&self) -> &Path {
+        &self.inner.control_endpoint
     }
 
     /// The info this engine claims in link handshakes right now.
@@ -923,8 +956,12 @@ impl Engine {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             pid: std::process::id(),
             uptime_secs: self.inner.started.elapsed().as_secs(),
-            control_socket: self.inner.paths.control_socket(),
+            control_socket: self.inner.control_endpoint.clone(),
+            // Windows: no link socket yet (X-W3); empty.
+            #[cfg(unix)]
             link_socket: self.inner.paths.link_socket(),
+            #[cfg(windows)]
+            link_socket: PathBuf::new(),
             rayfish,
             approved: d.approved.len(),
             pending: d.pending.len(),

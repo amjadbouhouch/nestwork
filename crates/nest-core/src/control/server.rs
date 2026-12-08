@@ -21,12 +21,18 @@
 //!   (≤ [`WATCH_MAX_WAIT`](crate::engine::WATCH_MAX_WAIT)) runs between two
 //!   reads and is ended early if the client goes away meanwhile.
 //!
-//! Windows (X-W0): no sockets yet ([`super::transport`]); [`bind_socket`]
-//! returns `Unsupported`. The locks and `run/` checks work as on Unix, with
-//! Windows' private-dir rules (`identity::private_fs`).
+//! Windows (X-W1): the control endpoint is a named pipe ([`bind_pipe`],
+//! `transport::pipe`): random name, first-instance flag, a DACL for the
+//! current user and SYSTEM, remote clients rejected, and `{ name, pid }` in
+//! `run/control.pipe`. The DACL replaces the per-connection uid check. The same
+//! [`accept_loop`], connection cap, frame caps and timeouts serve it. No link
+//! socket yet (X-W3): [`bind_socket`] returns `Unsupported`. The locks and
+//! `run/` checks work as on Unix, with Windows' private-dir rules
+//! (`identity::private_fs`).
 
 use std::fs::File;
 use std::future::Future;
+#[cfg(unix)]
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -73,9 +79,11 @@ pub type PeerUidFn = Arc<dyn Fn(&Stream) -> std::io::Result<u32> + Send + Sync>;
 /// uid 0 (Rayfish connects as the login account) and is refused like any
 /// other uid that is not ours.
 ///
-/// Windows (X-W0): no connection can be accepted yet, so [`Boundary::allows`]
-/// refuses everything; `owner_uid` stands for the profile rule of
-/// `identity::private_fs`. X-W1 brings the pipe DACL and the pid check.
+/// Windows (X-W1): the pipe's DACL admits only our user and SYSTEM when a
+/// client opens it, so [`Boundary::allows`] has nothing left to check;
+/// `owner_uid` stands for the profile rule of `identity::private_fs`. Tests
+/// may fix the control pipe's name ([`Boundary::set_pipe_name`]) to take it
+/// first; shipped builds always pick a random one.
 #[derive(Clone)]
 pub struct Boundary {
     /// The only uid allowed to connect, and the required owner of `run/`.
@@ -83,6 +91,9 @@ pub struct Boundary {
     /// How the peer's uid is read from an accepted connection.
     #[cfg(unix)]
     pub(crate) peer_uid: PeerUidFn,
+    /// Tests only: the control pipe's name instead of a random one.
+    #[cfg(windows)]
+    pub(crate) pipe_name: Option<String>,
 }
 
 impl Default for Boundary {
@@ -91,6 +102,8 @@ impl Default for Boundary {
             owner_uid: private_fs::current_owner(),
             #[cfg(unix)]
             peer_uid: Arc::new(|s: &Stream| s.peer_cred().map(|c| c.uid())),
+            #[cfg(windows)]
+            pipe_name: None,
         }
     }
 }
@@ -133,10 +146,42 @@ impl Boundary {
         }
     }
 
-    /// Windows (X-W0): nobody; no connection can exist yet anyway.
+    /// Windows: everyone who could open the pipe. Its DACL (our user and
+    /// SYSTEM) was checked by Windows at open time, and remote clients are
+    /// rejected; a pipe has no peer uid to compare.
     #[cfg(windows)]
     pub fn allows(&self, _stream: &Stream) -> std::result::Result<(), Option<u32>> {
-        Err(None)
+        Ok(())
+    }
+
+    /// Tests only: serve the control pipe under `name` (an engine pipe name,
+    /// `transport::pipe::is_valid_name`) instead of a random one.
+    #[cfg(all(windows, feature = "test-boundary"))]
+    pub fn set_pipe_name(&mut self, name: impl Into<String>) {
+        self.pipe_name = Some(name.into());
+    }
+
+    /// The name the engine's control pipe gets: random per start (tests:
+    /// the one set).
+    #[cfg(windows)]
+    pub(crate) fn control_pipe_name(&self) -> Result<String> {
+        match &self.pipe_name {
+            Some(n) => Ok(n.clone()),
+            None => crate::control::transport::pipe::random_name(),
+        }
+    }
+}
+
+/// Where clients find the engine: `run/control.sock` (Unix) or the pipe
+/// record `run/control.pipe` (Windows). Named in "not running" errors.
+pub(crate) fn control_path(paths: &Paths) -> PathBuf {
+    #[cfg(unix)]
+    {
+        paths.control_socket()
+    }
+    #[cfg(windows)]
+    {
+        paths.control_pipe()
     }
 }
 
@@ -206,7 +251,7 @@ impl InstanceLock {
             Ok(()) => Ok(Self { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => Err(NestError::EngineAlreadyRunning {
                 lock: paths.engine_lock(),
-                socket: paths.control_socket(),
+                socket: control_path(paths),
             }),
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
@@ -272,17 +317,26 @@ pub struct SocketFile {
     id: FileId,
 }
 
-/// Windows (X-W0): no socket file is ever made ([`bind_socket`]).
+/// Windows: the pipe record (`run/control.pipe`) of the pipe we serve. The
+/// pipe itself goes away with its last handle.
 #[cfg(windows)]
 #[derive(Debug, Clone)]
 pub struct SocketFile {
     pub path: PathBuf,
+    pipe: String,
 }
 
 #[cfg(windows)]
 impl SocketFile {
-    /// Nothing to remove (see the type).
-    pub async fn remove(&self) {}
+    /// Remove the record if it still names our pipe (a record that names
+    /// another pipe is not ours). Call it after the listener is closed.
+    pub async fn remove(&self) {
+        let (path, pipe) = (self.path.clone(), self.pipe.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::control::transport::pipe::PipeRecord::remove_if_named(&path, &pipe);
+        })
+        .await;
+    }
 }
 
 #[cfg(unix)]
@@ -382,11 +436,41 @@ pub async fn bind_socket(path: &Path) -> Result<BoundSocket> {
     })
 }
 
-/// Windows (X-W0): no sockets yet; `Unsupported`, nothing is touched.
+/// Windows: no Unix sockets, and the link socket's Windows form comes with
+/// X-W3; `Unsupported`, nothing is touched. The control endpoint is
+/// [`bind_pipe`].
 #[cfg(windows)]
 pub async fn bind_socket(path: &Path) -> Result<BoundSocket> {
     let _ = path;
-    Err(NestError::Unsupported(super::transport::ENGINE_NOT_YET))
+    Err(NestError::Unsupported(super::transport::LINK_NOT_YET))
+}
+
+/// Windows: create the control pipe `name` (first instance, our DACL,
+/// `transport::pipe`), then write `{ name, our pid }` to
+/// [`Paths::control_pipe`] (`run/` already prepared). Refused when the pipe
+/// exists already. The record is written only once the pipe exists, so a
+/// client that reads it finds the pipe.
+#[cfg(windows)]
+pub async fn bind_pipe(paths: &Paths, name: &str) -> Result<BoundSocket> {
+    use crate::control::transport::pipe::PipeRecord;
+
+    let listener = Listener::bind(name).await?;
+    let path = paths.control_pipe();
+    let record = PipeRecord {
+        name: name.to_owned(),
+        pid: std::process::id(),
+    };
+    let at = path.clone();
+    tokio::task::spawn_blocking(move || record.write(&at))
+        .await
+        .map_err(|e| NestError::Io(std::io::Error::other(format!("control pipe record: {e}"))))??;
+    Ok(BoundSocket {
+        listener,
+        file: SocketFile {
+            path,
+            pipe: name.to_owned(),
+        },
+    })
 }
 
 /// Settings of one [`accept_loop`].
@@ -395,8 +479,8 @@ pub(crate) struct AcceptConfig {
     pub what: &'static str,
     pub boundary: Boundary,
     pub max_connections: usize,
-    /// Bytes written (non-blocking, best effort) to a connection refused for
-    /// being over the cap, before it is closed.
+    /// Bytes written (non-blocking, best effort; Windows: [`send_busy_later`])
+    /// to a connection refused for being over the cap, before it is closed.
     pub busy_reply: Option<Vec<u8>>,
     pub stats: Arc<ServerStats>,
 }
@@ -421,6 +505,8 @@ pub(crate) async fn accept_loop<F, Fut>(
         stats,
     } = cfg;
     let slots = Arc::new(Semaphore::new(max_connections));
+    #[cfg(windows)]
+    let busy_writers = Arc::new(Semaphore::new(BUSY_WRITERS));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -449,7 +535,10 @@ pub(crate) async fn accept_loop<F, Fut>(
                     tracing::warn!(socket = what, max = max_connections, "too many connections; refusing one");
                     if let Some(bytes) = &busy_reply {
                         // Non-blocking: a full socket buffer just loses the notice.
+                        #[cfg(unix)]
                         let _ = stream.try_write(bytes);
+                        #[cfg(windows)]
+                        send_busy_later(stream, bytes, &busy_writers, &mut tasks);
                     }
                     // `continue` drops `stream`: the connection closes here.
                     continue;
@@ -466,6 +555,38 @@ pub(crate) async fn accept_loop<F, Fut>(
         }
     }
     tasks.shutdown().await;
+}
+
+/// Windows: most "busy" notices being written at once ([`send_busy_later`]).
+#[cfg(windows)]
+const BUSY_WRITERS: usize = 4;
+/// Windows: longest a "busy" notice may take to write.
+#[cfg(windows)]
+const BUSY_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Windows: write the "busy" notice to `stream` from a short task, then close
+/// it. A pipe connection just accepted has no write readiness yet, so a
+/// synchronous `try_write` (as on Unix) always gets `WouldBlock`. At most
+/// [`BUSY_WRITERS`] notices at once, each for at most [`BUSY_WRITE_TIMEOUT`];
+/// beyond that the connection is just closed. The task is in the accept
+/// loop's set, so a shutdown aborts it.
+#[cfg(windows)]
+fn send_busy_later(
+    stream: Stream,
+    bytes: &[u8],
+    writers: &Arc<Semaphore>,
+    tasks: &mut JoinSet<()>,
+) {
+    let Ok(writer) = writers.clone().try_acquire_owned() else {
+        return;
+    };
+    let bytes = bytes.to_vec();
+    tasks.spawn(async move {
+        let _writer = writer;
+        let mut stream = stream;
+        let write = tokio::io::AsyncWriteExt::write_all(&mut stream, &bytes);
+        let _ = tokio::time::timeout(BUSY_WRITE_TIMEOUT, write).await;
+    });
 }
 
 /// The control socket's "busy" answer, pre-encoded.
@@ -548,6 +669,15 @@ pub(crate) async fn serve_control(
 /// Resolves when the client closes its end or sends anything (one request
 /// at a time: a byte before our reply is a protocol error, and the
 /// connection is closed). Reads at most one byte.
+#[cfg(windows)]
+async fn client_gone(stream: &Stream) {
+    stream.closed_or_sent().await;
+}
+
+/// Resolves when the client closes its end or sends anything (one request
+/// at a time: a byte before our reply is a protocol error, and the
+/// connection is closed). Reads at most one byte.
+#[cfg(unix)]
 async fn client_gone(stream: &Stream) {
     loop {
         if stream.readable().await.is_err() {
@@ -825,8 +955,9 @@ mod tests {
     }
 }
 
-/// Windows twins of the lock and `run/` tests above; the socket tests have
-/// no Windows code path yet (X-W1).
+/// Windows twins of the lock and `run/` tests above, and the control pipe's
+/// bind (the Unix socket file tests have no Windows path: a pipe is no file).
+/// Engine-level pipe tests: `tests/engine_pipe.rs`.
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
@@ -872,11 +1003,46 @@ mod windows_tests {
     }
 
     #[tokio::test]
-    async fn binding_a_socket_is_not_yet_supported() {
+    async fn binding_a_link_socket_is_not_yet_supported() {
         let (_t, paths) = home();
-        let err = bind_socket(&paths.control_socket()).await.unwrap_err();
+        let err = bind_socket(&paths.link_socket()).await.unwrap_err();
         assert!(matches!(err, NestError::Unsupported(_)), "{err}");
         assert!(err.to_string().contains("not yet on Windows"), "{err}");
         assert!(!paths.home().exists(), "nothing is created");
+    }
+
+    #[tokio::test]
+    async fn bound_pipe_is_recorded_and_its_record_removed_only_while_ours() {
+        use crate::control::transport::pipe::{PipeRecord, random_name};
+
+        let (_t, paths) = home();
+        private_fs::ensure_private_dir(paths.home()).unwrap();
+        prepare_run_dir_owned(&paths.run_dir(), private_fs::current_owner()).unwrap();
+        let name = random_name().unwrap();
+        let b = bind_pipe(&paths, &name).await.unwrap();
+        let rec = PipeRecord::read(&paths.control_pipe()).unwrap().unwrap();
+        assert_eq!(rec.name, name);
+        assert_eq!(rec.pid, std::process::id());
+
+        // The same name again: refused, and the record is not touched.
+        let err = bind_pipe(&paths, &name).await.unwrap_err().to_string();
+        assert!(err.contains("another process already has a pipe"), "{err}");
+        assert_eq!(
+            PipeRecord::read(&paths.control_pipe()).unwrap(),
+            Some(rec.clone())
+        );
+
+        // A newer engine's record stays; ours goes.
+        let file = b.file.clone();
+        let newer = PipeRecord {
+            name: random_name().unwrap(),
+            pid: rec.pid,
+        };
+        newer.write(&paths.control_pipe()).unwrap();
+        file.remove().await;
+        assert!(paths.control_pipe().exists());
+        rec.write(&paths.control_pipe()).unwrap();
+        b.close().await;
+        assert!(!paths.control_pipe().exists());
     }
 }

@@ -114,6 +114,14 @@ impl Paths {
         self.run_dir().join("control.sock")
     }
 
+    /// Windows: which named pipe the engine serves and its pid (`{ name, pid }`,
+    /// msgpack; private file). The control pipe itself has a random name per
+    /// engine start (`control::transport::pipe`).
+    #[cfg(windows)]
+    pub fn control_pipe(&self) -> PathBuf {
+        self.run_dir().join("control.pipe")
+    }
+
     /// nest-link socket reached by peers over mesh SSH streamlocal. 0600.
     pub fn link_socket(&self) -> PathBuf {
         self.run_dir().join("link.sock")
@@ -131,7 +139,8 @@ impl Paths {
 
     /// Every path above, for checks that must cover all of them.
     pub fn all(&self) -> Vec<PathBuf> {
-        vec![
+        #[cfg_attr(unix, allow(unused_mut))]
+        let mut all = vec![
             self.config_file(),
             self.identity_key(),
             self.approvals(),
@@ -143,7 +152,10 @@ impl Paths {
             self.link_socket(),
             self.engine_lock(),
             self.app_lock(),
-        ]
+        ];
+        #[cfg(windows)]
+        all.push(self.control_pipe());
+        all
     }
 }
 

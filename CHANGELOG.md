@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other network changes). It only opens Rayfish's own pipe, and refuses it unless the pipe was
   created by the Rayfish service; a user who is not the Rayfish operator is told to run
   `ray set-operator` from a terminal opened as Administrator.
+- Windows: the Nestwork engine runs (`nestwork daemon`), and `nestwork engine status`, `pending`,
+  `approve`, `deny`, `revoke` and `machines` talk to it. Only your own Windows account can reach
+  it: its control pipe has a random name, admits only you (and SYSTEM), refuses network clients,
+  and the commands check that the pipe really belongs to your engine before sending anything.
+  Clipboard and services with other machines are not on Windows yet.
 
 ## [0.1.0] - 2026-12-07
 

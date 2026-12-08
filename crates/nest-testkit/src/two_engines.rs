@@ -20,29 +20,41 @@
 //! own testkit SSH server, and dials peers over mesh SSH `direct-streamlocal`
 //! to their `run/link.sock` (S8 clipboard, S9 `services <peer>`, S10 e2e).
 
-// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
-// engines need the control and link sockets.
-#![cfg(unix)]
+// Windows (X-W1): `TestEngine` runs there too (control pipe, no link
+// socket). Dialing, `TwoEngines` and the mesh nodes stay Unix only until
+// nest-link, the fake Rayfish and the SSH server have Windows transports
+// (plan-xplat X-W2, X-W3).
 
+#[cfg(unix)]
 use std::net::Ipv6Addr;
+#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 
 use nest_core::Paths;
+#[cfg(unix)]
 use nest_core::approvals::PeerClaim;
 use nest_core::clip::MemoryClipboard;
 use nest_core::engine::{Engine, EngineConfig, EngineHandle};
+#[cfg(unix)]
 use nest_core::files::FilesOptions;
+#[cfg(unix)]
 use nest_core::identity::PublicKey;
-use nest_core::link::{DialOptions, DialTarget, LinkClient, LinkConfig, LocalInfo};
+#[cfg(unix)]
+use nest_core::link::{DialOptions, DialTarget, LinkClient};
+use nest_core::link::{LinkConfig, LocalInfo};
 use nest_core::ray::RayClient;
+#[cfg(unix)]
 use nest_core::ssh::ConnectOptions;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
+#[cfg(unix)]
 use crate::fake_ray::{
     FakeRay, FakeStatus, Kind, RayPeerState, RayRole, Reply, endpoint_hex, network, peer,
 };
 use crate::homes::TempHome;
+#[cfg(unix)]
 use crate::ssh_server::TestSshServer;
 
 /// One engine in its own temp home.
@@ -122,6 +134,7 @@ impl TestEngine {
     }
 
     /// How another engine dials this one.
+    #[cfg(unix)]
     pub fn target(&self) -> DialTarget {
         DialTarget {
             endpoint_id: format!("ep-{}", self.name),
@@ -131,6 +144,7 @@ impl TestEngine {
 
     /// Connect to `other`'s `run/link.sock` and run the handshake as this
     /// engine. `NotApproved` until `other` approved us.
+    #[cfg(unix)]
     pub async fn dial(&self, other: &TestEngine) -> nest_core::Result<LinkClient<UnixStream>> {
         let stream = tokio::time::timeout(
             Duration::from_secs(5),
@@ -164,11 +178,13 @@ impl TestEngine {
 }
 
 /// Two engines, `a` and `b`, in separate homes.
+#[cfg(unix)]
 pub struct TwoEngines {
     pub a: TestEngine,
     pub b: TestEngine,
 }
 
+#[cfg(unix)]
 impl TwoEngines {
     pub async fn start() -> Self {
         Self {
@@ -198,7 +214,7 @@ impl TwoEngines {
 /// immediate restart could see `EngineAlreadyRunning` (seen on macOS CI).
 /// Waiting here, not retrying the start, keeps the home: a failed start
 /// would consume it.
-async fn wait_for_lock_free(paths: &Paths) {
+pub async fn wait_for_lock_free(paths: &Paths) {
     let lock = paths.engine_lock();
     for _ in 0..100 {
         let free = std::fs::OpenOptions::new()
@@ -228,12 +244,17 @@ fn link_config() -> LinkConfig {
 
 // ---------------------------------------------------------------------------
 // Engines reachable over mesh SSH (S8, S9, S10)
+//
+// Unix only (fake Rayfish, SSH server and nest-link have no Windows
+// transport yet).
 
 /// Login user of every [`MeshNode`]'s SSH server.
+#[cfg(unix)]
 pub const MESH_USER: &str = "alice";
 
 /// A machine of a test mesh: Rayfish seed (endpoint id `endpoint_hex(seed)`)
 /// and host name.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeshSpec {
     pub seed: u8,
@@ -242,6 +263,7 @@ pub struct MeshSpec {
 
 /// Short deadlines for dialing a peer engine over mesh SSH as [`MESH_USER`];
 /// `deadline` bounds the whole dial.
+#[cfg(unix)]
 pub fn mesh_dial_options(deadline: Duration) -> DialOptions {
     DialOptions {
         ssh: ConnectOptions {
@@ -266,6 +288,7 @@ pub fn mesh_dial_options(deadline: Duration) -> DialOptions {
 
 /// Rayfish `Status` as `me` sees it: every other spec of `all` online
 /// (`Active`) at `::1` on network "home".
+#[cfg(unix)]
 pub fn mesh_roster(me: MeshSpec, all: &[MeshSpec]) -> FakeStatus {
     let peers = all
         .iter()
@@ -279,12 +302,14 @@ pub fn mesh_roster(me: MeshSpec, all: &[MeshSpec]) -> FakeStatus {
     FakeStatus::new(me.seed).network(network("home", RayRole::Member, peers))
 }
 
+#[cfg(unix)]
 type Configure = Arc<dyn Fn(&mut EngineConfig) + Send + Sync>;
 
 /// One engine reachable over mesh SSH, as on a real peer: a testkit SSH
 /// server (user [`MESH_USER`]) whose login home holds `.nestwork` (a symlink
 /// to the engine's home), so a dial finds `run/link.sock` there; its own
 /// fake Rayfish lists the other machines at `::1`.
+#[cfg(unix)]
 pub struct MeshNode {
     eng: Option<TestEngine>,
     spec: MeshSpec,
@@ -294,6 +319,7 @@ pub struct MeshNode {
     ray: FakeRay,
 }
 
+#[cfg(unix)]
 impl MeshNode {
     /// Start `me` (Rayfish lists the others of `all`). The engine talks to
     /// this node's fake Rayfish, has endpoint id `endpoint_hex(me.seed)`,
@@ -427,6 +453,7 @@ impl MeshNode {
 
 /// Two mesh nodes, each reaching the other's SSH server (`[ssh.ports]`);
 /// nobody approved yet. `configure_a`/`configure_b` as in [`MeshNode::start`].
+#[cfg(unix)]
 pub async fn mesh_pair(
     a: MeshSpec,
     configure_a: impl Fn(&mut EngineConfig) + Send + Sync + 'static,

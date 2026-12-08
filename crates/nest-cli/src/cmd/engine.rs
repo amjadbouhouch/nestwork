@@ -50,7 +50,12 @@ pub fn render_status(s: &EngineStatus) -> String {
     );
     let _ = writeln!(out, "Fingerprint:  {}", s.fingerprint);
     let _ = writeln!(out, "Control:      {}", s.control_socket.display());
-    let _ = writeln!(out, "Link:         {}", s.link_socket.display());
+    if s.link_socket.as_os_str().is_empty() {
+        // A Windows engine has no link socket yet (X-W3).
+        let _ = writeln!(out, "Link:         none (nest-link is not yet on Windows)");
+    } else {
+        let _ = writeln!(out, "Link:         {}", s.link_socket.display());
+    }
     let r = &s.rayfish;
     if r.reachable {
         let machines = r
@@ -179,6 +184,19 @@ mod tests {
             approved: 2,
             pending: 1,
         }
+    }
+
+    #[test]
+    fn status_without_a_link_socket_says_so() {
+        let mut s = status();
+        s.control_socket = r"\\.\pipe\nestwork-0123456789abcdef0123456789abcdef".into();
+        s.link_socket = std::path::PathBuf::new();
+        let t = render_status(&s);
+        assert!(t.contains(r"Control:      \\.\pipe\nestwork-0123"), "{t}");
+        assert!(
+            t.contains("Link:         none (nest-link is not yet on Windows)"),
+            "{t}"
+        );
     }
 
     #[test]

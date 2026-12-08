@@ -5,8 +5,8 @@
 //! are installed before the sockets exist, so a signal that arrives as soon
 //! as the engine is reachable is still a clean stop.
 //!
-//! Windows: Ctrl-C and closing the console stop it (X-W0); the engine itself
-//! is not yet on Windows, so today it exits 2 with that message.
+//! Windows: Ctrl-C and closing the console stop it (X-W0). The engine serves
+//! its control pipe (X-W1) and has no link socket yet (X-W3).
 
 use std::process::ExitCode;
 
@@ -38,8 +38,14 @@ pub async fn run(_args: Args) -> anyhow::Result<ExitCode> {
         "  fingerprint: {}",
         handle.engine().identity().fingerprint()
     );
-    println!("  control:     {}", paths.control_socket().display());
+    println!(
+        "  control:     {}",
+        handle.engine().control_endpoint().display()
+    );
+    #[cfg(unix)]
     println!("  link:        {}", paths.link_socket().display());
+    #[cfg(windows)]
+    println!("  link:        none (nest-link is not yet on Windows)");
     println!("Press Ctrl-C to stop.");
     tokio::select! {
         _ = interrupt.recv() => {}
