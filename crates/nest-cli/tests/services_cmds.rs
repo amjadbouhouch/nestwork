@@ -127,8 +127,21 @@ fn has_ipv6_loopback() -> bool {
     *HAS.get_or_init(|| StdListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok())
 }
 
+/// A wildcard listener the mesh reaches on Linux and macOS: on `::`
+/// (dual-stack by default there), reached directly on any port. An IPv4-only
+/// listener on an ephemeral port (32768 and up) is not passed on (slice L7),
+/// so on a host without IPv6 this falls back to `0.0.0.0` on a free port
+/// below 32768, which Rayfish's v4bridge passes on.
 fn wildcard_listener() -> (StdListener, u16) {
-    let l = StdListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let l = match StdListener::bind((Ipv6Addr::UNSPECIFIED, 0)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot listen on [::] ({e}); using 0.0.0.0 below port 32768");
+            (20000..32768)
+                .find_map(|p| StdListener::bind((Ipv4Addr::UNSPECIFIED, p)).ok())
+                .expect("a free port below 32768 on 0.0.0.0")
+        }
+    };
     let p = l.local_addr().unwrap().port();
     (l, p)
 }
@@ -861,6 +874,69 @@ fn services_lists_ports_with_bind_and_mesh_reach() {
     assert!(row(lport).contains("loopback") && row(lport).ends_with("no (loopback only)"));
     assert!(
         text.contains(&format!("nestwork forward {}:<port>", short_hex(1))),
+        "{text}"
+    );
+}
+
+/// A real `0.0.0.0` listener on an ephemeral port (32768 and up on Linux
+/// and macOS by default): Rayfish does not pass it on
+/// (rf:src/v4bridge.rs:520-523), so MESH says so even on an open network,
+/// one hint says why, and `share` adds its note.
+#[test]
+fn services_marks_an_ipv4_only_high_port() {
+    let ray = daemon(home_roster());
+    ray.add_rule(FakeRule::open("home"));
+    let v4 = StdListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let port = v4.local_addr().unwrap().port();
+    let (_w, wport) = wildcard_listener();
+    let out = run(&ray, &["services"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    let row = |p: u16| {
+        text.lines()
+            .find(|l| l.starts_with(&format!("{p} ")))
+            .unwrap_or_else(|| panic!("no row for {p}:\n{text}"))
+            .to_owned()
+    };
+    eprintln!("sample services rows:\n{}\n{}", row(port), row(wport));
+    assert!(
+        row(wport).ends_with("yes (open to \"home\")"),
+        "{}",
+        row(wport)
+    );
+    if port < 32768 {
+        // A host with a low ephemeral range: passed on, as before.
+        assert!(
+            row(port).ends_with("yes (open to \"home\")"),
+            "{}",
+            row(port)
+        );
+        assert!(!text.contains("IPv4 only"), "{text}");
+        return;
+    }
+    assert!(row(port).ends_with("no (IPv4 only)"), "{}", row(port));
+    assert_eq!(
+        text.matches(
+            "programs that listen on IPv4 only (0.0.0.0) on to your machines on ports from \
+             32768 up."
+        )
+        .count(),
+        1,
+        "{text}"
+    );
+
+    // On a network that is not open, `share` adds the rule and the note.
+    let ray = daemon(home_roster());
+    let out = run(&ray, &["share", &port.to_string()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "Note: port {port} listens on IPv4 only (0.0.0.0). Rayfish does not pass \
+             programs that listen on IPv4 only (0.0.0.0) on to your machines on ports from \
+             32768 up. The rule alone will not make it reachable. Make the program also \
+             listen on `::` (IPv6)."
+        )),
         "{text}"
     );
 }

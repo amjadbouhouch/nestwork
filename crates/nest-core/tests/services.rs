@@ -57,6 +57,9 @@ async fn scan_classifies_loopback_v4_wildcard_and_v6_wildcard() {
     if let Some((v4, v6)) = &wild {
         assert_eq!(find(port(v4)).bind, Bind::Wildcard);
         assert_eq!(find(port(v6)).bind, Bind::Wildcard);
+        // Only the `0.0.0.0` one needs Rayfish's v4bridge (slice L7).
+        assert!(find(port(v4)).ipv4_only(&[]), "{:?}", find(port(v4)));
+        assert!(!find(port(v6)).ipv4_only(&[]), "{:?}", find(port(v6)));
     }
     // Sorted, one entry per port.
     assert!(all.windows(2).all(|w| w[0].port < w[1].port));

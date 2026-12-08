@@ -858,9 +858,12 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
   Setup on `win`: `python -m http.server 8001 --bind 0.0.0.0` in a second terminal.
   Do on `mac`: `curl -g --max-time 10 'http://[<win mesh address>]:8001/'`
   Expect: no answer (Rayfish does not pass IPv4-only services on, on Windows;
-  lan-access.md §1). Stop the server with Ctrl-C.
+  lan-access.md §1). `nestwork services` on `win` shows MESH `no (IPv4 only)` for 8001 and,
+  under the table, the line that says to make it also listen on `::` (IPv6). Stop the server
+  with Ctrl-C.
   Do on `win`: `python -m http.server 8001 --bind ::`, then the same `curl` on `mac`.
-  Expect: a directory listing. Stop the server with Ctrl-C.
+  Expect: a directory listing. `nestwork services` on `win` no longer shows `no (IPv4 only)` for
+  8001, and the line is gone. Stop the server with Ctrl-C.
 - [ ] **20.7 Windows to Mac.**
   Setup on `mac`: `python3 -m http.server 8000 --bind ::` in a second terminal. If the macOS
   firewall is on and macOS asks, choose **Allow**.

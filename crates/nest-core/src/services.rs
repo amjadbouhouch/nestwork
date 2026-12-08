@@ -6,10 +6,12 @@
 //!   other users' processes may be missing (the OS hides them).
 //! - [`reach`]: can a mesh peer reach a service, given this machine's
 //!   firewall? Rayfish denies inbound TCP by default; an allow rule opens a
-//!   port. A `0.0.0.0` listener is bridged onto the mesh IPv6 by Rayfish's
-//!   v4bridge, a `::` listener is reached directly, and a loopback listener
-//!   is never bridged (rf:src/v4bridge.rs:1-45): only an SSH forward reaches
-//!   it (`forward`).
+//!   port. The mesh is IPv6 only: a `::` listener (dual-stack counts) is
+//!   reached directly, a loopback listener is never passed on
+//!   (rf:src/v4bridge.rs:1-45): only an SSH forward reaches it (`forward`).
+//!   A listener on `0.0.0.0` with no `::` listener beside it is passed on
+//!   by Rayfish's v4bridge only on Linux and macOS, and only below port
+//!   32768 ([`ipv4_only_reach`]); otherwise it is [`Reach::Ipv4Only`].
 //! - [`list_for_link`] answers nest-link `ListServices` (the link server
 //!   serves approved engines only); [`remote`] asks another engine and
 //!   cleans what it answers (peer-supplied text).
@@ -50,8 +52,9 @@ pub const MAX_REMOTE_SERVICES: usize = 3000;
 /// How a port's listeners are bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Bind {
-    /// At least one listener on `0.0.0.0` or `::`: reachable over the mesh
-    /// when the firewall allows it.
+    /// At least one listener on `0.0.0.0` or `::`. Reachable over the mesh
+    /// when the firewall allows it, except an IPv4-only one that Rayfish
+    /// does not pass on ([`Service::ipv4_only`], [`ipv4_only_reach`]).
     Wildcard,
     /// Only `127.0.0.0/8` / `::1`: never bridged; use an SSH forward.
     Loopback,
@@ -110,6 +113,82 @@ impl Service {
         self.addrs
             .iter()
             .any(|a| matches!(a, IpAddr::V6(v6) if mesh_ips.contains(v6)))
+    }
+
+    /// A listener on `::` (a dual-stack socket shows as `::` too). A
+    /// `::ffff:0.0.0.0` bind accepts IPv4 only; [`classify`] keeps it as
+    /// `0.0.0.0` (see [`ipv4_only_reach`] for how Rayfish treats it).
+    pub fn on_ipv6_wildcard(&self) -> bool {
+        self.addrs.contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+    }
+
+    /// Mesh peers could reach it only through Rayfish's v4bridge: a wildcard
+    /// listener on `0.0.0.0` with no listener on `::` or on a mesh address
+    /// beside it. Rayfish skips a port that has either
+    /// (rf:src/v4bridge.rs:556-598 Linux, 629-674 macOS).
+    pub fn ipv4_only(&self, mesh_ips: &[Ipv6Addr]) -> bool {
+        self.bind == Bind::Wildcard && !self.on_ipv6_wildcard() && !self.on_mesh_address(mesh_ips)
+    }
+}
+
+/// The OS whose Rayfish daemon serves a machine's mesh address: it decides
+/// which IPv4-only listeners reach the mesh ([`ipv4_only_reach`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostOs {
+    Linux,
+    Macos,
+    Windows,
+}
+
+impl HostOs {
+    /// The OS this build runs on. Nestwork targets Linux, macOS and Windows
+    /// only; any other OS counts as Windows, which is what Rayfish does for
+    /// it too: no v4bridge (rf:src/v4bridge.rs:549-554).
+    pub const fn current() -> Self {
+        if cfg!(target_os = "linux") {
+            HostOs::Linux
+        } else if cfg!(target_os = "macos") {
+            HostOs::Macos
+        } else {
+            HostOs::Windows
+        }
+    }
+}
+
+/// The first port Rayfish's v4bridge does not pass on (`EPHEMERAL_FLOOR`,
+/// rf:src/v4bridge.rs:94-97, used at rf:src/v4bridge.rs:520-523).
+pub const V4_BRIDGE_PORT_LIMIT: u16 = 32768;
+
+/// Why mesh peers cannot reach an IPv4-only listener ([`Service::ipv4_only`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipv4Only {
+    /// Windows: Rayfish passes on no IPv4-only listener. It cannot list the
+    /// host's listeners there, nor its IPv4 addresses
+    /// (rf:src/v4bridge.rs:549-554, 399-402).
+    NotPassedOn,
+    /// Linux or macOS, port [`V4_BRIDGE_PORT_LIMIT`] or higher: Rayfish
+    /// passes on lower ports only (rf:src/v4bridge.rs:520-523).
+    HighPort,
+}
+
+/// Whether Rayfish on `os` passes an IPv4-only TCP listener on `port` on to
+/// the mesh: `None` when it does (Linux and macOS below port 32768), else
+/// why not. Pure, so every OS is tested on every OS.
+///
+/// Not modelled (Nestwork cannot see them): Rayfish also passes nothing on
+/// when its `v4-bridge` setting is off, when it runs rootless, or when the
+/// host has no IPv4 address but loopback (rf:src/v4bridge.rs:494-502,
+/// rf:src/daemon/mesh/runtime.rs:1200-1204, 1477-1479), and it skips its
+/// own mesh SSH ports (rf:src/v4bridge.rs:520-523). On Linux only an
+/// AF_INET `0.0.0.0` row adds a port (rf:src/v4bridge.rs:569-580); a
+/// `::ffff:0.0.0.0` row merely does not disqualify one (559-562), so a
+/// listener on `::ffff:0.0.0.0` alone is never passed on, though Nestwork
+/// reads it as `0.0.0.0` and calls a low port passed on.
+pub fn ipv4_only_reach(os: HostOs, port: u16) -> Option<Ipv4Only> {
+    match os {
+        HostOs::Windows => Some(Ipv4Only::NotPassedOn),
+        HostOs::Linux | HostOs::Macos if port >= V4_BRIDGE_PORT_LIMIT => Some(Ipv4Only::HighPort),
+        HostOs::Linux | HostOs::Macos => None,
     }
 }
 
@@ -393,21 +472,32 @@ pub enum Reach {
     LoopbackOnly,
     /// Bound to addresses the mesh does not reach.
     OtherAddress,
+    /// Listens on IPv4 only (`0.0.0.0`), and Rayfish does not pass it on to
+    /// the mesh, which is IPv6 only. Also listening on `::` (IPv6) fixes it.
+    Ipv4Only(Ipv4Only),
 }
 
 /// Can mesh peers reach `service`? `mesh_ips`: this machine's mesh IPv6
 /// addresses (`Overview.networks[].my_ipv6`).
 /// `any_is_a_network`: this machine has a network named `any`
 /// ([`has_network_named_any`]); see [`UnshareFilter::any_is_a_network`].
+/// `os`: the OS of this machine ([`HostOs::current`]), for an IPv4-only
+/// listener ([`ipv4_only_reach`]).
 pub fn reach(
     service: &Service,
     firewall: &FirewallList,
     mesh_ips: &[Ipv6Addr],
     any_is_a_network: bool,
+    os: HostOs,
 ) -> Reach {
     match service.bind {
         Bind::Loopback => return Reach::LoopbackOnly,
         Bind::SpecificIp if !service.on_mesh_address(mesh_ips) => return Reach::OtherAddress,
+        Bind::Wildcard if service.ipv4_only(mesh_ips) => {
+            if let Some(why) = ipv4_only_reach(os, service.port) {
+                return Reach::Ipv4Only(why);
+            }
+        }
         _ => {}
     }
     let open = still_open(
@@ -1199,24 +1289,188 @@ mod tests {
         let mesh: Ipv6Addr = "fd00::1:1".parse().unwrap();
         let fw = list(vec![icmp(0)]);
         let wild = svc(Bind::Wildcard, &["0.0.0.0"]);
-        assert_eq!(reach(&wild, &fw, &[mesh], false), Reach::NotShared);
         assert_eq!(
-            reach(&svc(Bind::Loopback, &["127.0.0.1"]), &fw, &[mesh], false),
+            reach(&wild, &fw, &[mesh], false, HostOs::Linux),
+            Reach::NotShared
+        );
+        assert_eq!(
+            reach(
+                &svc(Bind::Loopback, &["127.0.0.1"]),
+                &fw,
+                &[mesh],
+                false,
+                HostOs::Linux
+            ),
             Reach::LoopbackOnly
         );
         assert_eq!(
-            reach(&svc(Bind::SpecificIp, &["10.0.0.2"]), &fw, &[mesh], false),
+            reach(
+                &svc(Bind::SpecificIp, &["10.0.0.2"]),
+                &fw,
+                &[mesh],
+                false,
+                HostOs::Linux
+            ),
             Reach::OtherAddress
         );
         assert_eq!(
-            reach(&svc(Bind::SpecificIp, &["fd00::1:1"]), &fw, &[mesh], false),
+            reach(
+                &svc(Bind::SpecificIp, &["fd00::1:1"]),
+                &fw,
+                &[mesh],
+                false,
+                HostOs::Linux
+            ),
             Reach::NotShared
         );
         let open = list(vec![icmp(0), rule(1, "2000-4000", "any", "home")]);
-        assert!(matches!(reach(&wild, &open, &[], false), Reach::Shared(r) if r.len() == 1));
+        assert!(
+            matches!(reach(&wild, &open, &[], false, HostOs::Linux), Reach::Shared(r) if r.len() == 1)
+        );
         let mut off = list(vec![]);
         off.disabled = true;
-        assert_eq!(reach(&wild, &off, &[], false), Reach::Open);
+        assert_eq!(reach(&wild, &off, &[], false, HostOs::Linux), Reach::Open);
+    }
+
+    const OSES: [HostOs; 3] = [HostOs::Linux, HostOs::Macos, HostOs::Windows];
+
+    /// A wildcard service on `port` from these listening addresses, through
+    /// [`classify`] as a scan builds it.
+    fn listening(port: u16, addrs: &[&str]) -> Service {
+        let mut s = classify(addrs.iter().map(|a| (sock(a, port), None)));
+        assert_eq!(s.len(), 1);
+        s.remove(0)
+    }
+
+    fn sock(ip: &str, port: u16) -> SocketAddr {
+        SocketAddr::new(ip.parse().unwrap(), port)
+    }
+
+    /// The classification table: OS × {`::` only, both, `0.0.0.0` only} ×
+    /// {below 32768, from 32768 up}. Firewall off, so only the bind decides.
+    #[test]
+    fn ipv4_only_table() {
+        use Ipv4Only::{HighPort, NotPassedOn};
+        let mut off = list(vec![]);
+        off.disabled = true;
+        let mesh: Ipv6Addr = "fd00::1:1".parse().unwrap();
+        let ports = [8000, V4_BRIDGE_PORT_LIMIT - 1, V4_BRIDGE_PORT_LIMIT, 40000];
+        for os in OSES {
+            for port in ports {
+                let high = port >= V4_BRIDGE_PORT_LIMIT;
+                let v4_only = match os {
+                    HostOs::Windows => Reach::Ipv4Only(NotPassedOn),
+                    HostOs::Linux | HostOs::Macos if high => Reach::Ipv4Only(HighPort),
+                    HostOs::Linux | HostOs::Macos => Reach::Open,
+                };
+                let cases = [
+                    (&["::"][..], Reach::Open),
+                    (&["0.0.0.0", "::"][..], Reach::Open),
+                    (&["0.0.0.0"][..], v4_only.clone()),
+                    // A listener on another IPv6 address does not cover it...
+                    (&["0.0.0.0", "::1", "fe80::1"][..], v4_only.clone()),
+                    // ...one on the mesh address does.
+                    (&["0.0.0.0", "fd00::1:1"][..], Reach::Open),
+                ];
+                for (addrs, want) in cases {
+                    let s = listening(port, addrs);
+                    assert_eq!(s.bind, Bind::Wildcard);
+                    assert_eq!(
+                        reach(&s, &off, &[mesh], false, os),
+                        want,
+                        "{os:?} {port} {addrs:?}"
+                    );
+                }
+            }
+            // The pure function alone.
+            assert_eq!(ipv4_only_reach(os, 8000).is_some(), os == HostOs::Windows);
+            assert!(ipv4_only_reach(os, 40000).is_some());
+        }
+        assert_eq!(ipv4_only_reach(HostOs::Linux, 32767), None);
+        assert_eq!(ipv4_only_reach(HostOs::Macos, 32768), Some(HighPort));
+        assert_eq!(ipv4_only_reach(HostOs::Windows, 22), Some(NotPassedOn));
+    }
+
+    /// An IPv4-only listener Rayfish passes on still needs the firewall;
+    /// one it does not pass on is not reachable whatever the rules say.
+    #[test]
+    fn ipv4_only_before_and_after_the_firewall() {
+        let none = list(vec![icmp(0)]);
+        let shared = list(vec![icmp(0), rule(1, "*", "any", "home")]);
+        let low = listening(8000, &["0.0.0.0"]);
+        assert_eq!(
+            reach(&low, &none, &[], false, HostOs::Linux),
+            Reach::NotShared
+        );
+        assert!(matches!(
+            reach(&low, &shared, &[], false, HostOs::Macos),
+            Reach::Shared(_)
+        ));
+        assert_eq!(
+            reach(&low, &shared, &[], false, HostOs::Windows),
+            Reach::Ipv4Only(Ipv4Only::NotPassedOn)
+        );
+        let high = listening(40000, &["0.0.0.0"]);
+        assert_eq!(
+            reach(&high, &shared, &[], false, HostOs::Linux),
+            Reach::Ipv4Only(Ipv4Only::HighPort)
+        );
+    }
+
+    /// Loopback and specific-IP listeners read the same on every OS.
+    #[test]
+    fn loopback_and_specific_ip_unchanged_on_every_os() {
+        let fw = list(vec![icmp(0), rule(1, "*", "any", "home")]);
+        let mesh: Ipv6Addr = "fd00::1:1".parse().unwrap();
+        for os in OSES {
+            for port in [8000, 40000] {
+                let lo = listening(port, &["127.0.0.1", "::1"]);
+                assert_eq!(reach(&lo, &fw, &[mesh], false, os), Reach::LoopbackOnly);
+                let lan = listening(port, &["192.168.1.4"]);
+                assert_eq!(reach(&lan, &fw, &[mesh], false, os), Reach::OtherAddress);
+                let on_mesh = listening(port, &["fd00::1:1"]);
+                assert!(matches!(
+                    reach(&on_mesh, &fw, &[mesh], false, os),
+                    Reach::Shared(_)
+                ));
+                assert!(!lo.ipv4_only(&[mesh]) && !lan.ipv4_only(&[mesh]));
+            }
+        }
+    }
+
+    /// `ListServices` as an engine before L7 sends it, and as this one does:
+    /// the same bytes. msgpack named map
+    /// `{"services": [{"port": 8000, "bind": "wildcard", "process": "python"}]}`.
+    const OLD_SHAPE_LIST: &[u8] = &[
+        0x81, 0xa8, b's', b'e', b'r', b'v', b'i', b'c', b'e', b's', 0x91, 0x83, 0xa4, b'p', b'o',
+        b'r', b't', 0xcd, 0x1f, 0x40, 0xa4, b'b', b'i', b'n', b'd', 0xa8, b'w', b'i', b'l', b'd',
+        b'c', b'a', b'r', b'd', 0xa7, b'p', b'r', b'o', b'c', b'e', b's', b's', 0xa6, b'p', b'y',
+        b't', b'h', b'o', b'n',
+    ];
+
+    /// The nest-link wire is unchanged: an IPv4-only service goes out as a
+    /// plain `wildcard` (no new field or bind name an older engine could not
+    /// read), and an older engine's answer still parses.
+    #[test]
+    fn link_wire_keeps_the_old_shape() {
+        use crate::link::codec::{decode, encode};
+        let mut s = listening(8000, &["0.0.0.0"]);
+        s.processes = vec!["python".into()];
+        assert_eq!(
+            reach(&s, &list(vec![]), &[], false, HostOs::Windows),
+            Reach::Ipv4Only(Ipv4Only::NotPassedOn)
+        );
+        assert_eq!(encode(&to_wire(&[s])).unwrap(), OLD_SHAPE_LIST);
+
+        let old: ServiceList = decode(OLD_SHAPE_LIST).unwrap();
+        assert_eq!(
+            from_wire(old),
+            vec![RemoteService {
+                port: 8000,
+                bind: Some(Bind::Wildcard),
+                process: Some("python".into()),
+            }]
+        );
     }
 
     #[test]
@@ -1408,9 +1662,12 @@ mod tests {
             addrs: vec!["::".parse().unwrap()],
             processes: vec![],
         };
-        assert_eq!(reach(&wild, &fw, &[], false), Reach::NotShared);
         assert_eq!(
-            reach(&wild, &fw, &[], true),
+            reach(&wild, &fw, &[], false, HostOs::Linux),
+            Reach::NotShared
+        );
+        assert_eq!(
+            reach(&wild, &fw, &[], true, HostOs::Linux),
             Reach::Shared(vec![allow_work])
         );
     }
