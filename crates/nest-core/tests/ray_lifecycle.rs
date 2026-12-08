@@ -1,12 +1,11 @@
 //! `RayAdmin::create_network`, `up`, `down` against the strict fake daemon:
 //! every request is asserted field by field with `take_requests()`.
-//! Slice S-M1 (apm NW-20).
+//! Slice S-M1 (apm NW-20). Windows (X-W2): the same tests over the fake's
+//! named pipe; the Unix socket-owner check stays Unix-only.
 
-// Unix only until the Windows transports land (plan-xplat X-W1..X-W4):
-// fake Rayfish, test SSH server, engines or Unix sockets.
-#![cfg(unix)]
-
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -45,6 +44,7 @@ fn create_sample() -> IpcMessage {
     }
 }
 
+#[cfg(unix)]
 fn running_as_root(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.uid() == 0)
 }
@@ -314,6 +314,7 @@ async fn not_operator_gets_permission_hint_for_create_up_down() {
     assert!(ray.created_networks().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn socket_not_root_owned_refuses_before_sending() {
     let ray = fake();

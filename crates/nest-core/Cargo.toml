@@ -13,6 +13,9 @@ workspace = true
 [features]
 # Lets tests replace the control boundary's uid checks (Boundary setters).
 # Only nest-testkit enables it; shipped builds never do.
+# An optimized build with it does not compile (ray/client.rs): build shipped
+# binaries by package (`cargo build --release -p nest-cli`), never the whole
+# workspace, which merges nest-testkit's features in.
 test-boundary = []
 
 [dependencies]

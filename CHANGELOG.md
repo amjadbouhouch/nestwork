@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Windows: `nestwork` talks to the Rayfish service (status, peers, ping, invites, joins and the
+  other network changes). It only opens Rayfish's own pipe, and refuses it unless the pipe was
+  created by the Rayfish service; a user who is not the Rayfish operator is told to run
+  `ray set-operator` from a terminal opened as Administrator.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added

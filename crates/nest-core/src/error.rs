@@ -72,13 +72,11 @@ pub enum NestError {
     #[error("invalid invite code: {reason}")]
     InvalidInvite { reason: &'static str },
 
-    /// The Rayfish socket failed the ownership check done before every
-    /// change (root-owned, a real socket, not a symlink). Nothing was sent.
-    #[error(
-        "refusing to send a change to Rayfish: {} {reason}. The Rayfish daemon socket \
-         must be a socket owned by root; check your Rayfish install or {}",
-        socket.display(), crate::config::NEST_RAY_SOCKET_ENV
-    )]
+    /// The Rayfish socket failed its ownership check. Nothing was sent.
+    /// Unix: checked before every change (root-owned, a real socket, not a
+    /// symlink). Windows: checked by `ray_proto::ipc::connect()` before
+    /// every request (the pipe must be owned by LocalSystem).
+    #[error("{}", untrusted_socket_message(socket, reason))]
     RaySocketUntrusted { socket: PathBuf, reason: String },
 
     /// No network of this node has that name. `known` lists the names it has.
@@ -234,9 +232,49 @@ pub enum NestError {
     Io(#[from] std::io::Error),
 }
 
+/// Text of [`NestError::RaySocketUntrusted`] on this OS.
+fn untrusted_socket_message(socket: &std::path::Path, reason: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "refusing to talk to Rayfish: {} {reason}. Rayfish's pipe must belong to the \
+             Rayfish service (LocalSystem); check that the Rayfish service is installed and running",
+            socket.display()
+        )
+    } else {
+        format!(
+            "refusing to send a change to Rayfish: {} {reason}. The Rayfish daemon socket \
+             must be a socket owned by root; check your Rayfish install or {}",
+            socket.display(),
+            crate::config::NEST_RAY_SOCKET_ENV
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untrusted_socket_text_fits_the_os() {
+        let e = NestError::RaySocketUntrusted {
+            socket: PathBuf::from("S"),
+            reason: "R".into(),
+        };
+        #[cfg(unix)]
+        assert_eq!(
+            e.to_string(),
+            "refusing to send a change to Rayfish: S R. The Rayfish daemon socket must be a \
+             socket owned by root; check your Rayfish install or NEST_RAY_SOCKET"
+        );
+        // Windows: every request is checked (reads too), and a shipped build
+        // has no NEST_RAY_SOCKET to suggest.
+        #[cfg(windows)]
+        assert_eq!(
+            e.to_string(),
+            "refusing to talk to Rayfish: S R. Rayfish's pipe must belong to the Rayfish \
+             service (LocalSystem); check that the Rayfish service is installed and running"
+        );
+    }
 
     #[test]
     fn messages_name_the_fix() {

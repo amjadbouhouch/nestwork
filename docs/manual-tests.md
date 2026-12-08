@@ -20,7 +20,9 @@ Machines:
 
 Both machines:
 
-1. Build: `cargo build --release` in this repo. Put `target/release/nestwork` on your `PATH`.
+1. Build: `cargo build --release -p nest-cli` in this repo (by package: a release build of the whole
+   workspace is refused, because it would include test-only code). Put `target/release/nestwork` on
+   your `PATH`.
 2. Check: `ray --version` prints 0.5.21; `nestwork --version` prints a version.
 3. Use the same user name on both machines, unless section 6.3 says otherwise.
 4. Network name in this file: `home`. Machine names: the hostnames `ray status` shows (`mac`, `linux`).

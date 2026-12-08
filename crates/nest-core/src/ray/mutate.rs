@@ -9,9 +9,13 @@
 //! 3. checks the daemon socket: not a symlink, a real socket, owned by root
 //!    ([`check_socket`]); then, on the connected stream, that the process
 //!    serving it runs as root (peer credentials). Reads skip this.
-//!    Windows (X-W0): no transport yet, every request is `Unsupported`; X-W2
-//!    uses `ray_proto::ipc::connect`, which checks the pipe is owned by
-//!    LocalSystem.
+//!    Windows: the client opens Rayfish's pipe only through
+//!    `ray_proto::ipc::connect()`, which, for every request (reads too),
+//!    refuses before anything is sent a pipe object not created by
+//!    LocalSystem (a squatter while the service is stopped). It cannot tell
+//!    an instance another logged-in user added while the service runs
+//!    (Rayfish's pipe ACL; see [`super::client`]). [`SocketOwner`] has no
+//!    effect there.
 //!
 //! Peers go to Rayfish as full endpoint ids, never as names: Rayfish resolves
 //! a network-scoped peer by **exact hostname first**
@@ -314,7 +318,10 @@ pub enum KickOutcome {
 // ---------------------------------------------------------------------------
 // Socket check
 
-/// Who must own the daemon socket before a change is sent.
+/// Who must own the daemon socket before a change is sent. Unix only:
+/// on Windows the owner is always LocalSystem, checked by
+/// `ray_proto::ipc::connect()`, and the fake daemon's test pipe has no
+/// owner check, so both values behave the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketOwner {
     /// uid 0. Always, outside tests.
@@ -726,9 +733,10 @@ impl RayAdmin {
             .await
     }
 
-    /// Windows (X-W0): the client has no transport and answers
-    /// `Unsupported`. X-W2 sends through `ray_proto::ipc::connect`, whose
-    /// LocalSystem owner check replaces the socket and peer checks.
+    /// Windows: one request like a read; the client's
+    /// `ray_proto::ipc::connect()` and its LocalSystem owner check (module
+    /// docs say what it proves) replace the socket and peer checks.
+    /// `timeout` covers the whole exchange: pipe open, send and reply.
     #[cfg(windows)]
     async fn mutate(&self, op: &str, msg: IpcMessage, timeout: Duration) -> Result<IpcMessage> {
         tracing::debug!(op, "sending rayfish change");
