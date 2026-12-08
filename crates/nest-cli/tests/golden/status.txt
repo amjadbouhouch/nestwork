@@ -8,7 +8,9 @@ lab      member       fd00::3:1  0      0       closed  INCOMPATIBLE: network sp
 
 4 machine(s) on your networks; `nestwork peers` lists them.
 
-Machines on a closed network reach only the ports you share ("home", "work", "lab").
+Closed: "home", "work", "lab".
+Machines on a closed network reach only the ports you share,
+unless they are also on an open network with this machine.
 Open a network to every port with `nestwork open <network>`.
 
 Waiting for approval to join: club

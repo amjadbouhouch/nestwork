@@ -104,45 +104,93 @@ fn rule_scope(rule: &FirewallRule, overview: &Overview) -> String {
     format!("{who} on {net}")
 }
 
-/// `rule` is what opens its network to every port: [`services::network_access`]
-/// names this very rule as the reason the network is open (the open rule,
-/// the same with port `0-65535`, or a coordinator's allow-all suggestion).
-/// Never for a rule shown on `any`.
-fn opens_its_network(rule: &FirewallRule, fw: &FirewallList, overview: &Overview) -> bool {
-    if rule.network == RESERVED_NETWORK_NAME {
-        return false;
+/// In, allow, every protocol, every port (`*`, or `0-65535` from
+/// `--port '*'`), any peer, any origin: a rule that lets a network's
+/// machines reach every port here (the shape `services::network_access`
+/// counts as open).
+fn allows_everything(rule: &FirewallRule) -> bool {
+    rule.direction == "in"
+        && rule.action == "allow"
+        && rule.protocol == "any"
+        && (rule.port == "*" || rule.port == "0-65535")
+        && rule.peer == "any"
+}
+
+/// This machine has joined `network` (`Overview.networks`).
+fn joined(overview: &Overview, network: &str) -> bool {
+    overview.networks.iter().any(|n| n.name == network)
+}
+
+/// [`services::reach`] without allow-all rules for a network this machine
+/// has not joined (left over after `ray leave`, or a network still waiting
+/// or saved): Rayfish lets a rule's network match only peers that share it
+/// with us now (rf:src/firewall.rs:577-583), so nobody comes in through
+/// them. `status` notes the left-over ones. If nothing else opens the port,
+/// it is [`Reach::NotShared`].
+fn mesh_reach(s: &Service, overview: &Overview, fw: &FirewallList) -> Reach {
+    let mesh_ips: Vec<Ipv6Addr> = overview.networks.iter().map(|n| n.my_ipv6).collect();
+    let any_net = services::has_network_named_any(overview);
+    match services::reach(s, fw, &mesh_ips, any_net) {
+        Reach::Shared(rules) => {
+            let rules: Vec<FirewallRule> = rules
+                .into_iter()
+                .filter(|r| {
+                    !allows_everything(r)
+                        || r.network == RESERVED_NETWORK_NAME
+                        || joined(overview, &r.network)
+                })
+                .collect();
+            if rules.is_empty() {
+                Reach::NotShared
+            } else {
+                Reach::Shared(rules)
+            }
+        }
+        other => other,
     }
+}
+
+/// The MESH words for an allow-all `rule` that opens its network: `open to
+/// "home"`, plus `, suggested by the network` when `status` says
+/// `open (suggested by the network)` ([`Access::OpenBySuggestion`]: the
+/// first allow-all rule for it is the coordinator's suggestion, which
+/// `nestwork close` does not remove). `None`
+/// for any other rule, a rule shown on `any`, or a network that a deny rule
+/// keeps closed ([`services::network_access`]); those read as `shared: ...`.
+fn open_label(rule: &FirewallRule, fw: &FirewallList, overview: &Overview) -> Option<String> {
+    if !allows_everything(rule) || rule.network == RESERVED_NETWORK_NAME {
+        return None;
+    }
+    let name = format!("{:?}", clean_name(&rule.network));
     match services::network_access(fw, &rule.network, overview) {
-        Access::Open { rule: r } | Access::OpenBySuggestion { rule: r } => r == *rule,
-        _ => false,
+        Access::Closed { .. } => None,
+        Access::OpenBySuggestion { .. } => {
+            Some(format!("open to {name}, suggested by the network"))
+        }
+        _ => Some(format!("open to {name}")),
     }
 }
 
 fn mesh_text(s: &Service, overview: &Overview, fw: &FirewallList) -> String {
-    let mesh_ips: Vec<Ipv6Addr> = overview.networks.iter().map(|n| n.my_ipv6).collect();
-    let any_net = services::has_network_named_any(overview);
-    match services::reach(s, fw, &mesh_ips, any_net) {
+    match mesh_reach(s, overview, fw) {
         Reach::Open => "yes (firewall allows all)".into(),
         Reach::Shared(rules) => {
-            let (open, other): (Vec<&FirewallRule>, Vec<&FirewallRule>) = rules
-                .iter()
-                .partition(|r| opens_its_network(r, fw, overview));
-            let mut open_to: Vec<String> = Vec::new();
-            for r in open {
-                let name = format!("{:?}", clean_name(&r.network));
-                if !open_to.contains(&name) {
-                    open_to.push(name);
+            // Every allow-all rule of an open network folds into one entry.
+            let mut open: Vec<String> = Vec::new();
+            let mut scopes: Vec<String> = Vec::new();
+            for r in &rules {
+                match open_label(r, fw, overview) {
+                    Some(label) if !open.contains(&label) => open.push(label),
+                    Some(_) => {}
+                    None => scopes.push(rule_scope(r, overview)),
                 }
             }
-            let scopes: Vec<String> = other.iter().map(|r| rule_scope(r, overview)).collect();
-            match (open_to.is_empty(), scopes.is_empty()) {
+            match (open.is_empty(), scopes.is_empty()) {
                 (true, _) => format!("shared: {}", scopes.join("; ")),
-                (false, true) => format!("yes (open to {})", open_to.join(", ")),
-                (false, false) => format!(
-                    "yes (open to {}); shared: {}",
-                    open_to.join(", "),
-                    scopes.join("; ")
-                ),
+                (false, true) => format!("yes ({})", open.join("; ")),
+                (false, false) => {
+                    format!("yes ({}); shared: {}", open.join("; "), scopes.join("; "))
+                }
             }
         }
         Reach::NotShared => "not shared".into(),
@@ -179,10 +227,9 @@ pub fn render_local(services: &[Service], mesh: Option<(&Overview, &FirewallList
         &rows,
     ));
     let not_shared = mesh.is_some_and(|(o, fw)| {
-        services.iter().any(|s| {
-            let ips: Vec<Ipv6Addr> = o.networks.iter().map(|n| n.my_ipv6).collect();
-            services::reach(s, fw, &ips, services::has_network_named_any(o)) == Reach::NotShared
-        })
+        services
+            .iter()
+            .any(|s| mesh_reach(s, o, fw) == Reach::NotShared)
     });
     if not_shared {
         // A placeholder, never a network name, inside the command.
@@ -323,6 +370,22 @@ mod tests {
         }
     }
 
+    /// The coordinator's allow-all suggestion for `network`.
+    fn suggested(network: &str) -> FirewallRule {
+        FirewallRule {
+            suggested_by: Some(network.into()),
+            ..open_rule(network)
+        }
+    }
+
+    /// `in deny any * any <network>`.
+    fn deny_all(network: &str) -> FirewallRule {
+        FirewallRule {
+            action: "deny".into(),
+            ..open_rule(network)
+        }
+    }
+
     /// The open rule (`in allow any * any <network>`).
     fn open_rule(network: &str) -> FirewallRule {
         rule("any", "*", network)
@@ -370,20 +433,6 @@ mod tests {
         row[col..].to_owned()
     }
 
-    /// No network name between backticks: commands use `<network>`.
-    fn assert_no_name_in_commands(out: &str, names: &[&str]) {
-        for (i, span) in out.split('`').enumerate() {
-            if i % 2 == 1 {
-                let words: Vec<&str> = span
-                    .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
-                    .collect();
-                for n in names {
-                    assert!(!words.contains(n), "{n:?} inside `{span}`:\n{out}");
-                }
-            }
-        }
-    }
-
     #[test]
     fn open_network_shows_open_to_its_name() {
         let o = overview(&["home", "work"]);
@@ -392,18 +441,33 @@ mod tests {
             (fw(vec![open_rule("home")]), r#"yes (open to "home")"#),
             (
                 fw(vec![open_rule("home"), open_rule("work")]),
-                r#"yes (open to "home", "work")"#,
+                r#"yes (open to "home"; open to "work")"#,
             ),
             (
                 fw(vec![rule("any", "0-65535", "home")]),
                 r#"yes (open to "home")"#,
             ),
             (
-                fw(vec![FirewallRule {
-                    suggested_by: Some("home".into()),
-                    ..open_rule("home")
-                }]),
+                fw(vec![suggested("home")]),
+                r#"yes (open to "home", suggested by the network)"#,
+            ),
+            (
+                fw(vec![open_rule("home"), suggested("work")]),
+                r#"yes (open to "home"; open to "work", suggested by the network)"#,
+            ),
+            // S1: every allow-all rule of an open network folds into one entry.
+            (
+                fw(vec![open_rule("home"), suggested("home")]),
                 r#"yes (open to "home")"#,
+            ),
+            (
+                fw(vec![open_rule("home"), rule("any", "0-65535", "home")]),
+                r#"yes (open to "home")"#,
+            ),
+            // A deny-all before it keeps "home" closed: no "open" wording.
+            (
+                fw(vec![deny_all("home"), open_rule("home")]),
+                r#"shared: any peer on "home""#,
             ),
             (
                 fw(vec![rule("tcp", "8000", "work"), open_rule("home")]),
@@ -428,8 +492,41 @@ mod tests {
                 out.contains("use `nestwork forward 8a88e3dd74:<port>`."),
                 "{out}"
             );
-            assert_no_name_in_commands(&out, &["home", "work"]);
+            crate::cmd::status::assert_no_name_in_commands(&out, &["home", "work", "gone"]);
         }
+    }
+
+    /// I2: an open rule left for a network this machine is not on lets
+    /// nobody in (Rayfish matches only peers that share the network with us,
+    /// rf:src/firewall.rs:577-583): MESH shows nothing for it.
+    #[test]
+    fn left_over_open_rule_is_not_reachable() {
+        let mut o = overview(&["home"]);
+        let services = [wildcard(8000)];
+        let hint = "`nestwork share <port>`";
+
+        let f = fw(vec![open_rule("gone")]);
+        let out = render_local(&services, Some((&o, &f)));
+        eprintln!("{out}");
+        assert_eq!(mesh_cell(&out, 8000), "not shared");
+        assert!(out.contains(hint), "{out}");
+
+        // Beside a real share, only the share shows.
+        let f = fw(vec![open_rule("gone"), rule("tcp", "8000", "home")]);
+        let out = render_local(&services, Some((&o, &f)));
+        assert_eq!(mesh_cell(&out, 8000), r#"shared: any peer on "home""#);
+
+        // Beside an open network, only that one.
+        let f = fw(vec![open_rule("gone"), open_rule("home")]);
+        let out = render_local(&services, Some((&o, &f)));
+        assert_eq!(mesh_cell(&out, 8000), r#"yes (open to "home")"#);
+
+        // Waiting or saved networks have no machines in yet either.
+        o.pending_networks = vec!["gone".into()];
+        let f = fw(vec![open_rule("gone")]);
+        let out = render_local(&services, Some((&o, &f)));
+        assert_eq!(mesh_cell(&out, 8000), "not shared");
+        crate::cmd::status::assert_no_name_in_commands(&out, &["home", "gone"]);
     }
 
     #[test]
@@ -454,7 +551,7 @@ mod tests {
             ),
             "{out}"
         );
-        assert_no_name_in_commands(&out, &["home", "work"]);
+        crate::cmd::status::assert_no_name_in_commands(&out, &["home", "work", "gone"]);
     }
 
     #[test]

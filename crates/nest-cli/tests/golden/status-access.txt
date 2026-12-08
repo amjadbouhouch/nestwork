@@ -8,7 +8,9 @@ lab      member       fd00::3:1  0      0       open (suggested by the network) 
 
 4 machine(s) on your networks; `nestwork peers` lists them.
 
-Machines on a closed network reach only the ports you share ("work").
+Closed: "work".
+Machines on a closed network reach only the ports you share,
+unless they are also on an open network with this machine.
 Open a network to every port with `nestwork open <network>`.
 
 Left-over open rule for "gone", a network this machine is not on.

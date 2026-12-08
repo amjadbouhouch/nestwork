@@ -86,15 +86,21 @@ fn access_notes(
         .collect();
     if !openable.is_empty() {
         notes.push(format!(
-            "Machines on a closed network reach only the ports you share ({}).\n\
+            "Closed: {}.\n\
+             Machines on a closed network reach only the ports you share,\n\
+             unless they are also on an open network with this machine.\n\
              Open a network to every port with `nestwork open <network>`.\n",
             quoted(&openable, MAX_NOTE_NAMES)
         ));
     }
     if closed.iter().any(|n| n.name == RESERVED_NETWORK_NAME) {
         notes.push(
-            "A network named \"any\" cannot be opened: Rayfish lists its rules exactly like \
-             rules for every network.\n"
+            // `share` refuses `any` too; a local rename is the way out
+            // (`ray network rename`, rf:src/cli/args.rs:514-525; the
+            // network's rules move with it, rf:src/firewall.rs:340-353).
+            "A network named \"any\" can't be opened or shared with Nestwork. Give it \
+             another name on this machine with `ray network rename <network> <new-name>`, \
+             then open it.\n"
                 .to_owned(),
         );
     }
@@ -123,6 +129,28 @@ fn access_notes(
     }
     // Slice L5 adds its host-firewall line here.
     notes
+}
+
+/// Asserts that no backticked span (a command the user may paste) of `out`
+/// holds one of `names` as a word: network names are only quoted outside
+/// commands (REVIEW.md "No peer-supplied text inside a command"). Shared by
+/// this crate's render tests.
+#[cfg(test)]
+pub(crate) fn assert_no_name_in_commands(out: &str, names: &[&str]) {
+    for (i, span) in out.split('`').enumerate() {
+        if i % 2 == 0 {
+            continue;
+        }
+        let words: Vec<&str> = span
+            .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+            .collect();
+        for n in names {
+            assert!(
+                !words.contains(n),
+                "network name {n:?} inside the command `{span}`:\n{out}"
+            );
+        }
+    }
 }
 
 /// The `status` text. `firewall`: this machine's Rayfish firewall, or why
@@ -337,30 +365,13 @@ mod tests {
 
     fn render(o: &Overview, f: &FirewallList) -> String {
         let out = render_text(o, Ok(f));
-        assert_no_name_in_commands(&out, o);
-        out
-    }
-
-    /// Every `...` span of `out`: none holds a network name (joined,
-    /// pending, saved or from a rule), only placeholders.
-    fn assert_no_name_in_commands(out: &str, o: &Overview) {
+        // Every network name: joined, pending, saved, or from a rule.
         let mut names: Vec<&str> = o.networks.iter().map(|n| n.name.as_str()).collect();
         names.extend(o.pending_networks.iter().map(String::as_str));
         names.extend(o.inactive_networks.iter().map(|(n, _)| n.as_str()));
-        names.extend(["old", "gone", "any"]);
-        for (i, span) in out.split('`').enumerate() {
-            if i % 2 == 1 {
-                for n in &names {
-                    let words: Vec<&str> = span
-                        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
-                        .collect();
-                    assert!(
-                        !words.contains(n),
-                        "network name {n:?} inside the command `{span}`:\n{out}"
-                    );
-                }
-            }
-        }
+        names.extend(f.rules.iter().map(|r| r.network.as_str()));
+        assert_no_name_in_commands(&out, &names);
+        out
     }
 
     /// Column (in characters, as the table pads) where `word` starts.
@@ -473,7 +484,9 @@ mod tests {
              \n\
              2 machine(s) on your networks; `nestwork peers` lists them.\n\
              \n\
-             Machines on a closed network reach only the ports you share (\"work\", \"lab\").\n\
+             Closed: \"work\", \"lab\".\n\
+             Machines on a closed network reach only the ports you share,\n\
+             unless they are also on an open network with this machine.\n\
              Open a network to every port with `nestwork open <network>`.\n"
         );
     }
@@ -499,7 +512,9 @@ mod tests {
         assert!(out.contains("0 machine(s) on your networks"), "{out}");
         assert!(
             out.ends_with(
-                "Machines on a closed network reach only the ports you share (\"home\").\n\
+                "Closed: \"home\".\n\
+                 Machines on a closed network reach only the ports you share,\n\
+                 unless they are also on an open network with this machine.\n\
                  Open a network to every port with `nestwork open <network>`.\n"
             ),
             "{out}"
@@ -524,7 +539,11 @@ mod tests {
         assert!(!out.contains("Left-over"), "{out}");
         // Everything else as before.
         assert!(out.contains("Waiting for approval to join: club"), "{out}");
-        assert!(out.contains("1 machine(s)") || out.contains("0 machine(s)"));
+        // The fixture lists no machines.
+        assert!(
+            out.contains("\n0 machine(s) on your networks; `nestwork peers` lists them.\n"),
+            "{out}"
+        );
 
         // No networks: nothing to say about access, the failure is not shown.
         let empty = overview(vec![]);
@@ -584,8 +603,9 @@ mod tests {
         assert!(!out.contains("nestwork open"), "{out}");
         assert!(
             out.contains(
-                "A network named \"any\" cannot be opened: Rayfish lists its rules exactly \
-                 like rules for every network.\n"
+                "A network named \"any\" can't be opened or shared with Nestwork. Give it \
+                 another name on this machine with `ray network rename <network> <new-name>`, \
+                 then open it.\n"
             ),
             "{out}"
         );
@@ -601,7 +621,7 @@ mod tests {
         assert_eq!(access_cell(&out, "any"), "open");
         assert_eq!(access_cell(&out, "home"), "closed");
         assert!(
-            out.contains("reach only the ports you share (\"home\").\n"),
+            out.contains("\nClosed: \"home\".\nMachines on a closed network"),
             "{out}"
         );
         assert!(!out.contains("named \"any\""), "{out}");
@@ -609,10 +629,10 @@ mod tests {
         // Both closed: the open hint lists `home` only.
         let out = render(&o, &fw(vec![]));
         assert!(
-            out.contains("reach only the ports you share (\"home\").\n"),
+            out.contains("\nClosed: \"home\".\nMachines on a closed network"),
             "{out}"
         );
-        assert!(out.contains("named \"any\" cannot be opened"), "{out}");
+        assert!(out.contains("named \"any\" can't be opened"), "{out}");
     }
 
     #[test]
@@ -654,8 +674,8 @@ mod tests {
         ]);
         let out = render(&o, &fw(vec![]));
         eprintln!("{out}");
-        let note = out.lines().find(|l| l.starts_with("Machines on")).unwrap();
-        assert!(note.ends_with(", \"lab\" and 2 more)."), "{note}");
+        let note = out.lines().find(|l| l.starts_with("Closed: ")).unwrap();
+        assert!(note.ends_with(", \"lab\" and 2 more."), "{note}");
         assert!(note.chars().count() < 220, "{note}");
     }
 }

@@ -144,18 +144,29 @@ fn status_shows_which_networks_are_open() {
         "{text}"
     );
     assert!(
-        text.contains("reach only the ports you share (\"work\").\n"),
+        text.contains("\nClosed: \"work\".\nMachines on a closed network reach only"),
         "{text}"
     );
     assert!(text.contains("Left-over open rule for \"gone\""), "{text}");
-    for (i, span) in text.split('`').enumerate() {
-        if i % 2 == 1 {
-            for n in ["home", "work", "lab", "gone", "club", "old"] {
-                assert!(
-                    !span.split(' ').any(|w| w == n),
-                    "{n} inside `{span}`:\n{text}"
-                );
-            }
+    assert_no_name_in_commands(&text, &["home", "work", "lab", "gone", "club", "old"]);
+}
+
+/// No backticked span (a command the user may paste) holds one of `names`
+/// as a word; the same check as nest-cli's render tests
+/// (`cmd::status::assert_no_name_in_commands`).
+fn assert_no_name_in_commands(out: &str, names: &[&str]) {
+    for (i, span) in out.split('`').enumerate() {
+        if i % 2 == 0 {
+            continue;
+        }
+        let words: Vec<&str> = span
+            .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+            .collect();
+        for n in names {
+            assert!(
+                !words.contains(n),
+                "network name {n:?} inside the command `{span}`:\n{out}"
+            );
         }
     }
 }

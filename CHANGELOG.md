@@ -36,17 +36,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by Rayfish (it has the new rule's selector), and closing does not bring it back; other deny
   rules stay, after the new rule. Closing removes only rules of exactly the shape Nestwork adds,
   also for a network this machine has left.
-- `nestwork status` has an ACCESS column: `open` when a rule of this machine for that network
-  lets its machines reach every service here, `open (...)` when something else does (a rule for
-  all networks, the firewall off, an inbound default of allow, a rule the network suggested),
-  `closed` when they reach only the ports you share. Under the table it names up to three closed networks and gives
-  `nestwork open <network>`, and it points out an open rule left for a network this machine is
-  not on (a new network with that name would be open at once), with `nestwork close <network>`.
-  If Rayfish's firewall cannot be read, ACCESS shows `?`, these lines are left out and the rest
-  prints as before.
-- `nestwork services` shows a port that a network's allow-all rule lets in as
-  `yes (open to "home")`, and its hint gives both `nestwork share <port>` (one port) and
-  `nestwork open <network>` (every port of a network).
+- `nestwork status` has an ACCESS column. It shows what Rayfish's firewall on this machine lets
+  in, nothing else: `open` when a rule of this machine for that network lets its machines reach
+  every port here, `open (...)` when something else does (a rule for all networks, the firewall
+  off, an inbound default of allow, a rule the network suggested), `closed` when they reach only
+  the ports you share, unless they are also on an open network with this machine.
+  Services that listen only on 127.0.0.1 stay private either way, and the computer's own
+  firewall can still block a port. Under the table it names up to three closed networks and gives
+  `nestwork open <network>`; a network named `any` is told it must be renamed first
+  (`ray network rename`). It also points out an open rule left for a network this machine is not
+  on (a new network with that name would be open at once), with `nestwork close <network>`. If
+  Rayfish's firewall cannot be read, ACCESS shows `?`, one line gives the reason, these notes are
+  left out, and the rest prints as before.
+- `nestwork services` shows a port that an open network lets in as `yes (open to "home")`
+  (`yes (open to "home", suggested by the network)` when the rule that opens it is one the
+  network's coordinator suggested, as `status` shows it), and its hint gives both
+  `nestwork share <port>` (one port) and `nestwork open <network>` (every port of a network). An
+  allow-all rule for a network this machine has not joined (left over, or still waiting or saved)
+  lets no one in now, and `services` does not count it.
 
 ## [0.1.0] - 2026-12-07
 
