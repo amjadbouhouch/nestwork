@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own window (mintty) may not pass key presses to it. Copies a password manager marks private are
   not synced, and text Nestwork puts on the clipboard (received clipboard text) stays out of
   Windows clipboard history, cloud sync and clipboard monitors.
+- Core for opening a network to your machines (no command uses it yet): one Rayfish rule per
+  network lets the machines on it reach every service here, as on a home network. It is never
+  added over an inbound deny rule unless asked, and closing removes only that rule, also for a
+  network this machine has left.
 
 ## [0.1.0] - 2026-12-07
 

@@ -1,6 +1,7 @@
 //! Changes to the Rayfish network with operator rights: invites, join, join
 //! requests, mesh SSH grants, firewall port rules, kick (slice S2); create a
-//! network, up, down (slice S-M1). **High review.**
+//! network, up, down (slice S-M1); open and close a network to its machines
+//! (slice L1). **High review.**
 //!
 //! Every change goes through [`RayAdmin`], which, before it sends anything:
 //! 1. checks arguments locally (invite code decode and length, `reusable` with
@@ -42,6 +43,7 @@ use tokio::net::UnixStream;
 use super::client::{RayClient, unexpected};
 use super::model::{Machine, Overview, clean_message, clean_name, clean_text};
 use crate::error::{NestError, Result};
+use crate::services::{Access, has_network_named_any, is_open_rule, network_access};
 
 /// Client-side timeout for `Join`: the daemon dials the coordinator and runs
 /// the admission handshake before it answers (plan §2).
@@ -315,6 +317,43 @@ pub enum KickOutcome {
     NeedsConfirm { rows: Vec<KickRow> },
 }
 
+/// What [`RayAdmin::open_network`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenOutcome {
+    /// The open rule was added; Rayfish's message (cleaned). `overridden`:
+    /// the deny rules it now goes before (empty unless `override_deny`).
+    Opened {
+        message: String,
+        overridden: Vec<FirewallRule>,
+    },
+    /// Already open, and why (never [`Access::Closed`]); nothing was sent.
+    AlreadyOpen(Access),
+    /// These inbound deny rules (on this network or on `any`) would lose to
+    /// the open rule, which Rayfish puts first; nothing was sent. Call again
+    /// with `override_deny` to open anyway.
+    BlockedByDeny(Vec<FirewallRule>),
+}
+
+/// What [`RayAdmin::close_network`] did, and what still lets machines in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseOutcome {
+    /// The open rules removed, as listed before (highest index first).
+    /// Empty when there was none.
+    pub removed: Vec<FirewallRule>,
+    /// A remove failed after an earlier one succeeded: its error, as text.
+    /// The fields below are read after it.
+    pub interrupted: Option<String>,
+    /// The network's access now, from a fresh `FirewallShow`. Not
+    /// [`Access::Closed`] when something else still opens every port
+    /// (a suggested rule, a rule for every network, default allow, firewall
+    /// off).
+    pub access: Access,
+    /// Inbound allow rules still scoped to this network (port shares,
+    /// suggested rules), any origin, in list order. Rules on `any` are not
+    /// listed: they are not about this network (see `access`).
+    pub allowed: Vec<FirewallRule>,
+}
+
 // ---------------------------------------------------------------------------
 // Socket check
 
@@ -495,6 +534,39 @@ fn check_network_arg(n: &str) -> Result<()> {
         return Err(NestError::Usage("give a network name".into()));
     }
     Ok(())
+}
+
+/// A network name to open or close: a valid Rayfish name
+/// ([`check_ray_label`]), and not [`RESERVED_NETWORK_NAME`]: its open rule
+/// would show exactly like an allow-all rule for every network
+/// (rf:src/firewall.rs:1214), so it could never be found again to close.
+fn check_open_name(network: &str) -> Result<()> {
+    check_ray_label("network name", network)?;
+    if network == RESERVED_NETWORK_NAME {
+        return Err(NestError::Usage(
+            "a network named \"any\" cannot be opened or closed: Rayfish lists a rule for it \
+             exactly like a rule for every network, so Nestwork could not tell them apart. \
+             Nothing was changed."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The open rule for `network` (plan-lan-access §2.1): every protocol
+/// (rf:src/firewall.rs:896-902), no port filter (one rule, shown `*`;
+/// rf:src/daemon/mesh/firewall.rs:34-42), any peer
+/// (rf:src/daemon/mesh/firewall.rs:66), only peers that share `network`
+/// with this machine (rf:src/firewall.rs:577-583).
+fn open_rule_request(network: &str) -> IpcMessage {
+    IpcMessage::FirewallAdd {
+        direction: ray_proto::Direction::In,
+        action: ray_proto::Action::Allow,
+        protocol: ray_proto::Protocol::Any,
+        port: None,
+        peer: None,
+        network: Some(network.to_owned()),
+    }
 }
 
 fn check_users(users: &[String]) -> Result<()> {
@@ -1353,6 +1425,108 @@ impl RayAdmin {
         }
         let msg = IpcMessage::FirewallRemove { index: rule.index };
         self.ok_message("firewall remove", msg).await
+    }
+
+    // -- open / close a network (slice L1) -------------------------------
+
+    /// Open `network` to the machines on it, like a home LAN: every service
+    /// here that listens on the network becomes reachable from them. Sends
+    /// one rule, `FirewallAdd { in, allow, any, port: None, peer: None,
+    /// network: Some(network) }`, never Rayfish's global default.
+    ///
+    /// Before anything is sent: the name is checked ([`check_ray_label`],
+    /// not `any`); `network` must be joined ([`NestError::UnknownNetwork`]);
+    /// then `FirewallShow` decides ([`network_access`]):
+    /// - already open in any way ([`Access`] other than `Closed`):
+    ///   [`OpenOutcome::AlreadyOpen`], nothing sent;
+    /// - closed with inbound deny rules on `network` or on `any`: Rayfish
+    ///   inserts every new rule at index 0 (rf:src/daemon/mesh/firewall.rs:89-100)
+    ///   and the first match wins (rf:src/firewall.rs:653-666), so the open
+    ///   rule would override them (and replace one with its own selector,
+    ///   rf:src/firewall.rs:206-212): [`OpenOutcome::BlockedByDeny`], nothing
+    ///   sent, unless `override_deny`;
+    /// - else the rule is sent: [`OpenOutcome::Opened`].
+    ///
+    /// A rule someone adds between the read and the add is not seen.
+    pub async fn open_network(&self, network: &str, override_deny: bool) -> Result<OpenOutcome> {
+        check_open_name(network)?;
+        let status = self.status_with(network).await?;
+        let any_is_a_network = has_network_named_any(&Overview::from_status(&status));
+        let list = self.firewall_list(None).await?;
+        let blocking_denies = match network_access(&list, network, any_is_a_network) {
+            Access::Closed { blocking_denies } => blocking_denies,
+            open => return Ok(OpenOutcome::AlreadyOpen(open)),
+        };
+        if !blocking_denies.is_empty() && !override_deny {
+            return Ok(OpenOutcome::BlockedByDeny(blocking_denies));
+        }
+        let message = self
+            .ok_message("firewall add", open_rule_request(network))
+            .await?;
+        tracing::debug!(
+            overridden = blocking_denies.len(),
+            "network opened to its machines"
+        );
+        Ok(OpenOutcome::Opened {
+            message,
+            overridden: blocking_denies,
+        })
+    }
+
+    /// Close `network` again: remove every local open rule for it
+    /// ([`is_open_rule`]: exactly the shape [`Self::open_network`] sends) and
+    /// nothing else. Suggested rules, ranges, rules on `any`, port shares
+    /// and deny rules stay. Each removal goes through
+    /// [`Self::firewall_remove`] (re-read, refuse with
+    /// [`NestError::Changed`] when the rule moved), highest index first so
+    /// the others keep their index.
+    ///
+    /// `network` does not have to be joined: Rayfish keeps a network's
+    /// rules after the machine leaves it (rf:src/daemon/network_registry.rs:958-970,
+    /// 1048-1062), and this is how such a rule is removed. Its name is
+    /// checked like [`Self::open_network`]'s.
+    ///
+    /// Rayfish keeps at most one local rule per selector (`FirewallAdd`
+    /// replaces it, rf:src/daemon/mesh/firewall.rs:98-99), so there is
+    /// normally one rule to remove. If a later remove fails after an earlier
+    /// one succeeded, the outcome says so ([`CloseOutcome::interrupted`]);
+    /// a failure of the first is returned as the error.
+    pub async fn close_network(&self, network: &str) -> Result<CloseOutcome> {
+        check_open_name(network)?;
+        let status = self.client.status().await?;
+        let any_is_a_network = has_network_named_any(&Overview::from_status(&status));
+        let before = self.firewall_list(None).await?;
+        let mut removed: Vec<FirewallRule> = before
+            .rules
+            .into_iter()
+            .filter(|r| is_open_rule(r, network))
+            .collect();
+        removed.sort_by_key(|r| std::cmp::Reverse(r.index));
+        let mut interrupted = None;
+        for (done, rule) in removed.iter().enumerate() {
+            if let Err(e) = self.firewall_remove(rule).await {
+                if done == 0 {
+                    return Err(e);
+                }
+                interrupted = Some(e.to_string());
+                removed.truncate(done);
+                break;
+            }
+        }
+        tracing::debug!(removed = removed.len(), "network closed to its machines");
+        let after = self.firewall_list(None).await?;
+        let allowed = after
+            .rules
+            .iter()
+            .filter(|r| r.direction == "in" && r.action == "allow" && r.network == network)
+            .cloned()
+            .collect();
+        Ok(CloseOutcome {
+            removed,
+            interrupted,
+            access: network_access(&after, network, any_is_a_network),
+            allowed,
+        })
     }
 
     // -- kick --------------------------------------------------------------
