@@ -165,7 +165,7 @@ pub struct ClipStatus {
     /// `system` or `memory`.
     #[serde(default)]
     pub backend: String,
-    /// This OS can tell password-manager copies apart (macOS).
+    /// This OS can tell password-manager copies apart (macOS, Windows).
     #[serde(default)]
     pub concealed_check: bool,
     #[serde(default)]

@@ -4,7 +4,8 @@
 //!   system clipboard, [`MemoryClipboard`] for tests); async code goes through
 //!   [`read`] and [`write`] on a [`GatedClipboard`], which run them in
 //!   `spawn_blocking`, one at a time and with a deadline.
-//! - [`concealed`]: password-manager copies (macOS pasteboard markers) are
+//! - [`concealed`]: password-manager copies (macOS pasteboard markers, Windows
+//!   clipboard-exclusion formats) are
 //!   never sent, by push or by auto mode.
 //! - [`sync`]: push/pull to one peer, the receiving side of the link, and the
 //!   auto-mode sender; [`watcher`]: polls the clipboard for new copies.
@@ -130,12 +131,12 @@ pub trait Clipboard: Send + Sync + 'static {
     fn name(&self) -> &'static str;
 
     /// Whether [`Clipboard::read`] can tell password-manager copies apart
-    /// (macOS yes, other OSes not yet). Without it, this machine shares its
+    /// (macOS and Windows yes, Linux not yet). Without it, this machine shares its
     /// clipboard only while auto mode is on ([`sync::ClipSync::serve_get`]).
     fn detects_concealed(&self) -> bool;
 
     /// A number that changes whenever the clipboard changes, if the OS keeps
-    /// one (macOS `changeCount`). Cheap; the watcher skips the read while it
+    /// one (macOS `changeCount`, Windows sequence number). Cheap; the watcher skips the read while it
     /// stays the same. Blocking.
     fn change_marker(&self) -> Option<i64> {
         None
