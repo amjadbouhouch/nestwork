@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Windows terminal and clipboard: in `nestwork shell`, arrows, Home/End, function keys, Ctrl and
+  Alt keys and any Unicode text reach the remote shell as a Unix terminal sends them, window
+  resizes follow, Ctrl-C goes to the remote program and `~.` disconnects; Ctrl-Break, closing the
+  console window, logoff and shutdown end `shell`, `exec` and `forward` cleanly. Copies a password
+  manager marks private are not synced, and text Nestwork puts on the clipboard (invite codes)
+  stays out of Windows clipboard history and cloud sync.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added
