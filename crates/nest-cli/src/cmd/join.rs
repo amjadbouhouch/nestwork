@@ -9,7 +9,8 @@
 //! "Joined …", the reason and what to do (the retry when a retry can help,
 //! the rename step for a name Nestwork refuses), and does not exit 0: 3
 //! when Rayfish stopped, else 1. A queued join has no network name yet:
-//! nothing is opened, the output says how.
+//! nothing is opened, the output says how. Once open, a few lines say when
+//! this computer's own firewall may still stop the machines (slice L5).
 
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -19,7 +20,7 @@ use nest_core::NestError;
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{InviteCode, JoinOptions, JoinOutcome, OpenOutcome, RayAdmin};
 
-use super::open::render_open_after;
+use super::open::{host_firewall_after_open, render_open_after};
 
 /// Join a network with an invite code
 ///
@@ -65,7 +66,7 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         )
         .await?;
     print!("{}", render(&outcome));
-    let JoinOutcome::Joined { network, .. } = &outcome else {
+    let JoinOutcome::Joined { network, my_ipv6 } = &outcome else {
         return Ok(ExitCode::SUCCESS);
     };
     let opened = admin.open_network(network, false).await;
@@ -73,7 +74,13 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let (stdout, error) = render_open_after(&lead, network, &opened, true);
     print!("{stdout}");
     match error {
-        None => Ok(ExitCode::SUCCESS),
+        // Open (opened now or already): say if this computer's own firewall
+        // may still stop the machines.
+        None => {
+            let mesh = my_ipv6.parse().ok();
+            print!("{}", host_firewall_after_open(&admin, mesh).await);
+            Ok(ExitCode::SUCCESS)
+        }
         // Joined, not opened: a half-done command never exits 0.
         Some(e) => {
             eprintln!("nestwork: {e}");

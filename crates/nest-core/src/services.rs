@@ -23,6 +23,10 @@
 //!   [`rules_still_allowing`] lists what still lets its machines in after a
 //!   close, and [`stale_open_rules`] finds open rules left for networks this
 //!   machine is no longer on.
+//! - [`host_fw`]: this computer's own firewall (Windows Firewall, ufw,
+//!   firewalld), read only, and the fixed Windows rule scripts (slice L5).
+
+pub mod host_fw;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

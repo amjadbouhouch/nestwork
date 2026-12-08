@@ -108,6 +108,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nestwork share <port>` (one port) and `nestwork open <network>` (every port of a network). An
   allow-all rule for a network this machine has not joined (left over, or still waiting or saved)
   lets no one in now, and `services` does not count it.
+- Windows and Linux: after `open` opens a network, after `join` and `invite create` when the
+  network is open at the end, and in `status` when this machine is on a network, Nestwork checks
+  (read only, never as administrator) whether this computer's own firewall may still stop your
+  machines. Windows: when Windows Firewall is on for public networks (Windows usually counts
+  Rayfish's network as public) and its `Nestwork-Mesh-In` rule is missing or off, it prints a
+  fixed script to run once in PowerShell as Administrator, which adds that one rule (inbound,
+  mesh addresses `200::/7` only). Linux: when ufw or firewalld is active, it prints the command
+  that lets in Rayfish's interface. If the check cannot tell, nothing is shown. Nestwork never
+  changes the firewall itself; macOS is not checked.
 - macOS app: the setup opens the network it creates or joins, so the machines on it reach every
   service on this Mac that listens on the network, as on a home Wi-Fi; services that listen only
   on 127.0.0.1 stay private. The done screen says so, and how to close it again; when a rule the

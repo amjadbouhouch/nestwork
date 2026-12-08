@@ -7,6 +7,10 @@
 //!
 //! Windows: the same tests against the fake's named pipe; the warning has
 //! its Windows line there.
+//!
+//! This computer's own firewall (slice L5): these test builds check it only
+//! through shims (`NEST_TEST_HOST_FW`, nest-core `test-boundary`), never
+//! the real firewall; without shims nothing is checked and no hint shows.
 
 use std::io::Write;
 use std::path::Path;
@@ -14,6 +18,7 @@ use std::process::{Command, Output, Stdio};
 
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
 use nest_core::ray::mutate::{TRUST_USER_SOCKET_ENV, TRUST_USER_SOCKET_WARNING};
+use nest_core::services::host_fw::{HOST_FW_TEST_ENV, WINDOWS_RULE_SCRIPT};
 use nest_testkit::fake_ray::{
     Auth, Direction, FakeRay, FakeRule, FakeStatus, FwAction, Kind, Protocol, RayMessage,
     RayPeerState, RayRole, Reply, invite_code, ipv6, network, peer, stale_socket,
@@ -21,18 +26,26 @@ use nest_testkit::fake_ray::{
 use nest_testkit::homes::TempHome;
 
 fn run_at(socket: &Path, args: &[&str], stdin: Option<&str>) -> Output {
+    run_with_fw(socket, args, stdin, None)
+}
+
+/// `run_at` with the host-firewall shim directory `fw` (see [`FwShims`]).
+fn run_with_fw(socket: &Path, args: &[&str], stdin: Option<&str>, fw: Option<&Path>) -> Output {
     let home = TempHome::new().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nestwork"))
-        .args(args)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nestwork"));
+    cmd.args(args)
         .env("HOME", home.root())
         .env(NEST_HOME_ENV, home.paths().home())
         .env(NEST_RAY_SOCKET_ENV, socket)
         .env(TRUST_USER_SOCKET_ENV, "1")
+        .env_remove(HOST_FW_TEST_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run nestwork");
+        .stderr(Stdio::piped());
+    if let Some(dir) = fw {
+        cmd.env(HOST_FW_TEST_ENV, dir);
+    }
+    let mut child = cmd.spawn().expect("run nestwork");
     {
         let mut input = child.stdin.take().unwrap();
         if let Some(s) = stdin {
@@ -820,4 +833,250 @@ fn invite_create_blocked_by_deny_still_creates_the_invite() {
     );
     assert_no_name_in_commands(&err, &["home"]);
     assert!(changes(&ray).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// this computer's own firewall (slice L5)
+
+/// What the host-firewall shims answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fw {
+    /// Windows: the rule is missing and the firewall on for Public. Linux:
+    /// ufw is active. The check says it may block.
+    Blocks,
+    /// Windows: the rule is there. Linux: neither service is active.
+    RulePresent,
+    /// Windows: the rule is missing but the firewall is off for Public.
+    /// Linux: as `RulePresent`.
+    FirewallOff,
+}
+
+/// A shim directory for `NEST_TEST_HOST_FW`: `shim.ps1` (Windows),
+/// `systemctl`, `ufw.conf` and `if_inet6` (Linux; every fake network's
+/// address of this machine is on `rayfish3`).
+struct FwShims {
+    home: TempHome,
+}
+
+impl FwShims {
+    fn new(fw: Fw) -> Self {
+        let home = TempHome::new().unwrap();
+        let dir = home.root().join("fw");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ps = match fw {
+            Fw::Blocks => "'nestwork-host-fw rule=missing public=1'\n",
+            Fw::RulePresent => "'nestwork-host-fw rule=present public=1'\n",
+            Fw::FirewallOff => "'nestwork-host-fw rule=missing public=0'\n",
+        };
+        std::fs::write(dir.join("shim.ps1"), ps).unwrap();
+        let systemctl = match fw {
+            Fw::Blocks => {
+                "if [ \"$2\" = ufw ]; then echo active; exit 0; fi\necho inactive\nexit 3\n"
+            }
+            _ => "echo inactive\nexit 3\n",
+        };
+        std::fs::write(dir.join("systemctl"), systemctl).unwrap();
+        std::fs::write(dir.join("ufw.conf"), "ENABLED=yes\n").unwrap();
+        let mut if_inet6 = String::from("00000000000000000000000000000001 01 80 10 80       lo\n");
+        for net in [1, 9] {
+            let hex: String = ipv6(net, 1)
+                .octets()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if_inet6.push_str(&format!("{hex} 07 40 00 c0 rayfish3\n"));
+        }
+        std::fs::write(dir.join("if_inet6"), if_inet6).unwrap();
+        Self { home }
+    }
+
+    fn dir(&self) -> std::path::PathBuf {
+        self.home.root().join("fw")
+    }
+}
+
+fn run_fw(ray: &FakeRay, args: &[&str], fw: Fw) -> Output {
+    let shims = FwShims::new(fw);
+    run_with_fw(ray.socket(), args, None, Some(&shims.dir()))
+}
+
+/// The line that shows the host-firewall hint on this OS (none on macOS).
+fn hint_line() -> Option<&'static str> {
+    if cfg!(windows) {
+        Some("To add the rule, run this once in PowerShell opened as Administrator:\n")
+    } else if cfg!(target_os = "linux") {
+        Some("    sudo ufw allow in on rayfish3\n")
+    } else {
+        None
+    }
+}
+
+/// Asserts the hint is in `text` exactly when `shown` (and this OS has one).
+fn assert_hint(text: &str, shown: bool) {
+    match hint_line() {
+        Some(line) => {
+            assert_eq!(text.matches(line).count(), usize::from(shown), "{text}");
+            assert_eq!(text.contains("may block your machines"), shown, "{text}");
+        }
+        None => assert!(!text.contains("may block"), "{text}"),
+    }
+    if shown && cfg!(windows) {
+        // The fixed script, line by line, indented.
+        for line in WINDOWS_RULE_SCRIPT.lines() {
+            assert!(text.contains(&format!("    {line}\n")), "{line}\n{text}");
+        }
+    }
+}
+
+#[test]
+fn open_shows_the_host_firewall_hint_only_when_the_check_says_so() {
+    for (fw, shown) in [
+        (Fw::Blocks, true),
+        (Fw::RulePresent, false),
+        (Fw::FirewallOff, false),
+    ] {
+        let ray = daemon(home());
+        let out = run_fw(&ray, &["open"], fw);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        if fw == Fw::Blocks {
+            eprintln!("sample open output with the hint:\n{text}");
+        }
+        assert_hint(&text, shown);
+        assert_no_name_in_commands(&text, &["home"]);
+        if shown && hint_line().is_some() {
+            // After the warning, set apart by a blank line.
+            assert!(text.contains("(network \"home\").\n\n"), "{text}");
+        }
+        // Already open: nothing opened, no hint.
+        let again = run_fw(&ray, &["open"], fw);
+        assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+        assert_hint(&stdout(&again), false);
+    }
+    // No shims (a test build checks nothing): no hint.
+    let ray = daemon(home());
+    let out = run(&ray, &["open"]);
+    assert!(!stdout(&out).contains("may block"), "{}", stdout(&out));
+}
+
+#[test]
+fn join_shows_the_host_firewall_hint_only_when_the_check_says_so() {
+    for (fw, shown) in [(Fw::Blocks, true), (Fw::RulePresent, false)] {
+        let ray = joined_daemon();
+        let code = invite_code(200, 7, 9);
+        let shims = FwShims::new(fw);
+        let out = run_with_fw(
+            ray.socket(),
+            &["join"],
+            Some(&format!("{code}\n")),
+            Some(&shims.dir()),
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(!text.contains(&code));
+        assert!(text.contains("Opened \"office\" to its machines"), "{text}");
+        assert_hint(&text, shown);
+        assert_no_name_in_commands(&text, &["office", "home"]);
+    }
+}
+
+#[test]
+fn join_that_cannot_open_shows_no_host_firewall_hint() {
+    let ray = joined_daemon();
+    ray.add_rule(deny_all("office"));
+    let code = invite_code(200, 7, 9);
+    let shims = FwShims::new(Fw::Blocks);
+    let out = run_with_fw(
+        ray.socket(),
+        &["join"],
+        Some(&format!("{code}\n")),
+        Some(&shims.dir()),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("may block"), "{}", stdout(&out));
+    assert!(!stderr(&out).contains("may block"), "{}", stderr(&out));
+}
+
+#[test]
+fn invite_create_shows_the_host_firewall_hint_only_when_the_check_says_so() {
+    for (fw, shown) in [
+        (Fw::Blocks, true),
+        (Fw::RulePresent, false),
+        (Fw::FirewallOff, false),
+    ] {
+        let ray = daemon(home());
+        let out = run_fw(&ray, &["invite", "create", "home"], fw);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        assert_eq!(text.matches(&invite_code(200, 1, 1)).count(), 1, "{text}");
+        assert!(text.contains("\nOpened \"home\" to its machines"), "{text}");
+        assert_hint(&text, shown);
+        assert_no_name_in_commands(&text, &["home"]);
+        // Open already: the invite, and the hint when the check says so.
+        let out = run_fw(&ray, &["invite", "create", "home"], fw);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(!stdout(&out).contains("Opened"), "{}", stdout(&out));
+        assert_hint(&stdout(&out), shown);
+    }
+}
+
+#[test]
+fn invite_create_blocked_by_deny_shows_no_host_firewall_hint() {
+    let ray = daemon(home());
+    ray.add_rule(deny_tcp(22, "home"));
+    let out = run_fw(&ray, &["invite", "create", "home"], Fw::Blocks);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("may block"), "{}", stdout(&out));
+}
+
+#[test]
+fn status_shows_the_host_firewall_hint_once() {
+    for (fw, shown) in [
+        (Fw::Blocks, true),
+        (Fw::RulePresent, false),
+        (Fw::FirewallOff, false),
+    ] {
+        let ray = daemon(two_networks());
+        let out = run_fw(&ray, &["status"], fw);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let text = stdout(&out);
+        if fw == Fw::Blocks {
+            eprintln!("sample status output with the hint:\n{text}");
+        }
+        assert_hint(&text, shown);
+        // ("work" is inside "network": substring check, so "home" only.)
+        assert_no_name_in_commands(&text, &["home"]);
+    }
+}
+
+#[test]
+fn status_checks_the_host_firewall_only_on_a_network() {
+    for (status, on_a_network) in [(FakeStatus::new(1), false), (two_networks(), true)] {
+        let shims = FwShims::new(Fw::Blocks);
+        let dir = shims.dir();
+        // Each shim leaves a `ran` file next to itself when it runs.
+        let ps = std::fs::read_to_string(dir.join("shim.ps1")).unwrap();
+        std::fs::write(
+            dir.join("shim.ps1"),
+            format!("New-Item -ItemType File -Force -Path (Join-Path $PSScriptRoot 'ran') | Out-Null\n{ps}"),
+        )
+        .unwrap();
+        let sh = std::fs::read_to_string(dir.join("systemctl")).unwrap();
+        std::fs::write(
+            dir.join("systemctl"),
+            format!(": > \"${{0%/*}}/ran\"\n{sh}"),
+        )
+        .unwrap();
+        let ray = daemon(status);
+        let out = run_with_fw(ray.socket(), &["status"], None, Some(&dir));
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let ran = dir.join("ran").exists();
+        assert_eq!(
+            ran,
+            on_a_network && hint_line().is_some(),
+            "{}",
+            stdout(&out)
+        );
+        assert_hint(&stdout(&out), on_a_network);
+    }
 }
