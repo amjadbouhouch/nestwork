@@ -325,12 +325,55 @@ pub fn rule_port_covers(spec: &str, port: u16) -> bool {
     }
 }
 
-/// `rule` allows inbound TCP to `port` (from some peer, on some network).
-pub fn allows_inbound_tcp(rule: &FirewallRule, port: u16) -> bool {
+/// `rule` is Rayfish's mesh SSH passthrough rule, by its exact shape
+/// (`ssh_passthrough_rule`, rf:src/firewall.rs:186-198): in, allow, TCP, one
+/// port, any peer, every network, origin `Ssh`. The origin alone does not
+/// tell: `FirewallShow` writes origin `Ssh` as `suggested_by: "ssh"`
+/// (rf:src/firewall.rs:1215-1218), and a rule a network named `ssh` suggested
+/// shows the same; but a suggested rule is always scoped to its own network
+/// (rf:src/firewall.rs:1164-1173), never to `any`.
+pub fn is_mesh_ssh_rule(rule: &FirewallRule) -> bool {
+    rule.suggested_by.as_deref() == Some("ssh")
+        && rule.direction == "in"
+        && rule.action == "allow"
+        && rule.protocol == "tcp"
+        && rule.port.parse::<u16>().is_ok()
+        && rule.peer == "any"
+        && rule.network == RESERVED_NETWORK_NAME
+}
+
+/// The port text `spec` may cover `port`: [`rule_port_covers`], or a text
+/// Nestwork cannot read (then it may cover anything).
+fn port_may_cover(spec: &str, port: u16) -> bool {
+    let readable = spec == "*"
+        || match spec.split_once('-') {
+            Some((a, b)) => a.parse::<u16>().is_ok() && b.parse::<u16>().is_ok(),
+            None => spec.parse::<u16>().is_ok(),
+        };
+    !readable || rule_port_covers(spec, port)
+}
+
+/// `rule` denies inbound TCP to some ports that may include `port`: a port
+/// text Nestwork cannot read counts as covering it. For "is the port surely
+/// open" questions, where a deny that may apply must not be missed. (In
+/// [`still_open`] an unreadable deny does not end the search, so it keeps
+/// listing: the safe direction there.)
+pub fn may_deny_inbound_tcp(rule: &FirewallRule, port: u16) -> bool {
+    rule.direction == "in"
+        && rule.action == "deny"
+        && (rule.protocol == "tcp" || rule.protocol == "any")
+        && port_may_cover(&rule.port, port)
+}
+
+/// `rule` allows inbound TCP to some ports that may include `port` (from
+/// some peer, on some network): a port text Nestwork cannot read counts as
+/// covering it, so [`still_open`] lists the rule rather than miss what still
+/// lets machines in.
+pub fn may_allow_inbound_tcp(rule: &FirewallRule, port: u16) -> bool {
     rule.direction == "in"
         && rule.action == "allow"
         && (rule.protocol == "tcp" || rule.protocol == "any")
-        && rule_port_covers(&rule.port, port)
+        && port_may_cover(&rule.port, port)
 }
 
 /// What a mesh peer can do with a local service.
@@ -581,8 +624,9 @@ fn denies_inbound_tcp(rule: &FirewallRule, port: u16) -> bool {
 
 /// What may still let inbound TCP to `f.port` in, for the traffic `f`
 /// describes (its network and peer, when given). Rules are first-match: a
-/// deny rule covering the whole scope ends the search. Conservative: an
-/// allow rule that overlaps the scope at all is listed.
+/// deny rule covering the whole scope ends the search (only one whose port
+/// Nestwork can read). Conservative: an allow rule that overlaps the scope
+/// at all is listed, also one whose port Nestwork cannot read.
 pub fn still_open(list: &FirewallList, f: &UnshareFilter<'_>) -> Vec<StillOpen> {
     if list.disabled {
         return vec![StillOpen::FirewallOff];
@@ -600,7 +644,7 @@ pub fn still_open(list: &FirewallList, f: &UnshareFilter<'_>) -> Vec<StillOpen> 
             skipped.get_or_insert((rule, out.len()));
             continue;
         }
-        if allows_inbound_tcp(rule, f.port) && overlaps_scope(rule, f) {
+        if may_allow_inbound_tcp(rule, f.port) && overlaps_scope(rule, f) {
             out.push(StillOpen::Rule(rule.clone()));
         }
     }
@@ -752,6 +796,33 @@ impl Access {
     pub fn is_open(&self) -> bool {
         !matches!(self, Access::Closed { .. })
     }
+
+    /// The allow-all rule that opens the network, for the three rule-based
+    /// states (`Open`, `OpenBySuggestion`, `AllNetworksRule`).
+    pub fn rule(&self) -> Option<&FirewallRule> {
+        match self {
+            Access::Open { rule }
+            | Access::OpenBySuggestion { rule }
+            | Access::AllNetworksRule { rule } => Some(rule),
+            Access::FirewallOff | Access::DefaultAllow | Access::Closed { .. } => None,
+        }
+    }
+
+    /// The rule, when it is one this machine added (`Open`, or
+    /// `AllNetworksRule` of local origin): the only kind of "open" that
+    /// lasts until the user removes it. A suggested rule goes when the
+    /// network withdraws it (rf:src/firewall.rs:330-334); default allow and
+    /// a disabled firewall go when someone changes them back.
+    pub fn local_rule(&self) -> Option<&FirewallRule> {
+        match self {
+            Access::Open { rule } | Access::AllNetworksRule { rule }
+                if rule.suggested_by.is_none() =>
+            {
+                Some(rule)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Is `network` open to the machines on it ([`Access`])? Rules are read in
@@ -806,19 +877,46 @@ pub fn network_access(list: &FirewallList, network: &str, overview: &Overview) -
     if !denied && list.default_inbound == "allow" {
         return Access::DefaultAllow;
     }
-    let reach = networks_in_reach(&overview.machines, network, None);
     Access::Closed {
-        blocking_denies: list
-            .rules
-            .iter()
-            .filter(|r| {
-                r.direction == "in"
-                    && r.action == "deny"
-                    && (r.network == RESERVED_NETWORK_NAME || reach.contains(&r.network))
-            })
-            .cloned()
-            .collect(),
+        blocking_denies: blocking_denies(list, network, overview),
     }
+}
+
+/// [`network_access`] from the rules alone, as if the firewall were on: a
+/// disabled firewall ([`Access::FirewallOff`]) hides which rules would open
+/// the network once it is turned back on. For "is our rule already there".
+pub fn network_access_by_rules(list: &FirewallList, network: &str, overview: &Overview) -> Access {
+    if !list.disabled {
+        return network_access(list, network, overview);
+    }
+    let on = FirewallList {
+        disabled: false,
+        ..list.clone()
+    };
+    network_access(&on, network, overview)
+}
+
+/// Every inbound deny rule (any protocol, port, peer or origin, in list
+/// order) that applies to some machine on `network` today: scoped to
+/// `network`, to `any`, or to another network a current member shares with
+/// this machine ([`networks_in_reach`]). The open rule, which Rayfish puts
+/// first, would override each of them for those machines, whatever the
+/// network's [`Access`] is now ([`Access::Closed`] lists the same rules).
+pub fn blocking_denies(
+    list: &FirewallList,
+    network: &str,
+    overview: &Overview,
+) -> Vec<FirewallRule> {
+    let reach = networks_in_reach(&overview.machines, network, None);
+    list.rules
+        .iter()
+        .filter(|r| {
+            r.direction == "in"
+                && r.action == "deny"
+                && (r.network == RESERVED_NETWORK_NAME || reach.contains(&r.network))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Inbound allow rules that still let some machine on `network` in, in list
@@ -1836,5 +1934,143 @@ mod tests {
             "{} bytes",
             body.len()
         );
+    }
+
+    /// L2 r1 I1: mesh SSH by Rayfish's `ssh_passthrough_rule` shape
+    /// (rf:src/firewall.rs:186-198), not by the origin text alone.
+    #[test]
+    fn mesh_ssh_rule_is_known_by_its_shape() {
+        let ssh = suggested(rule(0, "22", "any", "any"), "ssh");
+        assert!(is_mesh_ssh_rule(&ssh));
+        // A network named "ssh": its suggestions are scoped to it.
+        assert!(!is_mesh_ssh_rule(&suggested(
+            all(1, "allow", "*", "ssh"),
+            "ssh"
+        )));
+        assert!(!is_mesh_ssh_rule(&suggested(
+            rule(1, "22", "any", "ssh"),
+            "ssh"
+        )));
+        // Same shape added by hand, a range, one peer, any protocol: not it.
+        assert!(!is_mesh_ssh_rule(&rule(0, "22", "any", "any")));
+        assert!(!is_mesh_ssh_rule(&suggested(
+            rule(0, "22-23", "any", "any"),
+            "ssh"
+        )));
+        assert!(!is_mesh_ssh_rule(&suggested(
+            rule(0, "22", "0a1b2c3d4e", "any"),
+            "ssh"
+        )));
+        assert!(!is_mesh_ssh_rule(&suggested(
+            all(0, "allow", "*", "any"),
+            "ssh"
+        )));
+    }
+
+    #[test]
+    fn may_deny_counts_an_unreadable_port_as_covering() {
+        let d = |port: &str| deny(rule(0, port, "any", "home"));
+        assert!(may_deny_inbound_tcp(&d("8080"), 8080));
+        assert!(may_deny_inbound_tcp(&d("8000-9000"), 8080));
+        assert!(may_deny_inbound_tcp(&d("*"), 8080));
+        assert!(may_deny_inbound_tcp(&d("??"), 8080));
+        assert!(!may_deny_inbound_tcp(&d("9000-9100"), 8080));
+        assert!(!may_deny_inbound_tcp(&d("22"), 8080));
+        assert!(!may_deny_inbound_tcp(&rule(0, "8080", "any", "home"), 8080));
+        let udp = FirewallRule {
+            protocol: "udp".into(),
+            ..d("8080")
+        };
+        assert!(!may_deny_inbound_tcp(&udp, 8080));
+        // `rule_port_covers` alone reads it as not covering.
+        assert!(!rule_port_covers("??", 8080));
+    }
+
+    #[test]
+    fn still_open_lists_an_allow_rule_whose_port_it_cannot_read() {
+        let f = UnshareFilter {
+            port: 3000,
+            ..Default::default()
+        };
+        let odd = rule(1, "??", "any", "any");
+        assert!(may_allow_inbound_tcp(&odd, 3000));
+        assert!(may_allow_inbound_tcp(
+            &rule(1, "2000-4000", "any", "any"),
+            3000
+        ));
+        assert!(!may_allow_inbound_tcp(&rule(1, "22", "any", "any"), 3000));
+        assert_eq!(
+            still_open(&list(vec![odd.clone()]), &f),
+            vec![StillOpen::Rule(odd.clone())]
+        );
+        // An unreadable deny before it does not end the search either.
+        let odd_deny = FirewallRule {
+            action: "deny".into(),
+            ..rule(0, "??", "any", "any")
+        };
+        assert_eq!(
+            still_open(&list(vec![odd_deny, odd.clone()]), &f),
+            vec![StillOpen::Rule(odd)]
+        );
+    }
+
+    #[test]
+    fn local_rule_only_for_rules_this_machine_added() {
+        let open = all(0, "allow", "*", "home");
+        let every = all(0, "allow", "*", "any");
+        assert_eq!(
+            Access::Open { rule: open.clone() }.local_rule(),
+            Some(&open)
+        );
+        assert_eq!(
+            Access::AllNetworksRule {
+                rule: every.clone()
+            }
+            .local_rule(),
+            Some(&every)
+        );
+        let by_net = suggested(open.clone(), "home");
+        for a in [
+            Access::OpenBySuggestion {
+                rule: by_net.clone(),
+            },
+            Access::AllNetworksRule {
+                rule: suggested(every, "home"),
+            },
+            Access::DefaultAllow,
+            Access::FirewallOff,
+            Access::Closed {
+                blocking_denies: vec![],
+            },
+        ] {
+            assert_eq!(a.local_rule(), None, "{a:?}");
+        }
+        assert_eq!(
+            Access::OpenBySuggestion {
+                rule: by_net.clone()
+            }
+            .rule(),
+            Some(&by_net)
+        );
+        assert_eq!(Access::DefaultAllow.rule(), None);
+    }
+
+    #[test]
+    fn access_by_rules_sees_the_open_rule_while_the_firewall_is_off() {
+        let ov = overview(&["home"], &[], &[]);
+        let mut fw = list(vec![all(0, "allow", "*", "home")]);
+        fw.disabled = true;
+        assert_eq!(network_access(&fw, "home", &ov), Access::FirewallOff);
+        assert!(matches!(
+            network_access_by_rules(&fw, "home", &ov),
+            Access::Open { .. }
+        ));
+        // Blocking denies are listed whatever the access is.
+        let mut fw = list(vec![
+            deny(rule(0, "22", "any", "home")),
+            all(1, "allow", "*", "home"),
+        ]);
+        fw.default_inbound = "allow".into();
+        assert_eq!(blocking_denies(&fw, "home", &ov).len(), 1);
     }
 }

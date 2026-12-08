@@ -36,16 +36,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   terminal run as Administrator) needs a terminal opened as Administrator; or move it away and
   Nestwork makes a new one (for the home or the identity key: a new identity that every peer
   must approve again).
-- Core for opening a network to your machines (no command uses it yet): one Rayfish rule per
-  network lets the machines on it reach every service here, as on a home network. Before adding
-  it, Nestwork reads the firewall once; if an inbound deny rule applies to a machine on that
-  network today (on the network, on every network, or on another network one of its machines
-  also shares with this one), it adds nothing unless asked to. A deny rule added after that read,
-  or one on a network that a machine joining later shares, is not seen. When asked to go ahead,
-  a deny rule on that same network for every protocol, with no port and no peer given, is deleted
-  by Rayfish (it has the new rule's selector), and closing does not bring it back; other deny
-  rules stay, after the new rule. Closing removes only rules of exactly the shape Nestwork adds,
-  also for a network this machine has left.
+- `nestwork open [<network>]` lets the machines on a network reach every service on this machine
+  that listens on the network, as on a home Wi-Fi: every port and protocol, also for machines that
+  join the network later. Services that listen only on 127.0.0.1 stay private. Each time a network
+  is opened, Nestwork says this in plain words (on Windows also that Windows file sharing and
+  Remote Desktop, if turned on, are reachable, and ask for a password unless that was turned off).
+  If a deny rule applies to some of the network's machines today, `open` lists it and changes
+  nothing unless given `--override-deny`. Only a rule this machine added (the one `open` adds, or
+  an allow-all for every network) counts as already open: then `open` says so and sends nothing.
+  A network open only because the network suggested it, because the inbound default is allow, or
+  because the Rayfish firewall is off gets the rule all the same (with the same deny check), and
+  `open` says what let the machines in before and that the rule keeps the network open if that
+  changes. A network's own suggestion to let every machine in has the same shape as that rule, so
+  Rayfish replaces it: `open` says the suggestion is gone, that `nestwork close` does not bring it
+  back, and that it comes back if the network sends it again (at the end of the list when this
+  machine accepts that network's suggestions automatically, else waiting for review).
+- `nestwork close [<network>]` removes that rule again, also for a network this machine has left,
+  then lists what still lets that network's machines in (port shares, rules a network suggested,
+  rules for every network or for another network they share, an inbound default of allow, the
+  Rayfish firewall being off). It exits 1 when anything but pings and mesh SSH still lets them in,
+  or when it could not finish. Mesh SSH is the rule `ray firewall ssh on` adds, known by its
+  shape, not by the name "ssh" (a network may be called that). Both commands need the network
+  name only when this machine is on several networks.
+- `nestwork join` opens the network it joined, as `open` does. If it cannot, it prints that the
+  machine joined and why the network was not opened, and exits 3 when the Rayfish daemon stopped
+  answering, else 1. The command to retry is shown only when a retry can help; for a network name
+  Nestwork cannot open, it shows how to rename the network on this machine first. A join that
+  waits for a coordinator opens nothing and says how to open the network later.
+  `nestwork invite create` opens the network too, once the invite is created. If it cannot (a deny
+  rule, no operator rights, Rayfish not answering), the invite still stands and is printed, a note
+  on standard error says why the network was not opened, and the exit code is 0.
+- Core for opening a network to your machines (used by `open`, `close`, `join` and
+  `invite create`): one Rayfish rule per network lets the machines on it reach every service
+  here, as on a home network. Before adding it, Nestwork reads the firewall once. Only a rule this
+  machine added (that one, or an allow-all for every network) counts as already open, and then
+  nothing is sent; a network open only by its own suggestion, an inbound default of allow or a
+  firewall that is off gets the rule, and the check below, too. If an inbound
+  deny rule applies to a machine on that network today (on the network, on every network, or on
+  another network one of its machines also shares with this one), it adds nothing unless asked
+  to. A deny rule added after that read, or one on a network that a machine joining later shares,
+  is not seen. Every rule with the new rule's selector (that network, every protocol, no port and
+  no peer given) is deleted by Rayfish, and each is reported except an older copy of the same
+  rule: an allow rule the network suggested is replaced at once, a deny rule only when asked to go
+  ahead. Closing brings none of
+  them back, but one the network suggested comes back when Rayfish next applies that network's
+  suggestions (after the new rule, or waiting for review again); other deny rules stay, after the
+  new rule. Closing removes only rules of exactly the shape Nestwork adds, also for a
+  network this machine has left.
+
+### Changed
+- `nestwork share <port>` on a network opened on every port by a rule this machine added (the one
+  `open` adds, or an allow-all for every network) says the port is already open to those machines
+  (all machines on the network, or the `--peer` machine) and changes nothing, unless a deny rule
+  before that rule may cover the port for one of them. A network open only by its own suggestion,
+  an inbound default of allow or a firewall that is off still gets the share, so it stays when
+  that changes. `nestwork unshare <port>` names `nestwork close` when the rule `open` adds still
+  lets the port in, and lists an allow rule whose port Nestwork cannot read as one that may still
+  let it in.
+- Owner decision (2026-12-08): the subcommand list fixed by slice S0 gains `open` and `close`.
+
+### Upgrading
+- Networks joined or created with v0.1.0 stay as they were: nothing opens by itself. Run
+  `nestwork open <network>` for each network whose machines should reach every service here.
 
 ## [0.1.0] - 2026-12-07
 
