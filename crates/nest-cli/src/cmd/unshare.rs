@@ -20,7 +20,9 @@
 //! does, and it names the scope it checked; otherwise exit 1. When this
 //! machine has a network literally named `any`, a deny rule shown on `any`
 //! does not count as closing the port elsewhere (it may be that network's
-//! only; rf:src/firewall.rs:1214), and the output says so.
+//! only; rf:src/firewall.rs:1214), and the output says so. The rule
+//! `nestwork open` adds is listed as "every port is open", with
+//! `nestwork close <network>` to remove it (slice L2).
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -82,9 +84,10 @@ fn describe(rule: &FirewallRule, overview: &Overview) -> String {
     } else {
         format!("network {:?}", clean_name(&rule.network))
     };
+    // Mesh SSH by its exact shape: a network named "ssh" shows the same origin.
     let origin = match rule.suggested_by.as_deref() {
         None => String::new(),
-        Some("ssh") => " (mesh SSH passthrough)".to_owned(),
+        Some(_) if services::is_mesh_ssh_rule(rule) => " (mesh SSH passthrough)".to_owned(),
         Some(n) => format!(" (suggested by network {:?})", clean_name(n)),
     };
     format!(
@@ -113,11 +116,18 @@ fn still_open_text(port: u16, open: &[StillOpen], overview: &Overview) -> String
                 "the inbound default policy is allow (`ray firewall default deny` changes it)"
                     .to_owned()
             }
+            // `nestwork open`'s rule (L2): name the command that removes it.
+            StillOpen::Rule(r) if services::is_open_rule(r, &r.network) => format!(
+                "rule {}: every port is open to machines on network {:?} (`nestwork close \
+                 <network>` closes it)",
+                r.index,
+                clean_name(&r.network)
+            ),
             StillOpen::Rule(r) => {
-                match r.suggested_by.as_deref() {
-                    Some("ssh") => ssh = true,
-                    Some(_) => suggested = true,
-                    None => {}
+                if services::is_mesh_ssh_rule(r) {
+                    ssh = true;
+                } else if r.suggested_by.is_some() {
+                    suggested = true;
                 }
                 describe(r, overview)
             }
@@ -152,9 +162,10 @@ fn still_open_text(port: u16, open: &[StillOpen], overview: &Overview) -> String
              `cat` and `forward` from reaching this machine.\n",
         );
     }
-    let other = open
-        .iter()
-        .any(|o| matches!(o, StillOpen::Rule(r) if r.suggested_by.is_none()));
+    let other = open.iter().any(|o| {
+        matches!(o, StillOpen::Rule(r)
+            if r.suggested_by.is_none() && !services::is_open_rule(r, &r.network))
+    });
     if other {
         out.push_str(
             "Other rules were not made by `nestwork share`; remove them with \

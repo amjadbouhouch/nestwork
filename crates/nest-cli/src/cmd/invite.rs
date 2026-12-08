@@ -2,6 +2,11 @@
 //!
 //! The code of a new invite is printed once, on its own line, and nowhere
 //! else (not in errors, not in logs).
+//!
+//! `invite create` also opens the network to its machines once the invite
+//! exists (slice L2, plan-lan-access §2.3), as `nestwork open` does. When
+//! that fails or a deny rule blocks it, the invite still stands: a "not
+//! opened" note goes to standard error and the exit code stays 0.
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -11,10 +16,15 @@ use nest_core::ray::mutate::{
     CreatedInvite, InviteEntry, InviteOptions, RayAdmin, RevokeOutcome, parse_expiry,
 };
 
+use super::open::render_open_after;
+
 /// Create, list or revoke invite codes
 ///
 /// Needs operator rights on the Rayfish daemon (`sudo ray set-operator $USER`
 /// once per machine) and must run on a coordinator of the network.
+/// `invite create` also opens the network to its machines: they can reach
+/// every service on this machine that listens on the network, as on a home
+/// Wi-Fi (`nestwork close` undoes it).
 #[derive(Debug, clap::Args)]
 pub struct Args {
     #[command(subcommand)]
@@ -23,7 +33,8 @@ pub struct Args {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Action {
-    /// Create an invite code and show it once
+    /// Create an invite code and show it once; opens the network to its
+    /// machines
     Create {
         /// Network to invite into (as `nestwork status` names it)
         network: String,
@@ -68,6 +79,15 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             };
             let created = admin.invite_create(&network, opts).await?;
             print!("{}", render_created(&network, &created));
+            // The invite is the command's job: it stands whatever the open
+            // does, and a failed invite never changed the firewall.
+            let opened = admin.open_network(&network, false).await;
+            // Already open: the invite alone. The note never holds the code.
+            let (stdout, note) = render_open_after("the invite is ready", &network, &opened, false);
+            print!("{stdout}");
+            if let Some(note) = note {
+                eprintln!("nestwork: {note}");
+            }
         }
         Action::List { network } => {
             let invites = admin.invite_list(&network).await?;

@@ -139,12 +139,23 @@ fn changes(ray: &FakeRay) -> Vec<IpcMessage> {
             !matches!(
                 m,
                 IpcMessage::Status
+                    | IpcMessage::FirewallShow
                     | IpcMessage::FirewallSshShow
                     | IpcMessage::Requests { .. }
                     | IpcMessage::InviteList { .. }
             )
         })
         .collect()
+}
+
+/// `text` without the warning's Windows-only line, so one golden file
+/// serves every OS (the line is tested in open_cmds.rs).
+fn os_neutral(text: &str) -> String {
+    text.replace(
+        "Windows file sharing and Remote Desktop, if they are turned on, are reachable too \
+         (they ask for a password unless that was turned off).\n",
+        "",
+    )
 }
 
 /// Every `backticked` span of `text` (command hints).
@@ -165,7 +176,8 @@ fn invite_create_golden() {
     let code = invite_code(200, 1, 1);
     assert_eq!(text.matches(&code).count(), 1, "code shown exactly once");
     assert!(!stderr(&out).contains(&code));
-    assert_golden("invite-create.txt", &text);
+    assert_golden("invite-create.txt", &os_neutral(&text));
+    // The invite, then the open (L2; tested in open_cmds.rs).
     match changes(&ray).as_slice() {
         [
             IpcMessage::InviteCreate {
@@ -174,6 +186,7 @@ fn invite_create_golden() {
                 hostname,
                 reusable,
             },
+            IpcMessage::FirewallAdd { .. },
         ] => {
             assert_eq!(network, "home");
             assert_eq!(*expires_secs, 7 * 86_400);
@@ -202,13 +215,14 @@ fn invite_create_options_reach_rayfish() {
     assert!(stdout(&out).contains("reusable, expires in 30d"));
     let wire: Vec<(u64, Option<String>, bool)> = changes(&ray)
         .into_iter()
-        .map(|m| match m {
+        .filter_map(|m| match m {
             IpcMessage::InviteCreate {
                 expires_secs,
                 hostname,
                 reusable,
                 ..
-            } => (expires_secs, hostname, reusable),
+            } => Some((expires_secs, hostname, reusable)),
+            IpcMessage::FirewallAdd { .. } => None,
             other => panic!("{other:?}"),
         })
         .collect();
@@ -314,6 +328,11 @@ fn invalid_truncated_or_too_long_invite_is_local_error_nothing_sent() {
 #[test]
 fn join_from_stdin_golden() {
     let ray = fake();
+    // Rayfish lists the joined network from then on; `join` opens it (L2).
+    ray.on(
+        Kind::status(),
+        Reply::status(roster().network(network("office", NetworkRole::Member, vec![]))),
+    );
     ray.once(
         Kind::of(&join_sample()),
         Reply::joined("office", ipv6(9, 1)),
@@ -325,7 +344,7 @@ fn join_from_stdin_golden() {
             .args(&["join", "--hostname", "laptop-2"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(!stdout(&out).contains(&code) && !stderr(&out).contains(&code));
-    assert_golden("join.txt", &stdout(&out));
+    assert_golden("join.txt", &os_neutral(&stdout(&out)));
     match changes(&ray).as_slice() {
         [
             IpcMessage::Join {
@@ -335,6 +354,7 @@ fn join_from_stdin_golden() {
                 coordinator,
                 ..
             },
+            IpcMessage::FirewallAdd { .. },
         ] => {
             assert_eq!(network_key, &endpoint_hex(200));
             assert_eq!(hostname.as_deref(), Some("laptop-2"));

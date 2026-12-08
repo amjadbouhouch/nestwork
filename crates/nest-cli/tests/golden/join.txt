@@ -1,2 +1,6 @@
 Joined "office". This machine's mesh address there is fd00::9:1.
 Run `nestwork peers` to see the other machines.
+
+Opened "office" to its machines (Rayfish: 1 rule added).
+Machines on "office" can now reach every service on this machine that listens on the network, as on a home Wi-Fi: web servers, file shares, game servers, SSH. Machines that join "office" later can too. Services that listen only on 127.0.0.1 (localhost) stay private.
+Close it again with `nestwork close <network>` (network "office").
