@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own window (mintty) may not pass key presses to it. Copies a password manager marks private are
   not synced, and text Nestwork puts on the clipboard (received clipboard text) stays out of
   Windows clipboard history, cloud sync and clipboard monitors.
+- Windows: Nestwork's home, `run/` and secret files (identity key, approvals, known peers) get
+  their own permissions when created: only you and the system can open them, and they no longer
+  inherit from your profile folder. Nestwork refuses any of them that others can open, and prints
+  the `icacls` command that makes them private again (for a home made by an earlier Windows
+  build, the command printed for the home repairs everything in it).
 
 ## [0.1.0] - 2026-12-07
 
