@@ -4,7 +4,10 @@
 //! other machines can reach each one over the mesh (bind address plus this
 //! machine's Rayfish firewall; a port that is reachable because its network
 //! is open to every port shows `yes (open to "<name>")`). Works without
-//! Rayfish; the MESH column is then `?`.
+//! Rayfish; the MESH column is then `?`. A program that listens on IPv4 only
+//! (`0.0.0.0`) shows `no (IPv4 only)` where Rayfish does not pass it on to
+//! the mesh (Windows; Linux and macOS from port 32768 up), with one hint
+//! ([`ipv4_only_hint`]).
 //!
 //! With a peer: that machine's list over nest-link, asked by the running
 //! engine (`nestwork daemon`) like `clip pull`: the peer answers approved
@@ -21,7 +24,7 @@ use nest_core::link::DialOptions;
 use nest_core::ray::Overview;
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{FirewallList, FirewallRule, RESERVED_NETWORK_NAME, RayAdmin};
-use nest_core::services::{self, Bind, Reach, RemoteService, Service};
+use nest_core::services::{self, Bind, HostOs, Ipv4Only, Reach, RemoteService, Service};
 
 /// List listening services on this machine or a peer
 ///
@@ -68,9 +71,12 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         Err(e) => Err(e),
     };
     match mesh {
-        Ok((overview, fw)) => print!("{}", render_local(&services, Some((&overview, &fw)))),
+        Ok((overview, fw)) => print!(
+            "{}",
+            render_local(&services, Some((&overview, &fw)), HostOs::current())
+        ),
         Err(e) => {
-            print!("{}", render_local(&services, None));
+            print!("{}", render_local(&services, None, HostOs::current()));
             println!("Cannot tell what the mesh reaches: {e}");
         }
     }
@@ -126,11 +132,11 @@ fn joined(overview: &Overview, network: &str) -> bool {
 /// or saved): Rayfish lets a rule's network match only peers that share it
 /// with us now (rf:src/firewall.rs:577-583), so nobody comes in through
 /// them. `status` notes the left-over ones. If nothing else opens the port,
-/// it is [`Reach::NotShared`].
-fn mesh_reach(s: &Service, overview: &Overview, fw: &FirewallList) -> Reach {
+/// it is [`Reach::NotShared`]. `os`: this machine's ([`HostOs::current`]).
+fn mesh_reach(s: &Service, overview: &Overview, fw: &FirewallList, os: HostOs) -> Reach {
     let mesh_ips: Vec<Ipv6Addr> = overview.networks.iter().map(|n| n.my_ipv6).collect();
     let any_net = services::has_network_named_any(overview);
-    match services::reach(s, fw, &mesh_ips, any_net) {
+    match services::reach(s, fw, &mesh_ips, any_net, os) {
         Reach::Shared(rules) => {
             let rules: Vec<FirewallRule> = rules
                 .into_iter()
@@ -175,8 +181,8 @@ fn open_label(rule: &FirewallRule, fw: &FirewallList, overview: &Overview) -> Op
     Some(format!("open to {name}"))
 }
 
-fn mesh_text(s: &Service, overview: &Overview, fw: &FirewallList) -> String {
-    match mesh_reach(s, overview, fw) {
+fn mesh_text(s: &Service, overview: &Overview, fw: &FirewallList, os: HostOs) -> String {
+    match mesh_reach(s, overview, fw, os) {
         Reach::Open => "yes (firewall allows all)".into(),
         Reach::Shared(rules) => {
             // Every allow-all rule of an open network folds into one entry.
@@ -200,12 +206,41 @@ fn mesh_text(s: &Service, overview: &Overview, fw: &FirewallList) -> String {
         Reach::NotShared => "not shared".into(),
         Reach::LoopbackOnly => "no (loopback only)".into(),
         Reach::OtherAddress => "no (not on a mesh address)".into(),
+        Reach::Ipv4Only(_) => "no (IPv4 only)".into(),
     }
 }
 
+/// The one line under the table for the rows that read `no (IPv4 only)`:
+/// why, and the fix. `rows`: those services, with why. The process names
+/// are this machine's own (cleaned by the scan), never peer text.
+fn ipv4_only_hint(rows: &[(&Service, Ipv4Only)]) -> Option<String> {
+    let (first, why) = rows.first()?;
+    let program = match (rows.len(), first.process_label()) {
+        (1, Some(name)) => format!("{name:?}"),
+        (1, None) => "this program".to_owned(),
+        _ => "these programs".to_owned(),
+    };
+    let fix = format!("Make {program} listen on all addresses (`::`), then check again.");
+    Some(match why {
+        Ipv4Only::NotPassedOn => {
+            format!("Your machines reach only programs that listen on IPv6. {fix}")
+        }
+        Ipv4Only::HighPort => format!(
+            "Rayfish does not pass programs that listen on IPv4 only (0.0.0.0) on to your \
+             machines on ports from {} up. {fix}",
+            services::V4_BRIDGE_PORT_LIMIT
+        ),
+    })
+}
+
 /// The local table plus hints. `mesh`: Rayfish status and firewall, when
-/// readable.
-pub fn render_local(services: &[Service], mesh: Option<(&Overview, &FirewallList)>) -> String {
+/// readable. `os`: this machine's ([`HostOs::current`]); a parameter so
+/// tests show every OS's texts on every OS.
+pub fn render_local(
+    services: &[Service],
+    mesh: Option<(&Overview, &FirewallList)>,
+    os: HostOs,
+) -> String {
     let mut out = String::new();
     if services.is_empty() {
         out.push_str("Nothing listens on TCP here (that this user can see).\n");
@@ -220,7 +255,7 @@ pub fn render_local(services: &[Service], mesh: Option<(&Overview, &FirewallList
                 addr_text(&s.addrs),
                 s.process_label().unwrap_or_else(|| "-".into()),
                 match mesh {
-                    Some((o, fw)) => mesh_text(s, o, fw),
+                    Some((o, fw)) => mesh_text(s, o, fw, os),
                     None => "?".into(),
                 },
             ]
@@ -233,7 +268,7 @@ pub fn render_local(services: &[Service], mesh: Option<(&Overview, &FirewallList
     let not_shared = mesh.is_some_and(|(o, fw)| {
         services
             .iter()
-            .any(|s| mesh_reach(s, o, fw) == Reach::NotShared)
+            .any(|s| mesh_reach(s, o, fw, os) == Reach::NotShared)
     });
     if not_shared {
         // A placeholder, never a network name, inside the command.
@@ -241,6 +276,19 @@ pub fn render_local(services: &[Service], mesh: Option<(&Overview, &FirewallList
             "\nOpen one port to your machines with `nestwork share <port>`, or every port \
              of a network with `nestwork open <network>`.\n",
         );
+    }
+    let ipv4_only: Vec<(&Service, Ipv4Only)> = match mesh {
+        Some((o, fw)) => services
+            .iter()
+            .filter_map(|s| match mesh_reach(s, o, fw, os) {
+                Reach::Ipv4Only(why) => Some((s, why)),
+                _ => None,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    if let Some(hint) = ipv4_only_hint(&ipv4_only) {
+        let _ = writeln!(out, "\n{hint}");
     }
     if services.iter().any(|s| s.bind == Bind::Loopback) {
         let id = mesh.map_or_else(|| "<this machine>".to_owned(), |(o, _)| o.short_id.clone());
@@ -311,7 +359,7 @@ mod tests {
     #[test]
     fn no_listeners_render_an_empty_list() {
         assert_eq!(
-            render_local(&[], None),
+            render_local(&[], None, HostOs::Linux),
             "Nothing listens on TCP here (that this user can see).\n"
         );
     }
@@ -324,7 +372,7 @@ mod tests {
             addrs: vec!["127.0.0.1".parse().unwrap()],
             processes: vec!["postgres".into()],
         }];
-        let out = render_local(&s, None);
+        let out = render_local(&s, None, HostOs::Linux);
         assert!(
             out.contains("5432  loopback  127.0.0.1  postgres  ?"),
             "{out}"
@@ -427,6 +475,16 @@ mod tests {
         }
     }
 
+    /// Listens on `0.0.0.0` only.
+    fn v4_only(port: u16, process: Option<&str>) -> Service {
+        Service {
+            port,
+            bind: Bind::Wildcard,
+            addrs: vec!["0.0.0.0".parse().unwrap()],
+            processes: process.into_iter().map(Into::into).collect(),
+        }
+    }
+
     fn mesh_cell(out: &str, port: u16) -> String {
         let header = out.lines().next().unwrap();
         let col = header.find("MESH").unwrap();
@@ -488,7 +546,7 @@ mod tests {
             ),
         ];
         for (f, want) in cases {
-            let out = render_local(&services, Some((&o, &f)));
+            let out = render_local(&services, Some((&o, &f)), HostOs::Linux);
             eprintln!("{out}");
             assert_eq!(mesh_cell(&out, 8000), want, "{f:?}");
             assert_eq!(mesh_cell(&out, 5432), "no (loopback only)");
@@ -514,7 +572,11 @@ mod tests {
         };
         assert!(services::is_mesh_ssh_rule(&ssh));
         let f = fw(vec![open_rule("home"), ssh]);
-        let out = render_local(&[wildcard(22), wildcard(8000)], Some((&o, &f)));
+        let out = render_local(
+            &[wildcard(22), wildcard(8000)],
+            Some((&o, &f)),
+            HostOs::Linux,
+        );
         eprintln!("{out}");
         assert_eq!(
             mesh_cell(&out, 22),
@@ -524,7 +586,7 @@ mod tests {
 
         let f = fw(vec![suggested("ssh")]);
         assert!(!services::is_mesh_ssh_rule(&f.rules[0]));
-        let out = render_local(&[wildcard(8000)], Some((&o, &f)));
+        let out = render_local(&[wildcard(8000)], Some((&o, &f)), HostOs::Linux);
         assert_eq!(
             mesh_cell(&out, 8000),
             r#"yes (open to "ssh", suggested by the network)"#
@@ -542,25 +604,25 @@ mod tests {
         let hint = "`nestwork share <port>`";
 
         let f = fw(vec![open_rule("gone")]);
-        let out = render_local(&services, Some((&o, &f)));
+        let out = render_local(&services, Some((&o, &f)), HostOs::Linux);
         eprintln!("{out}");
         assert_eq!(mesh_cell(&out, 8000), "not shared");
         assert!(out.contains(hint), "{out}");
 
         // Beside a real share, only the share shows.
         let f = fw(vec![open_rule("gone"), rule("tcp", "8000", "home")]);
-        let out = render_local(&services, Some((&o, &f)));
+        let out = render_local(&services, Some((&o, &f)), HostOs::Linux);
         assert_eq!(mesh_cell(&out, 8000), r#"shared: any peer on "home""#);
 
         // Beside an open network, only that one.
         let f = fw(vec![open_rule("gone"), open_rule("home")]);
-        let out = render_local(&services, Some((&o, &f)));
+        let out = render_local(&services, Some((&o, &f)), HostOs::Linux);
         assert_eq!(mesh_cell(&out, 8000), r#"yes (open to "home")"#);
 
         // Waiting or saved networks have no machines in yet either.
         o.pending_networks = vec!["gone".into()];
         let f = fw(vec![open_rule("gone")]);
-        let out = render_local(&services, Some((&o, &f)));
+        let out = render_local(&services, Some((&o, &f)), HostOs::Linux);
         assert_eq!(mesh_cell(&out, 8000), "not shared");
         crate::cmd::status::assert_no_name_in_commands(&out, &["home", "gone"]);
     }
@@ -571,13 +633,13 @@ mod tests {
         // 9000 is shared on `work` only; 8000 is not shared at all.
         let f = fw(vec![open_rule("home"), rule("tcp", "9000", "work")]);
         let services = [wildcard(9000), loopback(5432)];
-        let out = render_local(&services, Some((&o, &f)));
+        let out = render_local(&services, Some((&o, &f)), HostOs::Linux);
         eprintln!("{out}");
         assert!(!out.contains("nestwork share"), "all reachable:\n{out}");
 
         let f = fw(vec![rule("tcp", "9000", "work")]);
         let services = [wildcard(8000), wildcard(9000), loopback(5432)];
-        let out = render_local(&services, Some((&o, &f)));
+        let out = render_local(&services, Some((&o, &f)), HostOs::Linux);
         eprintln!("{out}");
         assert_eq!(mesh_cell(&out, 8000), "not shared");
         assert!(
@@ -595,10 +657,108 @@ mod tests {
         // A rule shown on `any` may be the network `any` only: not "open".
         let o = overview(&["any", "home"]);
         let f = fw(vec![open_rule("home")]);
-        let out = render_local(&[wildcard(8000)], Some((&o, &f)));
+        let out = render_local(&[wildcard(8000)], Some((&o, &f)), HostOs::Linux);
         assert_eq!(mesh_cell(&out, 8000), r#"yes (open to "home")"#);
         let f = fw(vec![open_rule("any")]);
-        let out = render_local(&[wildcard(8000)], Some((&o, &f)));
+        let out = render_local(&[wildcard(8000)], Some((&o, &f)), HostOs::Linux);
         assert_eq!(mesh_cell(&out, 8000), "shared: any peer on any network");
+    }
+
+    const WINDOWS_HINT: &str = "\nYour machines reach only programs that listen on IPv6. Make \
+         \"python\" listen on all addresses (`::`), then check again.\n";
+    const HIGH_PORT_HINT: &str = "\nRayfish does not pass programs that listen on IPv4 only \
+         (0.0.0.0) on to your machines on ports from 32768 up. Make \"python\" listen on all \
+         addresses (`::`), then check again.\n";
+
+    /// Windows: an IPv4-only program is not reachable, whatever the firewall
+    /// says; one hint names it. `::` and dual-stack rows are unchanged.
+    #[test]
+    fn windows_ipv4_only_is_not_reachable() {
+        let o = overview(&["home"]);
+        let f = fw(vec![open_rule("home")]);
+        let mut both = v4_only(9001, Some("node"));
+        both.addrs.push("::".parse().unwrap());
+        let services = [
+            loopback(5432),
+            v4_only(8000, Some("python")),
+            wildcard(9000),
+            both,
+        ];
+        let out = render_local(&services, Some((&o, &f)), HostOs::Windows);
+        eprintln!("{out}");
+        assert_eq!(mesh_cell(&out, 8000), "no (IPv4 only)");
+        assert_eq!(mesh_cell(&out, 9000), r#"yes (open to "home")"#);
+        assert_eq!(mesh_cell(&out, 9001), r#"yes (open to "home")"#);
+        assert_eq!(mesh_cell(&out, 5432), "no (loopback only)");
+        assert_eq!(out.matches(WINDOWS_HINT).count(), 1, "{out}");
+        assert!(!out.contains("32768"), "{out}");
+        assert!(!out.contains("nestwork share"), "{out}");
+
+        // Not shared either: still `no (IPv4 only)`, and no share hint for it.
+        let out = render_local(&services[..2], Some((&o, &fw(vec![]))), HostOs::Windows);
+        assert_eq!(mesh_cell(&out, 8000), "no (IPv4 only)");
+        assert!(!out.contains("nestwork share"), "{out}");
+        assert_eq!(out.matches(WINDOWS_HINT).count(), 1, "{out}");
+
+        // Several such rows, or no process name: one hint, no name.
+        let out = render_local(
+            &[v4_only(8000, Some("python")), v4_only(8001, None)],
+            Some((&o, &f)),
+            HostOs::Windows,
+        );
+        assert_eq!(mesh_cell(&out, 8001), "no (IPv4 only)");
+        assert_eq!(out.matches("Your machines reach only").count(), 1, "{out}");
+        assert!(
+            out.contains("Make these programs listen on all addresses (`::`)"),
+            "{out}"
+        );
+        let out = render_local(&[v4_only(8001, None)], Some((&o, &f)), HostOs::Windows);
+        assert!(
+            out.contains("Make this program listen on all addresses (`::`)"),
+            "{out}"
+        );
+    }
+
+    /// Linux and macOS: Rayfish passes an IPv4-only program on below port
+    /// 32768 (MESH as before, no hint); from 32768 up it does not.
+    #[test]
+    fn linux_and_macos_ipv4_only_by_port() {
+        let o = overview(&["home"]);
+        let f = fw(vec![open_rule("home")]);
+        for os in [HostOs::Linux, HostOs::Macos] {
+            let out = render_local(
+                &[v4_only(8000, Some("python")), wildcard(40001)],
+                Some((&o, &f)),
+                os,
+            );
+            eprintln!("{out}");
+            assert_eq!(mesh_cell(&out, 8000), r#"yes (open to "home")"#);
+            assert_eq!(mesh_cell(&out, 40001), r#"yes (open to "home")"#);
+            assert!(!out.contains("IPv4 only"), "{out}");
+
+            let out = render_local(&[v4_only(8000, None)], Some((&o, &fw(vec![]))), os);
+            assert_eq!(mesh_cell(&out, 8000), "not shared");
+
+            let out = render_local(
+                &[v4_only(8000, None), v4_only(40000, Some("python"))],
+                Some((&o, &f)),
+                os,
+            );
+            eprintln!("{out}");
+            assert_eq!(mesh_cell(&out, 8000), r#"yes (open to "home")"#);
+            assert_eq!(mesh_cell(&out, 40000), "no (IPv4 only)");
+            assert_eq!(out.matches(HIGH_PORT_HINT).count(), 1, "{out}");
+            assert!(!out.contains("reach only programs"), "{out}");
+        }
+    }
+
+    /// Without Rayfish the MESH column is `?` and no IPv4 hint is shown.
+    #[test]
+    fn ipv4_only_hint_needs_the_mesh_view() {
+        for os in [HostOs::Linux, HostOs::Macos, HostOs::Windows] {
+            let out = render_local(&[v4_only(40000, Some("python"))], None, os);
+            assert_eq!(mesh_cell(&out, 40000), "?");
+            assert!(!out.contains("IPv4"), "{out}");
+        }
     }
 }
