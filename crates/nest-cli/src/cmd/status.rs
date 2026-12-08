@@ -96,10 +96,10 @@ fn access_notes(
     if closed.iter().any(|n| n.name == RESERVED_NETWORK_NAME) {
         notes.push(
             // `share` refuses `any` too; a local rename is the way out
-            // (`ray network rename`, rf:src/cli/args.rs:514-525; the
+            // (`ray rename`, rf:src/cli/args.rs:514-525, rf:src/main.rs:418; the
             // network's rules move with it, rf:src/firewall.rs:340-353).
             "A network named \"any\" can't be opened or shared with Nestwork. Give it \
-             another name on this machine with `ray network rename <network> <new-name>`, \
+             another name on this machine with `ray rename <network> <new-name>`, \
              then open it.\n"
                 .to_owned(),
         );
@@ -604,7 +604,7 @@ mod tests {
         assert!(
             out.contains(
                 "A network named \"any\" can't be opened or shared with Nestwork. Give it \
-                 another name on this machine with `ray network rename <network> <new-name>`, \
+                 another name on this machine with `ray rename <network> <new-name>`, \
                  then open it.\n"
             ),
             "{out}"

@@ -44,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Services that listen only on 127.0.0.1 stay private either way, and the computer's own
   firewall can still block a port. Under the table it names up to three closed networks and gives
   `nestwork open <network>`; a network named `any` is told it must be renamed first
-  (`ray network rename`). It also points out an open rule left for a network this machine is not
+  (`ray rename`). It also points out an open rule left for a network this machine is not
   on (a new network with that name would be open at once), with `nestwork close <network>`. If
   Rayfish's firewall cannot be read, ACCESS shows `?`, one line gives the reason, these notes are
   left out, and the rest prints as before.
