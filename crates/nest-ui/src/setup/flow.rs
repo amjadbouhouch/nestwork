@@ -212,7 +212,16 @@ pub enum NetworkDone {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenStep {
     /// The open rule was added.
-    Opened,
+    /// - `was_open`: something else already let the network's machines in
+    ///   (`OpenOutcome::Opened.was_open`, e.g. default allow); the rule now
+    ///   keeps it open if that changes.
+    /// - `replaced_suggestion`: Rayfish deleted the network's own suggested
+    ///   rule of the same shape to add this one (`replaced` holds a rule with
+    ///   `suggested_by`); it is gone until the network sends it again.
+    Opened {
+        was_open: bool,
+        replaced_suggestion: bool,
+    },
     /// `open_network` found the network open already and sent nothing.
     /// `closable`: what opens it is a local open rule of exactly the shape
     /// `nestwork close` removes ([`is_open_rule`]); else it is some other
@@ -299,7 +308,12 @@ pub async fn join(admin: &RayAdmin, raw: &str) -> Result<NetworkDone, StepError>
 /// every outcome is an [`OpenStep`] for the done screen.
 async fn open_after(admin: &RayAdmin, network: &str) -> OpenStep {
     match admin.open_network(network, false).await {
-        Ok(OpenOutcome::Opened { .. }) => OpenStep::Opened,
+        Ok(OpenOutcome::Opened {
+            replaced, was_open, ..
+        }) => OpenStep::Opened {
+            was_open: was_open.is_some(),
+            replaced_suggestion: replaced.iter().any(|r| r.suggested_by.is_some()),
+        },
         Ok(OpenOutcome::AlreadyOpen(access)) => OpenStep::AlreadyOpen {
             closable: matches!(&access, Access::Open { rule } if is_open_rule(rule, network)),
         },
@@ -821,11 +835,34 @@ enum Who {
 fn open_text(network: &str, opened: &OpenStep, who: Who) -> String {
     let net = format!("\u{201C}{}\u{201D}", label(network));
     match opened {
-        OpenStep::Opened => format!(
-            "{} To close it again, run `nestwork close <network>` (network {net}); it also \
-             says if anything else still lets machines in.",
-            warning(&net, "can now reach", who)
-        ),
+        OpenStep::Opened {
+            was_open,
+            replaced_suggestion,
+        } => {
+            let mut before = String::new();
+            if *replaced_suggestion {
+                before.push_str(&format!(
+                    "{net} was already open by a rule the network suggested; Nestwork's own \
+                     rule took its place. "
+                ));
+            }
+            if *was_open {
+                before.push_str(&format!(
+                    "{net} was already open through other Rayfish firewall settings; Nestwork \
+                     added its own rule, so it stays open if they change. "
+                ));
+            }
+            let reach = if before.is_empty() {
+                "can now reach"
+            } else {
+                "can reach"
+            };
+            format!(
+                "{before}{} To close it again, run `nestwork close <network>` (network {net}); \
+                 it also says if anything else still lets machines in.",
+                warning(&net, reach, who)
+            )
+        }
         OpenStep::AlreadyOpen { closable: true } => format!(
             "{net} was already open: a firewall rule from before lets its machines in, so \
              nothing was changed. {} `nestwork close <network>` removes that rule (network \

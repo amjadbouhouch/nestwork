@@ -357,7 +357,7 @@ fn engine_step_after_network_then_done() {
     f.network_done(Ok(NetworkDone::Created {
         name: "home".into(),
         my_ipv6: "fd00::1".into(),
-        opened: OpenStep::Opened,
+        opened: OPENED,
     }));
     assert_eq!(step(&f), "engine");
     assert_eq!(f.next_task(), Some(Task::InstallEngine));
@@ -387,6 +387,12 @@ fn engine_step_after_network_then_done() {
     );
     assert!(!f.retry_engine(), "nothing to retry");
 }
+
+/// Opened from closed: nothing let the machines in before.
+const OPENED: OpenStep = OpenStep::Opened {
+    was_open: false,
+    replaced_suggestion: false,
+};
 
 fn done_of(network: Option<NetworkDone>, active: bool) -> String {
     let mut f = flow(Entry::Join, ready(active), true);
@@ -427,13 +433,13 @@ fn done_texts() {
          the machines on it reach the services on this Mac."
     );
     assert!(
-        done_of(Some(joined("home", OpenStep::Opened)), true)
+        done_of(Some(joined("home", OPENED)), true)
             .starts_with("Joined \u{201C}home\u{201D}. This Mac's address there is fd00::2.")
     );
     assert_eq!(done_of(None, true), "Nestwork is set up and running.");
     assert!(done_of(None, false).contains("standby"));
     assert!(
-        done_of(Some(created("home", OpenStep::Opened)), false)
+        done_of(Some(created("home", OPENED)), false)
             .ends_with("Rayfish is on standby: turn on \u{201C}Connected\u{201D} in the menu.")
     );
 }
@@ -457,7 +463,7 @@ fn done_texts_say_what_opening_did() {
     let coordinator = "Who can join \u{201C}home\u{201D} is up to its coordinator.";
 
     assert_eq!(
-        done_of(Some(created("home", OpenStep::Opened)), true),
+        done_of(Some(created("home", OPENED)), true),
         format!(
             "{created_home}{} To close it again, run `nestwork close <network>` (network \
              \u{201C}home\u{201D}); it also says if anything else still lets machines in.",
@@ -465,7 +471,7 @@ fn done_texts_say_what_opening_did() {
         )
     );
     assert_eq!(
-        done_of(Some(joined("home", OpenStep::Opened)), true),
+        done_of(Some(joined("home", OPENED)), true),
         format!(
             "Joined \u{201C}home\u{201D}. This Mac's address there is fd00::2. {} To close it \
              again, run `nestwork close <network>` (network \u{201C}home\u{201D}); it also says \
@@ -530,6 +536,53 @@ fn done_texts_say_what_opening_did() {
     );
 }
 
+/// Opened over something that already let the machines in: no "now", what
+/// it was, and a replaced suggestion is said to be gone, not still there.
+#[test]
+fn opened_over_an_earlier_way_in() {
+    let tail = "To close it again, run `nestwork close <network>` (network \
+                \u{201C}home\u{201D}); it also says if anything else still lets machines in.";
+    let was_open = done_of(
+        Some(created(
+            "home",
+            OpenStep::Opened {
+                was_open: true,
+                replaced_suggestion: false,
+            },
+        )),
+        true,
+    );
+    assert!(
+        was_open.contains(
+            "in the menu. \u{201C}home\u{201D} was already open through other Rayfish firewall \
+             settings; Nestwork added its own rule, so it stays open if they change. Machines on \
+             \u{201C}home\u{201D} can reach every service"
+        ),
+        "{was_open}"
+    );
+    assert!(was_open.ends_with(tail), "{was_open}");
+    let replaced = done_of(
+        Some(joined(
+            "home",
+            OpenStep::Opened {
+                was_open: false,
+                replaced_suggestion: true,
+            },
+        )),
+        true,
+    );
+    assert!(
+        replaced.contains(
+            "fd00::2. \u{201C}home\u{201D} was already open by a rule the network suggested; \
+             Nestwork's own rule took its place. Machines on \u{201C}home\u{201D} can reach \
+             every service"
+        ),
+        "{replaced}"
+    );
+    assert!(replaced.ends_with(tail), "{replaced}");
+    assert!(!replaced.contains("can now reach"), "{replaced}");
+}
+
 /// Every text in backticks is a fixed command; a network name or a Rayfish
 /// reason (here ones another machine could choose, with command-like text
 /// and backticks) only ever appears as a quoted label outside it, its
@@ -546,7 +599,11 @@ fn no_network_name_inside_a_command() {
         "ray firewall show",
     ];
     let outcomes = [
-        OpenStep::Opened,
+        OPENED,
+        OpenStep::Opened {
+            was_open: true,
+            replaced_suggestion: true,
+        },
         OpenStep::AlreadyOpen { closable: true },
         OpenStep::AlreadyOpen { closable: false },
         OpenStep::Blocked { denies: 2 },
@@ -905,7 +962,7 @@ async fn create_checks_and_rayfish_errors() {
     next_status_lists(&ray, home(), "lab", RayRole::Coordinator);
     assert!(matches!(
         create(&admin(&ray), "lab").await,
-        Ok(NetworkDone::Created { name, opened: OpenStep::Opened, .. }) if name == "lab"
+        Ok(NetworkDone::Created { name, opened: OPENED, .. }) if name == "lab"
     ));
     assert_eq!(ray.created_networks(), ["lab"]);
 }
@@ -952,7 +1009,7 @@ async fn create_opens_the_network() {
     next_status_lists(&ray, home(), "lab", RayRole::Coordinator);
     let done = create(&admin(&ray), "lab").await.unwrap();
     assert!(
-        matches!(&done, NetworkDone::Created { name, opened: OpenStep::Opened, .. } if name == "lab"),
+        matches!(&done, NetworkDone::Created { name, opened: OPENED, .. } if name == "lab"),
         "{done:?}"
     );
     assert_opened(&ray.take_requests(), "Create", "lab");
@@ -988,7 +1045,7 @@ async fn join_opens_the_network() {
         NetworkDone::Joined {
             network: "work".into(),
             my_ipv6: "fd00:2::5".into(),
-            opened: OpenStep::Opened,
+            opened: OPENED,
         }
     );
     assert_opened(&ray.take_requests(), "Join", "work");
@@ -1163,6 +1220,74 @@ async fn left_over_rule_means_already_open_and_still_warns() {
     assert!(text.contains("stay private"), "{text}");
     assert!(
         text.contains("`nestwork close <network>` removes that rule"),
+        "{text}"
+    );
+}
+
+/// Open only because the Rayfish firewall is off: the rule is sent all the
+/// same (L2's `open_network`), and the done screen says it was open before.
+#[tokio::test]
+async fn firewall_off_still_gets_the_rule() {
+    let ray = fake();
+    ray.set_firewall_defaults(false, true);
+    next_status_lists(&ray, home(), "lab", RayRole::Coordinator);
+    let done = create(&admin(&ray), "lab").await.unwrap();
+    assert!(
+        matches!(
+            &done,
+            NetworkDone::Created {
+                opened: OpenStep::Opened {
+                    was_open: true,
+                    replaced_suggestion: false
+                },
+                ..
+            }
+        ),
+        "{done:?}"
+    );
+    assert_opened(&ray.take_requests(), "Create", "lab");
+    assert!(has_open_rule(&ray, "lab"));
+    let text = done_after(Ok(done));
+    assert!(
+        text.contains("was already open through other Rayfish firewall settings"),
+        "{text}"
+    );
+}
+
+/// Open only by the network's own suggested allow-all: Rayfish deletes it
+/// when it adds the open rule (same selector, rf:src/daemon/mesh/firewall.rs:97-98),
+/// so the done screen says the rule took its place.
+#[tokio::test]
+async fn suggested_allow_all_is_replaced() {
+    let ray = fake();
+    ray.add_rule(FakeRule::open("lab").suggested_by("lab"));
+    next_status_lists(&ray, home(), "lab", RayRole::Coordinator);
+    let done = create(&admin(&ray), "lab").await.unwrap();
+    assert!(
+        matches!(
+            &done,
+            NetworkDone::Created {
+                opened: OpenStep::Opened {
+                    replaced_suggestion: true,
+                    ..
+                },
+                ..
+            }
+        ),
+        "{done:?}"
+    );
+    assert_opened(&ray.take_requests(), "Create", "lab");
+    let rules = ray.firewall_rules();
+    assert!(has_open_rule(&ray, "lab"));
+    assert!(
+        rules.iter().all(|r| r.suggested_by.is_none()),
+        "the suggestion is gone: {rules:?}"
+    );
+    let text = done_after(Ok(done));
+    assert!(
+        text.contains(
+            "was already open by a rule the network suggested; Nestwork's own rule took its place."
+        ),
         "{text}"
     );
 }
