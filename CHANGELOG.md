@@ -101,6 +101,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nestwork share <port>` (one port) and `nestwork open <network>` (every port of a network). An
   allow-all rule for a network this machine has not joined (left over, or still waiting or saved)
   lets no one in now, and `services` does not count it.
+- macOS app: the setup opens the network it creates or joins, so the machines on it reach every
+  service on this Mac that listens on the network, as on a home Wi-Fi; services that listen only
+  on 127.0.0.1 stay private. The done screen says so, and how to close it again; when a rule the
+  network suggested or another Rayfish setting already let them in, it says that too. It opens
+  nothing, and says why with the `nestwork open <network>` command, when a deny rule in this Mac's
+  Rayfish firewall would no longer apply to machines on that network, or when the join still waits
+  for a coordinator. If opening fails, the network stays and the done screen gives the reason.
+  Networks this Mac was on before are not opened: on a Mac already on a network the setup skips
+  that step. Choosing the name "any" for a new network again says to choose another name.
 
 ### Changed
 - `nestwork share <port>` on a network opened on every port by a rule this machine added (the one
