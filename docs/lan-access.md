@@ -17,9 +17,21 @@ In the examples, the network is `home`. Use the name of your network.
 
 ## 1. What "open" means
 
-An open network is like your home Wi-Fi. The machines on it can reach every service on this
-machine that listens on the network. This is true for every port and every protocol. It is also
-true for machines that join the network later.
+An open network is like your home Wi-Fi. The machines on it can reach the services on this
+machine that listen on the network. This is also true for machines that join the network later.
+
+The mesh uses IPv6 only. So what other machines can reach depends on the address a service
+listens on:
+
+- **`::` (all IPv6 addresses), or both `::` and `0.0.0.0`:** reachable, with every protocol and on
+  every port.
+- **`0.0.0.0` only (IPv4 only):** Rayfish passes on only TCP connections, and only to ports below
+  32768. It does this only on Linux and macOS. On Windows, such a service is not reachable: make it
+  listen on `::`.
+
+`nestwork services` shows the address of each TCP service in the ADDRESS column (`0.0.0.0` or
+`[::]`). Its MESH column does not know about this limit: it can say `yes` for a service that
+listens on `0.0.0.0` only.
 
 A service that listens only on `127.0.0.1` (localhost) stays private. Other machines cannot reach
 it. To use such a service from another machine, run `nestwork forward <machine>:<port>` on that
@@ -32,8 +44,9 @@ rule.
 A machine on a closed network can still reach this machine if it is also on an open network with
 this machine.
 
-Only machines that a coordinator of the network invites or approves can join it. Invite only your
-own machines.
+A network made by Nestwork, or by `ray create` without `--open`, lets in only machines that a
+coordinator invites or approves. Invite only your own machines. Do not open a network made with
+`ray create --open`: anyone who has its id can join it.
 
 ## 2. Which networks are open
 
@@ -53,7 +66,8 @@ These networks stay closed until you run `nestwork open <network>`:
 - a join that waits for a coordinator. Nestwork tells you to run `nestwork open <network>` after the
   coordinator lets you in. `nestwork status` shows the name of the network then;
 - a network that this machine was on before Nestwork v0.2.0. An upgrade opens nothing. The macOS
-  app setup does not open a network that this Mac was already on.
+  app setup does not open a network that this Mac was already on. The next
+  `nestwork invite create` for that network opens it.
 
 ## 3. Open and close a network
 
@@ -72,9 +86,13 @@ nestwork close home
 If this machine is on only one network, you can leave out its name.
 
 Both commands change Rayfish's firewall. They need operator rights on Rayfish. If you do not have
-them, Nestwork tells you the command to run once (on macOS and Linux:
-`sudo ray set-operator $USER`; on Windows: `ray set-operator <your Windows user name>` in a
-terminal opened as Administrator).
+them, Nestwork tells you what to do:
+
+- macOS and Linux: run `sudo ray set-operator $USER` once.
+- Windows: run `ray set-operator <your Windows user name>` once, in a terminal opened as
+  Administrator.
+- Mac with the Rayfish app: there is no `set-operator`. Connect the Rayfish app as this macOS
+  user.
 
 ### The warning
 
@@ -119,10 +137,16 @@ again and tells you what still lets the network's machines in. For example: a po
 - If nothing else lets them in, it prints
   `Machines on "home" can no longer reach any service here (pings may still get through).` and
   exits with code 0.
-- If mesh SSH is on, Nestwork says that mesh SSH stays reachable.
+- If mesh SSH is on and nothing else lets them in, it prints
+  `Machines on "home" can now reach only mesh SSH here (and pings, if allowed).`, then a line that
+  says mesh SSH stays reachable while it is on. It exits with code 0.
 - If something else still lets them in, it lists each item and exits with code 1. For a port
   share, it gives the `nestwork unshare` command.
-- If the network was not open, it prints `"home" was not open; nothing was removed.`
+- If there was no open rule and nothing else lets them in, it prints
+  `"home" was not open; nothing was removed.` and exits with code 0.
+- If there was no open rule but something else lets them in, it prints
+  `There is no open rule for "home"; nothing was removed.`, lists what lets them in and exits with
+  code 1.
 
 ## 4. See what is open
 
@@ -142,7 +166,7 @@ lab      member       fd00::3:1  0      0       closed
 | `open (suggested by the network)` | The network's coordinator suggested a rule that lets everyone in, and this machine accepted it. `nestwork close` does not remove it. |
 | `open (default allow)` | This machine's Rayfish firewall lets every network in by default. |
 | `open (firewall off)` | This machine's Rayfish firewall is off. |
-| `closed` | Machines on the network reach only the ports you share. |
+| `closed` | Machines on the network reach only the ports you share, unless they are also on an open network with this machine. |
 | `?` | Nestwork could not read the Rayfish firewall. The line under the table says why. |
 
 Under the table, `status` names the closed networks and gives the command that opens one.
@@ -160,13 +184,11 @@ other machines can reach each port:
 Use one of these:
 
 - **Its name:** `<host>.<network>.ray`, for example `desktop.home.ray`. `<host>` is the machine's
-  name on that network (NAME in `nestwork peers`). Rayfish answers these names. A name points to
+  name on that network. NAME in `nestwork peers` usually shows it. Rayfish answers these names. A name points to
   the machine's mesh address.
 - **Its mesh address:** an IPv6 address. On the machine that runs the service, `nestwork status`
   shows it in the ADDRESS column. In a URL, put it in square brackets:
   `http://[fd00::1:1]:8000/`. With `curl`, add `-g`.
-
-Nestwork's own commands do not use the names. They always use the mesh address.
 
 ## 6. The computer's own firewall
 
@@ -193,7 +215,7 @@ addresses (`200::/7`) only. It is in the group `Nestwork`.
 Nestwork shows the hint when both are true:
 
 - Windows Firewall is on for public networks;
-- the `Nestwork-Mesh-In` rule is missing or turned off.
+- the `Nestwork-Mesh-In` rule is missing, or Nestwork can see that it is turned off.
 
 The hint starts like this:
 
@@ -225,8 +247,8 @@ To run it:
 You can run it again. It then updates the rule and does not add a second one. It stops, and
 changes nothing, if a rule from another group already has the name `Nestwork-Mesh-In`.
 
-`install.ps1 -WithRayfish` will add this rule for you when it installs Rayfish. The install page
-([install.md](install.md)) will give the details.
+A later Windows installer (`install.ps1 -WithRayfish`) will add this rule. The install page
+([install.md](install.md)) will then give the details.
 
 To remove the rule, run this in PowerShell opened as Administrator:
 
