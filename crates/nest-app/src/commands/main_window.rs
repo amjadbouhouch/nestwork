@@ -114,6 +114,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Bring the main window to the front on the page it shows, or open it on
+/// `page` when it is not open (M-R3's Dock click and second start). Unlike
+/// [`open_window`] it never switches pages: leaving the Add a device page
+/// would drop the invite code shown there (M-R4).
+pub fn show_window<R: Runtime>(app: &AppHandle<R>, page: Page) {
+    if let Some(w) = app.get_webview_window(LABEL) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    open_window(app, page);
+}
+
 /// Open the main window on `page`, or bring it to the front on that page
 /// when it is open (one window only).
 pub fn open_window<R: Runtime>(app: &AppHandle<R>, page: Page) {

@@ -13,15 +13,17 @@
 use std::sync::Arc;
 
 use nest_core::control::server::AppLock;
-use nest_ui::view::OpenKind;
+use nest_ui::view::main_window::Page;
 use nest_ui::view::presence::OPEN_REQUEST_POLL;
 use tauri::{AppHandle, Runtime};
 
-/// Open the main window (or bring it to the front). Main thread. Nothing
-/// without a WebView2 runtime (the menu says it is needed).
+/// Open the main window on `Devices`, or bring it to the front on the page
+/// it shows (M-R4: a Dock click or a second start never switches pages, so
+/// an invite code shown on the Add a device page stays). Main thread.
+/// Nothing without a WebView2 runtime (the menu says it is needed).
 pub fn open_main<R: Runtime>(app: &AppHandle<R>) {
     if crate::tray::windows_available(app) {
-        crate::windows::open(app, OpenKind::Main);
+        crate::commands::main_window::show_window(app, Page::Devices);
     }
 }
 

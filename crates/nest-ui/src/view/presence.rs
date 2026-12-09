@@ -135,11 +135,11 @@ mod tests {
 
     #[test]
     fn the_closing_window_does_not_count() {
-        let labels = ["main", "invite"];
+        let labels = ["main", "approvals"];
         assert_eq!(open_windows(labels, None), 2);
-        assert_eq!(open_windows(labels, Some("invite")), 1);
+        assert_eq!(open_windows(labels, Some("approvals")), 1);
         // Tauri removed it already: nothing else is dropped.
-        assert_eq!(open_windows(["main"], Some("invite")), 1);
+        assert_eq!(open_windows(["main"], Some("approvals")), 1);
         assert_eq!(open_windows(["main"], Some("main")), 0);
         assert_eq!(open_windows([], Some("main")), 0);
     }
@@ -149,10 +149,10 @@ mod tests {
         let mut policy = Policy::Accessory;
         let mut steps = Vec::new();
         for (labels, closing) in [
-            (vec!["main"], None),                   // main opens
-            (vec!["main", "invite"], None),         // invite opens
-            (vec!["main", "invite"], Some("main")), // main closes
-            (vec!["invite"], Some("invite")),       // invite closes
+            (vec!["main"], None),                      // main opens
+            (vec!["main", "approvals"], None),         // approvals opens
+            (vec!["main", "approvals"], Some("main")), // main closes
+            (vec!["approvals"], Some("approvals")),    // approvals closes
         ] {
             if let Some(next) = Policy::change(policy, open_windows(labels, closing)) {
                 policy = next;

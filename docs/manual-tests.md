@@ -783,8 +783,9 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   `pbpaste` gives the code. The history app does not list it. After 2 s, `nestwork clip status`
   `Sent:` is unchanged and `linux`'s clipboard did not change. `nestwork clip auto off` afterwards.
 - [ ] **19.22 Leaving the page or closing the window drops the code.**
-  Do: with a code shown, choose **Add a device…** in the menu. Expect: the code stays (the page
-  was already shown).
+  Do: with a code shown, choose **Add a device…** in the menu, then click the Dock icon (19.44),
+  then open Nestwork.app again from Finder. Expect: each time the window comes to the front,
+  still on `Add a device`, and the code stays (the page was already shown).
   Do: click `Devices` in the sidebar, then `Add a device`.
   Expect: no code and no QR on screen; under `Invites on this network` the invite with
   `Not used yet`, `expires in …` and a **Revoke** button (no `shown above` tag).
@@ -986,9 +987,10 @@ Use the bundle from `scripts/bundle-app.sh` in `/Applications` (a Dock icon need
 - [ ] **19.44 Dock icon while a window is open.**
   Do: quit Nestwork, then open `/Applications/Nestwork.app` from Finder.
   Expect: the Nestwork window opens; a Nestwork Dock icon (the app's icon) and a `Nestwork` entry
-  in Cmd-Tab; the menu bar shows the app menu `Nestwork`, `Edit`, `Window`. Open **Add a device…**
-  → **Add a device…** (the invite window) too, then close the Nestwork window: the Dock icon
-  stays. Close the invite window: the Dock icon and the Cmd-Tab entry go; the menu bar icon
+  in Cmd-Tab; the menu bar shows the app menu `Nestwork`, `Edit`, `Window`. With a join request
+  waiting (19.25), open the Approvals window too (`1 waiting for approval…`), then close the
+  Nestwork window: the Dock icon stays. Close the Approvals window: the Dock icon and the
+  Cmd-Tab entry go; the menu bar icon
   stays; the app still runs (`pgrep -x Nestwork`). Menu **Open Nestwork…**: the Dock icon is back.
 - [ ] **19.45 Keep in Dock, pinned click.**
   Do: with the window open, right-click the Dock icon → Options → **Keep in Dock**; close the
