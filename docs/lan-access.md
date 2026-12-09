@@ -270,6 +270,11 @@ other machines can reach each port:
   (§1);
 - `? (IPv4 only)` (Windows): Nestwork could not ask its engine whether it passes it on.
 
+Port 47318 on this machine's mesh addresses belongs to Nestwork: its engine answers other devices'
+question about this machine's operating system there (README, "Each device's operating system"),
+so `nestwork services` does not list it. A program that listens on port 47318 on `::` or
+`0.0.0.0` is still listed; connections to that port over the mesh reach Nestwork's engine, not it.
+
 ## 5. Reach a machine
 
 Use one of these:

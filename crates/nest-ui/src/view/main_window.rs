@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use nest_core::ray::client::{DEFAULT_TIMEOUT, ping_timeout};
 use nest_core::ray::model::{Machine, Overview, PingReport, clean_message, clean_name};
+use nest_core::services::device_os::DeviceOs;
 use serde::{Deserialize, Serialize};
 
 use self::files::{DropView, FileActions, FilesView, SendLine};
@@ -187,6 +188,13 @@ pub struct DeviceView {
     pub search: String,
     /// The Ping section (None for this computer).
     pub ping: Option<PingView>,
+    /// M-R5: its operating system, "macOS", "Windows", "Linux" or "Other",
+    /// as reported by its Nestwork (this computer: this build's). None when
+    /// it did not answer: no Nestwork or an older one there, the network
+    /// not open to this computer, standby, a firewall, any error.
+    pub os: Option<String>,
+    /// The detail pane's line for it ("System: Windows").
+    pub system: Option<String>,
 }
 
 /// One network's name and address of a device.
@@ -535,6 +543,27 @@ fn this_device(o: &Overview, names: &DnsNames, platform: Platform) -> DeviceView
         addresses,
         short_id,
         ping: None,
+        os: os_word(Some(DeviceOs::current())),
+        system: system_line(Some(DeviceOs::current())),
+    }
+}
+
+/// The list's word for a device's OS answer.
+pub fn os_word(os: Option<DeviceOs>) -> Option<String> {
+    os.and_then(DeviceOs::label).map(str::to_owned)
+}
+
+/// The detail pane's line for a device's OS answer.
+pub fn system_line(os: Option<DeviceOs>) -> Option<String> {
+    os_word(os).map(|w| format!("System: {w}"))
+}
+
+/// What the engine's view says the peer `id` answered (M-R5); nothing
+/// without an engine view (the app's own Rayfish reading has no answers).
+fn peer_os(input: &MenuInput, id: &str) -> Option<DeviceOs> {
+    match &input.engine {
+        EngineState::Reachable(v) => v.peer_os.get(id).copied(),
+        _ => None,
     }
 }
 
@@ -584,6 +613,8 @@ fn device(
         addresses,
         short_id,
         ping: Some(pings.view(&m.endpoint_id, now)),
+        os: os_word(peer_os(input, &m.endpoint_id)),
+        system: system_line(peer_os(input, &m.endpoint_id)),
     }
 }
 

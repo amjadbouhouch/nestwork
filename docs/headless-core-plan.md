@@ -103,6 +103,8 @@ Peers, names, online state (`rf:ray-proto/src/ipc.rs:1419-1730`):
 
 **Why this transport:** no new listener on the mesh, no extra firewall rule, no operator rights, reuses Rayfish's peer authorization and encryption, and works the same in tests (the testkit SSH server implements `direct-streamlocal` to a temp socket). Remote socket path: `<remote home>/.nestwork/run/link.sock`; remote home learned once via SFTP `canonicalize(".")` and cached.
 
+**Device OS (orchestrator decision M-R5):** the one exception to "no new listener on the mesh". Mesh SSH is often off on Windows peers, so the OS word (shown in the app window) does not ride nest-link: every engine listens on its own mesh addresses only (`200::/7`, none on standby), TCP 47318, accepts mesh addresses only, reads at most 32 bytes, answers only the exact line `nestwork-os/1\n` with one of `macos`/`windows`/`linux`/`other` and closes, 2 s for the whole exchange (4 connections at once). It carries no key, name or user data, is display-only (not signed), and is reached only where Rayfish's firewall (and Windows Firewall's `Nestwork-Mesh-In` rule) lets the asker in. Engines ask a peer when it connects, and every 5 minutes while it stays connected without an answer; at most once a minute each, 2 at a time. Code: `nest-core/src/services/device_os.rs`.
+
 **Local control boundary:** `nest daemon` (foreground engine for v1; launchd/systemd install is out of scope) owns clipboard watch + link server. The CLI talks to it over `~/.nestwork/run/control.sock`:
 - dir `~/.nestwork/run` created 0700, refused if it is a symlink or owned by another uid; socket 0600;
 - **every connection: `peer_cred().uid() == getuid()`**, else close without reading;
@@ -280,7 +282,7 @@ Conflict points: `nest-testkit` (S1 fake_ray, S3 ssh_server, S5/S6 two_engines) 
 | Risk | Effect | Mitigation |
 |---|---|---|
 | Rayfish IPC changes every few days | build or runtime decode errors after an upgrade | pin tag; one adapter module; upgrade = one PR bumping tag + golden tests; show `daemon_version` mismatch warning |
-| No events → polling | 5 s staleness, extra daemon load | poll only while engine is used; `ping` on demand |
+| No events → polling | 5 s staleness, extra daemon load | poll only while engine is used (exception, M-R5: with `device_os` on, as in `nestwork daemon` and the app's engine, one `Status` read every 15 s even when idle, for the OS answer's mesh addresses); `ping` on demand |
 | Operator step forgotten | invites/grants fail | exact error hint; checklist |
 | Mesh SSH off by default / per-network grants | terminal, files, clipboard all fail | `nest doctor`-style message from `FirewallSshShow` (S2) |
 | Host key = system sshd key, or regenerated after reinstall | TOFU mismatch scares user | clear message + `nest trust-reset` |

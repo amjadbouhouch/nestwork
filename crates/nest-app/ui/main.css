@@ -143,6 +143,7 @@ html, body {
 .item-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .item-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item-sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item-os { font-weight: 500; }
 .item-state { font-size: 11px; color: var(--muted); flex: none; }
 .empty { color: var(--muted); margin: 16px 8px; }
 

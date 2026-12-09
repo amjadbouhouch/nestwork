@@ -1017,6 +1017,36 @@ Use the bundle from `scripts/bundle-app.sh` in `/Applications` (a Dock icon need
   `state = running`. Open the app again, right-click its Dock icon → **Quit**: the same.
   Closing the last window with the red button does not quit (the menu bar icon stays).
 
+### Device OS (`mac` ↔ `win2`, both on `home`; M-R5)
+
+The OS comes from each device's Nestwork engine, on its mesh addresses, TCP port 47318
+(README "Each device's operating system"). Both run this build's engine.
+
+- [ ] **19.49 Mac sees the PC's OS.**
+  Do: open `home` both ways (`nestwork open home` on `mac` and on `win2`, docs/lan-access.md), make
+  sure `win2` shows `Connected` in `mac`'s window (Ping it once if it is `Not checked`), wait up to
+  a minute.
+  Expect: in `mac`'s window, `win2`'s list row reads `Windows · <its .ray name or address>` and its
+  details have `System: Windows` under the state; `This Mac` shows `macOS` and `System: macOS`. On
+  `win2`'s window: `mac` shows `macOS`, `This PC` shows `Windows`. `nestwork services` on either
+  machine does not list port 47318.
+- [ ] **19.50 Opened later: blank until the next try, at most 5 minutes.**
+  Do: close `home` on `win2` (`nestwork.exe close home`), restart `mac`'s engine (quit and reopen
+  the app, or `launchctl kickstart -k gui/$(id -u)/app.nestwork.Nestwork.engine`), wait until
+  `win2` is `Connected` in `mac`'s window. Expect: `win2` shows no OS. Do: `nestwork.exe open home`
+  on `win2` and leave `win2` connected. Expect: `win2` shows `Windows` within at most 5 minutes,
+  without a reconnect.
+- [ ] **19.51 Blank on standby.**
+  Do: on `mac`, `ray down`; reopen the window. Expect: no device shows an OS (only `This Mac`).
+  `ray up`: once `win2` is `Connected` again, its OS comes back within a minute or so.
+  Do: `ray down` on `win2`. Expect: once `mac` shows `win2` `Not connected`, its OS line goes
+  away; back after `ray up` there and a reconnect (within a minute or so).
+- [ ] **19.52 Blank without Nestwork, or with the port blocked.**
+  Do: a device on `home` that runs Rayfish but no Nestwork engine (or an older one). Expect: it
+  never shows an OS, also when `Connected`. Expect the same for `win2` while its Windows Firewall
+  blocks the port (the `Nestwork-Mesh-In` rule removed, docs/lan-access.md §6), and within 5 minutes
+  of the rule being added back, `Windows` again.
+
 ## 20. Open networks (LAN access)
 
 Checks for [lan-access.md](lan-access.md). Machines: `mac`, `linux` and `win` (Windows 11, with
@@ -1369,3 +1399,15 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
   Do: `$f = [IO.File]::Create("$HOME\huge.bin"); $f.SetLength(4GB + 1); $f.Close()`, then `nestwork.exe send mac
   $HOME\huge.bin`. Expect: `… is larger than 4 GiB, the most Rayfish takes on Windows`, exit 1, and
   nothing in `mac`'s `nestwork files`. Delete `huge.bin`.
+
+### Device OS on Windows (`win2` with `mac`, both on `home`, open both ways; M-R5)
+
+- [ ] **22.26 Windows Firewall prompt at the engine's first start.**
+  Do: on `win2`, after a fresh install with `install.ps1` (or after deleting every Windows Firewall
+  rule for `nestwork-app.exe` in `wf.msc`), sign in or start the app. Note whether Windows shows
+  its "allow access" prompt for `nestwork-app.exe` and record it in the results (section 21).
+  If it shows: choose **Cancel**. Expect: `mac`'s window shows no OS for `win2` (wait 5 minutes
+  with `win2` `Connected`), and in `wf.msc` an inbound block rule for `nestwork-app.exe` may
+  appear. Fix it as docs/lan-access.md §6 (Windows) says for block rules (delete the block rule).
+  Expect: `win2` shows `Windows` in `mac`'s window within 5 minutes. If no prompt shows: `win2`
+  shows `Windows` in `mac`'s window within a minute of being `Connected`.

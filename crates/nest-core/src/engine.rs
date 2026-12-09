@@ -15,6 +15,12 @@
 //!   [`EngineConfig::ipv4_bridge`] is set: mesh connections to programs that
 //!   listen on IPv4 only, on open networks.
 //!
+//! - the OS answer ([`crate::services::device_os`], M-R5) when
+//!   [`EngineConfig::device_os`] is set: this machine's OS for peers that
+//!   ask, on its mesh addresses (checked every `device_os::RESCAN` with
+//!   its own Rayfish `Status` read, also while nobody uses the engine), and
+//!   asking connected peers theirs ([`EngineView::peer_os`]).
+//!
 //! - a state version for menus ([`Engine::view`], [`Engine::watch`]): bumped
 //!   only when what a menu shows changed (the polled overview, the Rayfish
 //!   error, engine approvals), published on a `tokio::sync::watch` channel so
@@ -25,7 +31,9 @@
 //! calls live in [`ApprovalsApi`] so the CLI can run them on the file when no
 //! engine is running (the file lock makes that safe).
 
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
@@ -59,6 +67,7 @@ use crate::link::{LinkConfig, LinkHandler, LinkPeer, LinkServer, LocalInfo};
 use crate::ray::{Machine, Overview, RayClient};
 use crate::services::bridge::BridgeStatus;
 use crate::services::bridge::run::BridgeHandle;
+use crate::services::device_os::{self, DeviceOs, ProbeBook, ServerHandle};
 use crate::services::{self, PeerServices};
 
 /// Default Rayfish poll period while the engine is in use.
@@ -162,6 +171,12 @@ pub struct EngineView {
     /// Machines in the full overview (more than listed when `truncated`).
     #[serde(default)]
     pub total_machines: usize,
+    /// M-R5: what each peer's Nestwork answered when asked its OS, by
+    /// endpoint id ([`crate::services::device_os`]); only peers that
+    /// answered. Empty while Rayfish is on standby, and from an engine that
+    /// does not ask (older, or [`EngineConfig::device_os`] off).
+    #[serde(default)]
+    pub peer_os: BTreeMap<String, DeviceOs>,
 }
 
 impl EngineView {
@@ -216,7 +231,18 @@ impl EngineView {
                 }
             }
         }
+        self.keep_listed_os();
         self
+    }
+
+    /// Drop OS answers of machines the overview does not list.
+    fn keep_listed_os(&mut self) {
+        let listed: std::collections::BTreeSet<&str> = self
+            .overview
+            .iter()
+            .flat_map(|o| o.machines.iter().map(|m| m.endpoint_id.as_str()))
+            .collect();
+        self.peer_os.retain(|id, _| listed.contains(id.as_str()));
     }
 }
 
@@ -253,10 +279,17 @@ fn fit_view(mut view: EngineView) -> EngineView {
         Some(o) => std::mem::take(&mut o.machines),
         None => return view,
     };
+    let all_os = std::mem::take(&mut view.peer_os);
     let with = |view: &mut EngineView, n: usize| {
         if let Some(o) = view.overview.as_mut() {
             o.machines = all[..n].to_vec();
         }
+        // OS answers go with their machines.
+        view.peer_os = all[..n]
+            .iter()
+            .filter_map(|m| all_os.get_key_value(&m.endpoint_id))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
     };
     // Largest n in 0..=len that fits; 0 fits or nothing does.
     let (mut lo, mut hi) = (0, all.len());
@@ -496,6 +529,12 @@ pub struct EngineConfig {
     /// The user's `ipv4_bridge` setting (`config.toml`) is read at each
     /// check.
     pub ipv4_bridge: bool,
+    /// Serve this machine's OS on its mesh addresses and ask connected
+    /// peers theirs ([`crate::services::device_os`], M-R5). Off in
+    /// [`EngineConfig::new`] so tests never listen on a mesh address nor
+    /// poll Rayfish while idle; `nestwork daemon` and the app's engine turn
+    /// it on.
+    pub device_os: bool,
 }
 
 impl EngineConfig {
@@ -512,6 +551,7 @@ impl EngineConfig {
             watch_max_wait: WATCH_MAX_WAIT,
             clip: ClipOptions::default(),
             ipv4_bridge: false,
+            device_os: false,
         }
     }
 }
@@ -608,6 +648,12 @@ struct Inner {
     /// The IPv4 bridge, when this engine runs one (Windows); set once the
     /// engine's sockets are up.
     bridge: std::sync::OnceLock<BridgeHandle>,
+    /// [`EngineConfig::device_os`].
+    device_os_on: bool,
+    /// Which peers to ask their OS, and their answers.
+    device_os: Mutex<ProbeBook>,
+    /// The OS answer's server, when it runs.
+    device_os_server: std::sync::OnceLock<ServerHandle>,
 }
 
 /// Handle on a running engine. Cheap to clone. Its methods are the control
@@ -749,6 +795,9 @@ impl Engine {
                 view_last: tokio::sync::Mutex::new(None),
                 shutdown: cancel.clone(),
                 bridge: std::sync::OnceLock::new(),
+                device_os_on: config.device_os,
+                device_os: Mutex::new(ProbeBook::default()),
+                device_os_server: std::sync::OnceLock::new(),
             }),
         };
 
@@ -840,6 +889,24 @@ impl Engine {
             );
             tasks.push(task);
             let _ = engine.inner.bridge.set(handle);
+        }
+        if config.device_os {
+            let e = engine.clone();
+            let (handle, task) = device_os::serve(
+                move || {
+                    let e = e.clone();
+                    async move {
+                        // A cached reading younger than the interval will do.
+                        e.refresh_peers(device_os::RESCAN.saturating_sub(Duration::from_millis(1)))
+                            .await;
+                        device_os::listen_addrs(e.peers().as_deref())
+                    }
+                },
+                device_os::ServeOptions::default(),
+                cancel.child_token(),
+            );
+            tasks.push(task);
+            let _ = engine.inner.device_os_server.set(handle);
         }
         tasks.push(tokio::spawn(clip::watcher::run(
             engine.inner.clip.clone(),
@@ -938,11 +1005,51 @@ impl Engine {
         if let Err(e) = &result {
             tracing::debug!(error = %e, "rayfish status failed");
         }
+        let before = self.peers();
         *self.inner.peers.lock().unwrap_or_else(|e| e.into_inner()) = Some(Fetched {
             at: Instant::now(),
             result,
         });
+        if self.inner.device_os_on {
+            let after = self.peers();
+            if device_os::listen_addrs(before.as_deref())
+                != device_os::listen_addrs(after.as_deref())
+                && let Some(server) = self.inner.device_os_server.get()
+            {
+                server.rescan();
+            }
+            self.ask_os(after.as_deref());
+        }
         self.update_view().await;
+    }
+
+    /// M-R5: ask the peers [`ProbeBook::plan`] picks for this reading, each
+    /// in its own task (bounded by `device_os`'s connect and reply limits,
+    /// ended at shutdown). Logs no peer.
+    fn ask_os(&self, reading: Option<&Overview>) {
+        let jobs = self
+            .inner
+            .device_os
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .plan(reading, Instant::now());
+        for (id, ip) in jobs {
+            let e = self.clone();
+            tokio::spawn(async move {
+                let at = SocketAddr::new(IpAddr::V6(ip), device_os::PORT);
+                let os = tokio::select! {
+                    _ = e.inner.shutdown.cancelled() => None,
+                    r = device_os::ask(at, device_os::CONNECT_TIMEOUT, device_os::REPLY_TIMEOUT) => r,
+                };
+                tracing::debug!(answered = os.is_some(), "device OS: asked a peer");
+                e.inner
+                    .device_os
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .finish(&id, os);
+                e.update_view().await;
+            });
+        }
     }
 
     /// The link server to use for a new connection. While our own name and
@@ -1195,7 +1302,13 @@ impl Engine {
                 Ok(d) => (pending_entries(&d), d.approved.len(), None),
                 Err(e) => (Vec::new(), 0, Some(e.to_string())),
             };
-        EngineView {
+        let peer_os = self
+            .inner
+            .device_os
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shown();
+        let mut view = EngineView {
             version: 0,
             overview,
             ray_error,
@@ -1204,7 +1317,10 @@ impl Engine {
             approvals_error,
             truncated: false,
             total_machines: 0,
-        }
+            peer_os,
+        };
+        view.keep_listed_os();
+        view
     }
 }
 
@@ -1506,12 +1622,19 @@ mod tests {
     #[test]
     fn view_of_500_machines_fits_one_control_response_untruncated() {
         // Realistic worst: 500 peers, 63-char names, each on 4 networks.
-        let machines = (0..500).map(|i| machine(i, "h".repeat(63), 4)).collect();
+        let machines: Vec<Machine> = (0..500).map(|i| machine(i, "h".repeat(63), 4)).collect();
+        // Every peer answered its OS (M-R5).
+        let peer_os = machines
+            .iter()
+            .map(|m| (m.endpoint_id.clone(), DeviceOs::Windows))
+            .collect();
         let view = fit_view(EngineView {
             overview: Some(overview(machines, 4, "home")),
             pending_engines: worst_pending(),
+            peer_os,
             ..EngineView::default()
         });
+        assert_eq!(view.peer_os.len(), 500);
         assert!(!view.truncated);
         assert_eq!(view.total_machines, 500);
         assert_eq!(view.overview.as_ref().unwrap().machines.len(), 500);
@@ -1526,6 +1649,10 @@ mod tests {
         let full = EngineView {
             overview: Some(overview(machines.clone(), 4, "home")),
             pending_engines: worst_pending(),
+            peer_os: machines
+                .iter()
+                .map(|m| (m.endpoint_id.clone(), DeviceOs::Linux))
+                .collect(),
             ..EngineView::default()
         };
         assert!(encoded_len(&full) > MAX_RESPONSE);
@@ -1541,9 +1668,17 @@ mod tests {
         // As many as fit: one more would not.
         let mut more = view.clone();
         more.overview.as_mut().unwrap().machines = machines[..kept.len() + 1].to_vec();
+        more.peer_os
+            .insert(machines[kept.len()].endpoint_id.clone(), DeviceOs::Linux);
         assert!(encoded_len(&more) > MAX_RESPONSE - VIEW_FRAME_SLACK);
         // Pending engines are never cut.
         assert_eq!(view.pending_engines.len(), crate::approvals::PENDING_CAP);
+        // OS answers go with their machines (M-R5).
+        assert_eq!(view.peer_os.len(), kept.len());
+        assert!(
+            kept.iter()
+                .all(|m| view.peer_os.contains_key(&m.endpoint_id))
+        );
     }
 
     #[test]
@@ -1607,6 +1742,9 @@ mod tests {
             approvals_error: None,
             truncated: true,
             total_machines: 9,
+            peer_os: [(format!("{:064x}", 1), DeviceOs::Macos)]
+                .into_iter()
+                .collect(),
         };
         let body = encode(&ControlResponse::View(view.clone())).unwrap();
         assert!(body.windows(15).any(|w| w == b"pending_engines"));
@@ -1637,6 +1775,25 @@ mod tests {
         .cleaned();
         let text = format!("{v:?}");
         assert!(!text.contains("\\u{1b}"), "{text}");
+        // OS answers of machines the overview does not list are dropped.
+        let o = overview(vec![machine(1, "a".into(), 1)], 1, "home");
+        let v = EngineView {
+            overview: Some(o),
+            peer_os: [
+                (format!("{:064x}", 1), DeviceOs::Linux),
+                (format!("{:064x}", 2), DeviceOs::Windows),
+            ]
+            .into_iter()
+            .collect(),
+            ..EngineView::default()
+        }
+        .cleaned();
+        assert_eq!(
+            v.peer_os,
+            [(format!("{:064x}", 1), DeviceOs::Linux)]
+                .into_iter()
+                .collect()
+        );
         assert!(!text.contains("\\u{202e}"), "{text}");
     }
 }

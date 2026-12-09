@@ -31,8 +31,11 @@
 //! - [`host_fw`]: this computer's own firewall (Windows Firewall, ufw,
 //!   firewalld), read only, and the fixed Windows rule scripts (slice L5).
 //! - [`bridge`]: the Windows engine's IPv4 bridge (NW-60).
+//! - [`device_os`]: the engine's OS answer on the mesh (M-R5); scans leave
+//!   its listener out ([`ScanSkip::skips`]).
 
 pub mod bridge;
+pub mod device_os;
 pub mod host_fw;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -314,7 +317,9 @@ pub struct Listening {
     pub path: String,
 }
 
-/// Listeners a scan leaves out: the IPv4 bridge's own.
+/// Listeners a scan leaves out: the IPv4 bridge's own, and always the OS
+/// answer's ([`device_os::PORT`] on a mesh address), which is Nestwork's
+/// and never a service to share or forward.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanSkip {
     /// Exact `(address, port)` pairs ([`bridge::BridgeStatus::sockets`]).
@@ -326,8 +331,11 @@ pub struct ScanSkip {
 }
 
 impl ScanSkip {
-    /// Whether `l` is one of the bridge's own listeners.
+    /// Whether `l` is one of the bridge's own listeners, or the OS answer's.
     pub fn skips(&self, l: &Listening) -> bool {
+        if is_device_os_listener(&l.socket) {
+            return true;
+        }
         // Address and port only (no IPv6 scope or flow).
         if self
             .sockets
@@ -338,6 +346,14 @@ impl ScanSkip {
         self.engine_pid == Some(l.pid)
             && matches!(l.socket.ip(), IpAddr::V6(v6) if bridge::is_mesh_addr(v6))
     }
+}
+
+/// The OS answer's listener ([`device_os`]): its port on a mesh address
+/// (`200::/7`). Whoever listens there, the engine's server binds exactly
+/// this, so a scan never lists it as a service.
+pub fn is_device_os_listener(socket: &SocketAddr) -> bool {
+    socket.port() == device_os::PORT
+        && matches!(socket.ip(), IpAddr::V6(v6) if bridge::is_mesh_addr(v6))
 }
 
 /// Every TCP listener on this machine but those `skip` names. Runs the OS

@@ -56,6 +56,32 @@ Downloads gets no Gatekeeper or SmartScreen warning: accept files only from peop
 Sending needs Rayfish operator rights, like `ray send`; on Windows Rayfish takes files up to
 4 GiB.
 
+## Each device's operating system
+
+The app window shows each device's operating system (macOS, Windows, Linux or Other) next to its
+name and as `System: …` in its details, as reported by that device's Nestwork engine. Every engine
+answers this one question on its own mesh addresses, TCP port 47318, and asks each device when
+Rayfish shows it connected (at most once a minute per device). A device shows no OS when it runs
+no Nestwork engine or an older one, when its network is not open to this machine
+([docs/lan-access.md](docs/lan-access.md)), when either machine is on standby, when a firewall on
+that device blocks the port, or after any error; Nestwork never guesses it. While a device stays
+connected without an answer, Nestwork asks it again every 5 minutes, so after you open its network
+or fix its firewall the OS shows within at most 5 minutes (or as soon as it connects again, at most
+once a minute).
+
+The word is what the program listening on that device's port 47318 says: Nestwork shows it as
+given and does not check it (another program on that device that took the port first could say
+anything).
+
+- macOS: if you turned on the application firewall, macOS may ask once whether the Nestwork engine
+  may accept incoming connections. Allow it, or other devices see no OS for this Mac.
+- Windows: the engine now listens on this PC's mesh addresses at every start, so Windows Firewall
+  may ask once whether to allow `nestwork-app.exe` (or `nestwork.exe` for `nestwork daemon`).
+  Allow it. If you chose Cancel or Block, Windows may keep a block rule for the program: other
+  devices then see no OS for this PC, and the IPv4 bridge stops too. To fix it, delete that block
+  rule ([docs/lan-access.md, §6 Windows](docs/lan-access.md#windows), the paragraph on block
+  rules).
+
 ## Install
 
 macOS and Linux, for your user (no sudo):
