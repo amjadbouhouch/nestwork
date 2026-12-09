@@ -315,9 +315,10 @@ impl AppLock {
 
     /// The running app: was a window asked for since the last call? A regular
     /// file at [`Paths::app_open_request`] counts once (it is removed). A
-    /// symlink or other link there is removed (only the user can put one in
-    /// `run/`) and does not count; anything else is left alone and does not
-    /// count. Blocking (one metadata read; a remove when there is a request).
+    /// symlink or other link there does not count; removing the link is tried
+    /// with `remove_file` and its error ignored (only the user can put one in
+    /// `run/`; a Windows directory junction or directory symlink stays). Anything
+    /// else is left alone and does not count. Blocking (one metadata read; a remove when there is a request).
     pub fn take_open_request(&self) -> Result<bool> {
         let path = &self.open_request;
         let meta = match std::fs::symlink_metadata(path) {

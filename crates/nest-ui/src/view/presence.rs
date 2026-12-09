@@ -91,7 +91,7 @@ impl LaunchKind {
 /// What a second start prints before it exits 0.
 pub fn already_running_message(kind: LaunchKind) -> &'static str {
     match kind {
-        LaunchKind::ByHand => "Nestwork is already running; it opens its window",
+        LaunchKind::ByHand => "Nestwork is already running; asked it to open its window",
         LaunchKind::AtLogin => "Nestwork is already running",
     }
 }
@@ -190,7 +190,7 @@ mod tests {
     fn only_a_start_by_hand_opens_the_window() {
         assert!(LaunchKind::ByHand.opens_main_window());
         assert!(!LaunchKind::AtLogin.opens_main_window());
-        assert!(already_running_message(LaunchKind::ByHand).contains("opens its window"));
+        assert!(already_running_message(LaunchKind::ByHand).contains("open its window"));
         assert!(!already_running_message(LaunchKind::AtLogin).contains("window"));
     }
 

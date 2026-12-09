@@ -23,8 +23,8 @@ On top of the network, Nestwork lets you:
   the engine running ([docs/app-install.md](docs/app-install.md)). While one of its windows is
   open it also has a Dock icon, which you can keep in the Dock to open the window from there.
 
-Supported today: macOS and Linux (command line and engine), macOS (menu bar app). Windows and a
-Linux desktop app are planned.
+Supported today: macOS, Linux and Windows (command line and engine), macOS (menu bar app) and
+Windows (tray app). A Linux desktop app is planned.
 
 Nestwork talks to a running Rayfish daemon (v0.5.21) and never modifies it.
 

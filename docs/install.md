@@ -195,7 +195,8 @@ What it does:
   `PATH`, it warns.
 - Adds a Start menu shortcut, `Nestwork`, for your account
   (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Nestwork.lnk`), which starts the tray app
-  and opens its window (when the app already runs, it opens the running app's window).
+  and opens its window when WebView2 is installed (when the app already runs, it asks the running
+  app to open its window).
   A `Nestwork.lnk` already there that starts something else is left alone (it warns). When
   `APPDATA` is not set to a folder (on a drive or a share), there is no shortcut and one warning;
   the rest of the install (and `-Uninstall`) goes on.

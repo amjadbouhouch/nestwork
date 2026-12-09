@@ -139,7 +139,7 @@ impl Paths {
 
     /// An empty file a second start of the app creates to ask the running app
     /// to open its main window (M-R3, `control::server::AppLock`). Holds no
-    /// data. 0600.
+    /// data. Owner-only: 0600 on Unix, the private DACL on Windows.
     pub fn app_open_request(&self) -> PathBuf {
         self.run_dir().join("app.open")
     }

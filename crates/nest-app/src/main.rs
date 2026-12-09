@@ -107,8 +107,9 @@ second start opens the running app's window and exits).
 const USAGE: &str = "\
 Usage: nestwork-app [--help | --version | --engine | --autostart]
 
-Starts the Nestwork tray app and opens its window (one app per user; a
-second start opens the running app's window and exits). The app starts
+Starts the Nestwork tray app and opens its window when WebView2 is
+installed (one app per user; a second start asks the running app to open
+its window and exits). The app starts
 the Nestwork engine when it does not answer; quitting the app leaves
 the engine running.
 

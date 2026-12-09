@@ -974,6 +974,8 @@ Use the bundle from `scripts/bundle-app.sh` in `/Applications` (a Dock icon need
   Then, with an `app.nestwork.Nestwork.app.plist` written by Nestwork 0.2.3 (no `--autostart` in
   `ProgramArguments`; put one back with an editor and `plutil -lint`), log out and in.
   Expect: still no window; after the login the plist ends with `--autostart` again.
+  Then, with macOS's **Reopen windows when logging back in** ticked and the Nestwork window open,
+  log out and in. Note whether the window opens (macOS may restart the app as a start by hand).
 - [ ] **19.47 App menu.**
   Do: with the window open, Nestwork menu → **About Nestwork**. Expect: a panel with `Nestwork` and
   the version. **Hide Nestwork** (Cmd-H) hides the window; clicking the Dock icon shows it.
