@@ -20,7 +20,8 @@ On top of the network, Nestwork lets you:
 - The Nestwork engine, a background service (`nestwork daemon`, or started by the app at login)
   that other machines' engines talk to.
 - `Nestwork.app`: a macOS menu bar app that sets up Rayfish, creates or joins a network and keeps
-  the engine running ([docs/app-install.md](docs/app-install.md)).
+  the engine running ([docs/app-install.md](docs/app-install.md)). While one of its windows is
+  open it also has a Dock icon, which you can keep in the Dock to open the window from there.
 
 Supported today: macOS and Linux (command line and engine), macOS (menu bar app). Windows and a
 Linux desktop app are planned.

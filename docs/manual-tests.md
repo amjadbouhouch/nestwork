@@ -602,9 +602,10 @@ the engine. Open `/Applications/Nestwork.app`.
 ### Menu on `mac`
 
 - [ ] **19.1 Icon, one copy.**
+  Expect on the first open: one menu bar icon (three joined dots, dark/light follows the menu
+  bar) and the Nestwork window (M-R3; 19.44 covers the Dock icon). Close the window.
   Do: open the app a second time (`open -n /Applications/Nestwork.app`).
-  Expect: one menu bar icon (three joined dots, dark/light follows the menu bar), no Dock icon,
-  no window. The second start exits; still one icon.
+  Expect: the running app opens its Nestwork window; the second start exits; still one icon.
 - [ ] **19.2 Engine first start.**
   Expect (no engine LaunchAgent yet): `Nestwork engine is not running` and **Restart engine**.
   Do: click **Restart engine**.
@@ -675,7 +676,8 @@ the engine. Open `/Applications/Nestwork.app`.
 - [ ] **19.8 Open at login.**
   Do: click `Open at login`.
   Expect: check mark; `~/Library/LaunchAgents/app.nestwork.Nestwork.app.plist` exists.
-  Do: log out and in. Expect: the icon is back without opening the app.
+  Do: log out and in. Expect: the icon is back without opening the app, and no window and no
+  Dock icon (the plist's `ProgramArguments` end with `--autostart`).
   Do: click `Open at login` again, log out and in.
   Expect: no check mark, the plist is gone, no icon after login; the engine still runs
   (`launchctl print gui/$(id -u)/app.nestwork.Nestwork.engine | grep state`). Open the app again.
@@ -949,6 +951,40 @@ about. On `win2` the same checks are 22.22-22.25.
   Expect: wherever `win2` shows the name (`nestwork.exe files`, the Files page, the Transfers
   rows on both sides) it reads `evil?[31mred.txt`, never coloured text. Delete the file after.
 
+### Dock (`mac`; M-R3)
+
+Use the bundle from `scripts/bundle-app.sh` in `/Applications` (a Dock icon needs the `.app`).
+
+- [ ] **19.44 Dock icon while a window is open.**
+  Do: quit Nestwork, then open `/Applications/Nestwork.app` from Finder.
+  Expect: the Nestwork window opens; a Nestwork Dock icon (the app's icon) and a `Nestwork` entry
+  in Cmd-Tab; the menu bar shows the app menu `Nestwork`, `Edit`, `Window`. Open **Add a device…**
+  → **Add a device…** (the invite window) too, then close the Nestwork window: the Dock icon
+  stays. Close the invite window: the Dock icon and the Cmd-Tab entry go; the menu bar icon
+  stays; the app still runs (`pgrep -x Nestwork`). Menu **Open Nestwork…**: the Dock icon is back.
+- [ ] **19.45 Keep in Dock, pinned click.**
+  Do: with the window open, right-click the Dock icon → Options → **Keep in Dock**; close the
+  window. Expect: the pinned icon stays (no running dot). Do: click it. Expect: the Nestwork window
+  opens in front. Close it; open Nestwork from Spotlight, then from Launchpad, then from Finder.
+  Expect: each time the window opens in front; still one menu bar icon. Quit Nestwork from the
+  menu, click the pinned icon: the app starts with its window.
+- [ ] **19.46 Login start opens nothing.**
+  Do: turn on `Open at login` (19.8), log out and in.
+  Expect: the menu bar icon only: no window, no Dock icon (also with Nestwork kept in the Dock).
+  Then, with an `app.nestwork.Nestwork.app.plist` written by Nestwork 0.2.3 (no `--autostart` in
+  `ProgramArguments`; put one back with an editor and `plutil -lint`), log out and in.
+  Expect: still no window; after the login the plist ends with `--autostart` again.
+- [ ] **19.47 App menu.**
+  Do: with the window open, Nestwork menu → **About Nestwork**. Expect: a panel with `Nestwork` and
+  the version. **Hide Nestwork** (Cmd-H) hides the window; clicking the Dock icon shows it.
+  In the window's search box type a name, Cmd-A, Cmd-C, Cmd-V into TextEdit: the same text; then
+  copy text in TextEdit and Cmd-V into the search box: it is pasted. Cmd-W closes the window.
+- [ ] **19.48 Quit from the Dock and Cmd-Q.**
+  Do: with the window open, press Cmd-Q. Expect: the app quits (menu bar icon and Dock icon go);
+  `launchctl print gui/$(id -u)/app.nestwork.Nestwork.engine | grep state` still says
+  `state = running`. Open the app again, right-click its Dock icon → **Quit**: the same.
+  Closing the last window with the red button does not quit (the menu bar icon stays).
+
 ## 20. Open networks (LAN access)
 
 Checks for [lan-access.md](lan-access.md). Machines: `mac`, `linux` and `win` (Windows 11, with
@@ -1130,7 +1166,10 @@ Setup on `win`, in PowerShell from this repo:
 
 - [ ] **22.1 Icon, one copy.**
   Expect: an icon in the notification area (a white three-dot mesh on a teal square; it may sit
-  under the `^` overflow arrow), no window, no console window. Run `& $app` again: still one icon.
+  under the `^` overflow arrow), the Nestwork window (M-R3: a start by hand opens it), no console
+  window. Close the window. Run `& $app` again: the running app opens its window (within a
+  second); still one icon, and the second `nestwork-app.exe` is gone from Task Manager.
+  `& $app --autostart` while it runs: nothing opens.
   Hover: tooltip `Nestwork — connected` (or `Nestwork` for the first second).
 - [ ] **22.2 The app starts the engine.**
   Expect within ~5 s: `target\release\nestwork.exe engine status` says `Engine:       running`.
@@ -1216,6 +1255,15 @@ Setup on `win`, in PowerShell from this repo:
   (a Windows app has no console of its own). With the app quit and no engine running,
   `& $app --engine` returns at once and an engine runs (Task Manager shows it; `nestwork.exe engine
   status` says `running`); end it in Task Manager.
+
+- [ ] **22.16a Second start and taskbar pin (M-R3).**
+  Do: open the Nestwork window, right-click its taskbar button → **Pin to taskbar**; close the
+  window. Click the pinned button. Expect: the Nestwork window opens in front (or its taskbar
+  button flashes when Windows keeps another window in front: note which). Do the same from the
+  Start menu's `Nestwork`. Expect: one tray icon; no second `nestwork-app.exe` stays in Task
+  Manager. Quit Nestwork, click the pinned button: the app starts with its window. Sign out and
+  in with Open at login on: the tray icon only, no window; then click the pinned button: the
+  window opens (the pin does not carry `--autostart`).
 
 ### Nestwork window on Windows (`win` on `home` with `mac` or `linux`; X-WA4)
 

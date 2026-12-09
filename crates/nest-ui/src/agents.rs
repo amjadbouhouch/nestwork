@@ -22,6 +22,11 @@ use std::path::{Component, Path, PathBuf};
 /// when the tray app starts the engine. Pure; tested on every OS.
 pub mod windows;
 
+/// What "Open at login" passes the app, on macOS (the app agent, M-R3) and
+/// Windows (the Run value): a start that opens no window
+/// ([`crate::view::presence::LaunchKind`]).
+pub const AUTOSTART_ARG: &str = "--autostart";
+
 /// Bundle id (plan-menubar §10); the labels below derive from it.
 pub const BUNDLE_ID: &str = "app.nestwork.Nestwork";
 
@@ -177,8 +182,10 @@ pub fn xml_unescape(s: &str) -> Option<String> {
 /// Engine: `ProgramArguments=[exe, --engine]`, `RunAtLoad`,
 /// `KeepAlive {SuccessfulExit=false}` (restart after a crash, not after a
 /// clean exit such as "engine already running"), `ProcessType=Background`.
-/// App: `ProgramArguments=[exe]`, `RunAtLoad` only (no KeepAlive: "Quit
-/// Nestwork" must stay quit).
+/// App: `ProgramArguments=[exe, --autostart]` (M-R3: a login start opens no
+/// window; agents written before have no argument and are rewritten by
+/// `repair` as stale), `RunAtLoad` only (no KeepAlive: "Quit Nestwork" must
+/// stay quit).
 pub fn plist(agent: Agent, exe: &Path, logs: &Path) -> Result<String, PlistError> {
     let exe = xml_escape(checked(exe)?);
     let log = logs.join(agent.log_name());
@@ -193,8 +200,9 @@ pub fn plist(agent: Agent, exe: &Path, logs: &Path) -> Result<String, PlistError
     s.push_str(&format!("\t<key>Label</key>\n\t<string>{label}</string>\n"));
     s.push_str("\t<key>ProgramArguments</key>\n\t<array>\n");
     s.push_str(&format!("\t\t<string>{exe}</string>\n"));
-    if agent == Agent::Engine {
-        s.push_str("\t\t<string>--engine</string>\n");
+    match agent {
+        Agent::Engine => s.push_str("\t\t<string>--engine</string>\n"),
+        Agent::App => s.push_str(&format!("\t\t<string>{AUTOSTART_ARG}</string>\n")),
     }
     s.push_str("\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n");
     if agent == Agent::Engine {
@@ -402,6 +410,7 @@ mod tests {
 	<key>ProgramArguments</key>
 	<array>
 		<string>/Applications/Nestwork.app/Contents/MacOS/Nestwork</string>
+		<string>--autostart</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -602,6 +611,22 @@ mod tests {
         assert!(!is_translocated(Path::new(
             "/private/var/folders/xy/T/NotAppTranslocation/Nestwork"
         )));
+    }
+
+    /// An app agent written before M-R3 (no `--autostart`) is ours but stale,
+    /// so `repair` rewrites it; the engine agent is unchanged.
+    #[test]
+    fn app_agent_without_autostart_is_stale() {
+        let old = APP_GOLDEN.replace("\t\t<string>--autostart</string>\n", "");
+        assert_ne!(old, APP_GOLDEN);
+        let now = plist(Agent::App, Path::new(EXE), Path::new(LOGS)).unwrap();
+        assert_eq!(
+            classify(Agent::App, Some(old.as_bytes()), &now),
+            PlistState::Stale {
+                exe: Some(EXE.into())
+            }
+        );
+        assert!(!ENGINE_GOLDEN.contains(AUTOSTART_ARG));
     }
 
     #[test]

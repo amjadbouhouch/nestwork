@@ -2,7 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Menu bar only: no Dock icon, no app menu. Merged into the bundle's Info.plist by tauri-build. -->
+	<!-- Starts menu bar only (no Dock icon, no app menu), so a login start shows no Dock icon; the app
+	     switches to a regular app while one of its windows is open (src/presence.rs, M-R3).
+	     Merged into the bundle's Info.plist by tauri-build. -->
 	<key>LSUIElement</key>
 	<true/>
 </dict>

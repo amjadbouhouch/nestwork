@@ -265,9 +265,19 @@ impl InstanceLock {
 
 /// The single-instance lock of the menu bar app ([`Paths::app_lock`]), same
 /// pattern as [`InstanceLock`]. Released when dropped or when the process dies.
+///
+/// Open requests (M-R3): a second start of the app by hand asks the running
+/// one to open its main window ([`AppLock::request_open`]) by creating the
+/// empty file [`Paths::app_open_request`]; the holder of the lock polls for
+/// it ([`AppLock::take_open_request`]) and removes it. The file carries no
+/// data; only the user can create it (it lives in the private `run/`, checked
+/// by [`AppLock::try_acquire`] before any request is made). A request left
+/// over from an app that is gone is removed when the lock is taken, so a
+/// login start never opens a window because of it.
 #[derive(Debug)]
 pub struct AppLock {
     _file: File,
+    open_request: PathBuf,
 }
 
 impl AppLock {
@@ -279,9 +289,59 @@ impl AppLock {
         prepare_run_dir_owned(&paths.run_dir(), private_fs::current_owner())?;
         let file = private_fs::open_lock_file(&paths.app_lock())?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _file: file })),
+            Ok(()) => {
+                let lock = Self {
+                    _file: file,
+                    open_request: paths.app_open_request(),
+                };
+                // A leftover request (its app quit before it was seen).
+                lock.take_open_request()?;
+                Ok(Some(lock))
+            }
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// A second start (by hand) while another app holds the lock: ask it to
+    /// open its main window. Creates the empty request file (0600; Windows:
+    /// the private DACL), refusing a symlink or anything but a regular file
+    /// at its path. A request already waiting is left as it is. Call only
+    /// after [`AppLock::try_acquire`] returned `Ok(None)` (it prepared and
+    /// checked `run/`). Blocking.
+    pub fn request_open(paths: &Paths) -> Result<()> {
+        private_fs::open_lock_file(&paths.app_open_request()).map(drop)
+    }
+
+    /// The running app: was a window asked for since the last call? A regular
+    /// file at [`Paths::app_open_request`] counts once (it is removed). A
+    /// symlink or other link there is removed (only the user can put one in
+    /// `run/`) and does not count; anything else is left alone and does not
+    /// count. Blocking (one metadata read; a remove when there is a request).
+    pub fn take_open_request(&self) -> Result<bool> {
+        let path = &self.open_request;
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if private_fs::is_link(&meta) {
+            // The link itself goes, never what it names.
+            let _ = std::fs::remove_file(path);
+            return Ok(false);
+        }
+        if !meta.is_file() {
+            return Ok(false);
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            // Taken already (two polls racing): not a second request.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            // Windows: the second start still holds the file open for the
+            // moment it takes to create it; the next poll removes it.
+            #[cfg(windows)]
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+            Err(e) => Err(e.into()),
         }
     }
 }
@@ -980,6 +1040,61 @@ mod tests {
         assert!(err.to_string().contains("private"), "{err}");
         assert!(!paths.app_lock().exists());
     }
+
+    #[test]
+    fn open_request_counts_once_and_only_for_the_holder() {
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let paths = Paths::at(t.path().join("home")).unwrap();
+        let app = AppLock::try_acquire(&paths).unwrap().expect("app lock");
+        assert!(!app.take_open_request().unwrap(), "nothing asked yet");
+        // A second start finds the lock held and asks.
+        assert!(AppLock::try_acquire(&paths).unwrap().is_none());
+        AppLock::request_open(&paths).unwrap();
+        assert_eq!(mode(&paths.app_open_request()), 0o600);
+        assert_eq!(std::fs::read(paths.app_open_request()).unwrap(), b"");
+        // Two starts before a poll: one request.
+        AppLock::request_open(&paths).unwrap();
+        assert!(app.take_open_request().unwrap());
+        assert!(!paths.app_open_request().exists());
+        assert!(!app.take_open_request().unwrap(), "counted once");
+    }
+
+    #[test]
+    fn a_leftover_open_request_is_dropped_when_the_lock_is_taken() {
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let paths = Paths::at(t.path().join("home")).unwrap();
+        let first = AppLock::try_acquire(&paths).unwrap().expect("app lock");
+        AppLock::request_open(&paths).unwrap();
+        drop(first); // quit before it polled
+        let next = AppLock::try_acquire(&paths).unwrap().expect("app lock");
+        assert!(!paths.app_open_request().exists());
+        assert!(
+            !next.take_open_request().unwrap(),
+            "a login start opens nothing"
+        );
+    }
+
+    #[test]
+    fn open_request_never_follows_a_symlink() {
+        let t = tempfile::Builder::new().prefix("nw").tempdir().unwrap();
+        let paths = Paths::at(t.path().join("home")).unwrap();
+        let app = AppLock::try_acquire(&paths).unwrap().expect("app lock");
+        let target = t.path().join("elsewhere");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, paths.app_open_request()).unwrap();
+        // The second start refuses to write through it.
+        let err = AppLock::request_open(&paths).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        // The holder removes the link only; it is no request.
+        assert!(!app.take_open_request().unwrap());
+        assert!(std::fs::symlink_metadata(paths.app_open_request()).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        // A directory there is left alone and is no request.
+        std::fs::create_dir(paths.app_open_request()).unwrap();
+        assert!(!app.take_open_request().unwrap());
+        assert!(paths.app_open_request().is_dir());
+        assert!(AppLock::request_open(&paths).is_err());
+    }
 }
 
 /// Windows twins of the lock and `run/` tests above, and the control pipe's
@@ -1027,6 +1142,70 @@ mod windows_tests {
         let _engine = InstanceLock::acquire(&paths).unwrap();
         drop(first);
         assert!(AppLock::try_acquire(&paths).unwrap().is_some());
+    }
+
+    #[test]
+    fn open_request_counts_once_and_only_for_the_holder() {
+        let (_t, paths) = home();
+        let app = AppLock::try_acquire(&paths).unwrap().expect("app lock");
+        assert!(!app.take_open_request().unwrap(), "nothing asked yet");
+        assert!(AppLock::try_acquire(&paths).unwrap().is_none());
+        AppLock::request_open(&paths).unwrap();
+        assert_eq!(std::fs::read(paths.app_open_request()).unwrap(), b"");
+        AppLock::request_open(&paths).unwrap();
+        assert!(app.take_open_request().unwrap());
+        assert!(!paths.app_open_request().exists());
+        assert!(!app.take_open_request().unwrap(), "counted once");
+    }
+
+    #[test]
+    fn a_leftover_open_request_is_dropped_when_the_lock_is_taken() {
+        let (_t, paths) = home();
+        let first = AppLock::try_acquire(&paths).unwrap().expect("app lock");
+        AppLock::request_open(&paths).unwrap();
+        drop(first);
+        let next = AppLock::try_acquire(&paths).unwrap().expect("app lock");
+        assert!(!paths.app_open_request().exists());
+        assert!(
+            !next.take_open_request().unwrap(),
+            "a login start opens nothing"
+        );
+    }
+
+    #[test]
+    fn a_directory_at_the_open_request_path_is_no_request() {
+        let (_t, paths) = home();
+        let app = AppLock::try_acquire(&paths).unwrap().expect("app lock");
+        std::fs::create_dir(paths.app_open_request()).unwrap();
+        assert!(!app.take_open_request().unwrap());
+        assert!(paths.app_open_request().is_dir());
+        assert!(AppLock::request_open(&paths).is_err());
+    }
+
+    #[test]
+    fn open_request_never_follows_a_symlink() {
+        let (t, paths) = home();
+        let app = AppLock::try_acquire(&paths).unwrap().expect("app lock");
+        let target = t.path().join("elsewhere");
+        std::fs::write(&target, b"keep").unwrap();
+        match std::os::windows::fs::symlink_file(&target, paths.app_open_request()) {
+            Ok(()) => {}
+            // ERROR_PRIVILEGE_NOT_HELD: no symlinks for this account.
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                assert!(
+                    std::env::var_os("NW_REQUIRE_SYMLINKS").is_none(),
+                    "NW_REQUIRE_SYMLINKS is set but this account may not make symlinks: {e}"
+                );
+                eprintln!("skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("symlink: {e}"),
+        }
+        let err = AppLock::request_open(&paths).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!app.take_open_request().unwrap());
+        assert!(std::fs::symlink_metadata(paths.app_open_request()).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
     }
 
     #[tokio::test]
