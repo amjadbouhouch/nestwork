@@ -1000,9 +1000,10 @@ Setup on `win`, in PowerShell from this repo:
   click on the icon.
 - [ ] **22.7 A killed engine is started again.**
   Do: Task Manager → Details → the `nestwork-app.exe` with `--engine` → End task. Open the menu.
-  Expect: `Nestwork engine is not running` and `Restart engine` for a few seconds at most, then
-  they go away by themselves (write down how long; it must be under 60 s, normally under 10 s).
-  `engine.log` has a new `Nestwork engine running …` line.
+  Expect: `Nestwork engine does not answer` and `Restart engine` for a few seconds at most, then
+  they go away by themselves (write down how long; it must be under 60 s, normally under 10 s);
+  tooltip ends in `; engine not answering` meanwhile. `engine.log` has a new
+  `Nestwork engine running …` line.
 - [ ] **22.8 Restart engine.**
   Do: end the engine as in 22.7 and at once click `Restart engine`.
   Expect: `Restarting engine…` (greyed), then the rows go away. Write down any
@@ -1023,6 +1024,11 @@ Setup on `win`, in PowerShell from this repo:
   example `$env:TEMP\nw\`) and start that copy.
   Expect: `reg query …\Run /v Nestwork` now names the copy. Turn `Open at login` off before
   deleting the copy.
+- [ ] **22.11a App log.**
+  Do: `Get-Content $env:LOCALAPPDATA\Nestwork\Logs\app.log`.
+  Expect: a line `Nestwork: Open at login now starts <the copy's path>`; every line starts with
+  `Nestwork: ` and names no invite code, key or clipboard text. (The file exists only once the
+  app has reported something.)
 - [ ] **22.12 A Run value Nestwork did not write is left alone.**
   Do: `Open at login` off; `reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Nestwork /d "C:\Windows\notepad.exe" /f`;
   open the menu, click `Open at login`.
@@ -1036,13 +1042,14 @@ Setup on `win`, in PowerShell from this repo:
   window. Not on any network: `Join a network…` opens the Join window.
 - [ ] **22.14 Rayfish not answering (optional, needs an Administrator PowerShell).**
   Do as Administrator: `Stop-Service rayfish`. Open the menu.
-  Expect: `Nestwork — Disconnected` (greyed), `Rayfish does not answer (it is not installed or not running)`,
+  Expect: `Nestwork — Disconnected` (greyed), `Rayfish does not answer`,
   `To install, update or start Rayfish, run the Nestwork installer again with -WithRayfish`; tooltip
   `Nestwork — Rayfish not answering`; no setup window rows. Then `Start-Service rayfish`: the menu
   comes back within ~5 s.
 - [ ] **22.15 No WebView2 runtime (optional: a Windows 10 or Windows Sandbox without it).**
   Expect: the tray works (toggle, copy, quit); `Add a device…` / `Join a network…` are greyed and
-  `WebView2 runtime needed to open Nestwork's windows` is shown under them.
+  `WebView2 runtime needed to open Nestwork's windows` is shown under them. The app looks for the
+  runtime once, when it starts: after installing WebView2, quit and start the app again.
 - [ ] **22.16 `--engine`, `--help`, `--version` from PowerShell.**
   `& $app --version | Write-Output` prints `Nestwork <version>`; without the pipe nothing shows
   (a Windows app has no console of its own). With the app quit and no engine running,
