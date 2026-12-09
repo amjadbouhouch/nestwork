@@ -18,6 +18,7 @@ use nest_testkit::homes::TempHome;
 use nest_testkit::two_engines::TestEngine;
 
 use super::*;
+use crate::view::Platform;
 
 // -- golden text --------------------------------------------------------------
 
@@ -117,7 +118,7 @@ fn golden_rows_with_hostile_names() {
         req("f1b2c3d4e5", None, 5),
     ];
     let page = ApprovalsPage {
-        rayfish: ray_list(vec![("home".into(), Ok(requests))], 0),
+        rayfish: ray_list(vec![("home".into(), Ok(requests))], 0, Platform::Mac),
         engine: engine_list(
             &[
                 entry(FP_A, names[3], &"ab".repeat(32), 1_000),
@@ -193,6 +194,7 @@ fn confirm_texts_name_the_id_first_and_the_name_as_claimed() {
             Ok(vec![req("a1b2c3d4e5", Some("desktop"), 3)]),
         )],
         0,
+        Platform::Mac,
     );
     let row = &list.networks[0].rows[0];
     assert_eq!(
@@ -226,6 +228,7 @@ fn same_claimed_name_rows_differ_by_id() {
             ]),
         )],
         0,
+        Platform::Mac,
     );
     let rows = &list.networks[0].rows;
     assert_eq!(rows.len(), 2);
@@ -239,7 +242,7 @@ fn lists_cap_at_fifty_rows_and_count_the_rest() {
     let requests: Vec<JoinRequest> = (0..60u64)
         .map(|i| req(&format!("{i:010x}"), Some("same"), 1000 - i))
         .collect();
-    let list = ray_list(vec![("home".into(), Ok(requests))], 0);
+    let list = ray_list(vec![("home".into(), Ok(requests))], 0, Platform::Mac);
     let n = &list.networks[0];
     assert_eq!(n.rows.len(), MAX_ROWS);
     assert_eq!(MAX_ROWS, 50);
@@ -268,7 +271,7 @@ fn fp(i: usize) -> String {
 
 #[test]
 fn empty_and_error_states() {
-    let none = ray_list(Vec::new(), 0);
+    let none = ray_list(Vec::new(), 0, Platform::Mac);
     assert_eq!(
         none.message.as_deref(),
         Some("This Mac coordinates no network, so no join requests come here.")
@@ -289,6 +292,7 @@ fn empty_and_error_states() {
             ),
         ],
         3,
+        Platform::Mac,
     );
     assert_eq!(
         golden(&ApprovalsPage {
@@ -330,6 +334,7 @@ fn rows_need_the_exact_id_shape_they_are_acted_on_with() {
             ]),
         )],
         0,
+        Platform::Mac,
     );
     let n = &list.networks[0];
     assert_eq!(n.rows.len(), 1);

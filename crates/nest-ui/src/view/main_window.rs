@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use super::invite::INVITE_EXPIRY;
 use super::{
-    DnsNames, Dot, ENGINE_DOWN, EngineState, MAX_PENDING_JOIN_ROWS, MAX_RUNNING_CHECKS, MenuInput,
-    clean_capped, conn_label, copy_ipv6, device_groups, device_name, device_state, link_line,
+    DnsNames, Dot, EngineState, MAX_PENDING_JOIN_ROWS, MAX_RUNNING_CHECKS, MenuInput, clean_capped,
+    conn_label, copy_ipv6, device_groups, device_name, device_state, engine_down, link_line,
     name_counts, rtt_text, setup_step, switch_row,
 };
 
@@ -306,12 +306,12 @@ fn notices(input: &MenuInput, overview: Option<&Overview>) -> Vec<String> {
     if input.engine == EngineState::Unknown {
         return out;
     }
-    let (line, _) = setup_step(&input.setup);
+    let (line, _) = setup_step(&input.setup, input.platform);
     if !line.is_empty() {
         out.push(line);
     }
     if let EngineState::Unreachable { .. } = input.engine {
-        out.push(ENGINE_DOWN.to_owned());
+        out.push(engine_down(input.platform).to_owned());
     }
     let Some(o) = overview else {
         out.push("No reading of Rayfish's status, so no devices are listed".to_owned());

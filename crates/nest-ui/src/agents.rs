@@ -1,4 +1,4 @@
-//! Per-user LaunchAgents (S-M4): plist text for `app.nestwork.Nestwork.engine`
+//! Per-user LaunchAgents (S-M4, macOS; Windows: [`windows`]): plist text for `app.nestwork.Nestwork.engine`
 //! (`<app exe> --engine`) and `app.nestwork.Nestwork.app` (open at login), and
 //! the `launchctl` argv. Pure; values XML-escaped; golden-tested.
 //!
@@ -17,6 +17,10 @@
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+
+/// Windows (X-WA1): the Run value for "Open at login", the engine's log and
+/// when the tray app starts the engine. Pure; tested on every OS.
+pub mod windows;
 
 /// Bundle id (plan-menubar §10); the labels below derive from it.
 pub const BUNDLE_ID: &str = "app.nestwork.Nestwork";

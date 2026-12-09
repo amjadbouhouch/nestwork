@@ -17,7 +17,7 @@
   "bundle": {
     "active": false,
     "category": "Utility",
-    "icon": ["icons/icon.png", "icons/icon.icns"],
+    "icon": ["icons/icon.png", "icons/icon.icns", "icons/icon.ico"],
     "macOS": {
       "minimumSystemVersion": "13.0"
     }

@@ -68,7 +68,7 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>) {
         }
         Err(e) => {
             svc.window_closed();
-            eprintln!("Nestwork: cannot open the Add a device window: {e}");
+            crate::logs::error(format_args!("cannot open the Add a device window: {e}"));
         }
     }
 }

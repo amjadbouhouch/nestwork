@@ -32,6 +32,13 @@
 //!   answer. Opening the main window does the same.
 //! - The main window ([`crate::commands::main_window`]) shows the same
 //!   input: every [`refresh`] also hands it the [`MenuInput`] it built.
+//! - Windows (X-WA1): the same model ([`Platform::Windows`]: "This PC", no
+//!   setup window rows yet, no main window yet). There is no native switch:
+//!   the switch row is its check row `Nestwork — <state>`. The icon is the
+//!   colored app icon (no template images in the notification area); a left
+//!   click opens the menu, and that click starts the idle checks. Without a
+//!   WebView2 runtime the tray works as usual and the rows that open a
+//!   window are disabled.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -41,11 +48,13 @@ use nest_core::Paths;
 use nest_core::ray::RayClient;
 use nest_core::ray::model::Machine;
 use nest_core::ray::mutate::RayAdmin;
+#[cfg(target_os = "macos")]
+use nest_ui::view::SWITCH_ROW_ID;
 use nest_ui::view::{
     Action, DOT_IMAGE_PX, Dot, EngineState, IDLE_CHECK_PROBES, IDLE_CHECK_TIMEOUT,
     IDLE_CHECK_VALID_FOR, IdleChecks, InFlight, LocalFacts, MenuInput, MenuModel,
-    PENDING_TOGGLE_FOR, PendingToggle, Row, RowKind, SWITCH_ROW_ID, Setup, dot_rgba,
-    idle_check_replied, menu_text,
+    PENDING_TOGGLE_FOR, PendingToggle, Platform, Row, RowKind, Setup, dot_rgba, idle_check_replied,
+    menu_text,
 };
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -55,11 +64,17 @@ use tauri::{AppHandle, Manager, Runtime};
 use crate::actions::{self, ToggleOutcome};
 use crate::commands::main_window::{self, MainWindow};
 use crate::live::{self, Snapshot, Sources};
+#[cfg(target_os = "macos")]
 use crate::menu_switch;
 use crate::windows;
 
 /// Template image: black + alpha only; macOS tints it for light/dark menu bars.
-const TEMPLATE_ICON: &[u8] = include_bytes!("../icons/tray-template.png");
+#[cfg(target_os = "macos")]
+const TRAY_ICON: &[u8] = include_bytes!("../icons/tray-template.png");
+/// Windows: the app icon at 32 px (white mesh on teal; reads on light and
+/// dark taskbars).
+#[cfg(windows)]
+const TRAY_ICON: &[u8] = include_bytes!("../icons/tray-windows.png");
 
 const TRAY_ID: &str = "nestwork";
 
@@ -80,6 +95,8 @@ struct State {
     engine_error: Option<String>,
     /// The menu's pings of idle devices (started when the menu opens).
     checks: IdleChecks,
+    /// No WebView2 runtime (Windows; checked once at start).
+    webview_missing: bool,
 }
 
 /// Tauri-managed state of the tray.
@@ -117,21 +134,28 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
         login_error: None,
         engine_error: None,
         checks: IdleChecks::new(),
+        webview_missing: webview_missing(),
     };
     let toggle = InFlight::new();
     let login = InFlight::new();
     let model = MenuModel::build(&input_for(&mut state, Busy::default(), Instant::now()));
     let (menu, items) = build_menu(app, &model.rows)?;
 
-    let tray = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(Image::from_bytes(TEMPLATE_ICON)?)
-        .icon_as_template(true)
+    let builder = TrayIconBuilder::with_id(TRAY_ID).icon(Image::from_bytes(TRAY_ICON)?);
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_as_template(true);
+    #[cfg_attr(
+        windows,
+        allow(unused_variables, reason = "the switch row is macOS only")
+    )]
+    let tray = builder
         .tooltip(&model.tooltip)
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| on_click(app, event.id().as_ref()))
-        // Fallback for the start of menu tracking (menu_switch.rs, the early
-        // path). tray-icon emits the button-down click before `performClick`
+        // Windows: a click opens the menu; this starts the idle checks.
+        // macOS: fallback for the start of menu tracking (menu_switch.rs, the
+        // early path). tray-icon emits the button-down click before `performClick`
         // (tray-icon-0.25.1 src/platform_impl/macos/mod.rs:320-330, 350-360),
         // but Tauri forwards tray events through its event loop proxy
         // (tauri-2.12.7 src/app.rs:2528-2530), so this runs after the menu
@@ -149,23 +173,8 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
 
     // The native switch row (menu_switch.rs). The closure runs on the main
     // thread (we are on it: the setup hook).
-    let handle = app.clone();
-    let switch = model.switch.clone();
-    tray.with_inner_tray_icon(move |inner| {
-        let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
-            return;
-        };
-        if let Some(item) = inner.ns_status_item() {
-            let opened = handle.clone();
-            menu_switch::install(
-                mtm,
-                &item,
-                switch,
-                move || on_click(&handle, SWITCH_ROW_ID),
-                move || menu_opened(&opened),
-            );
-        }
-    })?;
+    #[cfg(target_os = "macos")]
+    install_switch(app, &tray, &model)?;
 
     let admin = RayAdmin::from_env();
     let owner = admin.socket_owner();
@@ -207,7 +216,46 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
     Ok(())
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+/// The native switch row over the Connected row (macOS).
+#[cfg(target_os = "macos")]
+fn install_switch<R: Runtime>(
+    app: &AppHandle<R>,
+    tray: &tauri::tray::TrayIcon<R>,
+    model: &MenuModel,
+) -> tauri::Result<()> {
+    let handle = app.clone();
+    let switch = model.switch.clone();
+    tray.with_inner_tray_icon(move |inner| {
+        let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
+            return;
+        };
+        if let Some(item) = inner.ns_status_item() {
+            let opened = handle.clone();
+            menu_switch::install(
+                mtm,
+                &item,
+                switch,
+                move || on_click(&handle, SWITCH_ROW_ID),
+                move || menu_opened(&opened),
+            );
+        }
+    })
+}
+
+/// No WebView2 runtime is installed: `GetAvailableCoreWebView2BrowserVersionString`
+/// found none (wry `webview_version`).
+#[cfg(windows)]
+fn webview_missing() -> bool {
+    tauri::webview_version().is_err()
+}
+
+/// macOS always has WebKit.
+#[cfg(target_os = "macos")]
+fn webview_missing() -> bool {
+    false
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -232,6 +280,8 @@ fn input_for(state: &mut State, busy: Busy, now: Instant) -> MenuInput {
     let active = state.engine.overview().map(|o| o.active);
     state.pending = PendingToggle::settle(state.pending, active, now);
     MenuInput {
+        platform: Platform::current(),
+        webview_missing: state.webview_missing,
         setup: Setup::detect(state.engine.overview(), &state.local, state.app_refused),
         engine: state.engine.clone(),
         toggle_busy: busy.toggle,
@@ -330,7 +380,7 @@ pub(crate) fn refresh<R: Runtime>(app: &AppHandle<R>) {
             )
         };
         if let Err(e) = show(&handle, MenuModel::build(&input)) {
-            eprintln!("Nestwork: cannot update the menu: {e}");
+            crate::logs::error(format_args!("cannot update the menu: {e}"));
         }
         main_window::publish(&handle, &input);
     });
@@ -360,6 +410,7 @@ fn show<R: Runtime>(app: &AppHandle<R>, model: MenuModel) -> tauri::Result<()> {
     {
         t.set_tooltip(Some(&model.tooltip))?;
     }
+    #[cfg(target_os = "macos")]
     if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
         menu_switch::show(mtm, &model.switch);
     }
@@ -441,7 +492,9 @@ fn build_item<R: Runtime>(
     Ok(match row.kind {
         RowKind::Separator => Box::new(PredefinedMenuItem::separator(app)?),
         RowKind::Item => {
-            let accel = (row.id == "quit").then_some("CmdOrCtrl+Q");
+            // macOS shows ⌘Q in the menu; a Windows tray menu has no
+            // shortcuts.
+            let accel = (cfg!(target_os = "macos") && row.id == "quit").then_some("CmdOrCtrl+Q");
             let i = MenuItem::with_id(app, row.id.as_str(), text, row.enabled, accel)?;
             items.insert(row.id.clone(), Item::Normal(i.clone()));
             Box::new(i)
@@ -500,13 +553,14 @@ fn on_click<R: Runtime>(app: &AppHandle<R>, id: &str) {
         Some(Action::Copy(text)) => {
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = actions::copy_text(text).await {
-                    eprintln!("Nestwork: {e}");
+                    crate::logs::error(e);
                 }
             });
         }
         Some(Action::Open(kind)) => windows::open(app, kind),
         Some(Action::SetOpenAtLogin(on)) => open_at_login(app, &shared, on),
-        // Quits the menu only; the engine LaunchAgent keeps running (plan §10 Q8).
+        // Quits the menu only; the engine keeps running (plan §10 Q8): the
+        // LaunchAgent on macOS, its own process on Windows (engine_host.rs).
         Some(Action::Quit) => app.exit(0),
         None => {}
     }
@@ -604,6 +658,7 @@ mod tests {
 
     use nest_core::engine::EngineView;
     use nest_core::ray::model::Overview;
+    use nest_ui::view::SWITCH_ROW_ID;
 
     use super::*;
 
@@ -642,6 +697,7 @@ mod tests {
             login_error: None,
             engine_error: None,
             checks: IdleChecks::new(),
+            webview_missing: false,
         }
     }
 

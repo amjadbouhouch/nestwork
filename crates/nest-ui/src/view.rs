@@ -26,6 +26,11 @@
 //! detection, S-M3's [`crate::setup::detect`]: [`Setup::detect`] feeds it the
 //! local facts and what the engine's (or the app's own) `Status` read said,
 //! and maps the [`SetupState`] onto `Setup` ([`Setup::of`]).
+//!
+//! [`Platform`] names this computer ("This Mac" / "This PC") and decides how
+//! a Rayfish problem is offered: macOS opens the app's Setup window; Windows
+//! (X-WA1) has no setup steps in the app yet (X-WA2) and names the
+//! installer's `-WithRayfish` instead.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -105,6 +110,65 @@ pub const PENDING_TOGGLE_FOR: Duration = Duration::from_secs(10);
 // ---------------------------------------------------------------------------
 // Inputs
 // ---------------------------------------------------------------------------
+
+/// Shown on Windows where macOS offers a Rayfish setup step: the installer
+/// (`install.ps1 -WithRayfish`) installs, updates or starts Rayfish and makes
+/// this account its operator (docs/install.md section 9).
+pub const WINDOWS_RAYFISH_HINT: &str =
+    "To install, update or start Rayfish, run the Nestwork installer again with -WithRayfish";
+
+/// Windows: Rayfish reports app mode (rf:src/daemon/mesh/bootstrap.rs:1576-1586:
+/// only the app that manages it may connect or disconnect). Windows has no
+/// Rayfish app, so no "Open Rayfish" row either.
+pub const WINDOWS_APP_MODE: &str =
+    "Rayfish is in app mode: it takes no connect or disconnect from Nestwork";
+
+/// Shown when no WebView2 runtime was found on Windows; the rows that open a
+/// window are disabled. The app looks for the runtime once, when it starts:
+/// one installed later counts after the app is started again.
+pub const WEBVIEW_MISSING: &str = "WebView2 runtime needed to open Nestwork's windows";
+
+/// The OS the menu is built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Mac,
+    Windows,
+}
+
+impl Platform {
+    /// This build's OS. Linux builds the menu like macOS until its app slice
+    /// (X-LA1) decides otherwise; no Linux app runs it today.
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            Platform::Windows
+        } else {
+            Platform::Mac
+        }
+    }
+
+    /// "This Mac" / "This PC".
+    pub fn this_device(self) -> &'static str {
+        match self {
+            Platform::Mac => "This Mac",
+            Platform::Windows => "This PC",
+        }
+    }
+
+    /// "this Mac" / "this PC", inside a sentence.
+    pub fn this_device_lower(self) -> &'static str {
+        match self {
+            Platform::Mac => "this Mac",
+            Platform::Windows => "this PC",
+        }
+    }
+
+    /// The Nestwork main window ("Open Nestwork…", M-R2) is offered: macOS
+    /// only for now (its texts name this Mac). On Windows "Add a device…"
+    /// opens the invite window itself.
+    pub fn has_main_window(self) -> bool {
+        self == Platform::Mac
+    }
+}
 
 /// Which side of [`SUPPORTED_RAYFISH`] a running daemon is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +318,11 @@ impl EngineState {
 /// Everything [`MenuModel::build`] looks at.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MenuInput {
+    /// The OS the menu is for ([`Platform::current`] in the app).
+    pub platform: Platform,
+    /// No WebView2 runtime was found (Windows): windows cannot open, so
+    /// their rows are disabled and [`WEBVIEW_MISSING`] says why.
+    pub webview_missing: bool,
     pub engine: EngineState,
     pub setup: Setup,
     /// An `Up`/`Down` is in flight (the toggle is disabled meanwhile).
@@ -453,10 +522,16 @@ impl MenuModel {
         sections.push(status);
         if let Some(o) = overview {
             let names = DnsNames::of(o);
-            sections.push(vec![this_mac_row(o, &names)]);
+            sections.push(vec![this_mac_row(o, &names, input.platform)]);
             sections.push(device_section(o, input, &names));
         }
-        sections.push(action_section(input, overview));
+        let mut actions = action_section(input, overview);
+        if input.webview_missing {
+            disable_window_rows(&mut sections);
+            disable_window_rows(std::slice::from_mut(&mut actions));
+            actions.push(Row::info("webview", WEBVIEW_MISSING));
+        }
+        sections.push(actions);
         sections.push(footer_section(input, overview));
 
         let mut rows = Vec::new();
@@ -657,16 +732,14 @@ fn status_section(input: &MenuInput, overview: Option<&Overview>) -> (Vec<Row>, 
         return (rows, switch);
     }
 
-    let (line, step) = setup_step(&input.setup);
+    let (line, fix) = setup_step(&input.setup, input.platform);
     if !line.is_empty() {
         rows.push(Row::info("state", line));
     }
-    if let Some((label, kind)) = step {
-        rows.push(Row::item("state-action", label, Some(Action::Open(kind))));
-    }
+    rows.extend(fix);
 
     if let EngineState::Unreachable { .. } = input.engine {
-        rows.push(Row::info("engine", ENGINE_DOWN));
+        rows.push(Row::info("engine", engine_down(input.platform)));
         let mut restart = Row::item(
             "engine-action",
             if input.engine_busy {
@@ -692,13 +765,21 @@ fn status_section(input: &MenuInput, overview: Option<&Overview>) -> (Vec<Row>, 
     (rows, switch)
 }
 
-/// What the menu says when the engine does not answer.
-const ENGINE_DOWN: &str = "Nestwork engine is not running";
+/// What the menu says when the engine does not answer. Windows: the app
+/// only knows that the control pipe gave no answer (no engine, or one that
+/// hangs); macOS asks launchd first.
+fn engine_down(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => "Nestwork engine is not running",
+        Platform::Windows => "Nestwork engine does not answer",
+    }
+}
 
 /// The line about Rayfish's install state (empty when ready) and the menu
-/// row that fixes it, if any.
-fn setup_step(setup: &Setup) -> (String, Option<(&'static str, OpenKind)>) {
-    match setup {
+/// row that fixes it, if any: a step that opens something on macOS; on
+/// Windows, the installer's hint.
+fn setup_step(setup: &Setup, platform: Platform) -> (String, Option<Row>) {
+    let (mut line, step): (String, Option<(&str, OpenKind)>) = match setup {
         Setup::Ready => (String::new(), None),
         Setup::NotInstalled => (
             "Rayfish is not installed".into(),
@@ -738,10 +819,37 @@ fn setup_step(setup: &Setup) -> (String, Option<(&'static str, OpenKind)>) {
         ),
         Setup::Problem(why) => (clean_capped(why, MAX_ERROR_CHARS), None),
         Setup::Standby => (
-            "Standby: mesh traffic off; peers still see this Mac".into(),
+            format!(
+                "Standby: mesh traffic off; peers still see {}",
+                platform.this_device_lower()
+            ),
             None,
         ),
+    };
+    if platform == Platform::Mac {
+        let fix =
+            step.map(|(label, kind)| Row::item("state-action", label, Some(Action::Open(kind))));
+        return (line, fix);
     }
+    // Windows: no setup window yet (X-WA2). The app has no service facts
+    // there, so "not installed" only means that no daemon answered; a step
+    // becomes the installer's hint, and Rayfish.app does not exist.
+    if matches!(
+        setup,
+        Setup::NotInstalled | Setup::NotRunning | Setup::UnsafeService
+    ) {
+        // Every failed read lands here; the cause is not known.
+        line = "Rayfish does not answer".into();
+    }
+    if *setup == Setup::AppMode {
+        // Rayfish says an app manages it (it refuses Up/Down from us);
+        // there is no Rayfish app on Windows to open.
+        line = WINDOWS_APP_MODE.into();
+    }
+    let hint = step
+        .filter(|&(_, kind)| kind != OpenKind::OpenRayfishApp)
+        .map(|_| Row::info("state-hint", WINDOWS_RAYFISH_HINT));
+    (line, hint)
 }
 
 /// Which `<host>.<network>.ray` names the menu shows. Nothing is resolved:
@@ -798,14 +906,16 @@ impl DnsNames {
     }
 }
 
-fn this_mac_row(o: &Overview, names: &DnsNames) -> Row {
+/// "This Mac" / "This PC" (row id `this-mac` on every OS).
+fn this_mac_row(o: &Overview, names: &DnsNames, platform: Platform) -> Row {
     let Some(first) = o.networks.first() else {
         return Row::info("this-mac", "Not on a network yet");
     };
+    let this = platform.this_device();
     let label = match names.name(first.my_hostname.as_deref(), &first.name) {
-        Some(name) => format!("This Mac: {name}"),
+        Some(name) => format!("{this}: {name}"),
         None => format!(
-            "This Mac: {} — {}",
+            "{this}: {} — {}",
             o.my_hostname()
                 .map_or_else(|| clean_name(&o.short_id), clean_name),
             first.my_ipv6
@@ -897,6 +1007,7 @@ fn device_section(o: &Overview, input: &MenuInput, names: &DnsNames) -> Vec<Row>
         seen: &seen,
         names,
         checks: &input.idle_checks,
+        open_main: input.platform.has_main_window(),
     };
 
     for group in device_groups(o) {
@@ -1041,11 +1152,14 @@ struct DeviceCtx<'a> {
     seen: &'a HashMap<String, usize>,
     names: &'a DnsNames,
     checks: &'a HashMap<String, IdleCheck>,
+    /// "Open Nestwork…" ends each "All devices (N)" submenu.
+    open_main: bool,
 }
 
 /// The rows of one group: the first [`TOP_DEVICE_ROWS`] of `listed`,
 /// Connected first, then by name; then, when it has more, "All devices (N)"
-/// with every one of them (N = `listed.len()`) and, last, "Open Nestwork…".
+/// with every one of them (N = `listed.len()`) and, last, "Open Nestwork…"
+/// (where the main window exists: [`Platform::has_main_window`]).
 fn group_rows(rows: &mut Vec<Row>, prefix: &str, listed: &[&Machine], ctx: &DeviceCtx<'_>) {
     let mut top: Vec<&Machine> = listed.to_vec();
     // Stable: the devices keep the overview's name order within each rank.
@@ -1060,8 +1174,10 @@ fn group_rows(rows: &mut Vec<Row>, prefix: &str, listed: &[&Machine], ctx: &Devi
             .enumerate()
             .map(|(k, m)| device_row(&format!("{all}/{k}"), m, ctx))
             .collect();
-        children.push(Row::separator(format!("{all}/sep")));
-        children.push(open_main_row(format!("{all}/open")));
+        if ctx.open_main {
+            children.push(Row::separator(format!("{all}/sep")));
+            children.push(open_main_row(format!("{all}/open")));
+        }
         rows.push(Row::submenu(
             all,
             format!("All devices ({})", listed.len()),
@@ -1196,6 +1312,25 @@ fn rtt_text(ms: f64) -> Option<String> {
     })
 }
 
+/// No webview: every row in `sections` that opens a window is disabled
+/// ([`MenuModel::build`] adds [`WEBVIEW_MISSING`] to the action section).
+fn disable_window_rows(sections: &mut [Vec<Row>]) {
+    fn walk(rows: &mut [Row]) {
+        for r in rows {
+            if let Some(Action::Open(kind)) = r.action
+                && kind != OpenKind::RestartEngine
+                && kind != OpenKind::OpenRayfishApp
+            {
+                r.enabled = false;
+            }
+            walk(&mut r.children);
+        }
+    }
+    for section in sections.iter_mut() {
+        walk(section);
+    }
+}
+
 fn action_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
     let mut rows = Vec::new();
     let Some(o) = overview else { return rows };
@@ -1240,18 +1375,21 @@ fn footer_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
     if let Some(o) = overview {
         let _ = write!(version, " · Rayfish {}", clean_name(&o.daemon_version));
     }
-    let mut rows = vec![
-        open_main_row("open-main".into()),
-        Row {
-            id: "login".into(),
-            kind: RowKind::Check(login == Some(true)),
-            label: "Open at login".into(),
-            enabled: login.is_some() && !input.login_busy,
-            action: Some(Action::SetOpenAtLogin(login != Some(true))),
-            children: Vec::new(),
-            icon: None,
-        },
-    ];
+    let mut rows: Vec<Row> = input
+        .platform
+        .has_main_window()
+        .then(|| open_main_row("open-main".into()))
+        .into_iter()
+        .collect();
+    rows.extend([Row {
+        id: "login".into(),
+        kind: RowKind::Check(login == Some(true)),
+        label: "Open at login".into(),
+        enabled: login.is_some() && !input.login_busy,
+        action: Some(Action::SetOpenAtLogin(login != Some(true))),
+        children: Vec::new(),
+        icon: None,
+    }]);
     if let Some(e) = &input.login_error {
         rows.push(Row::info(
             "login-error",
@@ -1278,18 +1416,33 @@ fn tooltip(input: &MenuInput) -> String {
     let base = match (&input.engine, &input.setup) {
         (EngineState::Unknown, _) => return "Nestwork".into(),
         (_, Setup::Ready) => "connected".to_string(),
+        // Windows: no service facts (module docs).
+        (_, Setup::NotInstalled | Setup::NotRunning | Setup::UnsafeService)
+            if input.platform == Platform::Windows =>
+        {
+            "Rayfish not answering".into()
+        }
         (_, Setup::NotInstalled) => "Rayfish not installed".into(),
         (_, Setup::NotRunning) => "Rayfish not running".into(),
         (_, Setup::OtherVersion { version, .. }) => {
             format!("Rayfish {} not supported", clean_name(version))
         }
         (_, Setup::UnsafeService) => "Rayfish service not safe to start".into(),
+        (_, Setup::AppMode) if input.platform == Platform::Windows => "Rayfish in app mode".into(),
         (_, Setup::AppMode) => "managed by the Rayfish app".into(),
         (_, Setup::Problem(_)) => "Rayfish needs attention".into(),
-        (_, Setup::Standby) => "standby (mesh traffic off; peers still see this Mac)".into(),
+        (_, Setup::Standby) => format!(
+            "standby (mesh traffic off; peers still see {})",
+            input.platform.this_device_lower()
+        ),
     };
-    match input.engine {
-        EngineState::Unreachable { .. } => format!("Nestwork — {base}; engine not running"),
+    match (&input.engine, input.platform) {
+        (EngineState::Unreachable { .. }, Platform::Windows) => {
+            format!("Nestwork — {base}; engine not answering")
+        }
+        (EngineState::Unreachable { .. }, Platform::Mac) => {
+            format!("Nestwork — {base}; engine not running")
+        }
         _ => format!("Nestwork — {base}"),
     }
 }

@@ -496,7 +496,9 @@ expect_fail archive_linux_has_no_app 'no app yet' \
     "$pk" --platform linux-aarch64 --version 1.2.3 --cli "$tmp/nestwork" --app "$app" --notices "$tmp/notices.html" --out "$tmp/out"
 expect_fail archive_unknown_platform 'unknown platform' \
     "$pk" --platform windows-aarch64 --version 1.2.3 --cli "$tmp/nestwork" --notices "$tmp/notices.html" --out "$tmp/out"
-expect_fail archive_windows_has_no_app 'no app yet' \
+expect_fail archive_windows_needs_app 'needs --app' \
+    "$pk" --platform windows-x86_64 --version 1.2.3 --cli "$tmp/nestwork" --notices "$tmp/notices.html" --out "$tmp/out"
+expect_fail archive_windows_app_is_the_exe 'no app exe' \
     "$pk" --platform windows-x86_64 --version 1.2.3 --cli "$tmp/nestwork" --app "$app" --notices "$tmp/notices.html" --out "$tmp/out"
 ok archive_layout_change_fails
 
@@ -506,12 +508,14 @@ for t in bsdtar tar; do
     if command -v "$t" >/dev/null && "$t" --version 2>/dev/null | grep bsdtar >/dev/null; then bsdtar=$(command -v "$t") && break; fi
 done
 if [[ -n "$bsdtar" ]]; then
-    a=$("$pk" --platform windows-x86_64 --version 1.2.3 --cli "$tmp/nestwork" --notices "$tmp/notices.html" --out "$tmp/out")
+    echo tray-app >"$tmp/nestwork-app.exe"
+    a=$("$pk" --platform windows-x86_64 --version 1.2.3 --cli "$tmp/nestwork" --app "$tmp/nestwork-app.exe" --notices "$tmp/notices.html" --out "$tmp/out")
     [[ "$a" == "$tmp/out/nestwork-v1.2.3-windows-x86_64.zip" ]] || fail "windows archive path $a"
-    [[ "$("$bsdtar" -tf "$a" | LC_ALL=C sort | tr '\n' ' ')" == "LICENSE-APACHE LICENSE-MIT THIRD-PARTY-LICENSES.html nestwork.exe " ]] \
+    [[ "$("$bsdtar" -tf "$a" | LC_ALL=C sort | tr '\n' ' ')" == "LICENSE-APACHE LICENSE-MIT THIRD-PARTY-LICENSES.html nestwork-app.exe nestwork.exe " ]] \
         || fail "windows layout: $("$bsdtar" -tf "$a" | tr '\n' ' ')"
     mkdir "$tmp/xw" && "$bsdtar" -xf "$a" -C "$tmp/xw"
     cmp -s "$tmp/xw/nestwork.exe" "$tmp/nestwork" || fail "nestwork.exe not packed"
+    cmp -s "$tmp/xw/nestwork-app.exe" "$tmp/nestwork-app.exe" || fail "nestwork-app.exe not packed"
     cmp -s "$tmp/xw/LICENSE-APACHE" "$root/LICENSE-APACHE" || fail "LICENSE-APACHE not packed"
     ok archive_layout_windows
 elif [[ "${NW_REQUIRE_BSDTAR:-}" == 1 ]]; then

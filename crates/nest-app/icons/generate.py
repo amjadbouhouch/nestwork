@@ -1,6 +1,9 @@
 """Draw Nestwork icons: three nodes joined in a triangle (a small mesh).
 tray-template.png: black on transparent (macOS template image), 44x44 (22pt @2x).
-icon.png: 1024x1024 app icon, white mesh on a teal rounded square."""
+icon.png: 1024x1024 app icon, white mesh on a teal rounded square.
+icon.ico: the same app icon at 16-256 px (PNG entries), for the Windows exe and windows.
+tray-windows.png: the app icon at 32x32 for the Windows notification area (no template
+images there; the teal square reads on light and dark taskbars)."""
 import math, struct, sys, zlib
 
 def png(path, w, h, rgba):
@@ -48,17 +51,42 @@ n = 44
 cov = render(n, 0.04)
 png(f"{out}/tray-template.png", n, n, [v for c in cov for v in (0, 0, 0, round(255*c))])
 
+def app_icon(n, ss):
+    """The app icon at n x n: white mesh on a teal rounded square (RGBA list)."""
+    cov = render(n, 0.22, ss=ss)
+    px = []
+    R = 0.225 * n; m = 0.06 * n  # macOS-style squircle-ish rounded square with margin
+    for i, c in enumerate(cov):
+        x, y = i % n + 0.5, i // n + 0.5
+        qx = max(m + R - x, 0, x - (n - m - R)); qy = max(m + R - y, 0, y - (n - m - R))
+        inside = (m <= x <= n-m and m <= y <= n-m) and math.hypot(qx, qy) <= R
+        if not inside:
+            px += (0, 0, 0, 0); continue
+        t = y / n
+        bg = (round(20 + 10*t), round(130 - 40*t), round(140 - 30*t))
+        px += tuple(round(b*(1-c) + 255*c) for b in bg) + (255,)
+    return px
+
+def png_bytes(w, h, rgba):
+    raw = b"".join(b"\x00" + bytes(rgba[y*w*4:(y+1)*w*4]) for y in range(h))
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+def ico(path, sizes):
+    """An .ico whose entries are PNG images (Windows Vista and later)."""
+    images = [(n, png_bytes(n, n, app_icon(n, 8 if n <= 64 else 2))) for n in sizes]
+    head = struct.pack("<HHH", 0, 1, len(images))
+    offset = 6 + 16 * len(images)
+    entries, data = b"", b""
+    for n, img in images:
+        entries += struct.pack("<BBBBHHII", n % 256, n % 256, 0, 0, 1, 32, len(img), offset)
+        offset += len(img); data += img
+    with open(path, "wb") as f:
+        f.write(head + entries + data)
+
 n = 1024
-cov = render(n, 0.22, ss=2)
-px = []
-R = 0.225 * n; m = 0.06 * n  # macOS-style squircle-ish rounded square with margin
-for i, c in enumerate(cov):
-    x, y = i % n + 0.5, i // n + 0.5
-    qx = max(m + R - x, 0, x - (n - m - R)); qy = max(m + R - y, 0, y - (n - m - R))
-    inside = (m <= x <= n-m and m <= y <= n-m) and math.hypot(qx, qy) <= R
-    if not inside:
-        px += (0, 0, 0, 0); continue
-    t = y / n
-    bg = (round(20 + 10*t), round(130 - 40*t), round(140 - 30*t))
-    px += tuple(round(b*(1-c) + 255*c) for b in bg) + (255,)
-png(f"{out}/icon.png", n, n, px)
+png(f"{out}/icon.png", n, n, app_icon(n, 2))
+ico(f"{out}/icon.ico", [16, 24, 32, 48, 64, 256])
+png(f"{out}/tray-windows.png", 32, 32, app_icon(32, 8))

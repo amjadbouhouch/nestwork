@@ -9,6 +9,13 @@
 //! - a real failure (unusable home, bind error, …): exit 1, launchd restarts
 //!   us (with its own throttle);
 //! - a clean stop: exit 0.
+//!
+//! Windows (X-WA1): the tray app starts this (`engine_host.rs`) and reads
+//! the same exit statuses: 0 with "already running" means another engine
+//! holds the lock. The app exe is a GUI-subsystem program: it has no
+//! console, even when started from one, so it runs until it is ended (Task
+//! Manager, sign-out). The Ctrl-C / Ctrl-Break / close handlers cover a
+//! console attached to it some other way, as `nestwork daemon` has.
 
 use std::process::ExitCode;
 
@@ -16,6 +23,7 @@ use nest_core::engine::{Engine, EngineConfig};
 use nest_core::error::NestError;
 use nest_core::ray::RayClient;
 use nest_core::{Paths, Result};
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::exit;
@@ -48,19 +56,36 @@ pub fn run() -> ExitCode {
 async fn serve() -> Result<()> {
     // Handlers first, as daemon.rs: a signal right after the sockets appear
     // is still a clean stop.
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = (
+        signal(SignalKind::interrupt())?,
+        signal(SignalKind::terminate())?,
+    );
+    #[cfg(windows)]
+    let (mut interrupt, mut terminate, mut ctrl_break) = (
+        tokio::signal::windows::ctrl_c()?,
+        tokio::signal::windows::ctrl_close()?,
+        tokio::signal::windows::ctrl_break()?,
+    );
     let paths = Paths::from_env()?;
     let handle = Engine::start(EngineConfig::new(paths.clone(), RayClient::from_env())).await?;
-    // Log lines (launchd log file): ids and paths only, no secrets.
+    // Log lines (launchd log file; Windows: the app's engine log): ids and
+    // paths only, no secrets.
     println!(
         "Nestwork engine running (fingerprint {}, control {})",
         handle.engine().identity().fingerprint(),
-        paths.control_socket().display()
+        handle.engine().control_endpoint().display()
     );
+    #[cfg(unix)]
     tokio::select! {
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
+    }
+    #[cfg(windows)]
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+        _ = ctrl_break.recv() => {}
     }
     handle.shutdown().await;
     println!("Nestwork engine stopped.");

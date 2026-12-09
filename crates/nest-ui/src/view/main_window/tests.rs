@@ -9,7 +9,7 @@ use nest_core::engine::EngineView;
 use nest_core::ray::model::{Conn, Machine, MachineNetwork, NetworkInfo, Online, Overview};
 
 use super::*;
-use crate::view::{IdleCheck, LocalFacts, MenuModel, Row, Setup};
+use crate::view::{IdleCheck, LocalFacts, MenuModel, Platform, Row, Setup};
 
 // -- fixtures ---------------------------------------------------------------
 
@@ -98,6 +98,8 @@ fn installed() -> LocalFacts {
 fn input(engine: EngineState) -> MenuInput {
     let setup = Setup::detect(engine.overview(), &installed(), false);
     MenuInput {
+        platform: Platform::Mac,
+        webview_missing: false,
         engine,
         setup,
         toggle_busy: false,

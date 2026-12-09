@@ -9,6 +9,9 @@
 //!
 //! Every wait has a floor, so repeated errors or an engine that answers "no
 //! change" at once never turn into a busy loop.
+//!
+//! Windows (X-WA1): no local install facts yet (X-WA2); [`Sources`] reports
+//! none, and the menu says only what the `Status` reads found.
 
 use std::future::Future;
 use std::time::Duration;
@@ -69,11 +72,12 @@ impl Sources {
     /// `owner`: who the app's `RayAdmin` accepts as the socket's owner.
     pub fn new(paths: &Paths, owner: SocketOwner) -> Self {
         let ray = RayClient::from_env();
-        let probe = nest_ui::setup::flow::probe_paths(
-            ray.socket(),
-            owner,
-            rustix::process::getuid().as_raw(),
-        );
+        // Windows: no uid; the probe paths are not used there (local_facts).
+        #[cfg(target_os = "macos")]
+        let uid = rustix::process::getuid().as_raw();
+        #[cfg(windows)]
+        let uid = 0;
+        let probe = nest_ui::setup::flow::probe_paths(ray.socket(), owner, uid);
         Self {
             control: ControlClient::new(paths),
             ray,
@@ -110,6 +114,9 @@ impl Source for Sources {
     }
 
     async fn local_facts(&self) -> LocalFacts {
+        if cfg!(windows) {
+            return LocalFacts::default();
+        }
         let probe = self.probe.clone();
         tokio::task::spawn_blocking(move || LocalFacts {
             app_installed: std::fs::symlink_metadata(&probe.app).is_ok(),
