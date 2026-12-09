@@ -11,6 +11,10 @@
 //!   named pipe recorded in `run/control.pipe` instead of the control socket,
 //!   and no link socket yet (X-W3).
 //!
+//! - Windows: the IPv4 bridge ([`crate::services::bridge`], NW-60) when
+//!   [`EngineConfig::ipv4_bridge`] is set: mesh connections to programs that
+//!   listen on IPv4 only, on open networks.
+//!
 //! - a state version for menus ([`Engine::view`], [`Engine::watch`]): bumped
 //!   only when what a menu shows changed (the polled overview, the Rayfish
 //!   error, engine approvals), published on a `tokio::sync::watch` channel so
@@ -53,6 +57,8 @@ use crate::identity::{Identity, PublicKey, private_fs};
 use crate::link::rpc::{ClipboardContent, ClipboardPush, RpcError};
 use crate::link::{LinkConfig, LinkHandler, LinkPeer, LinkServer, LocalInfo};
 use crate::ray::{Machine, Overview, RayClient};
+use crate::services::bridge::BridgeStatus;
+use crate::services::bridge::run::BridgeHandle;
 use crate::services::{self, PeerServices};
 
 /// Default Rayfish poll period while the engine is in use.
@@ -484,6 +490,12 @@ pub struct EngineConfig {
     pub watch_max_wait: Duration,
     /// Clipboard backend, watcher timing and dial deadlines (S8).
     pub clip: ClipOptions,
+    /// Run the IPv4 bridge (Windows only; ignored elsewhere, where Rayfish
+    /// does it). Off in [`EngineConfig::new`] so tests never listen on a
+    /// mesh address; `nestwork daemon` and the app's engine turn it on.
+    /// The user's `ipv4_bridge` setting (`config.toml`) is read at each
+    /// check.
+    pub ipv4_bridge: bool,
 }
 
 impl EngineConfig {
@@ -499,6 +511,7 @@ impl EngineConfig {
             poll_interval: POLL_INTERVAL,
             watch_max_wait: WATCH_MAX_WAIT,
             clip: ClipOptions::default(),
+            ipv4_bridge: false,
         }
     }
 }
@@ -592,6 +605,9 @@ struct Inner {
     view_last: tokio::sync::Mutex<Option<EngineView>>,
     /// Cancelled when the engine stops (ends open long-polls at once).
     shutdown: CancellationToken,
+    /// The IPv4 bridge, when this engine runs one (Windows); set once the
+    /// engine's sockets are up.
+    bridge: std::sync::OnceLock<BridgeHandle>,
 }
 
 /// Handle on a running engine. Cheap to clone. Its methods are the control
@@ -732,6 +748,7 @@ impl Engine {
                 view,
                 view_last: tokio::sync::Mutex::new(None),
                 shutdown: cancel.clone(),
+                bridge: std::sync::OnceLock::new(),
             }),
         };
 
@@ -815,6 +832,15 @@ impl Engine {
         }
 
         tasks.push(tokio::spawn(poll_loop(engine.clone(), cancel.clone())));
+        if cfg!(windows) && config.ipv4_bridge {
+            let (handle, task) = services::bridge::run::spawn(
+                services::bridge::run::RaySource::new(config.ray.clone(), paths.clone()),
+                services::bridge::run::Options::default(),
+                cancel.child_token(),
+            );
+            tasks.push(task);
+            let _ = engine.inner.bridge.set(handle);
+        }
         tasks.push(tokio::spawn(clip::watcher::run(
             engine.inner.clip.clone(),
             engine.clone(),
@@ -996,6 +1022,15 @@ impl Engine {
         self.inner.approvals.pending().await
     }
 
+    /// The IPv4 bridge after its last check; `running: false` when this
+    /// engine runs none (not Windows, or [`EngineConfig::ipv4_bridge`] off).
+    pub fn bridge(&self) -> BridgeStatus {
+        self.inner
+            .bridge
+            .get()
+            .map_or_else(BridgeStatus::default, BridgeHandle::status)
+    }
+
     pub async fn machines(&self) -> Result<Vec<EngineEntry>> {
         self.inner.approvals.machines().await
     }
@@ -1056,6 +1091,7 @@ impl Engine {
             ControlRequest::Watch { since, wait_ms } => Ok(ControlResponse::View(
                 self.watch(since, Duration::from_millis(wait_ms)).await,
             )),
+            ControlRequest::Bridge => Ok(ControlResponse::Bridge(self.bridge())),
             ControlRequest::Unknown => {
                 return ControlResponse::Error(ControlError::new(
                     ControlErrorCode::Unsupported,

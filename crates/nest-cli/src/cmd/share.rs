@@ -27,6 +27,7 @@ use nest_core::NestError;
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{FirewallList, FirewallRule, PortProtocol, RayAdmin, machine_on};
 use nest_core::ray::{NetworkInfo, Overview};
+use nest_core::services::bridge::BridgeView;
 use nest_core::services::{self, Access, Bind, HostOs, Ipv4Only};
 
 use super::services::{ipv4_only_fix, ipv4_only_reason};
@@ -127,7 +128,8 @@ fn open_for_port<'a>(
 }
 
 /// The note for a port whose program listens on IPv4 only (`0.0.0.0`) and
-/// that Rayfish does not pass on (`services::ipv4_only_reach`).
+/// that Rayfish (Linux, macOS) does not pass on, or that Nestwork's Windows
+/// bridge passes on only on open networks (`services::ipv4_only_reach`).
 fn ipv4_only_note(port: u16, why: Ipv4Only) -> String {
     format!(
         "Note: port {port} listens on IPv4 only (0.0.0.0). {} The rule alone will not make it \
@@ -194,10 +196,9 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         }
         Some(Bind::Wildcard) => {
             let mesh_ips: Vec<Ipv6Addr> = overview.networks.iter().map(|n| n.my_ipv6).collect();
-            if let Some(why) = service
-                .filter(|s| s.ipv4_only(&mesh_ips))
-                .and_then(|_| services::ipv4_only_reach(HostOs::current(), port))
-            {
+            if let Some(why) = service.filter(|s| s.ipv4_only(&mesh_ips)).and_then(|_| {
+                services::ipv4_only_reach(HostOs::current(), port, &BridgeView::NotAsked)
+            }) {
                 notes.push(ipv4_only_note(port, why));
             }
         }
@@ -426,8 +427,9 @@ mod tests {
     fn ipv4_only_note_texts() {
         assert_eq!(
             ipv4_only_note(8000, Ipv4Only::NotPassedOn),
-            "Note: port 8000 listens on IPv4 only (0.0.0.0). Your machines reach only \
-             programs that listen on IPv6. The rule alone will not make it reachable. Make the \
+            "Note: port 8000 listens on IPv4 only (0.0.0.0). Nestwork passes programs that \
+             listen on IPv4 only (0.0.0.0) on to your machines only on open networks \
+             (`nestwork open <network>`). The rule alone will not make it reachable. Make the \
              program also listen on `::` (IPv6)."
         );
         assert_eq!(

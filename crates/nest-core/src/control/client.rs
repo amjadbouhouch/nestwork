@@ -38,6 +38,7 @@ use crate::error::{NestError, Result};
 use crate::identity::private_fs;
 use crate::link::codec::decode;
 use crate::services::RemoteService;
+use crate::services::bridge::BridgeStatus;
 
 /// Connect timeout.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -347,6 +348,17 @@ impl ControlClient {
             .await?
         {
             ControlResponse::Services(s) => Ok(s.cleaned()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// What the engine's IPv4 bridge passes on now (NW-60). `None`: the
+    /// engine is older than the bridge and has none.
+    pub async fn bridge(&self) -> Result<Option<BridgeStatus>> {
+        match self.exchange(&ControlRequest::Bridge).await? {
+            ControlResponse::Bridge(s) => Ok(Some(s)),
+            ControlResponse::Error(e) if e.code == ControlErrorCode::Unsupported => Ok(None),
+            ControlResponse::Error(e) => Err(e.into_nest()),
             _ => Err(unexpected()),
         }
     }

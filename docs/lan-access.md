@@ -25,15 +25,67 @@ listens on:
 
 - **`::` (all IPv6 addresses), or both `::` and `0.0.0.0`:** reachable, with every protocol and on
   every port.
-- **`0.0.0.0` only (IPv4 only):** Rayfish passes on only TCP connections, and only to ports below
-  32768. It does this only on Linux and macOS. On Windows, such a service is not reachable: make it
-  listen on `::`.
+- **`0.0.0.0` only (IPv4 only):** only TCP connections, and only to ports below 32768. On Linux
+  and macOS, Rayfish passes them on. On Windows, Nestwork's engine passes them on, on open networks
+  only (see [IPv4-only programs on Windows](#ipv4-only-programs-on-windows)).
 
 `nestwork services` shows the address of each TCP service in the ADDRESS column (`0.0.0.0` or
 `[::]`). Its MESH column says `no (IPv4 only)` for a service that listens on `0.0.0.0` only when
-Rayfish does not pass it on (on Windows, or on Linux and macOS from port 32768 up), and a line
-under the table says to make it also listen on `::` (IPv6), so that it listens on both `::` and
-`0.0.0.0`.
+it is not passed on (on Linux and macOS from port 32768 up; on Windows when Nestwork's engine does
+not pass it on now), and a line under the table says why and to make it also listen on `::`
+(IPv6), so that it listens on both `::` and `0.0.0.0`.
+
+### IPv4-only programs on Windows
+
+Rayfish does not pass connections on to IPv4-only programs on Windows. Nestwork's engine does it
+there instead, with the same rules as Rayfish on Linux and macOS. The engine runs in the Nestwork
+app and in `nestwork daemon`.
+
+Every 15 seconds the engine looks for TCP ports where:
+
+- a program listens on `0.0.0.0` (all IPv4 addresses);
+- nothing listens on `::` or on this machine's mesh address on the same port;
+- the port is below 32768;
+- the port is not Rayfish's mesh SSH port (from `ray firewall ssh`, 22 by default) or 30022.
+
+For each such port, the engine listens on the same port on this machine's mesh address, on each
+network that is open (`nestwork status` says `open` in the ACCESS column). It does not listen on
+`::` or on any other address. A closed network gets nothing. Each connection goes on to the
+program at this machine's own IPv4 address: the one Windows uses for its default route, not
+`127.0.0.1`. So the program does not see your machines as local clients. Without such an address,
+the engine passes nothing on.
+
+A program that listens only on `127.0.0.1` stays private: the engine never passes it on.
+
+When the program stops, or starts to listen on `::` too, or the network is closed, the engine stops
+listening on that port within 15 seconds and closes the connections it carried. It writes one log
+line each time it starts or stops passing a port on (the port number only).
+
+Limits: at most 64 ports (the lowest), 64 connections at once on one port (more wait), 256
+connections at once on all ports (more are closed), and a connection that carries no data for an
+hour is closed.
+
+While the engine passes a port on, a program that wants to listen on `::` on that port may find
+it in use. Stop the program, wait 15 seconds (the engine lets the port go), and start it again.
+
+Rayfish's firewall still decides who gets in: the engine does not get around it. Windows Firewall
+applies too (section 6). If Windows asks whether to let Nestwork accept connections, choose
+**Allow**: a block rule for Nestwork stops these connections.
+
+`nestwork services` shows such a port as `yes (bridged by Nestwork)` in the MESH column while the
+engine passes it on. If not, the column says `no (IPv4 only)` and a line under the table says why:
+for example, no network is open, no engine runs, or the engine checks again in a few seconds.
+
+To turn this off, add this to `%USERPROFILE%\.nestwork\config.toml`:
+
+```toml
+[services]
+ipv4_bridge = false
+```
+
+The engine reads the setting at each check, within 15 seconds; you do not have to restart it.
+Remove the line, or set `true`, to turn it on again. If `config.toml` cannot be read or is not valid TOML, or the value
+is not `true` or `false`, the engine passes nothing on and writes why in its log.
 
 A service that listens only on `127.0.0.1` (localhost) stays private. Other machines cannot reach
 it. To use such a service from another machine, run `nestwork forward <machine>:<port>` on that
@@ -180,8 +232,11 @@ other machines can reach each port:
 - `shared: …`: you shared this port with `nestwork share`;
 - `not shared`: other machines cannot reach it;
 - `no (loopback only)`: the service listens only on `127.0.0.1`;
-- `no (IPv4 only)`: the service listens on `0.0.0.0` but not on `::`, and Rayfish does not pass it
-  on (§1).
+- `no (IPv4 only)`: the service listens on `0.0.0.0` but not on `::`, and it is not passed on
+  (§1);
+- `yes (bridged by Nestwork)` (Windows): the service listens on `0.0.0.0` only, and Nestwork's
+  engine passes it on (§1);
+- `? (IPv4 only)` (Windows): Nestwork could not ask its engine whether it passes it on.
 
 ## 5. Reach a machine
 

@@ -11,7 +11,10 @@
 //!   (rf:src/v4bridge.rs:1-45): only an SSH forward reaches it (`forward`).
 //!   A listener on `0.0.0.0` with no `::` listener beside it is passed on
 //!   by Rayfish's v4bridge only on Linux and macOS, and only below port
-//!   32768 ([`ipv4_only_reach`]); otherwise it is [`Reach::Ipv4Only`].
+//!   32768; on Windows, Nestwork's engine bridges it ([`bridge`], same
+//!   floor, open networks only). Otherwise it is [`Reach::Ipv4Only`]
+//!   ([`ipv4_only_reach`]); one the Windows bridge passes on is
+//!   [`Reach::Bridged`].
 //! - [`list_for_link`] answers nest-link `ListServices` (the link server
 //!   serves approved engines only); [`remote`] asks another engine and
 //!   cleans what it answers (peer-supplied text).
@@ -27,7 +30,9 @@
 //!   machine is no longer on.
 //! - [`host_fw`]: this computer's own firewall (Windows Firewall, ufw,
 //!   firewalld), read only, and the fixed Windows rule scripts (slice L5).
+//! - [`bridge`]: the Windows engine's IPv4 bridge (NW-60).
 
+pub mod bridge;
 pub mod host_fw;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -162,32 +167,61 @@ pub const V4_BRIDGE_PORT_LIMIT: u16 = 32768;
 /// Why mesh peers cannot reach an IPv4-only listener ([`Service::ipv4_only`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ipv4Only {
-    /// Windows: Rayfish passes on no IPv4-only listener. It cannot list the
-    /// host's listeners there, nor its IPv4 addresses
-    /// (rf:src/v4bridge.rs:549-554, 399-402).
-    NotPassedOn,
     /// Linux or macOS, port [`V4_BRIDGE_PORT_LIMIT`] or higher: Rayfish
     /// passes on lower ports only (rf:src/v4bridge.rs:520-523).
     HighPort,
+    /// Windows, port [`V4_BRIDGE_PORT_LIMIT`] or higher: Nestwork's bridge
+    /// has the same floor ([`bridge::PORT_LIMIT`]).
+    BridgeHighPort,
+    /// Windows, the bridge not asked (`share`): Nestwork bridges only on
+    /// open networks.
+    NotPassedOn,
+    /// Windows: no engine answers here, or it predates the bridge. Rayfish
+    /// passes nothing on there (rf:src/v4bridge.rs:549-554, 399-402).
+    NoEngine,
+    /// Windows: the engine could not be asked.
+    EngineUnknown,
+    /// Windows: `ipv4_bridge = false` (or `config.toml` unreadable).
+    BridgeOff,
+    /// Windows: the engine's last check could not read Rayfish or the
+    /// listening ports.
+    CheckFailed,
+    /// Windows: no network of this machine is open.
+    NoOpenNetwork,
+    /// Windows: this machine has no IPv4 address to pass connections on to.
+    NoHostIpv4,
+    /// Windows: more than [`bridge::MAX_PORTS`] ports qualify; this one is
+    /// past them.
+    TooMany,
+    /// Windows: the engine could not listen on the mesh address.
+    CannotListen,
+    /// Windows: not bridged yet (the engine checks every
+    /// [`bridge::RESCAN_INTERVAL`]).
+    NotYet,
 }
 
-/// Whether Rayfish on `os` passes an IPv4-only TCP listener on `port` on to
-/// the mesh: `None` when it does (Linux and macOS below port 32768), else
-/// why not. Pure, so every OS is tested on every OS.
+/// Whether an IPv4-only TCP listener on `port` reaches the mesh on `os`:
+/// `None` when it does, else why not. Linux and macOS: Rayfish passes it on
+/// below port 32768 (`bridge` is ignored). Windows: Nestwork's engine does,
+/// for the ports `bridge` lists ([`bridge::not_bridged`]). Pure, so every
+/// OS is tested on every OS.
 ///
-/// Not modelled (Nestwork cannot see them): Rayfish also passes nothing on
-/// when its `v4-bridge` setting is off, when it runs rootless, or when the
-/// host has no IPv4 address but loopback (rf:src/v4bridge.rs:494-502,
-/// rf:src/daemon/mesh/runtime.rs:1200-1204, 1477-1479), and it skips its
-/// own mesh SSH ports (rf:src/v4bridge.rs:520-523). On Linux only an
-/// AF_INET `0.0.0.0` row adds a port (rf:src/v4bridge.rs:569-580); a
-/// `::ffff:0.0.0.0` row merely does not disqualify one (559-562), so a
-/// listener on `::ffff:0.0.0.0` alone is never passed on, though Nestwork
-/// reads it as `0.0.0.0` and calls a low port passed on.
-pub fn ipv4_only_reach(os: HostOs, port: u16) -> Option<Ipv4Only> {
+/// Not modelled on Linux and macOS (Nestwork cannot see them): Rayfish also
+/// passes nothing on when its `v4-bridge` setting is off, when it runs
+/// rootless, or when the host has no IPv4 address but loopback
+/// (rf:src/v4bridge.rs:494-502, rf:src/daemon/mesh/runtime.rs:1200-1204,
+/// 1477-1479), and it skips its own mesh SSH ports
+/// (rf:src/v4bridge.rs:520-523). On Linux only an AF_INET `0.0.0.0` row
+/// adds a port (rf:src/v4bridge.rs:569-580); a `::ffff:0.0.0.0` row merely
+/// does not disqualify one (559-562), so a listener on `::ffff:0.0.0.0`
+/// alone is never passed on, though Nestwork reads it as `0.0.0.0` and
+/// calls a low port passed on.
+pub fn ipv4_only_reach(os: HostOs, port: u16, bridge: &bridge::BridgeView) -> Option<Ipv4Only> {
+    let high = port >= V4_BRIDGE_PORT_LIMIT;
     match os {
-        HostOs::Windows => Some(Ipv4Only::NotPassedOn),
-        HostOs::Linux | HostOs::Macos if port >= V4_BRIDGE_PORT_LIMIT => Some(Ipv4Only::HighPort),
+        HostOs::Windows if high => Some(Ipv4Only::BridgeHighPort),
+        HostOs::Windows => bridge::not_bridged(bridge, port),
+        HostOs::Linux | HostOs::Macos if high => Some(Ipv4Only::HighPort),
         HostOs::Linux | HostOs::Macos => None,
     }
 }
@@ -250,8 +284,17 @@ static SCAN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// TCP listeners on this machine, one [`Service`] per port, sorted by port.
 /// Runs the OS query on a blocking thread.
 pub async fn scan() -> Result<Vec<Service>> {
+    scan_except(&BTreeSet::new()).await
+}
+
+/// [`scan`] without the listeners bound exactly to one of `skip` (the IPv4
+/// bridge's own, [`bridge::BridgeStatus::sockets`]): they are left out
+/// before ports are merged, so neither their address nor their process
+/// shows.
+pub async fn scan_except(skip: &BTreeSet<SocketAddr>) -> Result<Vec<Service>> {
+    let skip = skip.clone();
     let _one = SCAN.lock().await;
-    let sockets = tokio::task::spawn_blocking(|| {
+    let sockets = tokio::task::spawn_blocking(move || {
         // The listeners error is a non-Send Box<dyn Error>: make it text here.
         listeners::get_all()
             .map(|all| {
@@ -259,6 +302,8 @@ pub async fn scan() -> Result<Vec<Service>> {
                     .filter(|l| {
                         l.protocol == listeners::Protocol::TCP
                             && l.state == listeners::SocketState::Listen
+                            // Address and port only (no IPv6 scope or flow).
+                            && !skip.contains(&SocketAddr::new(l.socket.ip(), l.socket.port()))
                     })
                     .map(|l| (l.socket, Some(l.process.name)))
                     .collect::<Vec<_>>()
@@ -472,38 +517,58 @@ pub enum Reach {
     LoopbackOnly,
     /// Bound to addresses the mesh does not reach.
     OtherAddress,
-    /// Listens on IPv4 only (`0.0.0.0`), and Rayfish does not pass it on to
-    /// the mesh, which is IPv6 only. Also listening on `::` (IPv6) fixes it.
+    /// Listens on IPv4 only (`0.0.0.0`), and neither Rayfish nor Nestwork's
+    /// bridge passes it on to the mesh, which is IPv6 only. Also listening
+    /// on `::` (IPv6) fixes it.
     Ipv4Only(Ipv4Only),
+    /// Listens on IPv4 only (`0.0.0.0`); Nestwork's Windows bridge passes it
+    /// on ([`bridge`]), and the firewall lets mesh peers in (what would
+    /// otherwise be [`Reach::Open`] or [`Reach::Shared`]).
+    Bridged,
 }
 
 /// Can mesh peers reach `service`? `mesh_ips`: this machine's mesh IPv6
 /// addresses (`Overview.networks[].my_ipv6`).
 /// `any_is_a_network`: this machine has a network named `any`
 /// ([`has_network_named_any`]); see [`UnshareFilter::any_is_a_network`].
-/// `os`: the OS of this machine ([`HostOs::current`]), for an IPv4-only
-/// listener ([`ipv4_only_reach`]).
+/// `os`: the OS of this machine ([`HostOs::current`]) and `bridge`: what
+/// its Windows bridge does, for an IPv4-only listener ([`ipv4_only_reach`]).
+/// `service` must not include the bridge's own listeners
+/// ([`scan_except`] with [`bridge::BridgeStatus::sockets`]).
 pub fn reach(
     service: &Service,
     firewall: &FirewallList,
     mesh_ips: &[Ipv6Addr],
     any_is_a_network: bool,
     os: HostOs,
+    bridge: &bridge::BridgeView,
 ) -> Reach {
+    let mut bridged = false;
     match service.bind {
         Bind::Loopback => return Reach::LoopbackOnly,
         Bind::SpecificIp if !service.on_mesh_address(mesh_ips) => return Reach::OtherAddress,
         Bind::Wildcard if service.ipv4_only(mesh_ips) => {
-            if let Some(why) = ipv4_only_reach(os, service.port) {
+            if let Some(why) = ipv4_only_reach(os, service.port, bridge) {
                 return Reach::Ipv4Only(why);
             }
+            bridged = os == HostOs::Windows;
         }
         _ => {}
     }
+    let reach = firewall_reach(service.port, firewall, any_is_a_network);
+    if bridged && matches!(reach, Reach::Open | Reach::Shared(_)) {
+        return Reach::Bridged;
+    }
+    reach
+}
+
+/// [`reach`] for a port mesh peers can reach by its address: what the
+/// firewall makes of it.
+fn firewall_reach(port: u16, firewall: &FirewallList, any_is_a_network: bool) -> Reach {
     let open = still_open(
         firewall,
         &UnshareFilter {
-            port: service.port,
+            port,
             any_is_a_network,
             ..UnshareFilter::default()
         },
@@ -1081,6 +1146,29 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
 
+    /// [`super::reach`] with the bridge not asked (`share`'s view); the
+    /// bridge's own cases are in `bridge/tests.rs`.
+    fn reach(
+        service: &Service,
+        firewall: &FirewallList,
+        mesh_ips: &[Ipv6Addr],
+        any_is_a_network: bool,
+        os: HostOs,
+    ) -> Reach {
+        super::reach(
+            service,
+            firewall,
+            mesh_ips,
+            any_is_a_network,
+            os,
+            &bridge::BridgeView::NotAsked,
+        )
+    }
+
+    fn ipv4_only_reach(os: HostOs, port: u16) -> Option<Ipv4Only> {
+        super::ipv4_only_reach(os, port, &bridge::BridgeView::NotAsked)
+    }
+
     fn v4(ip: [u8; 4], port: u16) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), port))
     }
@@ -1350,7 +1438,7 @@ mod tests {
     /// {below 32768, from 32768 up}. Firewall off, so only the bind decides.
     #[test]
     fn ipv4_only_table() {
-        use Ipv4Only::{HighPort, NotPassedOn};
+        use Ipv4Only::{BridgeHighPort, HighPort, NotPassedOn};
         let mut off = list(vec![]);
         off.disabled = true;
         let mesh: Ipv6Addr = "fd00::1:1".parse().unwrap();
@@ -1359,6 +1447,7 @@ mod tests {
             for port in ports {
                 let high = port >= V4_BRIDGE_PORT_LIMIT;
                 let v4_only = match os {
+                    HostOs::Windows if high => Reach::Ipv4Only(BridgeHighPort),
                     HostOs::Windows => Reach::Ipv4Only(NotPassedOn),
                     HostOs::Linux | HostOs::Macos if high => Reach::Ipv4Only(HighPort),
                     HostOs::Linux | HostOs::Macos => Reach::Open,
@@ -1389,6 +1478,10 @@ mod tests {
         assert_eq!(ipv4_only_reach(HostOs::Linux, 32767), None);
         assert_eq!(ipv4_only_reach(HostOs::Macos, 32768), Some(HighPort));
         assert_eq!(ipv4_only_reach(HostOs::Windows, 22), Some(NotPassedOn));
+        assert_eq!(
+            ipv4_only_reach(HostOs::Windows, 32768),
+            Some(BridgeHighPort)
+        );
     }
 
     /// An IPv4-only listener Rayfish passes on still needs the firewall;

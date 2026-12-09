@@ -641,6 +641,30 @@ async fn new_client_against_an_old_engine_gets_a_clear_error() {
     );
 }
 
+/// `Bridge` (NW-60): an engine older than the bridge answers Unsupported,
+/// which the client reads as "no bridge" (`None`), not an error.
+#[tokio::test]
+async fn bridge_request_against_an_old_engine_is_none() {
+    let home = TempHome::new().unwrap();
+    let old = old_engine(&home, 1).await;
+    let c = ControlClient::new(home.paths());
+    assert_eq!(c.bridge().await.unwrap(), None);
+    assert_eq!(old.await.unwrap(), [OldRequest::Unknown]);
+}
+
+/// `Bridge` on a current engine: it runs no IPv4 bridge off Windows (nor in
+/// tests) and says so. Windows twin in `engine_pipe.rs`.
+#[tokio::test]
+async fn bridge_request_on_an_engine_without_the_bridge() {
+    let e = TestEngine::start("a").await.unwrap();
+    let s = ControlClient::new(e.paths())
+        .bridge()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!s.running && !s.checked && s.ports.is_empty(), "{s:?}");
+}
+
 #[tokio::test]
 async fn unknown_request_from_a_newer_client_is_unsupported() {
     let e = TestEngine::start("a").await.unwrap();
