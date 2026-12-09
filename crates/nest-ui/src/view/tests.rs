@@ -103,6 +103,8 @@ fn installed() -> LocalFacts {
 fn input(engine: EngineState) -> MenuInput {
     let setup = Setup::detect(engine.overview(), &installed(), false);
     MenuInput {
+        platform: Platform::Mac,
+        webview_missing: false,
         engine,
         setup,
         toggle_busy: false,
@@ -1862,4 +1864,287 @@ fn disabled_rows_have_no_click_action() {
     assert_eq!(m.action("login"), None);
     assert_eq!(m.action("quit"), Some(&Action::Quit));
     assert_eq!(m.action("nope"), None);
+}
+
+// -- Windows (X-WA1) ----------------------------------------------------------
+
+/// `i` as the Windows app builds it: the platform, and no local facts (the
+/// app has no Rayfish service probes on Windows yet, X-WA2).
+fn on_windows(mut i: MenuInput) -> MenuInput {
+    i.platform = Platform::Windows;
+    i.setup = Setup::detect(i.engine.overview(), &LocalFacts::default(), false);
+    i
+}
+
+#[test]
+fn platform_names_this_computer() {
+    assert_eq!(Platform::Mac.this_device(), "This Mac");
+    assert_eq!(Platform::Windows.this_device(), "This PC");
+    let want = if cfg!(windows) {
+        Platform::Windows
+    } else {
+        Platform::Mac
+    };
+    assert_eq!(Platform::current(), want);
+}
+
+#[test]
+fn golden_windows_connected_says_this_pc() {
+    let mut o = home();
+    o.machines[0].conn = Some(Conn::Direct);
+    let i = on_windows(reachable(o));
+    assert_eq!(i.setup, Setup::Ready);
+    let got = text(&i);
+    assert!(
+        got.starts_with(
+            "\
+[x] Nestwork — Connected  => down
+----
+This PC: mbp.home.ray >
+    Copy name  => copy \"mbp.home.ray\"
+    Copy IPv6 address  => copy \"fd00:1::1\"
+----
+"
+        ),
+        "{got}"
+    );
+    assert!(
+        !got.contains("This Mac") && !got.contains("this Mac"),
+        "{got}"
+    );
+    // The same model as macOS apart from the name.
+    let mac = text(&reachable({
+        let mut o = home();
+        o.machines[0].conn = Some(Conn::Direct);
+        o
+    }));
+    assert_eq!(got.replace("This PC", "This Mac"), mac);
+}
+
+#[test]
+fn golden_windows_this_pc_without_a_dns_name() {
+    let mut o = home();
+    o.networks[0].my_hostname = Some("My PC".into());
+    let m = MenuModel::build(&on_windows(reachable(o)));
+    assert_eq!(
+        m.find("this-mac").unwrap().label,
+        "This PC: My PC — fd00:1::1"
+    );
+}
+
+#[test]
+fn golden_windows_standby_says_this_pc() {
+    let mut o = home();
+    o.active = false;
+    let i = on_windows(reachable(o));
+    assert_eq!(i.setup, Setup::Standby);
+    let got = text(&i);
+    assert!(
+        got.starts_with(
+            "\
+[ ] Nestwork — Disconnected  => up
+Standby: mesh traffic off; peers still see this PC  (disabled)
+----
+This PC: mbp.home.ray >
+"
+        ),
+        "{got}"
+    );
+    assert!(
+        got.ends_with(
+            "tooltip: Nestwork — standby (mesh traffic off; peers still see this PC)\n\
+             switch: Nestwork / Disconnected [off]\n"
+        ),
+        "{got}"
+    );
+}
+
+/// No daemon answers: Windows cannot tell "not installed" from "stopped"
+/// (no service facts), says only what it saw, and points at the installer
+/// instead of a setup window.
+#[test]
+fn golden_windows_rayfish_not_answering_points_at_the_installer() {
+    let mut v = view(None);
+    v.ray_error = Some("Rayfish daemon is not running".into());
+    let i = on_windows(input(EngineState::Reachable(v)));
+    assert_eq!(i.setup, Setup::NotInstalled);
+    golden(
+        &i,
+        "\
+[ ] Nestwork — Disconnected  (disabled)  => up
+Rayfish does not answer (it is not installed or not running)  (disabled)
+To install, update or start Rayfish, run the Nestwork installer again with -WithRayfish  (disabled)
+----
+[ ] Open at login  (disabled)  => open at login true
+Nestwork 0.1.0  (disabled)
+Quit Nestwork  => quit
+tooltip: Nestwork — Rayfish not answering
+switch: Nestwork / Disconnected [off] (disabled)
+",
+    );
+    // A stopped service (never detected on Windows today) reads the same.
+    for setup in [Setup::NotRunning, Setup::UnsafeService] {
+        let mut j = i.clone();
+        j.setup = setup;
+        assert_eq!(text(&j), text(&i));
+    }
+}
+
+#[test]
+fn golden_windows_older_rayfish_points_at_the_installer() {
+    let mut o = overview(vec![net(1, "home", "member")], vec![]);
+    o.daemon_version = "0.5.19".into();
+    let i = on_windows(reachable(o));
+    let got = text(&i);
+    assert!(
+        got.starts_with(
+            "\
+[x] Nestwork — Connected  => down
+Rayfish 0.5.19 is older than this Nestwork supports (0.5.21)  (disabled)
+To install, update or start Rayfish, run the Nestwork installer again with -WithRayfish  (disabled)
+----
+This PC: mbp.home.ray >
+"
+        ),
+        "{got}"
+    );
+}
+
+/// Every model state on Windows: no row opens a setup step or Rayfish.app
+/// (both macOS only until X-WA2); Join, Add a device, Approvals and Restart
+/// engine stay.
+#[test]
+fn windows_menu_offers_no_setup_window_or_rayfish_app() {
+    fn opens(rows: &[Row], out: &mut Vec<OpenKind>) {
+        for r in rows {
+            if let Some(Action::Open(k)) = &r.action {
+                out.push(*k);
+            }
+            opens(&r.children, out);
+        }
+    }
+    let mut older = home();
+    older.daemon_version = "0.5.19".into();
+    let mut coordinator = home();
+    coordinator.networks[0].role = "coordinator".into();
+    coordinator.networks[0].pending_requests = 1;
+    let mut cases = vec![
+        on_windows(reachable(home())),
+        on_windows(reachable(older)),
+        on_windows(reachable(coordinator.clone())),
+        on_windows(reachable(overview(vec![], vec![]))),
+        on_windows(input(EngineState::Unreachable {
+            fallback: Ok(coordinator),
+        })),
+        on_windows(input(EngineState::Unreachable {
+            fallback: Err("Rayfish daemon is not running".into()),
+        })),
+    ];
+    for setup in [
+        Setup::NotInstalled,
+        Setup::NotRunning,
+        Setup::UnsafeService,
+        Setup::AppMode,
+        Setup::Problem("x".into()),
+    ] {
+        let mut i = on_windows(reachable(home()));
+        i.setup = setup;
+        cases.push(i);
+    }
+    let mut seen = Vec::new();
+    for i in &cases {
+        let mut kinds = Vec::new();
+        opens(&MenuModel::build(i).rows, &mut kinds);
+        for k in &kinds {
+            assert!(
+                matches!(
+                    k,
+                    OpenKind::JoinNetwork
+                        | OpenKind::AddDevice
+                        | OpenKind::Approvals
+                        | OpenKind::RestartEngine
+                ),
+                "{k:?} offered on Windows:\n{}",
+                text(i)
+            );
+        }
+        seen.extend(kinds);
+    }
+    for k in [
+        OpenKind::JoinNetwork,
+        OpenKind::AddDevice,
+        OpenKind::Approvals,
+        OpenKind::RestartEngine,
+    ] {
+        assert!(seen.contains(&k), "{k:?} never offered");
+    }
+}
+
+/// The app-mode line stays (it is what Rayfish answered), without the
+/// "Open Rayfish" row.
+#[test]
+fn windows_app_mode_has_no_open_rayfish_row() {
+    let mut i = on_windows(reachable(home()));
+    i.setup = Setup::AppMode;
+    let got = text(&i);
+    assert!(
+        got.contains("The Rayfish app manages this connection  (disabled)\n----\nThis PC"),
+        "{got}"
+    );
+    assert!(!got.contains("Open Rayfish"), "{got}");
+    assert!(!got.contains("-WithRayfish"), "{got}");
+}
+
+/// No WebView2 runtime: the tray still works (toggle, copy, restart, quit);
+/// rows that open a window are disabled and one line says why.
+#[test]
+fn golden_windows_without_webview() {
+    let mut o = home();
+    o.networks[0].role = "coordinator".into();
+    o.networks[0].pending_requests = 1;
+    let mut i = on_windows(input(EngineState::Unreachable { fallback: Ok(o) }));
+    i.webview_missing = true;
+    let got = text(&i);
+    assert!(
+        got.contains(
+            "\
+----
+1 waiting for approval…  (disabled)  => open Approvals
+Add a device…  (disabled)  => open AddDevice
+WebView2 runtime needed to open Nestwork's windows  (disabled)
+----
+"
+        ),
+        "{got}"
+    );
+    // Not a window: still enabled.
+    assert!(got.contains("[x] Nestwork — Connected  => down\n"), "{got}");
+    assert!(
+        got.contains("Restart engine  => open RestartEngine\n"),
+        "{got}"
+    );
+    assert!(
+        got.contains("Copy name  => copy \"mbp.home.ray\"\n"),
+        "{got}"
+    );
+    assert!(got.contains("Quit Nestwork  => quit\n"), "{got}");
+
+    // Not on a network: Join is disabled too.
+    let mut j = on_windows(reachable(overview(vec![], vec![])));
+    j.webview_missing = true;
+    let m = MenuModel::build(&j);
+    assert_eq!(m.action("add"), None);
+    assert!(m.find("add").is_some_and(|r| !r.enabled));
+    assert_eq!(m.find("webview").unwrap().label, WEBVIEW_MISSING);
+
+    // Rayfish not answering, no network rows: the line is still there.
+    let mut v = view(None);
+    v.ray_error = Some("Rayfish daemon is not running".into());
+    let mut k = on_windows(input(EngineState::Reachable(v)));
+    k.webview_missing = true;
+    assert!(MenuModel::build(&k).find("webview").is_some());
+
+    // With a runtime: no such line.
+    i.webview_missing = false;
+    assert!(MenuModel::build(&i).find("webview").is_none());
 }

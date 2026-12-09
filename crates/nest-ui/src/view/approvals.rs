@@ -263,9 +263,10 @@ pub fn ray_list(
 ) -> RayList {
     if networks.is_empty() {
         return RayList {
-            message: Some(
-                "This Mac coordinates no network, so no join requests come here.".to_owned(),
-            ),
+            message: Some(format!(
+                "{} coordinates no network, so no join requests come here.",
+                super::Platform::current().this_device()
+            )),
             networks: Vec::new(),
             more: None,
         };
