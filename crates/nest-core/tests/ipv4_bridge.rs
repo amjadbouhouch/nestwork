@@ -5,12 +5,13 @@
 //! Rayfish's state (`RaySource`), on Windows only.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nest_core::services::bridge::BridgeStatus;
 use nest_core::services::bridge::run::{self, BridgeHandle, Options, Snapshot, Source};
+use nest_core::services::bridge::winfw::{BlockRule, Rules};
 use nest_core::services::{Service, classify};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -20,16 +21,22 @@ use tokio_util::sync::CancellationToken;
 /// condition holds.
 const DEADLINE: Duration = Duration::from_secs(15);
 
-/// A [`Source`] whose answer the test sets.
+/// A [`Source`] whose answer the test sets; it panics once told to.
 #[derive(Clone)]
-struct TestSource(Arc<Mutex<Result<Snapshot, String>>>);
+struct TestSource {
+    snap: Arc<Mutex<Result<Snapshot, String>>>,
+    panic: Arc<AtomicBool>,
+}
 
 impl TestSource {
     fn new(snap: Snapshot) -> Self {
-        Self(Arc::new(Mutex::new(Ok(snap))))
+        Self {
+            snap: Arc::new(Mutex::new(Ok(snap))),
+            panic: Arc::default(),
+        }
     }
     fn set(&self, snap: Result<Snapshot, String>) {
-        *self.0.lock().unwrap() = snap;
+        *self.snap.lock().unwrap() = snap;
     }
 }
 
@@ -38,7 +45,11 @@ impl Source for TestSource {
         &self,
         _held: &std::collections::BTreeSet<SocketAddr>,
     ) -> Result<Snapshot, String> {
-        self.0.lock().unwrap().clone()
+        assert!(
+            !self.panic.load(Ordering::SeqCst),
+            "test source told to panic"
+        );
+        self.snap.lock().unwrap().clone()
     }
 }
 
@@ -114,6 +125,7 @@ fn snapshot(ports: &[u16]) -> Snapshot {
         open_addrs: vec![Ipv6Addr::LOCALHOST],
         mesh_addrs: vec![Ipv6Addr::LOCALHOST],
         services: ports.iter().map(|p| v4_only(*p)).collect(),
+        firewall: Some(Rules::none()),
         upstream: Some(Ipv4Addr::LOCALHOST),
         ..Snapshot::default()
     }
@@ -281,6 +293,15 @@ async fn off_failed_or_no_ipv4_bridges_nothing() {
     let s = until(&r, "no ipv4", |s| !s.failed && !s.host_ipv4).await;
     assert!(s.ports.is_empty(), "{s:?}");
     refused(e.port).await;
+
+    // Rayfish on standby: nothing, even with an open address reported.
+    source.set(Ok(Snapshot {
+        standby: true,
+        ..snapshot(&[e.port])
+    }));
+    let s = until(&r, "standby", |s| s.standby).await;
+    assert!(s.ports.is_empty() && s.open_addrs.is_empty(), "{s:?}");
+    refused(e.port).await;
     r.cancel.cancel();
 }
 
@@ -443,4 +464,158 @@ async fn cancel_closes_everything() {
         .unwrap();
     closed(&mut c).await;
     refused(e.port).await;
+}
+
+/// I4: the check loop panics: its listeners and connections close anyway,
+/// and the status says the bridge stopped.
+#[tokio::test]
+async fn a_panic_closes_everything() {
+    let e = echo().await;
+    let source = TestSource::new(snapshot(&[e.port]));
+    let r = start(&source, test_options());
+    until(&r, "bridged", bridged(e.port)).await;
+    let mut c = dial(e.port).await.unwrap();
+    round_trip(&mut c, b"x").await;
+    source.panic.store(true, Ordering::SeqCst);
+    r.handle.rescan();
+    let ended = tokio::time::timeout(DEADLINE, r.task).await.expect("ends");
+    assert!(ended.unwrap_err().is_panic());
+    let s = r.handle.status();
+    assert!(s.running && s.stopped && s.ports.is_empty(), "{s:?}");
+    closed(&mut c).await;
+    refused(e.port).await;
+}
+
+/// J1: one peer address gets at most its limit; a connection past it is
+/// closed at once, and the next one is carried once one ends.
+#[tokio::test]
+async fn per_peer_limit_closes() {
+    let e = echo().await;
+    let source = TestSource::new(snapshot(&[e.port]));
+    let r = start(
+        &source,
+        Options {
+            max_connections_per_peer: 1,
+            ..test_options()
+        },
+    );
+    until(&r, "bridged", bridged(e.port)).await;
+    let mut first = dial(e.port).await.unwrap();
+    round_trip(&mut first, b"1").await;
+    let mut second = dial(e.port).await.unwrap();
+    closed(&mut second).await;
+    assert_eq!(e.accepted.load(Ordering::SeqCst), 1);
+    drop(first);
+    // The slot frees once the bridge sees the first one end.
+    let start = Instant::now();
+    loop {
+        let mut third = dial(e.port).await.unwrap();
+        third.write_all(b"3").await.unwrap();
+        let mut one = [0u8; 1];
+        if let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_millis(500), third.read_exact(&mut one)).await
+        {
+            assert_eq!(&one, b"3");
+            break;
+        }
+        assert!(start.elapsed() < DEADLINE, "per-peer slot never freed");
+    }
+    r.cancel.cancel();
+}
+
+/// I1: unknown Windows Firewall rules bridge nothing; a block rule for the
+/// port stops it from being bridged (and closes a bridged one).
+#[tokio::test]
+async fn windows_firewall_unknown_or_blocking_bridges_nothing() {
+    let e = echo().await;
+    let source = TestSource::new(Snapshot {
+        firewall: None,
+        ..snapshot(&[e.port])
+    });
+    let r = start(&source, test_options());
+    let s = until(&r, "firewall unknown", |s| s.firewall_unknown).await;
+    assert!(s.ports.is_empty(), "{s:?}");
+    refused(e.port).await;
+
+    source.set(Ok(snapshot(&[e.port])));
+    until(&r, "bridged", bridged(e.port)).await;
+    let mut c = dial(e.port).await.unwrap();
+    round_trip(&mut c, b"x").await;
+
+    let blocking = Rules {
+        private_on: true,
+        block_all: false,
+        rules: vec![BlockRule {
+            protocol: 6,
+            local_ports: e.port.to_string(),
+            profiles: 2,
+            program: String::new(),
+        }],
+    };
+    source.set(Ok(Snapshot {
+        firewall: Some(blocking),
+        ..snapshot(&[e.port])
+    }));
+    let s = until(&r, "blocked", |s| s.firewall_blocked == vec![e.port]).await;
+    assert!(!s.bridges(e.port));
+    closed(&mut c).await;
+    refused(e.port).await;
+    r.cancel.cancel();
+}
+
+/// I3: an address this machine no longer has (here TEST-NET-1) cannot be
+/// bound, so the connection closes at once: nothing is sent towards it.
+#[tokio::test]
+async fn a_gone_host_address_closes_at_once() {
+    let e = echo().await;
+    let source = TestSource::new(Snapshot {
+        upstream: Some("192.0.2.1".parse().unwrap()),
+        ..snapshot(&[e.port])
+    });
+    let r = start(&source, test_options());
+    until(&r, "bridged", bridged(e.port)).await;
+    let mut c = dial(e.port).await.unwrap();
+    let at = Instant::now();
+    closed(&mut c).await;
+    // Well under the 10 s connect timeout.
+    assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
+    r.cancel.cancel();
+}
+
+/// I5: both directions move on their own. The program pushes data the
+/// client does not read yet; the client's own bytes still reach it.
+#[tokio::test]
+async fn directions_do_not_wait_for_each_other() {
+    let l = low_port_listener().await;
+    let port = l.local_addr().unwrap().port();
+    let (got_tx, got_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (s, _) = l.accept().await.unwrap();
+        let (mut rd, mut wr) = s.into_split();
+        tokio::spawn(async move {
+            let chunk = vec![7u8; 64 * 1024];
+            // Far more than every buffer on the way can hold.
+            for _ in 0..1024 {
+                if wr.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut buf = [0u8; 4];
+        if rd.read_exact(&mut buf).await.is_ok() && &buf == b"ping" {
+            let _ = got_tx.send(());
+        }
+    });
+    let source = TestSource::new(snapshot(&[port]));
+    let r = start(&source, test_options());
+    until(&r, "bridged", bridged(port)).await;
+    let mut c = dial(port).await.unwrap();
+    // Let the program fill the buffers towards us.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    c.write_all(b"ping").await.unwrap();
+    tokio::time::timeout(DEADLINE, got_rx)
+        .await
+        .expect("the program got our bytes while its own were stuck")
+        .unwrap();
+    r.cancel.cancel();
 }

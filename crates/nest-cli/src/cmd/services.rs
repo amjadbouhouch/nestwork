@@ -28,7 +28,7 @@ use nest_core::ray::Overview;
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{FirewallList, FirewallRule, RESERVED_NETWORK_NAME, RayAdmin};
 use nest_core::services::bridge::{self, BridgeView};
-use nest_core::services::{self, Bind, HostOs, Ipv4Only, Reach, RemoteService, Service};
+use nest_core::services::{self, Bind, HostOs, Ipv4Only, Reach, RemoteService, ScanSkip, Service};
 
 /// List listening services on this machine or a peer
 ///
@@ -65,14 +65,9 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let os = HostOs::current();
-    let bridge = match os {
+    let (bridge, skip) = match os {
         HostOs::Windows => ask_bridge().await,
-        HostOs::Linux | HostOs::Macos => BridgeView::NotAsked,
-    };
-    // The bridge's own listeners are not services of this machine.
-    let skip = match &bridge {
-        BridgeView::Engine(s) => s.sockets(),
-        _ => Default::default(),
+        HostOs::Linux | HostOs::Macos => (BridgeView::NotAsked, ScanSkip::default()),
     };
     let services = services::scan_except(&skip).await?;
     let admin = RayAdmin::from_env();
@@ -102,20 +97,28 @@ const BRIDGE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The engine's IPv4 bridge (Windows): its state, [`BridgeView::NoEngine`]
 /// when no engine runs or it is older than the bridge, else
-/// [`BridgeView::Unknown`].
-async fn ask_bridge() -> BridgeView {
+/// [`BridgeView::Unknown`]; and the listeners the scan leaves out (the
+/// bridge's own, which are not services of this machine): the sockets the
+/// engine reports, and every mesh-address listener of the engine's process
+/// (from its pipe record), so they stay out when it cannot be asked.
+async fn ask_bridge() -> (BridgeView, ScanSkip) {
     let Ok(paths) = Paths::from_env() else {
-        return BridgeView::Unknown;
+        return (BridgeView::Unknown, ScanSkip::default());
     };
-    match ControlClient::new(&paths)
-        .with_reply_timeout(BRIDGE_TIMEOUT)
-        .bridge()
-        .await
-    {
+    let client = ControlClient::new(&paths).with_reply_timeout(BRIDGE_TIMEOUT);
+    let view = match client.bridge().await {
         Ok(Some(status)) => BridgeView::Engine(status),
         Ok(None) | Err(NestError::EngineUnavailable { .. }) => BridgeView::NoEngine,
         Err(_) => BridgeView::Unknown,
-    }
+    };
+    let skip = ScanSkip {
+        sockets: match &view {
+            BridgeView::Engine(s) => s.sockets(),
+            _ => Default::default(),
+        },
+        engine_pid: client.engine_pid().await,
+    };
+    (view, skip)
 }
 
 fn addr_text(addrs: &[IpAddr]) -> String {
@@ -263,6 +266,9 @@ fn mesh_text(reach: &Reach, overview: &Overview, fw: &FirewallList) -> String {
         Reach::LoopbackOnly => "no (loopback only)".into(),
         Reach::OtherAddress => "no (not on a mesh address)".into(),
         Reach::Ipv4Only(Ipv4Only::EngineUnknown) => "? (IPv4 only)".into(),
+        Reach::Ipv4Only(Ipv4Only::FirewallBlocks) => {
+            "no (Windows Firewall blocks this program)".into()
+        }
         Reach::Ipv4Only(_) => "no (IPv4 only)".into(),
         Reach::Bridged => "yes (bridged by Nestwork)".into(),
     }
@@ -292,6 +298,10 @@ pub(crate) fn ipv4_only_reason(why: Ipv4Only) -> String {
         Ipv4Only::EngineUnknown => {
             format!("Nestwork could not ask its engine whether it passes {V4} on to your machines.")
         }
+        Ipv4Only::Stopped => format!(
+            "Nestwork's engine stopped passing {V4} on to your machines after an error (its log \
+             says more); it starts again with the engine."
+        ),
         Ipv4Only::BridgeOff => format!(
             "Nestwork does not pass {V4} on to your machines: `{}` is `false` under `[{}]` in \
              config.toml, or config.toml cannot be read.",
@@ -302,10 +312,31 @@ pub(crate) fn ipv4_only_reason(why: Ipv4Only) -> String {
             "Nestwork's engine could not read Rayfish or the listening ports at its last \
              check, so it passes no {V4} on to your machines."
         ),
+        Ipv4Only::Standby => format!(
+            "Nestwork passes {V4} on to your machines only while Rayfish is connected, and it is \
+             on standby."
+        ),
         Ipv4Only::NoOpenNetwork => format!(
             "Nestwork passes {V4} on to your machines only on open networks, and none of this \
              machine's networks is open (`nestwork open <network>`)."
         ),
+        Ipv4Only::Reserved => format!(
+            "Nestwork does not pass {V4} on to your machines on ports reserved for Rayfish's mesh \
+             SSH."
+        ),
+        Ipv4Only::SpecificIpv4 => format!(
+            "Nestwork does not pass {V4} on to your machines on a port where a program also \
+             listens on one of this machine's own IPv4 addresses."
+        ),
+        Ipv4Only::FirewallUnknown => format!(
+            "Nestwork passes {V4} on to your machines only once it has read Windows Firewall's \
+             rules, and it could not read them (yet)."
+        ),
+        Ipv4Only::FirewallBlocks => {
+            "Windows Firewall blocks this program on private networks, and Nestwork treats your \
+             machines like a private network, so it does not pass the program on to them."
+                .into()
+        }
         Ipv4Only::NoHostIpv4 => format!(
             "Nestwork passes {V4} on to your machines at this machine's IPv4 address, and it \
              found none it can use."
@@ -320,8 +351,8 @@ pub(crate) fn ipv4_only_reason(why: Ipv4Only) -> String {
                 .into()
         }
         Ipv4Only::NotYet => format!(
-            "Nestwork's engine checks for {V4} every {} seconds and has not passed this one on \
-             yet.",
+            "Nestwork's engine checks for {V4} again {} seconds after each check ends and has not \
+             passed this one on yet.",
             bridge::RESCAN_INTERVAL.as_secs()
         ),
     }
@@ -343,10 +374,18 @@ fn ipv4_only_hint(rows: &[(&Service, Ipv4Only)]) -> Option<String> {
         (1, None) => "this program".to_owned(),
         _ => "these programs".to_owned(),
     };
+    let fix = match why {
+        // Listening on `::` too would not help: Windows Firewall filters
+        // that listener for the mesh itself.
+        Ipv4Only::FirewallBlocks => format!(
+            "If your machines should reach {program}, remove the inbound rule that blocks it in \
+             Windows Firewall (wf.msc)"
+        ),
+        _ => ipv4_only_fix(&program),
+    };
     Some(format!(
-        "{} {}, then check again.",
-        ipv4_only_reason(*why),
-        ipv4_only_fix(&program)
+        "{} {fix}, then check again.",
+        ipv4_only_reason(*why)
     ))
 }
 
@@ -932,8 +971,8 @@ mod tests {
         assert!(
             out.contains(
                 "\nNestwork's engine checks for programs that listen on IPv4 only (0.0.0.0) \
-                 every 15 seconds and has not passed this one on yet. Make \"node\" also \
-                 listen on `::` (IPv6), then check again.\n"
+                 again 15 seconds after each check ends and has not passed this one on yet. \
+                 Make \"node\" also listen on `::` (IPv6), then check again.\n"
             ),
             "{out}"
         );
@@ -1030,9 +1069,15 @@ mod tests {
             NotPassedOn,
             NoEngine,
             EngineUnknown,
+            Stopped,
             BridgeOff,
             CheckFailed,
+            Standby,
             NoOpenNetwork,
+            Reserved,
+            SpecificIpv4,
+            FirewallUnknown,
+            FirewallBlocks,
             NoHostIpv4,
             TooMany,
             CannotListen,
@@ -1041,7 +1086,35 @@ mod tests {
             let text = ipv4_only_reason(why);
             assert!(text.ends_with('.'), "{why:?}: {text}");
             assert_eq!(text.contains("Rayfish does not"), why == HighPort, "{text}");
+            // No promise of a time the code does not keep.
+            assert!(!text.contains("within"), "{text}");
         }
+        assert!(ipv4_only_reason(Reserved).contains("Rayfish's mesh SSH"));
+        assert!(ipv4_only_reason(Standby).contains("standby"));
+    }
+
+    /// A port Windows Firewall blocks: its own MESH words, and the fix is
+    /// the firewall rule, not `::`.
+    #[test]
+    fn windows_firewall_blocked_port() {
+        let o = overview(&["home"]);
+        let f = fw(vec![open_rule("home")]);
+        let status = bridge::BridgeStatus {
+            firewall_blocked: vec![8000],
+            ..bridging(&[])
+        };
+        let out = render_local(
+            &[v4_only(8000, Some("python"))],
+            Some((&o, &f)),
+            HostOs::Windows,
+            &BridgeView::Engine(status),
+        );
+        assert!(
+            out.contains("no (Windows Firewall blocks this program)"),
+            "{out}"
+        );
+        assert!(out.contains("wf.msc"), "{out}");
+        assert!(!out.contains("listen on `::`"), "{out}");
     }
 
     /// Linux and macOS: Rayfish passes an IPv4-only program on below port

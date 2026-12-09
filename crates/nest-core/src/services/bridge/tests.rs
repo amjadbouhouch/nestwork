@@ -156,6 +156,20 @@ fn listens_only_on_open_networks_mesh_addresses() {
     assert_eq!(open_mesh_addrs(&same, &off), vec![ip6(MESH)]);
 }
 
+/// [`plan`] with Windows Firewall off and no program paths.
+fn plan_open(services: &[Service], mesh: &[Ipv6Addr], reserved: &[u16]) -> Plan {
+    plan(
+        services,
+        &PlanInput {
+            mesh,
+            reserved,
+            firewall: Some(&winfw::Rules::none()),
+            programs: &BTreeMap::new(),
+            max: MAX_PORTS,
+        },
+    )
+}
+
 #[test]
 fn plan_takes_rayfishs_candidates() {
     let mesh = [ip6(MESH)];
@@ -180,19 +194,98 @@ fn plan_takes_rayfishs_candidates() {
     ];
     for (port, addrs, want) in cases {
         let s = listening(port, addrs);
-        let p = plan(&[s], &mesh, &reserved, MAX_PORTS);
+        let p = plan_open(&[s], &mesh, &reserved);
         assert_eq!(p.ports.contains(&port), want, "{port} {addrs:?}");
         assert!(p.too_many.is_empty());
     }
+    // The reserved ones are named as such.
+    let p = plan_open(&[listening(22, &["0.0.0.0"])], &mesh, &reserved);
+    assert_eq!(p.reserved, BTreeSet::from([22]));
     // A wildcard bind without `0.0.0.0` (only `::`) is never one.
     let v6 = listening(9000, &["::"]);
     assert_eq!(v6.bind, Bind::Wildcard);
-    assert!(plan(&[v6], &mesh, &reserved, MAX_PORTS).ports.is_empty());
+    assert!(plan_open(&[v6], &mesh, &reserved).ports.is_empty());
     // Another configured mesh SSH port is skipped instead of 22.
     let ssh = listening(2222, &["0.0.0.0"]);
     let twenty_two = listening(22, &["0.0.0.0"]);
-    let p = plan(&[ssh, twenty_two], &mesh, &reserved_ports(2222), MAX_PORTS);
+    let p = plan_open(&[ssh, twenty_two], &mesh, &reserved_ports(2222));
     assert_eq!(p.ports, BTreeSet::from([22]));
+    assert_eq!(p.reserved, BTreeSet::from([2222]));
+}
+
+/// I2: a port where a program also listens on one of this machine's own
+/// IPv4 addresses is skipped (that listener would get the connections);
+/// loopback alongside `0.0.0.0` is not.
+#[test]
+fn plan_skips_ports_with_a_specific_ipv4_listener() {
+    let mesh = [ip6(MESH)];
+    let lan = listening(8000, &["0.0.0.0", "192.168.1.4"]);
+    let lo = listening(8001, &["0.0.0.0", "127.0.0.1"]);
+    let p = plan_open(&[lan, lo], &mesh, &[]);
+    assert_eq!(p.ports, BTreeSet::from([8001]));
+    assert_eq!(p.specific_ipv4, BTreeSet::from([8000]));
+}
+
+/// I1: Windows Firewall. Unknown rules bridge nothing; a block rule for
+/// the program or the port (Private or every profile) skips the port.
+#[test]
+fn plan_follows_windows_firewall() {
+    let mesh = [ip6(MESH)];
+    let services = [
+        listening(8000, &["0.0.0.0"]),
+        listening(8001, &["0.0.0.0"]),
+        listening(8002, &["0.0.0.0"]),
+    ];
+    let programs = BTreeMap::from([
+        (8000, vec![r"C:\Tools\Blocked.exe".to_owned()]),
+        (8001, vec![r"C:\Tools\fine.exe".to_owned()]),
+        (8002, vec![r"C:\Tools\fine.exe".to_owned()]),
+    ]);
+    let input = |firewall| PlanInput {
+        mesh: &mesh,
+        reserved: &[],
+        firewall,
+        programs: &programs,
+        max: MAX_PORTS,
+    };
+    let unknown = plan(&services, &input(None));
+    assert!(unknown.ports.is_empty() && unknown.firewall_unknown);
+    let rules = winfw::Rules {
+        private_on: true,
+        block_all: false,
+        rules: vec![
+            winfw::BlockRule {
+                protocol: 6,
+                local_ports: "*".into(),
+                profiles: 2,
+                program: r"c:\tools\blocked.exe".into(),
+            },
+            winfw::BlockRule {
+                protocol: 256,
+                local_ports: "8002".into(),
+                profiles: 0x7FFF_FFFF,
+                program: String::new(),
+            },
+        ],
+    };
+    let p = plan(&services, &input(Some(&rules)));
+    assert_eq!(p.ports, BTreeSet::from([8001]));
+    assert_eq!(p.firewall_blocked, BTreeSet::from([8000, 8002]));
+    assert!(!p.firewall_unknown);
+    // The Private profile off: no rule applies.
+    let off = winfw::Rules {
+        private_on: false,
+        ..rules.clone()
+    };
+    assert_eq!(plan(&services, &input(Some(&off))).ports.len(), 3);
+    // "Block all incoming connections": nothing.
+    let all = winfw::Rules {
+        block_all: true,
+        ..rules.clone()
+    };
+    let p = plan(&services, &input(Some(&all)));
+    assert!(p.ports.is_empty());
+    assert_eq!(p.firewall_blocked.len(), 3);
 }
 
 #[test]
@@ -201,13 +294,172 @@ fn plan_caps_ports_lowest_first() {
         .rev()
         .map(|p| listening(p, &["0.0.0.0"]))
         .collect();
-    let p = plan(&services, &[], &[], MAX_PORTS);
+    let p = plan_open(&services, &[], &[]);
     assert_eq!(p.ports.len(), MAX_PORTS);
     assert_eq!(p.ports.first(), Some(&1000));
     assert_eq!(p.ports.last(), Some(&1063));
     assert_eq!(p.too_many, (1064..1070).collect());
 }
 
+fn rule(protocol: u32, ports: &str, profiles: i64, program: &str) -> winfw::BlockRule {
+    winfw::BlockRule {
+        protocol,
+        local_ports: ports.into(),
+        profiles,
+        program: program.into(),
+    }
+}
+
+#[test]
+fn firewall_rule_matching() {
+    use winfw::{Rules, ports_cover, program_matches};
+    // Ports: `*`, lists, ranges; a word covers everything.
+    for (spec, port, want) in [
+        ("*", 80, true),
+        ("", 80, true),
+        ("80", 80, true),
+        ("81", 80, false),
+        ("443, 80", 80, true),
+        ("70-90", 80, true),
+        ("81-90", 80, false),
+        ("RPC", 80, true),
+        ("IPHTTPSIn,8080", 80, true),
+    ] {
+        assert_eq!(ports_cover(spec, port), want, "{spec:?} {port}");
+    }
+    // Programs: case, separators and `\\?\` do not matter.
+    let p = |s: &str| vec![s.to_owned()];
+    assert!(program_matches(r"C:\A\b.exe", &p(r"c:\a\B.EXE")));
+    assert!(program_matches(r"C:\A\b.exe", &p(r"\\?\C:\A\b.exe")));
+    assert!(program_matches(r"C:/A/b.exe", &p(r"C:\A\b.exe")));
+    assert!(!program_matches(r"C:\A\b.exe", &p(r"C:\A\c.exe")));
+    // When in doubt, a rule covers: no rule program, a damaged one, a
+    // listener with no path, or none at all.
+    assert!(program_matches("", &p(r"C:\A\c.exe")));
+    assert!(program_matches(r"C:\A\?.exe", &p(r"C:\A\c.exe")));
+    assert!(program_matches("C:\\A\\\u{fffd}.exe", &p(r"C:\A\c.exe")));
+    assert!(program_matches(r"C:\A\b.exe", &p("")));
+    assert!(program_matches(r"C:\A\b.exe", &[]));
+    // Two programs on one port: one match is enough.
+    assert!(program_matches(
+        r"C:\A\b.exe",
+        &[r"C:\A\c.exe".to_owned(), r"C:\A\b.exe".to_owned()]
+    ));
+
+    let on = |rules| Rules {
+        private_on: true,
+        block_all: false,
+        rules,
+    };
+    let prog = p(r"C:\A\b.exe");
+    // Profile: Private (2), or all; Public (4) or Domain (1) alone do not.
+    assert!(on(vec![rule(6, "*", 2, "")]).blocks(80, &prog));
+    assert!(on(vec![rule(6, "*", 6, "")]).blocks(80, &prog));
+    assert!(on(vec![rule(6, "*", 0x7FFF_FFFF, "")]).blocks(80, &prog));
+    assert!(!on(vec![rule(6, "*", 4, "")]).blocks(80, &prog));
+    assert!(!on(vec![rule(6, "*", 1, "")]).blocks(80, &prog));
+    // Protocol: TCP or any; UDP does not.
+    assert!(on(vec![rule(256, "*", 2, "")]).blocks(80, &prog));
+    assert!(!on(vec![rule(17, "*", 2, "")]).blocks(80, &prog));
+    // Port and program.
+    assert!(!on(vec![rule(6, "81", 2, "")]).blocks(80, &prog));
+    assert!(!on(vec![rule(6, "*", 2, r"C:\other.exe")]).blocks(80, &prog));
+    assert!(!on(vec![]).blocks(80, &prog));
+    assert!(!Rules::none().blocks(80, &prog));
+}
+
+#[test]
+fn firewall_script_output_parses_strictly() {
+    use winfw::parse;
+    let good = "\u{feff}nestwork-bridge-host private=1 blockall=0\r\n\
+                rule\t6\t*\t2\tC:\\A\\b.exe\r\n\
+                rule\t256\t80,443\t2147483647\t\r\n\
+                ipv4 192.168.1.5\r\n\
+                nestwork-bridge-host end\r\n";
+    let (rules, v4) = parse(good).expect("parses");
+    assert!(rules.private_on && !rules.block_all);
+    assert_eq!(
+        rules.rules,
+        vec![
+            rule(6, "*", 2, r"C:\A\b.exe"),
+            rule(256, "80,443", 0x7FFF_FFFF, "")
+        ]
+    );
+    assert_eq!(v4, Some("192.168.1.5".parse().unwrap()));
+    // No address, or one the bridge must not use.
+    let with = |v4: &str| {
+        format!("nestwork-bridge-host private=0 blockall=1\nipv4 {v4}\nnestwork-bridge-host end\n")
+    };
+    let (rules, v4) = parse(&with("none")).unwrap();
+    assert!(!rules.private_on && rules.block_all && v4.is_none());
+    assert_eq!(parse(&with("127.0.0.1")).unwrap().1, None);
+    assert_eq!(parse(&with("169.254.3.3")).unwrap().1, None);
+    // Anything incomplete or unexpected: unknown.
+    for bad in [
+        "",
+        "nestwork-bridge-host private=1 blockall=0\nipv4 none\n",
+        "nestwork-bridge-host private=2 blockall=0\nipv4 none\nnestwork-bridge-host end\n",
+        "other private=1 blockall=0\nipv4 none\nnestwork-bridge-host end\n",
+        "nestwork-bridge-host private=1 blockall=0\nnestwork-bridge-host end\n",
+        "nestwork-bridge-host private=1 blockall=0\nrule\tx\t*\t2\t\nipv4 none\nnestwork-bridge-host end\n",
+        "nestwork-bridge-host private=1 blockall=0\nrule\t6\t*\t2\nipv4 none\nnestwork-bridge-host end\n",
+        "nestwork-bridge-host private=1 blockall=0\nipv4 none\nrule\t6\t*\t2\t\nnestwork-bridge-host end\n",
+        "nestwork-bridge-host private=1 blockall=0\nipv4 none\nipv4 none\nnestwork-bridge-host end\n",
+        "nestwork-bridge-host private=1 blockall=0\nipv4 none\nnestwork-bridge-host end\nmore\n",
+        "nestwork-bridge-host private=1 blockall=0\nError: access denied\nipv4 none\nnestwork-bridge-host end\n",
+    ] {
+        assert_eq!(parse(bad), None, "{bad:?}");
+    }
+}
+
+/// The script is fixed text: read-only calls only, no socket.
+#[test]
+fn firewall_script_is_read_only() {
+    let s = winfw::SCRIPT;
+    for word in [
+        "Set-",
+        "New-NetFirewall",
+        "Remove-",
+        "Add-",
+        "Enable-",
+        "Disable-",
+    ] {
+        assert!(!s.contains(word), "{word}");
+    }
+    assert!(!s.contains("Socket") && !s.contains("Connect"));
+    assert!(s.contains("Find-NetRoute"));
+}
+
+/// J3: the scan leaves out the bridge's sockets, and the engine's own
+/// mesh-address listeners, never anything else of the engine.
+#[test]
+fn scan_skip_leaves_out_the_bridge_only() {
+    use crate::services::{Listening, ScanSkip};
+    let l = |ip: &str, port: u16, pid: u32| Listening {
+        socket: SocketAddr::new(ip.parse().unwrap(), port),
+        pid,
+        name: "x".into(),
+        path: String::new(),
+    };
+    let by_socket = ScanSkip {
+        sockets: BTreeSet::from([SocketAddr::new(IpAddr::V6(ip6(MESH)), 8000)]),
+        engine_pid: None,
+    };
+    assert!(by_socket.skips(&l(MESH, 8000, 1)));
+    assert!(!by_socket.skips(&l(MESH, 8001, 1)));
+    assert!(!by_socket.skips(&l("0.0.0.0", 8000, 1)));
+    let by_pid = ScanSkip {
+        sockets: BTreeSet::new(),
+        engine_pid: Some(7),
+    };
+    assert!(by_pid.skips(&l(MESH, 8000, 7)));
+    assert!(by_pid.skips(&l(MESH2, 9, 7)));
+    assert!(!by_pid.skips(&l(MESH, 8000, 8)));
+    assert!(!by_pid.skips(&l("127.0.0.1", 8000, 7)));
+    assert!(!by_pid.skips(&l("::1", 8000, 7)));
+    assert!(!by_pid.skips(&l("::", 8000, 7)));
+    assert!(!ScanSkip::default().skips(&l(MESH, 8000, 7)));
+}
 #[test]
 fn host_address_is_never_loopback() {
     for no in [
@@ -296,6 +548,41 @@ fn not_bridged_reasons() {
         ..running(&[])
     };
     assert_eq!(not_bridged(&e(busy), 80), Some(W::CannotListen));
+    let stopped = BridgeStatus {
+        stopped: true,
+        ..running(&[80])
+    };
+    assert_eq!(not_bridged(&e(stopped), 80), Some(W::Stopped));
+    let standby = BridgeStatus {
+        standby: true,
+        open_addrs: vec![],
+        ..running(&[])
+    };
+    assert_eq!(not_bridged(&e(standby), 80), Some(W::Standby));
+    let reserved = BridgeStatus {
+        reserved: vec![80],
+        ..running(&[])
+    };
+    assert_eq!(not_bridged(&e(reserved), 80), Some(W::Reserved));
+    let lan = BridgeStatus {
+        specific_ipv4: vec![80],
+        ..running(&[])
+    };
+    assert_eq!(not_bridged(&e(lan), 80), Some(W::SpecificIpv4));
+    let unknown = BridgeStatus {
+        firewall_unknown: true,
+        ..running(&[])
+    };
+    assert_eq!(not_bridged(&e(unknown), 80), Some(W::FirewallUnknown));
+    let blocked = BridgeStatus {
+        firewall_blocked: vec![80],
+        ..running(&[])
+    };
+    assert_eq!(
+        not_bridged(&e(blocked.clone()), 80),
+        Some(W::FirewallBlocks)
+    );
+    assert_eq!(not_bridged(&e(blocked), 81), Some(W::NotYet));
     // A port entry with no address bridges nothing.
     let empty = BridgeStatus {
         ports: vec![BridgedPort {
@@ -373,6 +660,12 @@ fn status_wire_round_trip_and_older_shape() {
     let s = BridgeStatus {
         too_many: vec![9000],
         cannot_listen: vec![9001],
+        reserved: vec![22],
+        specific_ipv4: vec![9002],
+        firewall_blocked: vec![9003],
+        firewall_unknown: true,
+        standby: true,
+        stopped: true,
         ..running(&[80, 8080])
     };
     let back: BridgeStatus = decode(&encode(&s).unwrap()).unwrap();
@@ -390,4 +683,17 @@ fn status_wire_round_trip_and_older_shape() {
         ])
     );
     assert!(s.bridges(80) && !s.bridges(9000));
+}
+
+/// I3: the outbound socket is bound to the host address first; an address
+/// this machine does not have fails there, before anything is sent.
+#[tokio::test]
+async fn outbound_binds_the_host_address_first() {
+    let s = run::outbound(std::net::Ipv4Addr::LOCALHOST).expect("loopback binds");
+    assert_eq!(
+        s.local_addr().unwrap().ip(),
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
+    // TEST-NET-1: never one of this machine's addresses.
+    assert!(run::outbound("192.0.2.1".parse().unwrap()).is_err());
 }

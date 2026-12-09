@@ -38,43 +38,72 @@ not pass it on now), and a line under the table says why and to make it also lis
 ### IPv4-only programs on Windows
 
 Rayfish does not pass connections on to IPv4-only programs on Windows. Nestwork's engine does it
-there instead, with the same rules as Rayfish on Linux and macOS. The engine runs in the Nestwork
-app and in `nestwork daemon`.
+there instead. The engine runs in the Nestwork app and in `nestwork daemon`.
 
-Every 15 seconds the engine looks for TCP ports where:
+These of its rules are the ones Rayfish follows on Linux and macOS:
 
-- a program listens on `0.0.0.0` (all IPv4 addresses);
-- nothing listens on `::` or on this machine's mesh address on the same port;
+- TCP only;
+- a program listens on `0.0.0.0` (all IPv4 addresses) on the port, and nothing listens on `::` or
+  on this machine's mesh address on that port;
 - the port is below 32768;
-- the port is not Rayfish's mesh SSH port (from `ray firewall ssh`, 22 by default) or 30022.
+- the port is not Rayfish's mesh SSH port (from `ray firewall ssh`, 22 by default) or 30022;
+- each connection goes on to the program at this machine's own IPv4 address, never `127.0.0.1`.
 
-For each such port, the engine listens on the same port on this machine's mesh address, on each
-network that is open (`nestwork status` says `open` in the ACCESS column). It does not listen on
-`::` or on any other address. A closed network gets nothing. Each connection goes on to the
-program at this machine's own IPv4 address: the one Windows uses for its default route, not
-`127.0.0.1`. So the program does not see your machines as local clients. Without such an address,
-the engine passes nothing on.
+Nestwork adds these:
+
+- only on networks that are open (`nestwork status` says `open` in the ACCESS column), and not
+  while Rayfish is on standby;
+- the engine listens only on this machine's mesh address on each open network, never on `::` or
+  any other address; a closed network gets nothing;
+- not a port where a program also listens on one of this machine's own IPv4 addresses (such as
+  `192.168.1.4`): that program, not the one on `0.0.0.0`, would get the connections;
+- Windows Firewall: your machines are treated like a Private network. A program Windows Firewall
+  blocks there is not passed on (see below);
+- only while the `ipv4_bridge` setting is on (see the end of this section).
+
+The engine checks again 15 seconds after each check ends, so a change shows up after up to about
+30 seconds. It reads Windows Firewall's rules and this machine's IPv4 address at most once a minute,
+so a firewall rule or address change can take up to about a minute and a half.
+
+Each connection goes on to the program at the IPv4 address Windows uses for its default route.
+So the program sees the connection come from this machine's own LAN address (not from
+`127.0.0.1`, and not from your other machine). Without such an address, the engine passes nothing
+on. If the address goes away, new connections are closed at once.
 
 A program that listens only on `127.0.0.1` stays private: the engine never passes it on.
 
 When the program stops, or starts to listen on `::` too, or the network is closed, the engine stops
-listening on that port within 15 seconds and closes the connections it carried. It writes one log
+listening on that port at its next check and closes the connections it carried. It writes one log
 line each time it starts or stops passing a port on (the port number only).
 
-Limits: at most 64 ports (the lowest), 64 connections at once on one port (more wait), 256
-connections at once on all ports (more are closed), and a connection that carries no data for an
-hour is closed.
+Limits: at most 64 ports (the lowest); 64 connections at once on one port, counted over all its
+mesh addresses (more wait); 32 connections at once from one of your machines' mesh addresses, over
+all ports (more are closed); 256 connections at once on all ports (more are closed); and a
+connection that carries no data either way for an hour is closed.
 
 While the engine passes a port on, a program that wants to listen on `::` on that port may find
-it in use. Stop the program, wait 15 seconds (the engine lets the port go), and start it again.
+it in use. Stop the program, wait up to 30 seconds (the engine lets the port go), and start it
+again.
 
-Rayfish's firewall still decides who gets in: the engine does not get around it. Windows Firewall
-applies too (section 6). If Windows asks whether to let Nestwork accept connections, choose
-**Allow**: a block rule for Nestwork stops these connections.
+Rayfish's firewall still decides who gets in: the engine does not get around it.
+
+**Windows Firewall.** The engine's connection to the program stays on this machine, so Windows
+Firewall does not see it. The engine therefore checks Windows Firewall itself: your machines are
+treated like a Private network, and a program Windows Firewall blocks there is not passed on.
+A port is not passed on when, for the Private profile, Windows Firewall is on and either blocks
+all incoming connections, or has an enabled inbound block rule for TCP that covers the port and
+the program (a rule for every program, or for the program's path). When in doubt (a rule limited
+to some addresses or interfaces, a port word Nestwork does not read, a program whose path Windows
+does not show), the rule counts as blocking. Until the engine has read the rules, or when it cannot,
+it passes nothing on. `nestwork services` says `no (Windows Firewall blocks this program)` for such
+a port. To pass it on, remove the block rule in Windows Defender Firewall with Advanced Security
+(`wf.msc`, Inbound Rules). If Windows asks whether to let Nestwork accept connections, choose
+**Allow**: a block rule for Nestwork stops these connections too (section 6).
 
 `nestwork services` shows such a port as `yes (bridged by Nestwork)` in the MESH column while the
-engine passes it on. If not, the column says `no (IPv4 only)` and a line under the table says why:
-for example, no network is open, no engine runs, or the engine checks again in a few seconds.
+engine passes it on. If not, the column says `no (IPv4 only)` (or the Windows Firewall text above)
+and a line under the table says why: for example, no network is open, Rayfish is on standby, the
+port is reserved for Rayfish's mesh SSH, no engine runs, or the engine has not checked again yet.
 
 To turn this off, add this to `%USERPROFILE%\.nestwork\config.toml`:
 
@@ -83,10 +112,10 @@ To turn this off, add this to `%USERPROFILE%\.nestwork\config.toml`:
 ipv4_bridge = false
 ```
 
-The engine reads the setting at each check, within 15 seconds; you do not have to restart it.
-Remove the line, or set `true`, to turn it on again. If `config.toml` cannot be read or is not valid TOML, or the value
-is not `true` or `false`, the engine passes nothing on and writes why in its log.
-
+The engine reads the setting at each check, so it applies after up to about 30 seconds; you do
+not have to restart it. Remove the line, or set `true`, to turn it on again. If `config.toml`
+cannot be read or is not valid TOML, or the value is not `true` or `false`, the engine passes
+nothing on and writes why in its log.
 A service that listens only on `127.0.0.1` (localhost) stays private. Other machines cannot reach
 it. To use such a service from another machine, run `nestwork forward <machine>:<port>` on that
 other machine.
@@ -236,6 +265,9 @@ other machines can reach each port:
   (§1);
 - `yes (bridged by Nestwork)` (Windows): the service listens on `0.0.0.0` only, and Nestwork's
   engine passes it on (§1);
+- `no (Windows Firewall blocks this program)` (Windows): the service listens on `0.0.0.0` only,
+  and Windows Firewall blocks it on a Private network, so Nestwork's engine does not pass it on
+  (§1);
 - `? (IPv4 only)` (Windows): Nestwork could not ask its engine whether it passes it on.
 
 ## 5. Reach a machine

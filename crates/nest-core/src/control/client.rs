@@ -73,6 +73,31 @@ impl ControlClient {
         }
     }
 
+    /// The engine's process id as its pipe record states it (Windows), read
+    /// without connecting: `nestwork services` leaves that process's
+    /// mesh-address listeners (the IPv4 bridge's) out even when the engine
+    /// cannot be asked. Not proof that the engine still runs. `None` when
+    /// there is no readable record, and on Unix.
+    pub async fn engine_pid(&self) -> Option<u32> {
+        #[cfg(windows)]
+        {
+            use crate::control::transport::pipe::PipeRecord;
+            let run_dir = self.run_dir.clone();
+            let record = self.socket.clone();
+            tokio::task::spawn_blocking(move || {
+                private_fs::check_private_subdir(&run_dir).ok()?;
+                PipeRecord::read(&record).ok().flatten().map(|r| r.pid)
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// Open a checked connection to the engine's pipe. `EngineUnavailable`
     /// when no engine runs (no `run/`, no record, or its pipe is gone).
     #[cfg(windows)]

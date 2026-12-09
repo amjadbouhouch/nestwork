@@ -28,7 +28,7 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `Cargo.toml` | dependency pins (supply chain: `ray-proto` git tag, Tauri, qrcode) |
 | `crates/nest-ui/src/install.rs` | the script root runs; pinned Rayfish binary hashes |
 | `crates/nest-app/src/privileged.rs` | runs that script with administrator privileges |
-| `crates/nest-core/src/services/bridge.rs`, `crates/nest-core/src/services/bridge/run.rs` | Windows IPv4 bridge: listens on the mesh address and passes connections on to local programs; must never expose a loopback-only program, listen off the mesh address, or bridge on a closed network |
+| `crates/nest-core/src/services/bridge.rs`, `crates/nest-core/src/services/bridge/run.rs`, `crates/nest-core/src/services/bridge/winfw.rs` | Windows IPv4 bridge: listens on the mesh address and passes connections on to local programs; must never expose a loopback-only program, listen off the mesh address, bridge on a closed network, or pass on a program Windows Firewall blocks on a Private network (or while its rules are unknown) |
 | `crates/nest-core/src/services/host_fw.rs` | the Windows firewall-rule scripts an elevated PowerShell runs (user, `install.ps1`); spawns read-only checks |
 | `crates/nest-core/examples/windows_rule_*.rs` | print those scripts for the installer |
 | `crates/nest-app/src/commands/**` | webview → Rust boundary (invite codes, approvals) |

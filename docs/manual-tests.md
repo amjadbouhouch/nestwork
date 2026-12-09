@@ -944,8 +944,10 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
   Setup on `win`: `home` is open (20.1); the Nestwork app runs (or `nestwork daemon` in a second
   terminal). `python -m http.server 8001 --bind 0.0.0.0` in another terminal. If Windows asks
   whether Python or Nestwork may use networks, write down that it asked and what you chose
-  (choose **Allow** for Nestwork).
-  Do on `win`, within 15 s: `nestwork services`.
+  (choose **Allow** for both; if a block rule for Python covers the Private profile, 8001 reads
+  `no (Windows Firewall blocks this program)`, see 20.6d).
+  Do on `win`, after up to 30 s (up to 90 s right after the engine starts):
+  `nestwork services`.
   Expect: MESH `yes (bridged by Nestwork)` for 8001, and no IPv4 line under the table. The
   engine's log (`%LOCALAPPDATA%\Nestwork\Logs\engine.log`, or the `nestwork daemon` terminal)
   has one line `ipv4 bridge: port passed on to the mesh` with `port=8001`, and no address of
@@ -960,15 +962,15 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
   `curl -g --max-time 10 'http://[<win mesh address>]:8002/'` gets no answer. Stop the server.
 - [ ] **20.6b Closed network, setting off, `::`.**
   Do on `win`: `python -m http.server 8001 --bind 0.0.0.0` again, check 20.6's `curl` works, then
-  `nestwork close home` and wait 15 s.
+  `nestwork close home` and wait 30 s.
   Expect: the `curl` on `mac` gets no answer; `nestwork services` shows `no (IPv4 only)` for 8001
   and a line that says no network is open; the log has `ipv4 bridge: port no longer passed on`
-  with `port=8001`. Then `nestwork open home`: within 15 s the `curl` works again.
+  with `port=8001`. Then `nestwork open home`: within 30 s the `curl` works again.
   Do: add `[services]` and `ipv4_bridge = false` to `%USERPROFILE%\.nestwork\config.toml`; wait
-  15 s.
+  30 s.
   Expect: the `curl` gets no answer; `nestwork services` says `ipv4_bridge` is `false`. Remove the
-  lines; within 15 s the `curl` works again.
-  Do: stop the server; wait 15 s; `python -m http.server 8001 --bind ::`.
+  lines; within 30 s the `curl` works again.
+  Do: stop the server; wait 30 s; `python -m http.server 8001 --bind ::`.
   Expect: the `curl` on `mac` works; `nestwork services` shows `yes (open to "home")` for 8001
   (the program reaches the mesh itself; the engine stops passing the port on). Stop the server.
 - [ ] **20.6c High port.**
@@ -976,6 +978,16 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
   Expect: `nestwork services` shows `no (IPv4 only)` for 40000 and the line
   `Nestwork does not pass programs that listen on IPv4 only (0.0.0.0) on to your machines on ports from 32768 up. …`.
   The `curl` on `mac` to port 40000 gets no answer. Stop the server.
+- [ ] **20.6d Windows Firewall blocks the program.**
+  Setup on `win`: `python -m http.server 8001 --bind 0.0.0.0`; 20.6's `curl` works.
+  Do: as Administrator, open `wf.msc`, Inbound Rules, New Rule: Program, the path `where python`
+  prints, Block the connection, Private only, name it `nw60 test`. Wait 90 s.
+  Expect: `nestwork services` shows `no (Windows Firewall blocks this program)` for 8001 and a line
+  that says to remove the rule in `wf.msc`; the `curl` on `mac` gets no answer; the engine's log
+  has `Windows Firewall blocks this port's program` with `port=8001`. Then disable the rule (or
+  delete it): within 90 s the `curl` works again. Repeat with the rule for Public only.
+  Expect: the `curl` keeps working (the mesh is treated like a Private network). Delete the rule
+  and stop the server.
 - [ ] **20.7 Windows to Mac.**
   Setup on `mac`: `python3 -m http.server 8000 --bind ::` in a second terminal. If the macOS
   firewall is on and macOS asks, choose **Allow**.

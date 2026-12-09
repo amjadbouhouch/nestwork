@@ -171,7 +171,7 @@ pub enum Ipv4Only {
     /// passes on lower ports only (rf:src/v4bridge.rs:520-523).
     HighPort,
     /// Windows, port [`V4_BRIDGE_PORT_LIMIT`] or higher: Nestwork's bridge
-    /// has the same floor ([`bridge::PORT_LIMIT`]).
+    /// passes on lower ports only ([`bridge::PORT_LIMIT`]).
     BridgeHighPort,
     /// Windows, the bridge not asked (`share`): Nestwork bridges only on
     /// open networks.
@@ -181,13 +181,28 @@ pub enum Ipv4Only {
     NoEngine,
     /// Windows: the engine could not be asked.
     EngineUnknown,
+    /// Windows: the engine's bridge stopped after an error.
+    Stopped,
     /// Windows: `ipv4_bridge = false` (or `config.toml` unreadable).
     BridgeOff,
     /// Windows: the engine's last check could not read Rayfish or the
     /// listening ports.
     CheckFailed,
+    /// Windows: Rayfish is on standby.
+    Standby,
     /// Windows: no network of this machine is open.
     NoOpenNetwork,
+    /// Windows: the port is one of Rayfish's mesh SSH ports
+    /// ([`bridge::reserved_ports`]).
+    Reserved,
+    /// Windows: a program also listens on a specific non-loopback IPv4
+    /// address on this port.
+    SpecificIpv4,
+    /// Windows: Windows Firewall's rules could not be read (yet).
+    FirewallUnknown,
+    /// Windows: an inbound block rule of Windows Firewall stops this
+    /// program (or port) on a Private network.
+    FirewallBlocks,
     /// Windows: this machine has no IPv4 address to pass connections on to.
     NoHostIpv4,
     /// Windows: more than [`bridge::MAX_PORTS`] ports qualify; this one is
@@ -284,17 +299,53 @@ static SCAN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// TCP listeners on this machine, one [`Service`] per port, sorted by port.
 /// Runs the OS query on a blocking thread.
 pub async fn scan() -> Result<Vec<Service>> {
-    scan_except(&BTreeSet::new()).await
+    scan_except(&ScanSkip::default()).await
 }
 
-/// [`scan`] without the listeners bound exactly to one of `skip` (the IPv4
-/// bridge's own, [`bridge::BridgeStatus::sockets`]): they are left out
-/// before ports are merged, so neither their address nor their process
-/// shows.
-pub async fn scan_except(skip: &BTreeSet<SocketAddr>) -> Result<Vec<Service>> {
+/// One TCP socket in `LISTEN`, as the OS reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listening {
+    pub socket: SocketAddr,
+    pub pid: u32,
+    /// The process name (raw: [`classify`] cleans it).
+    pub name: String,
+    /// The executable's path; empty when the OS does not show it to this
+    /// user.
+    pub path: String,
+}
+
+/// Listeners a scan leaves out: the IPv4 bridge's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanSkip {
+    /// Exact `(address, port)` pairs ([`bridge::BridgeStatus::sockets`]).
+    pub sockets: BTreeSet<SocketAddr>,
+    /// The engine's process id: its listeners on a mesh address (`200::/7`)
+    /// are the bridge's. Only mesh-address listeners of this process are
+    /// left out, never another of its sockets.
+    pub engine_pid: Option<u32>,
+}
+
+impl ScanSkip {
+    /// Whether `l` is one of the bridge's own listeners.
+    pub fn skips(&self, l: &Listening) -> bool {
+        // Address and port only (no IPv6 scope or flow).
+        if self
+            .sockets
+            .contains(&SocketAddr::new(l.socket.ip(), l.socket.port()))
+        {
+            return true;
+        }
+        self.engine_pid == Some(l.pid)
+            && matches!(l.socket.ip(), IpAddr::V6(v6) if bridge::is_mesh_addr(v6))
+    }
+}
+
+/// Every TCP listener on this machine but those `skip` names. Runs the OS
+/// query on a blocking thread, one scan at a time.
+pub async fn listening(skip: &ScanSkip) -> Result<Vec<Listening>> {
     let skip = skip.clone();
     let _one = SCAN.lock().await;
-    let sockets = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         // The listeners error is a non-Send Box<dyn Error>: make it text here.
         listeners::get_all()
             .map(|all| {
@@ -302,10 +353,14 @@ pub async fn scan_except(skip: &BTreeSet<SocketAddr>) -> Result<Vec<Service>> {
                     .filter(|l| {
                         l.protocol == listeners::Protocol::TCP
                             && l.state == listeners::SocketState::Listen
-                            // Address and port only (no IPv6 scope or flow).
-                            && !skip.contains(&SocketAddr::new(l.socket.ip(), l.socket.port()))
                     })
-                    .map(|l| (l.socket, Some(l.process.name)))
+                    .map(|l| Listening {
+                        socket: l.socket,
+                        pid: l.process.pid,
+                        name: l.process.name,
+                        path: l.process.path,
+                    })
+                    .filter(|l| !skip.skips(l))
                     .collect::<Vec<_>>()
             })
             .map_err(|e| e.to_string())
@@ -317,8 +372,15 @@ pub async fn scan_except(skip: &BTreeSet<SocketAddr>) -> Result<Vec<Service>> {
             "cannot list listening ports: {}",
             clean_name(&why)
         )))
-    })?;
-    Ok(classify(sockets))
+    })
+}
+
+/// [`scan`] without the listeners `skip` names (the IPv4 bridge's own):
+/// they are left out before ports are merged, so neither their address
+/// nor their process shows.
+pub async fn scan_except(skip: &ScanSkip) -> Result<Vec<Service>> {
+    let all = listening(skip).await?;
+    Ok(classify(all.into_iter().map(|l| (l.socket, Some(l.name)))))
 }
 
 // ---------------------------------------------------------------------------
@@ -339,9 +401,14 @@ pub fn to_wire(services: &[Service]) -> ServiceList {
 }
 
 /// Answer a nest-link `ListServices`. The link server calls this only for
-/// an approved engine (S5 approval check).
+/// an approved engine (S5 approval check). This engine's own mesh-address
+/// listeners (the IPv4 bridge's) are left out.
 pub async fn list_for_link() -> std::result::Result<ServiceList, RpcError> {
-    match scan().await {
+    let own = ScanSkip {
+        sockets: BTreeSet::new(),
+        engine_pid: Some(std::process::id()),
+    };
+    match scan_except(&own).await {
         Ok(services) => {
             tracing::debug!(count = services.len(), "link: services listed");
             Ok(to_wire(&services))
