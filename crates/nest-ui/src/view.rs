@@ -45,6 +45,8 @@ use crate::setup::{Arch, RayProbe, Refusal, ServiceFacts, SetupFacts, SetupState
 pub mod approvals;
 /// Invite window logic (S-M7).
 pub mod invite;
+/// Main window logic (M-R2): device list, details, ping.
+pub mod main_window;
 
 /// The Rayfish version this Nestwork is built against: one pin, in
 /// [`crate::install::RAYFISH_VERSION`] (next to the binary hashes).
@@ -302,7 +304,10 @@ pub enum Action {
 /// Targets of [`Action::Open`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OpenKind {
+    /// The main window, on its device list.
+    Main,
     Approvals,
+    /// The main window, on its "Add a device" page.
     AddDevice,
     JoinNetwork,
     SetupRayfish,
@@ -652,7 +657,48 @@ fn status_section(input: &MenuInput, overview: Option<&Overview>) -> (Vec<Row>, 
         return (rows, switch);
     }
 
-    let (line, step): (String, Option<(&str, OpenKind)>) = match &input.setup {
+    let (line, step) = setup_step(&input.setup);
+    if !line.is_empty() {
+        rows.push(Row::info("state", line));
+    }
+    if let Some((label, kind)) = step {
+        rows.push(Row::item("state-action", label, Some(Action::Open(kind))));
+    }
+
+    if let EngineState::Unreachable { .. } = input.engine {
+        rows.push(Row::info("engine", ENGINE_DOWN));
+        let mut restart = Row::item(
+            "engine-action",
+            if input.engine_busy {
+                "Restarting engine…"
+            } else {
+                "Restart engine"
+            },
+            Some(Action::Open(OpenKind::RestartEngine)),
+        );
+        restart.enabled = !input.engine_busy;
+        rows.push(restart);
+    }
+    if let Some(e) = &input.engine_error {
+        rows.push(Row::info(
+            "engine-error",
+            format!(
+                "Could not restart the engine: {}",
+                clean_capped(e, MAX_ERROR_CHARS)
+            ),
+        ));
+    }
+
+    (rows, switch)
+}
+
+/// What the menu says when the engine does not answer.
+const ENGINE_DOWN: &str = "Nestwork engine is not running";
+
+/// The line about Rayfish's install state (empty when ready) and the menu
+/// row that fixes it, if any.
+fn setup_step(setup: &Setup) -> (String, Option<(&'static str, OpenKind)>) {
+    match setup {
         Setup::Ready => (String::new(), None),
         Setup::NotInstalled => (
             "Rayfish is not installed".into(),
@@ -695,39 +741,7 @@ fn status_section(input: &MenuInput, overview: Option<&Overview>) -> (Vec<Row>, 
             "Standby: mesh traffic off; peers still see this Mac".into(),
             None,
         ),
-    };
-    if !line.is_empty() {
-        rows.push(Row::info("state", line));
     }
-    if let Some((label, kind)) = step {
-        rows.push(Row::item("state-action", label, Some(Action::Open(kind))));
-    }
-
-    if let EngineState::Unreachable { .. } = input.engine {
-        rows.push(Row::info("engine", "Nestwork engine is not running"));
-        let mut restart = Row::item(
-            "engine-action",
-            if input.engine_busy {
-                "Restarting engine…"
-            } else {
-                "Restart engine"
-            },
-            Some(Action::Open(OpenKind::RestartEngine)),
-        );
-        restart.enabled = !input.engine_busy;
-        rows.push(restart);
-    }
-    if let Some(e) = &input.engine_error {
-        rows.push(Row::info(
-            "engine-error",
-            format!(
-                "Could not restart the engine: {}",
-                clean_capped(e, MAX_ERROR_CHARS)
-            ),
-        ));
-    }
-
-    (rows, switch)
 }
 
 /// Which `<host>.<network>.ray` names the menu shows. Nothing is resolved:
@@ -878,12 +892,7 @@ fn device_section(o: &Overview, input: &MenuInput, names: &DnsNames) -> Vec<Row>
         return rows;
     }
 
-    // Names shown more than once (case-insensitive, as cut for display) get
-    // the short id.
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for m in &o.machines {
-        *seen.entry(m.display_name().to_lowercase()).or_default() += 1;
-    }
+    let seen = name_counts(o);
     let ctx = DeviceCtx {
         seen: &seen,
         names,
@@ -1007,6 +1016,27 @@ pub fn idle_devices(o: &Overview) -> Vec<&Machine> {
         .collect()
 }
 
+/// How many machines show each name (lowercase, as cut for display).
+fn name_counts(o: &Overview) -> HashMap<String, usize> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for m in &o.machines {
+        *seen.entry(m.display_name().to_lowercase()).or_default() += 1;
+    }
+    seen
+}
+
+/// A device's shown name: its display name, with the short id when another
+/// machine shows the same name (case-insensitive, as cut for display).
+fn device_name(m: &Machine, seen: &HashMap<String, usize>) -> String {
+    let name = m.display_name();
+    let dup = seen.get(&name.to_lowercase()).copied().unwrap_or(0) > 1;
+    if dup {
+        format!("{name} ({})", clean_name(&m.short_id))
+    } else {
+        name
+    }
+}
+
 struct DeviceCtx<'a> {
     seen: &'a HashMap<String, usize>,
     names: &'a DnsNames,
@@ -1015,7 +1045,7 @@ struct DeviceCtx<'a> {
 
 /// The rows of one group: the first [`TOP_DEVICE_ROWS`] of `listed`,
 /// Connected first, then by name; then, when it has more, "All devices (N)"
-/// with every one of them (N = `listed.len()`).
+/// with every one of them (N = `listed.len()`) and, last, "Open Nestwork…".
 fn group_rows(rows: &mut Vec<Row>, prefix: &str, listed: &[&Machine], ctx: &DeviceCtx<'_>) {
     let mut top: Vec<&Machine> = listed.to_vec();
     // Stable: the devices keep the overview's name order within each rank.
@@ -1025,11 +1055,13 @@ fn group_rows(rows: &mut Vec<Row>, prefix: &str, listed: &[&Machine], ctx: &Devi
     }
     if listed.len() > TOP_DEVICE_ROWS {
         let all = format!("{prefix}/all");
-        let children = listed
+        let mut children: Vec<Row> = listed
             .iter()
             .enumerate()
             .map(|(k, m)| device_row(&format!("{all}/{k}"), m, ctx))
             .collect();
+        children.push(Row::separator(format!("{all}/sep")));
+        children.push(open_main_row(format!("{all}/open")));
         rows.push(Row::submenu(
             all,
             format!("All devices ({})", listed.len()),
@@ -1088,13 +1120,7 @@ pub fn device_state(m: &Machine, checks: &HashMap<String, IdleCheck>) -> DeviceS
 /// only when [`DnsNames`] shows it. Submenu: what Rayfish
 /// says about the link, then the copy rows.
 fn device_row(id: &str, m: &Machine, ctx: &DeviceCtx<'_>) -> Row {
-    let name = m.display_name();
-    let dup = ctx.seen.get(&name.to_lowercase()).copied().unwrap_or(0) > 1;
-    let name = if dup {
-        format!("{name} ({})", clean_name(&m.short_id))
-    } else {
-        name
-    };
+    let name = device_name(m, ctx.seen);
     let state = device_state(m, ctx.checks);
     // The network the row is listed under: its first.
     let dns = m
@@ -1140,15 +1166,20 @@ fn link_line(m: &Machine, state: DeviceState) -> String {
             return "No live link".into();
         }
     }
-    let kind = match m.conn {
+    let kind = conn_label(m.conn);
+    match m.rtt_ms.and_then(rtt_text) {
+        Some(rtt) => format!("{kind}, {rtt} round trip"),
+        None => kind.into(),
+    }
+}
+
+/// What Rayfish's link type is called in the menu and the main window.
+fn conn_label(conn: Option<Conn>) -> &'static str {
+    match conn {
         Some(Conn::Direct) => "Direct link",
         Some(Conn::Relay) => "Relayed link",
         Some(Conn::Tor) => "Link over Tor",
         Some(Conn::Unknown) | None => "Link type unknown",
-    };
-    match m.rtt_ms.and_then(rtt_text) {
-        Some(rtt) => format!("{kind}, {rtt} round trip"),
-        None => kind.into(),
     }
 }
 
@@ -1209,15 +1240,18 @@ fn footer_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
     if let Some(o) = overview {
         let _ = write!(version, " · Rayfish {}", clean_name(&o.daemon_version));
     }
-    let mut rows = vec![Row {
-        id: "login".into(),
-        kind: RowKind::Check(login == Some(true)),
-        label: "Open at login".into(),
-        enabled: login.is_some() && !input.login_busy,
-        action: Some(Action::SetOpenAtLogin(login != Some(true))),
-        children: Vec::new(),
-        icon: None,
-    }];
+    let mut rows = vec![
+        open_main_row("open-main".into()),
+        Row {
+            id: "login".into(),
+            kind: RowKind::Check(login == Some(true)),
+            label: "Open at login".into(),
+            enabled: login.is_some() && !input.login_busy,
+            action: Some(Action::SetOpenAtLogin(login != Some(true))),
+            children: Vec::new(),
+            icon: None,
+        },
+    ];
     if let Some(e) = &input.login_error {
         rows.push(Row::info(
             "login-error",
@@ -1231,6 +1265,14 @@ fn footer_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
     rows.push(Row::item("quit", "Quit Nestwork", Some(Action::Quit)));
     rows
 }
+
+/// "Open Nestwork…": opens the main window on its device list.
+fn open_main_row(id: String) -> Row {
+    Row::item(id, OPEN_MAIN_LABEL, Some(Action::Open(OpenKind::Main)))
+}
+
+/// The label of the rows that open the main window.
+pub const OPEN_MAIN_LABEL: &str = "Open Nestwork…";
 
 fn tooltip(input: &MenuInput) -> String {
     let base = match (&input.engine, &input.setup) {
