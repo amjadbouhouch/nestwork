@@ -2,16 +2,17 @@
 # Pack one release archive (plan-xplat §2.1) and check its layout:
 #
 #   scripts/package-release.sh --platform <platform> --version X.Y.Z \
-#       --cli <nestwork binary> [--app <Nestwork.app>] --notices <html> --out <dir>
+#       --cli <nestwork binary> [--app <Nestwork.app | nestwork-app.exe>] --notices <html> --out <dir>
 #
-# <platform>: macos-arm64, macos-x86_64 (need --app), linux-x86_64,
-# linux-aarch64 (CLI only until the Linux app lands, X-L1), windows-x86_64
-# (CLI only until the Windows app lands, X-WA1).
+# <platform>: macos-arm64, macos-x86_64 (need --app: the Nestwork.app bundle),
+# linux-x86_64, linux-aarch64 (CLI only until the Linux app lands, X-L1),
+# windows-x86_64 (needs --app: the tray app's nestwork-app.exe, X-WA1).
 # Writes <dir>/nestwork-vX.Y.Z-<platform>.tar.gz holding, at the top level:
 #   bin/nestwork, Nestwork.app/ (macOS), LICENSE-MIT, LICENSE-APACHE,
 #   THIRD-PARTY-LICENSES.html (the --notices file);
 # for Windows <dir>/nestwork-vX.Y.Z-windows-x86_64.zip holding nestwork.exe
-# (the --cli file) and the same three license files, written by bsdtar
+# (the --cli file), nestwork-app.exe (the --app file) and the same three
+# license files, written by bsdtar
 # (Windows' own tar.exe, macOS tar, or `bsdtar` from libarchive-tools).
 # The listing must equal expected_listing below, file for file: a new or
 # missing file fails here (and in scripts/release-test.sh) until the list is
@@ -24,7 +25,7 @@ die() {
 }
 
 usage() {
-    echo "usage: scripts/package-release.sh --platform <platform> --version X.Y.Z --cli <file> [--app <Nestwork.app>] --notices <file> --out <dir>" >&2
+    echo "usage: scripts/package-release.sh --platform <platform> --version X.Y.Z --cli <file> [--app <Nestwork.app | nestwork-app.exe>] --notices <file> --out <dir>" >&2
     exit 2
 }
 
@@ -32,7 +33,7 @@ usage() {
 expected_listing() {
     {
         case "$1" in
-            windows-*) printf '%s\n' LICENSE-APACHE LICENSE-MIT THIRD-PARTY-LICENSES.html nestwork.exe ;;
+            windows-*) printf '%s\n' LICENSE-APACHE LICENSE-MIT THIRD-PARTY-LICENSES.html nestwork.exe nestwork-app.exe ;;
             *) printf '%s\n' LICENSE-APACHE LICENSE-MIT THIRD-PARTY-LICENSES.html bin/ bin/nestwork ;;
         esac
         case "$1" in
@@ -93,13 +94,16 @@ done
 [[ -n "$platform" && -n "$version" && -n "$cli" && -n "$notices" && -n "$out" ]] || usage
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "bad version '$version'"
 case "$platform" in
-    macos-arm64 | macos-x86_64) [[ -n "$app" ]] || die "$platform needs --app" ;;
-    linux-x86_64 | linux-aarch64 | windows-x86_64) [[ -z "$app" ]] || die "$platform archives hold no app yet" ;;
+    macos-arm64 | macos-x86_64 | windows-x86_64) [[ -n "$app" ]] || die "$platform needs --app" ;;
+    linux-x86_64 | linux-aarch64) [[ -z "$app" ]] || die "$platform archives hold no app yet" ;;
     *) die "unknown platform '$platform'" ;;
 esac
 [[ -f "$cli" ]] || die "no CLI binary at $cli"
 [[ -f "$notices" ]] || die "no notices file at $notices"
-[[ -z "$app" || -d "$app" ]] || die "no app bundle at $app"
+case "$platform" in
+    macos-*) [[ -d "$app" ]] || die "no app bundle at $app" ;;
+    windows-*) [[ -f "$app" ]] || die "no app exe at $app" ;;
+esac
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
@@ -122,14 +126,15 @@ cp "$notices" "$stage/THIRD-PARTY-LICENSES.html"
 chmod 0644 "$stage/LICENSE-MIT" "$stage/LICENSE-APACHE" "$stage/THIRD-PARTY-LICENSES.html"
 if [[ "$platform" == windows-* ]]; then
     cp "$cli" "$stage/nestwork.exe"
-    entries=(nestwork.exe LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.html)
+    cp "$app" "$stage/nestwork-app.exe"
+    entries=(nestwork.exe nestwork-app.exe LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.html)
 else
     mkdir "$stage/bin"
     cp "$cli" "$stage/bin/nestwork"
     chmod 0755 "$stage/bin/nestwork"
     entries=(bin LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.html)
 fi
-if [[ -n "$app" ]]; then
+if [[ "$platform" == macos-* ]]; then
     # -R keeps the bundle as built (signature files included); the workflow
     # verifies the signature again after unpacking the archive.
     cp -R "$app" "$stage/Nestwork.app"

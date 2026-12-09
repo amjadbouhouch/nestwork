@@ -300,7 +300,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # CLI and engine only until the Windows app lands (X-WA1).
+  # CLI and engine (nestwork.exe) and the tray app (nestwork-app.exe, X-WA1).
   build-windows:
     needs: [verify, notices]
     runs-on: windows-2022
@@ -323,12 +323,14 @@ jobs:
         with:
           name: notices
           path: notices
-      - name: Build nestwork.exe
-        run: cargo build --release --locked -p nest-cli --target "$TARGET"
+      # By package, never --workspace: nest-core's test-boundary stays out.
+      - name: Build nestwork.exe and nestwork-app.exe
+        run: cargo build --release --locked -p nest-cli -p nest-app --target "$TARGET"
       - name: Package
         run: |
           scripts/package-release.sh --platform "$PLATFORM" --version "$VERSION" \
             --cli "target/$TARGET/release/nestwork.exe" \
+            --app "target/$TARGET/release/nestwork-app.exe" \
             --notices "notices/THIRD-PARTY-LICENSES-$TARGET.html" --out dist
       - name: Check the archive
         shell: pwsh
@@ -336,10 +338,18 @@ jobs:
           $x = Join-Path $env:RUNNER_TEMP 'x'
           Expand-Archive -LiteralPath "dist/nestwork-v$env:VERSION-$env:PLATFORM.zip" -DestinationPath $x
           $names = (Get-ChildItem -LiteralPath $x -Force | ForEach-Object Name | Sort-Object) -join ' '
-          if ($names -ne 'LICENSE-APACHE LICENSE-MIT nestwork.exe THIRD-PARTY-LICENSES.html') { throw "archive holds: $names" }
+          # Sorted the same way on both sides (Sort-Object's culture order).
+          $want = (@('LICENSE-APACHE', 'LICENSE-MIT', 'nestwork-app.exe', 'nestwork.exe', 'THIRD-PARTY-LICENSES.html') | Sort-Object) -join ' '
+          if ($names -ne $want) { throw "archive holds: $names" }
           $out = & (Join-Path $x 'nestwork.exe') --version
           $out
           if ($out -cne "nestwork $env:VERSION") { throw 'nestwork.exe --version' }
+          # A GUI-subsystem exe: its output reaches a redirected file, not the console.
+          $vf = Join-Path $env:RUNNER_TEMP 'app-version.txt'
+          $p = Start-Process -FilePath (Join-Path $x 'nestwork-app.exe') -ArgumentList '--version' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $vf
+          $app = (Get-Content -LiteralPath $vf -Raw).Trim()
+          $app
+          if ($p.ExitCode -ne 0 -or $app -cne "Nestwork $env:VERSION") { throw 'nestwork-app.exe --version' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-windows-x86_64
