@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-09
+
 ### Added
 - Windows: `install.ps1` installs the tray app too: `nestwork-app.exe` next to `nestwork.exe`, a `Nestwork` Start menu shortcut, Open at login turned on the first time (the app's own Run value; a `Nestwork` value Nestwork did not write is left alone; `-NoAutostart` skips it), and the app started at the end (`-NoStart` skips it); `-Uninstall` removes the shortcut and the Run value when they start this install's app.
 - Windows: the Nestwork tray app, `nestwork-app.exe`, is in the Windows zip. Its menu is the macOS menu with `This PC`; the connect switch is a `Nestwork — Connected` check row, and when Rayfish does not answer (or is older) the menu names the installer's `-WithRayfish` instead of a setup window. It starts the Nestwork engine (`nestwork-app.exe --engine`) within 10 s of the engine no longer answering, and while it still does not, again after pauses that grow from 5 s to a minute; the engine writes to `%LOCALAPPDATA%\Nestwork\Logs\engine.log`, and quitting the app leaves it running. `Open at login` writes a `Nestwork` value to your Run key, never changes one it did not write, and points it at the app again when the app moved. When the app finds no WebView2 runtime as it starts, the menu greys the rows that open a window and adds one line saying the runtime is needed. Errors the app cannot show in the menu go to `%LOCALAPPDATA%\Nestwork\Logs\app.log`.
