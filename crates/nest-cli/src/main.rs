@@ -18,7 +18,7 @@ struct Cli {
 }
 
 /// The command list, fixed by slice S0 except by a decision recorded in the
-/// CHANGELOG (`open`/`close`: owner decision, L2; `send`/`files`:
+/// CHANGELOG (`open`/`close`: orchestrator decision, L2; `send`/`files`:
 /// orchestrator decision, F-1). Help text and arguments live in each
 /// `cmd/<name>.rs`, so slices never edit this enum.
 #[derive(Debug, Subcommand)]

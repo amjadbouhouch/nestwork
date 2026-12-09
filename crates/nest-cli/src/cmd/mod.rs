@@ -1,7 +1,7 @@
 //! One file per subcommand. Each file owns its `Args` (clap) and `run`;
 //! slices edit only their own file. The subcommand list lives in `main.rs`
 //! and is fixed by slice S0, except by a decision recorded in the CHANGELOG
-//! (`open`, `close`: owner decision, L2; `send`, `files`: orchestrator
+//! (`open`, `close`: orchestrator decision, L2; `send`, `files`: orchestrator
 //! decision, F-1).
 
 use std::fmt;

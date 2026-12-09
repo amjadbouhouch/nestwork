@@ -169,7 +169,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that changes. `nestwork unshare <port>` names `nestwork close` when the rule `open` adds still
   lets the port in, and lists an allow rule whose port Nestwork cannot read as one that may still
   let it in.
-- Owner decision (2026-12-08): the subcommand list fixed by slice S0 gains `open` and `close`.
+- Orchestrator decision (2026-12-08; the owner left this choice open): the subcommand list fixed
+  by slice S0 gains `open` and `close`.
 - `nestwork services` shows MESH `no (IPv4 only)`, with one line on how to fix it (also listen on
   `::`, IPv6), for a TCP port that listens on `0.0.0.0` with no `::` or mesh-address listener
   beside it, when Rayfish does not pass it on to the mesh: always on Windows, and on Linux and
