@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Linux: docs/install.md §10 runs the engine as a `systemd --user` service tied to `graphical-session.target`, so it has the desktop session's `DISPLAY` for the clipboard (with `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY` for sessions that do not pass it on); an engine whose clipboard fails while `DISPLAY` and `WAYLAND_DISPLAY` are both unset or empty now says it has no graphical session (NW-64).
+
+### Fixed
+- When a received clipboard cannot be set, the receiving engine logs why (its clipboard backend's error, never the text) and tells the sender a fixed reason: the sender's error then says the other machine reports no graphical session, a clipboard held by another program, or a clipboard that did not answer in time, instead of only "the clipboard could not be set on that machine"; the same for `nestwork clip pull` when the other machine cannot read its clipboard. Older engines ignore the reason (NW-63).
+
 ## [0.2.3] - 2026-12-09
 
 ### Added

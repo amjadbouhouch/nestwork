@@ -16,8 +16,8 @@ use crate::identity::Identity;
 use crate::link::codec::FrameIo;
 use crate::link::handshake::{self, LocalInfo};
 use crate::link::rpc::{
-    AuthResult, ClipboardContent, ClipboardPush, ErrorCode, Request, RequestFrame, Response,
-    ResponseFrame, ServiceList,
+    AuthResult, ClipFault, ClipboardContent, ClipboardPush, ErrorCode, Request, RequestFrame,
+    Response, ResponseFrame, ServiceList,
 };
 use crate::link::server::LinkConfig;
 
@@ -46,6 +46,24 @@ pub fn sharing_off_hint(peer: &str) -> String {
          copies apart, so it shares its clipboard only while automatic sync is on there. \
          To share it, run `nestwork clip auto on` on that machine"
     )
+}
+
+/// Our sentence for a clipboard fault `peer` reported (NW-63), from the
+/// code only: `set` for a push, else a get. `None` for
+/// [`ClipFault::Other`], which keeps the generic refusal text.
+pub fn clip_fault_text(peer: &str, fault: ClipFault, set: bool) -> Option<String> {
+    let what = if set { "set" } else { "read" };
+    let why = match fault {
+        ClipFault::NoGraphicalSession => {
+            "it reports that its Nestwork engine has no graphical session (DISPLAY and \
+             WAYLAND_DISPLAY are both unset or empty there). Run the engine on that machine \
+             inside its desktop session; see docs/install.md §10 for a systemd user service"
+        }
+        ClipFault::Busy => "it reports that another program there holds the clipboard; try again",
+        ClipFault::NotAnswering => "it reports that its clipboard did not answer in time",
+        ClipFault::Other => return None,
+    };
+    Some(format!("{peer:?} could not {what} its clipboard: {why}"))
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> LinkClient<S> {
@@ -136,7 +154,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> LinkClient<S> {
     pub async fn clipboard_push(&mut self, push: ClipboardPush) -> Result<()> {
         match self.call(Request::ClipboardPush(push)).await? {
             Response::Ok => Ok(()),
-            other => Err(self.unexpected(other)),
+            other => Err(self.clip_fault(other, true)),
         }
     }
 
@@ -148,7 +166,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> LinkClient<S> {
             Response::Error(e) if e.code == ErrorCode::SharingOff => {
                 Err(NestError::Clipboard(sharing_off_hint(&self.peer_label)))
             }
-            other => Err(self.unexpected(other)),
+            other => Err(self.clip_fault(other, false)),
         }
     }
 
@@ -162,6 +180,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> LinkClient<S> {
     /// Close the write side so the server sees a clean EOF.
     pub async fn close(self) {
         self.io.close().await;
+    }
+
+    /// A failed clipboard call: our sentence for the reason the peer gave
+    /// with an `Internal` error ([`clip_fault_text`]), else
+    /// [`LinkClient::unexpected`].
+    fn clip_fault(&self, r: Response, set: bool) -> NestError {
+        if let Response::Error(e) = &r
+            && e.code == ErrorCode::Internal
+            && let Some(text) = e
+                .reason
+                .and_then(|f| clip_fault_text(&self.peer_label, f, set))
+        {
+            return NestError::Clipboard(text);
+        }
+        self.unexpected(r)
     }
 
     /// An error reply as our error. The peer's message is its own text: it

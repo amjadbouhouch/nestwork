@@ -201,6 +201,15 @@ pub enum NestError {
     #[error("clipboard: {0}")]
     Clipboard(String),
 
+    /// The system clipboard here failed (NW-63). `fault` is the kind a peer
+    /// may be told ([`crate::link::rpc::RpcError::reason`]); `message` is our
+    /// own text for it, never backend text or clipboard content.
+    #[error("clipboard: {message}")]
+    ClipboardFault {
+        fault: crate::link::rpc::ClipFault,
+        message: String,
+    },
+
     /// Another machine's services list could not be used (S9), e.g. the
     /// engine answering there is not approved here. Engine-made text only.
     #[error("services: {0}")]
@@ -230,6 +239,17 @@ pub enum NestError {
 
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl NestError {
+    /// Why a clipboard call failed, for the peer that asked: the fault of a
+    /// [`NestError::ClipboardFault`], else `Other`.
+    pub fn clip_fault(&self) -> crate::link::rpc::ClipFault {
+        match self {
+            NestError::ClipboardFault { fault, .. } => *fault,
+            _ => crate::link::rpc::ClipFault::Other,
+        }
+    }
 }
 
 /// Text of [`NestError::RaySocketUntrusted`] on this OS.

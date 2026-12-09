@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use super::{Clipboard, Content, Snapshot};
 use crate::error::{NestError, Result};
+use crate::link::rpc::ClipFault;
 
 struct State {
     snapshot: Snapshot,
@@ -22,6 +23,8 @@ struct State {
     writes: Vec<String>,
     fail_reads: bool,
     fail_writes: bool,
+    /// What a failing write reports ([`MemoryClipboard::fail_writes_as`]).
+    write_fault: Option<ClipFault>,
     /// Bumped on every copy and write.
     changes: i64,
     /// Writes wait while this is set ([`MemoryClipboard::block_writes`]).
@@ -73,6 +76,7 @@ impl MemoryClipboard {
                     writes: Vec::new(),
                     fail_reads: false,
                     fail_writes: false,
+                    write_fault: None,
                     changes: 0,
                     block_writes: false,
                     blocked_writes: 0,
@@ -173,7 +177,17 @@ impl MemoryClipboard {
 
     /// Make writes fail.
     pub fn fail_writes(&self, fail: bool) {
-        self.lock().fail_writes = fail;
+        let mut s = self.lock();
+        s.fail_writes = fail;
+        s.write_fault = None;
+    }
+
+    /// Make writes fail like the system clipboard does: with `fault`, or
+    /// (`None`) with an error of no known kind.
+    pub fn fail_writes_as(&self, fault: Option<ClipFault>) {
+        let mut s = self.lock();
+        s.fail_writes = true;
+        s.write_fault = fault;
     }
 }
 
@@ -205,9 +219,13 @@ impl Clipboard for MemoryClipboard {
             s.blocked_writes -= 1;
         }
         if s.fail_writes {
-            return Err(NestError::Clipboard(
-                "test clipboard refused the write".into(),
-            ));
+            return Err(match s.write_fault {
+                Some(fault) => NestError::ClipboardFault {
+                    fault,
+                    message: format!("test clipboard refused the write ({fault:?})"),
+                },
+                None => NestError::Clipboard("test clipboard refused the write".into()),
+            });
         }
         s.snapshot = Snapshot {
             content: Content::Text(text.to_owned()),
