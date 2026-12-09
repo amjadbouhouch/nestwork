@@ -155,10 +155,10 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, kind: OpenKind) {
 /// left, or the window destroyed (`false`: the flow is dropped; a step still
 /// running finishes, its result is not shown).
 pub fn add_page<R: Runtime>(app: &AppHandle<R>, shown: bool) {
-    let core = core(app);
     if shown {
-        core.opened(Entry::AddDevice);
-    } else {
+        core(app).opened(Entry::AddDevice);
+    } else if let Some(core) = app.try_state::<Core<SystemHost>>() {
+        // Nothing to drop when no flow ever ran (no state made on close).
         core.closed(Entry::AddDevice);
     }
 }
