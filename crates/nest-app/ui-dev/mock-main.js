@@ -53,7 +53,7 @@
       text: 'This Mac is not on a network yet. Paste an invite code from a device that coordinates a network to join it, or create a new network that this Mac coordinates.',
       mode: 'join'
     } : {
-      text: "Create a single-use invite code here; it expires in 24 hours. On the new device, choose Join a network… in Nestwork's menu and paste the code (or run `nestwork join` there and paste it when asked).",
+      text: "Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked.",
       mode: scenario === 'down' ? 'wait' : 'invite'
     },
     files: { folder: 'Accepted files go to Downloads.', notice: null, waiting: [], results: [], transfers: [], queued: [], empty: 'No files yet.', can_accept: true },

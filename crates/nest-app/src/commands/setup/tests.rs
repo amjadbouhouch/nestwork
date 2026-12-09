@@ -1,4 +1,5 @@
-//! Setup/Join command handlers (S-M6) against a fake Rayfish and a fake
+//! Setup flow command handlers (S-M6; the Add a device page's since M-R4)
+//! against a fake Rayfish and a fake
 //! host (no admin prompt, no launchctl, no window).
 
 use std::collections::VecDeque;
@@ -90,8 +91,11 @@ fn admin(ray: &FakeRay) -> RayAdmin {
     RayAdmin::new(RayClient::new(ray.socket())).with_socket_owner(SocketOwner::CurrentUser)
 }
 
+/// A core with the main window's Add a device page shown (its flow open).
 fn core_with(ray: &FakeRay, host: FakeHost) -> Core<FakeHost> {
-    Core::new(host, admin(ray))
+    let core = Core::new(host, admin(ray));
+    core.opened(Entry::AddDevice);
+    core
 }
 
 fn join_kind() -> Kind {
@@ -238,6 +242,7 @@ async fn join_timeout_spinner_then_error_then_enabled() {
         FakeHost::default(),
         admin(&ray).with_join_timeout(Duration::from_millis(400)),
     );
+    core.opened(Entry::AddDevice);
     core.check("main").await.unwrap();
     ray.once(join_kind(), Reply::hang());
     let running = tokio::spawn({
@@ -350,6 +355,65 @@ async fn window_closed_mid_join_still_completes() {
         0,
         "no engine step for a closed window"
     );
+}
+
+/// The Add a device page's flow exists only while the page is shown: every
+/// call from `main` before it is shown is refused and sends nothing; a join
+/// still running when the page is left completes, and its reply neither
+/// shows nor brings the flow back (M-R4).
+#[tokio::test]
+async fn add_page_flow_only_while_the_page_is_shown() {
+    let ray = fake_ray();
+    let core = Core::new(FakeHost::default(), admin(&ray));
+    let code = invite_code(7, 8, 9);
+    assert_eq!(core.view("main").unwrap_err(), PAGE_CLOSED);
+    assert_eq!(core.check("main").await.unwrap_err(), PAGE_CLOSED);
+    assert_eq!(core.rayfish("main").await.unwrap_err(), PAGE_CLOSED);
+    let e = core.create("main", "home".into()).await.unwrap_err();
+    assert_eq!(e, PAGE_CLOSED);
+    assert_eq!(
+        core.join("main", code.clone()).await.unwrap_err(),
+        PAGE_CLOSED
+    );
+    assert_eq!(core.engine("main").await.unwrap_err(), PAGE_CLOSED);
+    assert_eq!(core.open_rayfish("main").await.unwrap_err(), PAGE_CLOSED);
+    assert!(ray.request_kinds().is_empty(), "{:?}", ray.request_kinds());
+    assert_eq!(core.inner.host.detections.load(Ordering::SeqCst), 0);
+    assert!(core.inner.host.prompts.lock().unwrap().is_empty());
+    // The Setup window's flow is not affected.
+    assert!(core.view("setup").is_ok());
+
+    // Shown: the flow runs; left mid-join: the join completes, its reply is
+    // refused and no flow comes back.
+    core.opened(Entry::AddDevice);
+    assert_eq!(step(&core.check("main").await.unwrap()), "network");
+    ray.once(
+        join_kind(),
+        Reply::joined("home", "fd00:1::7".parse().unwrap()).delay(Duration::from_millis(400)),
+    );
+    let call = tokio::spawn({
+        let core = core.clone();
+        async move { core.join("main", code).await }
+    });
+    until(Duration::from_secs(5), || {
+        ray.request_kinds().contains(&"Join".to_owned())
+    })
+    .await;
+    core.closed(Entry::AddDevice);
+    assert_eq!(call.await.unwrap().unwrap_err(), PAGE_CLOSED);
+    assert_eq!(core.inner.finished.load(Ordering::SeqCst), 1);
+    assert_eq!(core.view("main").unwrap_err(), PAGE_CLOSED, "no flow made");
+    assert_eq!(core.inner.host.engine_calls.load(Ordering::SeqCst), 0);
+}
+
+/// `setup_close` closes the Setup window only (M-R4: never the main
+/// window, whose Add a device page uses the other setup commands).
+#[test]
+fn setup_close_refuses_the_main_window() {
+    assert_eq!(close_allowed("setup"), Ok(()));
+    for label in ["main", "invite", "approvals", "join", "", "Setup"] {
+        assert_eq!(close_allowed(label).unwrap_err(), REFUSED, "{label:?}");
+    }
 }
 
 /// Not operator → the Grant step; its prompt runs only on the click, with
@@ -566,7 +630,7 @@ async fn app_mode_offers_open_rayfish_and_never_prompts() {
     assert_eq!(v.busy, None);
 }
 
-/// `setup` and `join` windows have their own flows.
+/// The Setup window and the Add a device page have their own flows.
 #[tokio::test]
 async fn windows_have_separate_flows() {
     let ray = fake_ray();

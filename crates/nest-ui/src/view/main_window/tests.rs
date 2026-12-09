@@ -412,7 +412,7 @@ fn add_page_shows_invite_or_join() {
     assert_eq!(view.add_mode(), AddMode::Invite);
     assert_eq!(
         view.add.text,
-        "Create a single-use invite code here; it expires in 24 hours. On the new device, choose Join a network… in Nestwork's menu and paste the code (or run `nestwork join` there and paste it when asked)."
+        "Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked."
     );
 
     let view = build(&reachable(overview(Vec::new(), Vec::new())));
@@ -552,7 +552,7 @@ fn windows_texts_say_this_pc() {
     assert_eq!(me.dot, "self");
     assert_eq!(
         view.add.text,
-        "Create a single-use invite code here; it expires in 24 hours. On the new device, choose Join a network… in Nestwork's menu and paste the code (or run `nestwork join` there and paste it when asked)."
+        "Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked."
     );
 
     let view = w(reachable(overview(Vec::new(), Vec::new())));
@@ -935,6 +935,32 @@ fn pushes_are_tagged_and_the_add_page_has_text_and_mode() {
     assert_eq!(v.groups[0].devices[0].dot, "green");
     assert_eq!(v.add.mode, "invite");
     assert!(v.switch_enabled);
+}
+
+/// The Add page's secrets live only while the page is shown, the invite
+/// code only with the invite part; a reload counts as leaving (M-R4).
+#[test]
+fn add_page_secrets_follow_the_page() {
+    let mut add = AddPage::default();
+    assert!(!add.is_shown());
+    assert!(!add.invite_live(Some(AddMode::Invite)), "not shown");
+    assert_eq!(add.page(Page::Devices), AddChange::Same);
+    assert_eq!(add.page(Page::AddDevice), AddChange::Shown);
+    assert_eq!(add.page(Page::AddDevice), AddChange::Same, "shown again");
+    assert!(add.invite_live(Some(AddMode::Invite)));
+    // The invite part is left while the page stays shown.
+    assert!(!add.invite_live(Some(AddMode::Join)));
+    assert!(!add.invite_live(Some(AddMode::Wait)));
+    assert!(!add.invite_live(None), "no view yet");
+    assert_eq!(add.page(Page::Files), AddChange::Left);
+    assert!(!add.invite_live(Some(AddMode::Invite)));
+
+    // Reload: shown → left, then the new page reports again.
+    assert_eq!(add.page(Page::AddDevice), AddChange::Shown);
+    assert_eq!(add.reloaded(), AddChange::Left);
+    assert!(!add.is_shown());
+    assert_eq!(add.reloaded(), AddChange::Same);
+    assert_eq!(add.page(Page::AddDevice), AddChange::Shown);
 }
 
 /// The page names its page with the same words Rust sends (M-R4).

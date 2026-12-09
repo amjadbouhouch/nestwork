@@ -787,6 +787,11 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   Expect: no code and no QR on screen; under `Invites on this network` the invite with
   `Not used yet`, `expires in …` and a **Revoke** button (no `shown above` tag).
   Do: create a code, close the window, then **Add a device…** again. Expect: the same.
+  Do: create a code, then reload the page (right-click in the window → **Reload**, where the
+  webview offers it). Expect: no code and no QR; the invite listed without `shown above`. Rust
+  dropped the code too: Copy and QR now fail with `There is no invite code to copy.` /
+  `There is no invite code to show.` (the page offers neither button without a code; the
+  `add_page_secrets_follow_the_page` and invite service tests check this).
   `grep -r <first 6 characters of the code> ~/Library/Logs/Nestwork` finds nothing.
 - [ ] **19.23 Revoke.**
   Do: **Revoke** on that row.
@@ -884,7 +889,7 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   `4 pings are already running in this window. Try again when one ends.` and its button works again.
 - [ ] **19.35 Add a device.**
   Do: menu **Add a device…**. Expect: the Nestwork window on `Add a device` with the text
-  `Create a single-use invite code here; it expires in 24 hours. On the new device, choose Join a network… in Nestwork's menu and paste the code (or run `nestwork join` there and paste it when asked).`
+  `Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked.`
   and the invite part (19.19); no other window opens. On `fresh` with no network, the menu's
   **Join a network…** opens the same page with the join part (19.16).
 - [ ] **19.35a Connected switch in the window (M-R4).**
@@ -1275,7 +1280,7 @@ above.
 - [ ] **22.21 Add page.**
   Do: menu **Add a device…** (window closed, then again with it open on `Devices`).
   Expect: the window opens (or comes to the front) on its `Add a device` page with
-  `Create a single-use invite code here; it expires in 24 hours. On the new device, choose Join a network… in Nestwork's menu and paste the code (or run `nestwork join` there and paste it when asked).`
+  `Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked.`
   and the invite part: create, **Show QR code**, **Copy** (Notepad gets the code; Win+V does not
   list it), **Revoke**, as 19.19-19.23; `Devices` then `Add a device` again drops the code (19.22).
   On a PC on no network:

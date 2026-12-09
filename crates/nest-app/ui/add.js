@@ -4,9 +4,10 @@
 //
 // - On a network: the invite flow (S-M7's invite window until M-R4). The
 //   invite code exists only here and in Rust's state for this page; it is
-//   never sent back (QR and Copy take no argument). Leaving the page or
-//   closing the window forgets it in both places; a reply that arrives
-//   after the page was left is dropped.
+//   never sent back (QR and Copy take no argument). Leaving the page, a
+//   reload, the view switching away from the invite part, or closing the
+//   window forgets it in both places; a reply that arrives after that is
+//   dropped.
 // - On no network: the setup flow's join step (nest_ui::setup::flow; the
 //   Join window until M-R4). Rust decides every screen; this page shows the
 //   View it gets back. The invite code field is cleared as the code is sent.
@@ -164,7 +165,7 @@ window.NestAdd = (function () {
       network: net.name,
       hostname: host === '' ? null : host,
     });
-    if (mine !== visit) return; // the page was left: Rust dropped it too
+    if (mine !== visit) return; // the page or part was left: Rust dropped it too
     clearCode();
     shownInvite = { network: res.network, id: res.id };
     $('inv-code').textContent = res.code;
@@ -390,7 +391,7 @@ window.NestAdd = (function () {
       // Rust replies with one cleaned line; anything else gets a fixed text.
       failure = errorText(e);
     }
-    if (mine !== visit) return; // the page was left meanwhile
+    if (mine !== visit) return; // the page or part was left meanwhile
     running = false;
     if (view) {
       renderFlow(view);
@@ -460,6 +461,9 @@ window.NestAdd = (function () {
     if (active === 'join' && holding()) return;
     const want = mode === 'invite' || mode === 'join' ? mode : null;
     if (want === active) return;
+    // A reply for the part that goes is dropped (Rust drops the invite code
+    // when its view stops asking for the invite part).
+    visit++;
     active = want;
     $('inv').hidden = active !== 'invite';
     $('join').hidden = active !== 'join';

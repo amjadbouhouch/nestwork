@@ -235,6 +235,60 @@ pub enum AddMode {
     Wait,
 }
 
+/// The Add a device page as the window's page reported it (M-R4), and
+/// whether its secrets may live: the join flow while the page is shown,
+/// the invite code while it is shown with the invite part (the view asks
+/// for [`AddMode::Invite`]). nest-app keeps one per window and acts on what
+/// these methods return.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AddPage {
+    shown: bool,
+}
+
+/// What a report changed for the Add page's secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddChange {
+    /// The page is shown now: start a fresh join flow (and invite session,
+    /// when [`AddPage::invite_live`]).
+    Shown,
+    /// The page is no longer shown: drop the invite code and the join flow.
+    Left,
+    /// Nothing changed (the page that was shown is shown again).
+    Same,
+}
+
+impl AddPage {
+    /// The page reports it shows `page`.
+    pub fn page(&mut self, page: Page) -> AddChange {
+        let shown = page == Page::AddDevice;
+        match (std::mem::replace(&mut self.shown, shown), shown) {
+            (false, true) => AddChange::Shown,
+            (true, false) => AddChange::Left,
+            _ => AddChange::Same,
+        }
+    }
+
+    /// A new page instance subscribed (a reload): what the old one showed
+    /// is gone, so the page counts as left until the new one reports.
+    pub fn reloaded(&mut self) -> AddChange {
+        if std::mem::take(&mut self.shown) {
+            AddChange::Left
+        } else {
+            AddChange::Same
+        }
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    /// Whether an invite code may be kept: the page is shown and the last
+    /// view (`None`: none yet) asks for the invite part.
+    pub fn invite_live(&self, mode: Option<AddMode>) -> bool {
+        self.shown && mode == Some(AddMode::Invite)
+    }
+}
+
 /// Which text a Copy button copies (from the page: `"name"` or `"ipv6"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -409,7 +463,7 @@ fn add_view(input: &MenuInput, overview: Option<&Overview>) -> AddView {
     match overview {
         Some(o) if !o.networks.is_empty() => AddView {
             text: format!(
-                "Create a single-use invite code here; it expires in {} hours. On the new device, choose Join a network… in Nestwork's menu and paste the code (or run `nestwork join` there and paste it when asked).",
+                "Create a single-use invite code here; it expires in {} hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked.",
                 INVITE_EXPIRY.as_secs() / 3_600
             ),
             mode: AddMode::Invite,

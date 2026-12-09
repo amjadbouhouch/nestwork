@@ -86,8 +86,8 @@ impl Entry {
         Entry::ALL.into_iter().find(|e| e.label() == label)
     }
 
-    /// The window title, or the page's heading (fixed text: never anything
-    /// the user typed).
+    /// The window title (fixed text: never anything the user typed). The
+    /// Add a device page does not show it (it has its own heading).
     pub fn title(self) -> &'static str {
         match self {
             Entry::Setup => "Set up Nestwork",

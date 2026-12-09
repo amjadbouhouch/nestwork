@@ -1,4 +1,4 @@
-//! Invite window logic (S-M7).
+//! Invite logic of the main window's Add a device page (S-M7, M-R4).
 
 use std::net::Ipv6Addr;
 

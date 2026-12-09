@@ -18,9 +18,11 @@
 //! Add a device (M-R4): the page holds the invite flow
 //! (`commands/invite.rs`) or, on no network, the setup flow's join step
 //! (`commands/setup.rs`). The page reports which page it shows
-//! (`main_page`); showing the Add page starts a fresh invite session and
-//! flow, leaving it or closing the window drops them, the invite code with
-//! them.
+//! (`main_page`; `nest_ui::view::main_window::AddPage`): the join flow
+//! lives while the Add page is shown, the invite code while it is shown
+//! with the invite part (`publish` drops it when the view stops asking for
+//! that part). Leaving the page, a reload (`main_subscribe`) or closing the
+//! window drops both.
 //!
 //! Connected switch (M-R4): `main_connect` takes on/off only and runs the
 //! menu's own toggle (`tray::set_connected`) when the window's last view
@@ -50,8 +52,9 @@ use nest_core::ray::model::Overview;
 use nest_core::ray::transfer::downloads_dir;
 use nest_ui::view::main_window::files::{Decision, FileActions, waiting_target};
 use nest_ui::view::main_window::{
-    CopyKind, MainPush, MainView, PING_INTERVAL, PING_PROBES, Page, PingRefused, Pings,
-    WINDOW_LABEL, WINDOW_TITLE, ping_error, ping_limit, ping_target, ping_timed_out, send_target,
+    AddChange, AddPage, CopyKind, MainPush, MainView, PING_INTERVAL, PING_PROBES, Page,
+    PingRefused, Pings, WINDOW_LABEL, WINDOW_TITLE, ping_error, ping_limit, ping_target,
+    ping_timed_out, send_target,
 };
 use nest_ui::view::{FilesReading, MenuInput};
 use tauri::ipc::Channel;
@@ -95,9 +98,10 @@ struct Inner {
     reading: FilesReading,
     /// The view last sent through `channel`.
     sent: Option<MainView>,
-    /// The page reported it shows Add a device (`main_page`): the invite
-    /// session and the join flow are live.
-    add_shown: bool,
+    /// Whether the page reported it shows Add a device (`main_page`; a
+    /// reload counts as leaving): the join flow lives while it does, the
+    /// invite code while it does with the invite part.
+    add: AddPage,
 }
 
 impl MainWindow {
@@ -214,20 +218,30 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, input: &MenuInput) {
         let files = lock(&mw.files);
         MainView::build_with_files(input, &pings, &files, folder.as_deref(), now)
     };
-    let send = {
+    let (send, invite_live) = {
         let mut inner = lock(&mw.inner);
         inner.overview = input.engine.overview().cloned();
         inner.reading = input.files.clone();
         inner.view = Some(view.clone());
-        match &inner.channel {
+        let invite_live = inner
+            .add
+            .is_shown()
+            .then(|| inner.add.invite_live(Some(view.add_mode())));
+        let send = match &inner.channel {
             Some(ch) if inner.sent.as_ref() != Some(&view) => {
                 let ch = ch.clone();
                 inner.sent = Some(view.clone());
                 Some(ch)
             }
             _ => None,
-        }
+        };
+        (send, invite_live)
     };
+    // The Add page shows the invite part only while this view asks for it:
+    // the invite code is dropped when it stops (before the page hears).
+    if let Some(live) = invite_live {
+        invite_follow(app, live);
+    }
     if let Some(ch) = send {
         let _ = ch.send(MainPush::View {
             view: Box::new(view),
@@ -255,12 +269,17 @@ pub fn main_subscribe<R: Runtime>(
     channel: Channel<MainPush>,
 ) -> Result<(), String> {
     check_window(window.label())?;
-    let page = {
+    let (page, change) = {
         let mut inner = lock(&state.inner);
         inner.channel = Some(channel.clone());
         inner.sent = None;
-        inner.page.unwrap_or(Page::Devices)
+        // A new page instance (a reload): the old one's Add page, invite
+        // code and join flow are gone until the new one reports its page.
+        (inner.page.unwrap_or(Page::Devices), inner.add.reloaded())
     };
+    if change == AddChange::Left {
+        add_page_left(&app);
+    }
     let _ = channel.send(MainPush::Show { page });
     crate::tray::refresh(&app);
     crate::tray::menu_opened(&app);
@@ -341,8 +360,10 @@ pub async fn main_copy<R: Runtime>(
 }
 
 /// The page shows `page` (a nav click, or the page the menu asked for):
-/// remembered for a reload. Showing Add a device starts a fresh invite
-/// session and join flow; leaving it drops them (the invite code too).
+/// remembered for a reload. Showing Add a device starts a fresh join flow,
+/// and a fresh invite session when the view asks for the invite part
+/// (`publish` follows that part from then on); leaving it drops them (the
+/// invite code too).
 #[tauri::command]
 pub fn main_page<R: Runtime>(
     app: AppHandle<R>,
@@ -351,30 +372,35 @@ pub fn main_page<R: Runtime>(
     page: Page,
 ) -> Result<(), String> {
     check_window(window.label())?;
-    let shown = page == Page::AddDevice;
-    let changed = {
+    let (change, invite_live) = {
         let mut inner = lock(&state.inner);
         inner.page = Some(page);
-        std::mem::replace(&mut inner.add_shown, shown) != shown
+        let change = inner.add.page(page);
+        let mode = inner.view.as_ref().map(MainView::add_mode);
+        (change, inner.add.invite_live(mode))
     };
-    if changed {
-        if shown {
-            if let Some(invite) = app.try_state::<Invite>() {
-                invite.page(true);
-            }
+    match change {
+        AddChange::Shown => {
+            invite_follow(&app, invite_live);
             setup::add_page(&app, true);
-        } else {
-            add_page_left(&app);
         }
+        AddChange::Left => add_page_left(&app),
+        AddChange::Same => {}
     }
     Ok(())
 }
 
-/// Drop the Add page's invite code and join flow (page left, window gone).
-fn add_page_left<R: Runtime>(app: &AppHandle<R>) {
+/// Open (`live`) or drop the Add page's invite session.
+fn invite_follow<R: Runtime>(app: &AppHandle<R>, live: bool) {
     if let Some(invite) = app.try_state::<Invite>() {
-        invite.page(false);
+        invite.page(live);
     }
+}
+
+/// Drop the Add page's invite code and join flow (page left or reloaded,
+/// window gone).
+fn add_page_left<R: Runtime>(app: &AppHandle<R>) {
+    invite_follow(app, false);
     setup::add_page(app, false);
 }
 
