@@ -209,6 +209,8 @@ foreach ($f in $Fakes) {
     Assert ($r.Out.Trim() -ceq $f.Line) "fake $($f.Exe) prints '$($r.Out)'"
 }
 Write-Text (Join-Path -Path $Fx -ChildPath 'notices.html') "<html></html>`n"
+# The tray app the zip carries (X-WA1); install.ps1 does not install it yet.
+Write-Text (Join-Path -Path $Fx -ChildPath 'nestwork-app.exe') "tray app stand-in`n"
 
 # Release folders: srv\v<version>\ with the Windows zip and the four other
 # archive names (install.ps1 renders from the Windows one only).
@@ -216,7 +218,7 @@ $Srv = Join-Path -Path $Tmp -ChildPath 'srv'
 foreach ($ver in @($Old, $V, $New)) {
     $d = Join-Path -Path $Srv -ChildPath "v$ver"
     $null = New-Item -ItemType Directory -Path $d -Force
-    $null = Invoke-Repo 'package-release.sh' @('--platform', 'windows-x86_64', '--version', $ver, '--cli', (Get-Unix (Join-Path -Path $Fx -ChildPath "nestwork-$ver.exe")), '--notices', (Get-Unix (Join-Path -Path $Fx -ChildPath 'notices.html')), '--out', (Get-Unix $d))
+    $null = Invoke-Repo 'package-release.sh' @('--platform', 'windows-x86_64', '--version', $ver, '--cli', (Get-Unix (Join-Path -Path $Fx -ChildPath "nestwork-$ver.exe")), '--app', (Get-Unix (Join-Path -Path $Fx -ChildPath 'nestwork-app.exe')), '--notices', (Get-Unix (Join-Path -Path $Fx -ChildPath 'notices.html')), '--out', (Get-Unix $d))
     foreach ($p in @('macos-arm64', 'macos-x86_64', 'linux-x86_64', 'linux-aarch64')) {
         Write-Text (Join-Path -Path $d -ChildPath "nestwork-v$ver-$p.tar.gz") $p
     }
