@@ -115,8 +115,15 @@ pub const PENDING_TOGGLE_FOR: Duration = Duration::from_secs(10);
 pub const WINDOWS_RAYFISH_HINT: &str =
     "To install, update or start Rayfish, run the Nestwork installer again with -WithRayfish";
 
+/// Windows: Rayfish reports app mode (rf:src/daemon/mesh/bootstrap.rs:1576-1586:
+/// only the app that manages it may connect or disconnect). Windows has no
+/// Rayfish app, so no "Open Rayfish" row either.
+pub const WINDOWS_APP_MODE: &str =
+    "Rayfish is in app mode: it takes no connect or disconnect from Nestwork";
+
 /// Shown when no WebView2 runtime was found on Windows; the rows that open a
-/// window are disabled.
+/// window are disabled. The app looks for the runtime once, when it starts:
+/// one installed later counts after the app is started again.
 pub const WEBVIEW_MISSING: &str = "WebView2 runtime needed to open Nestwork's windows";
 
 /// The OS the menu is built for.
@@ -506,10 +513,13 @@ impl MenuModel {
             sections.push(vec![this_mac_row(o, &names, input.platform)]);
             sections.push(device_section(o, input, &names));
         }
-        sections.push(action_section(input, overview));
+        let mut actions = action_section(input, overview);
         if input.webview_missing {
-            disable_windows(&mut sections);
+            disable_window_rows(&mut sections);
+            disable_window_rows(std::slice::from_mut(&mut actions));
+            actions.push(Row::info("webview", WEBVIEW_MISSING));
         }
+        sections.push(actions);
         sections.push(footer_section(input, overview));
 
         let mut rows = Vec::new();
@@ -766,7 +776,13 @@ fn status_section(input: &MenuInput, overview: Option<&Overview>) -> (Vec<Row>, 
             input.setup,
             Setup::NotInstalled | Setup::NotRunning | Setup::UnsafeService
         ) {
-            line = "Rayfish does not answer (it is not installed or not running)".into();
+            // Every failed read lands here; the cause is not known.
+            line = "Rayfish does not answer".into();
+        }
+        if input.setup == Setup::AppMode {
+            // Rayfish says an app manages it (it refuses Up/Down from us);
+            // there is no Rayfish app on Windows to open.
+            line = WINDOWS_APP_MODE.into();
         }
         if let Some((_, kind)) = step.take()
             && kind != OpenKind::OpenRayfishApp
@@ -783,7 +799,15 @@ fn status_section(input: &MenuInput, overview: Option<&Overview>) -> (Vec<Row>, 
     rows.extend(hint);
 
     if let EngineState::Unreachable { .. } = input.engine {
-        rows.push(Row::info("engine", "Nestwork engine is not running"));
+        // Windows: the app only knows that the control pipe gave no answer
+        // (no engine, or one that hangs); macOS asks launchd first.
+        rows.push(Row::info(
+            "engine",
+            match input.platform {
+                Platform::Mac => "Nestwork engine is not running",
+                Platform::Windows => "Nestwork engine does not answer",
+            },
+        ));
         let mut restart = Row::item(
             "engine-action",
             if input.engine_busy {
@@ -1246,9 +1270,9 @@ fn rtt_text(ms: f64) -> Option<String> {
     })
 }
 
-/// No webview: every row that opens a window is disabled, and the action
-/// section says why.
-fn disable_windows(sections: &mut [Vec<Row>]) {
+/// No webview: every row in `sections` that opens a window is disabled
+/// ([`MenuModel::build`] adds [`WEBVIEW_MISSING`] to the action section).
+fn disable_window_rows(sections: &mut [Vec<Row>]) {
     fn walk(rows: &mut [Row]) {
         for r in rows {
             if let Some(Action::Open(kind)) = r.action
@@ -1262,9 +1286,6 @@ fn disable_windows(sections: &mut [Vec<Row>]) {
     }
     for section in sections.iter_mut() {
         walk(section);
-    }
-    if let Some(actions) = sections.last_mut() {
-        actions.push(Row::info("webview", WEBVIEW_MISSING));
     }
 }
 
@@ -1351,6 +1372,7 @@ fn tooltip(input: &MenuInput) -> String {
             format!("Rayfish {} not supported", clean_name(version))
         }
         (_, Setup::UnsafeService) => "Rayfish service not safe to start".into(),
+        (_, Setup::AppMode) if input.platform == Platform::Windows => "Rayfish in app mode".into(),
         (_, Setup::AppMode) => "managed by the Rayfish app".into(),
         (_, Setup::Problem(_)) => "Rayfish needs attention".into(),
         (_, Setup::Standby) => format!(
@@ -1358,8 +1380,13 @@ fn tooltip(input: &MenuInput) -> String {
             input.platform.this_device_lower()
         ),
     };
-    match input.engine {
-        EngineState::Unreachable { .. } => format!("Nestwork — {base}; engine not running"),
+    match (&input.engine, input.platform) {
+        (EngineState::Unreachable { .. }, Platform::Windows) => {
+            format!("Nestwork — {base}; engine not answering")
+        }
+        (EngineState::Unreachable { .. }, Platform::Mac) => {
+            format!("Nestwork — {base}; engine not running")
+        }
         _ => format!("Nestwork — {base}"),
     }
 }

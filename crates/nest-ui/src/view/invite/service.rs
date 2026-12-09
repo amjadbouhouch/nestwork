@@ -19,7 +19,7 @@ use super::{
     clean_error, create_options, invite_rows, network_choices, not_coordinator_message,
     pick_network, span,
 };
-use crate::view::InFlight;
+use crate::view::{InFlight, Platform};
 
 /// The invite window's commands and state. One per app; nest-app keeps it
 /// in Tauri state and tells it when the window opens and closes.
@@ -100,7 +100,7 @@ impl InviteService {
     pub async fn list(&self, label: &str, network: &str) -> Result<Vec<InviteRow>, String> {
         Self::check_window(label)?;
         let choices = self.networks(label).await?;
-        let choice = pick_network(&choices, network)?;
+        let choice = pick_network(&choices, network, Platform::current())?;
         if !choice.coordinator {
             return Ok(Vec::new());
         }
@@ -137,9 +137,9 @@ impl InviteService {
             return Err("An invite is already being created.".into());
         };
         let choices = self.networks(label).await?;
-        let choice = pick_network(&choices, network)?;
+        let choice = pick_network(&choices, network, Platform::current())?;
         if !choice.coordinator {
-            return Err(not_coordinator_message(choice));
+            return Err(not_coordinator_message(choice, Platform::current()));
         }
         let created = self
             .admin
@@ -195,9 +195,9 @@ impl InviteService {
             return Err("A revoke is already running.".into());
         };
         let choices = self.networks(label).await?;
-        let choice = pick_network(&choices, network)?;
+        let choice = pick_network(&choices, network, Platform::current())?;
         if !choice.coordinator {
-            return Err(not_coordinator_message(choice));
+            return Err(not_coordinator_message(choice, Platform::current()));
         }
         let outcome = self
             .admin

@@ -260,12 +260,13 @@ pub fn ray_list_error(e: &NestError) -> RayList {
 pub fn ray_list(
     networks: Vec<(String, nest_core::Result<Vec<JoinRequest>>)>,
     hidden: usize,
+    platform: super::Platform,
 ) -> RayList {
     if networks.is_empty() {
         return RayList {
             message: Some(format!(
                 "{} coordinates no network, so no join requests come here.",
-                super::Platform::current().this_device()
+                platform.this_device()
             )),
             networks: Vec::new(),
             more: None,
@@ -486,7 +487,7 @@ impl Approvals {
             let result = self.admin.requests(&name).await;
             networks.push((name, result));
         }
-        ray_list(networks, hidden)
+        ray_list(networks, hidden, super::Platform::current())
     }
 
     /// Approve (`approve == true`) or deny the join request `id` on

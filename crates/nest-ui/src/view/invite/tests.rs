@@ -6,6 +6,7 @@ use nest_core::ray::model::{Machine, MachineNetwork, NetworkInfo, Online, Overvi
 use qrcode::{EcLevel, QrCode};
 
 use super::*;
+use crate::view::Platform;
 
 fn id(seed: u8) -> String {
     format!("{seed:02x}").repeat(32)
@@ -116,7 +117,7 @@ fn coordinator_networks_first_others_name_coordinators_by_short_id() {
             },
         ]
     );
-    let msg = not_coordinator_message(&choices[2]);
+    let msg = not_coordinator_message(&choices[2], Platform::Mac);
     assert_eq!(
         msg,
         "This Mac is not a coordinator of “work”; ask a coordinator \
@@ -124,7 +125,7 @@ fn coordinator_networks_first_others_name_coordinators_by_short_id() {
     );
     assert!(!msg.contains("evil") && !msg.contains("desk"));
     assert_eq!(
-        not_coordinator_message(&choices[1]),
+        not_coordinator_message(&choices[1], Platform::Mac),
         "This Mac is not a coordinator of “lab”; ask a coordinator for an invite."
     );
 }
@@ -137,13 +138,16 @@ fn no_networks_no_choices() {
 #[test]
 fn pick_network_checks_the_argument_and_membership() {
     let choices = network_choices(&overview(vec![net("home", "coordinator")], vec![]));
-    assert_eq!(pick_network(&choices, "home").unwrap().name, "home");
-    assert!(pick_network(&choices, "gone").is_err());
+    assert_eq!(
+        pick_network(&choices, "home", Platform::Mac).unwrap().name,
+        "home"
+    );
+    assert!(pick_network(&choices, "gone", Platform::Mac).is_err());
     let long = "h".repeat(MAX_ARG_LEN + 1);
-    let err = pick_network(&choices, &long).unwrap_err();
+    let err = pick_network(&choices, &long, Platform::Mac).unwrap_err();
     assert!(!err.contains("hhhh"), "value not echoed: {err}");
-    assert!(pick_network(&choices, "ho\nme").is_err());
-    assert!(pick_network(&choices, "home\u{200B}").is_err());
+    assert!(pick_network(&choices, "ho\nme", Platform::Mac).is_err());
+    assert!(pick_network(&choices, "home\u{200B}", Platform::Mac).is_err());
 }
 
 // -- create options ---------------------------------------------------------

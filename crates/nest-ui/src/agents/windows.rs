@@ -13,7 +13,7 @@
 //!   again with a growing pause while it keeps not answering
 //!   ([`EngineRestarts`]). The engine is its own process: quitting the app
 //!   leaves it running, and the next app start finds it. Its output goes to
-//!   [`engine_log`].
+//!   [`engine_log`]; the app's own errors to [`app_log`].
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -47,7 +47,9 @@ pub const MAX_RUN_VALUE_BYTES: usize = 64 * 1024;
 pub enum RunError {
     /// Not valid Unicode: the value could not name it.
     NotUnicode(PathBuf),
-    /// Not an absolute path with a drive or share.
+    /// Not an absolute path on a drive (`C:\…`): relative, or a share
+    /// (`\\server\share\…`) or device path (`\\.\…`, `\\?\…`) the Run
+    /// value never names (it would run from there at every sign-in).
     NotAbsolute(PathBuf),
     /// A quote or a control character (no Windows file name has either).
     BadChar(PathBuf),
@@ -59,7 +61,11 @@ impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RunError::NotUnicode(p) => write!(f, "path is not valid Unicode: {}", p.display()),
-            RunError::NotAbsolute(p) => write!(f, "path is not absolute: {}", p.display()),
+            RunError::NotAbsolute(p) => write!(
+                f,
+                "path is not on a drive of this PC (C:\\…): {}",
+                p.display()
+            ),
             RunError::BadChar(p) => {
                 write!(
                     f,
@@ -78,13 +84,23 @@ impl std::fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
-/// `C:\…` or `\\server\share\…`, by text (pure: `Path::is_absolute` asks
-/// the host OS, and these tests run on macOS and Linux too).
+/// `C:\…` (or `C:/…`), by text (pure: `Path::is_absolute` asks the host
+/// OS, and these tests run on macOS and Linux too). Shares (`\\server\…`)
+/// and device paths (`\\.\…`, `\\?\…`) are refused: [`plain_exe_path`]
+/// turns `\\?\C:\…` into `C:\…` first.
 fn is_windows_absolute(s: &str) -> bool {
     let b = s.as_bytes();
-    let drive =
-        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
-    drive || s.starts_with(r"\\")
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+/// `\\?\C:\…` → `C:\…` (the form `std::env::current_exe` may give); any
+/// other path as it is (a `\\?\UNC\…` share stays as it is and is refused
+/// by [`run_command`]).
+pub fn plain_exe_path(exe: &Path) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if is_windows_absolute(rest) => PathBuf::from(rest),
+        _ => exe.to_path_buf(),
+    }
 }
 
 /// The Run value's data for `exe`: `"<exe>" --autostart`.
@@ -173,15 +189,23 @@ pub fn engine_log(log_dir: &Path) -> PathBuf {
     log_dir.join(super::Agent::Engine.log_name())
 }
 
-/// The log before the last [`rotate_log`]: `engine.log.1`.
+/// The tray app's own log in [`log_dir`]: the app is a GUI exe with no
+/// console, so what it cannot do (start the engine, check Open at login)
+/// is written here as well as to stderr.
+pub fn app_log(log_dir: &Path) -> PathBuf {
+    log_dir.join("app.log")
+}
+
+/// The log before the last [`rotate_log`]: `engine.log.1`, `app.log.1`.
 pub fn previous_log(log: &Path) -> PathBuf {
     let mut name = log.file_name().unwrap_or_default().to_owned();
     name.push(".1");
     log.with_file_name(name)
 }
 
-/// A log is moved aside ([`previous_log`], replacing the one before) when an
-/// engine starts and it has reached this size.
+/// A log is moved aside ([`previous_log`], replacing the one before) when it
+/// has reached this size: the engine log when an engine starts, the app log
+/// before a line is added.
 pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
 /// Move the log aside before writing to it again.
@@ -294,8 +318,59 @@ mod tests {
             run_command(Path::new(spaced)).unwrap(),
             format!("\"{spaced}\" --autostart")
         );
-        let unc = r"\\server\share\nestwork-app.exe";
-        assert!(run_command(Path::new(unc)).is_ok());
+        assert_eq!(
+            run_command(Path::new(r"D:/Apps/nestwork-app.exe")).unwrap(),
+            r#""D:/Apps/nestwork-app.exe" --autostart"#
+        );
+    }
+
+    #[test]
+    fn shares_and_device_paths_are_never_run_at_sign_in() {
+        for p in [
+            r"\\server\share\nestwork-app.exe",
+            r"//server/share/nestwork-app.exe",
+            r"\\?\UNC\server\share\nestwork-app.exe",
+            r"\\.\C:\Nestwork\nestwork-app.exe",
+            r"\\?\C:\Nestwork\nestwork-app.exe",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\nestwork-app.exe",
+            r"\\.\pipe\nestwork-app.exe",
+            r"\nestwork-app.exe",
+            r"C:nestwork-app.exe",
+        ] {
+            assert_eq!(
+                run_command(Path::new(p)),
+                Err(RunError::NotAbsolute(p.into())),
+                "{p}"
+            );
+            assert_eq!(
+                parse_run_command(&format!("\"{p}\" --autostart")),
+                None,
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_verbatim_drive_path_is_made_plain_first() {
+        let verbatim = format!(r"\\?\{EXE}");
+        assert_eq!(plain_exe_path(Path::new(&verbatim)), PathBuf::from(EXE));
+        assert_eq!(
+            run_command(&plain_exe_path(Path::new(&verbatim))).unwrap(),
+            format!("\"{EXE}\" --autostart")
+        );
+        assert_eq!(plain_exe_path(Path::new(EXE)), PathBuf::from(EXE));
+        for kept in [
+            r"\\?\UNC\server\share\nestwork-app.exe",
+            r"\\?\GLOBALROOT\Device\x\nestwork-app.exe",
+            r"\\server\share\nestwork-app.exe",
+            r"\\?\nestwork-app.exe",
+        ] {
+            assert_eq!(plain_exe_path(Path::new(kept)), PathBuf::from(kept));
+            assert!(
+                run_command(&plain_exe_path(Path::new(kept))).is_err(),
+                "{kept}"
+            );
+        }
     }
 
     #[test]
@@ -401,6 +476,9 @@ mod tests {
         let log = engine_log(&dir);
         assert_eq!(log, dir.join("engine.log"));
         assert_eq!(previous_log(&log), dir.join("engine.log.1"));
+        let app = app_log(&dir);
+        assert_eq!(app, dir.join("app.log"));
+        assert_eq!(previous_log(&app), dir.join("app.log.1"));
         assert!(!rotate_log(MAX_LOG_BYTES - 1));
         assert!(rotate_log(MAX_LOG_BYTES));
     }

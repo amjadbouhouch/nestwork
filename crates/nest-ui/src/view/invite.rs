@@ -94,9 +94,10 @@ pub fn network_choices(o: &Overview) -> Vec<NetworkChoice> {
     out
 }
 
-/// Why a Create was refused before anything was sent.
-pub fn not_coordinator_message(choice: &NetworkChoice) -> String {
-    let this = super::Platform::current().this_device();
+/// Why a Create was refused before anything was sent (`platform`: which
+/// computer this is, [`super::Platform::current`] in the app).
+pub fn not_coordinator_message(choice: &NetworkChoice, platform: super::Platform) -> String {
+    let this = platform.this_device();
     if choice.coordinators.is_empty() {
         format!(
             "{this} is not a coordinator of “{}”; ask a coordinator for an invite.",
@@ -133,12 +134,13 @@ pub fn check_arg<'a>(what: &str, s: &'a str) -> Result<&'a str, String> {
 pub fn pick_network<'a>(
     choices: &'a [NetworkChoice],
     network: &str,
+    platform: super::Platform,
 ) -> Result<&'a NetworkChoice, String> {
     let network = check_arg("network name", network)?;
     choices.iter().find(|c| c.name == network).ok_or_else(|| {
         format!(
             "That network is not active on {} (any more).",
-            super::Platform::current().this_device_lower()
+            platform.this_device_lower()
         )
     })
 }

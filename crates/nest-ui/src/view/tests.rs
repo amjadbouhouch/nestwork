@@ -1888,6 +1888,33 @@ fn platform_names_this_computer() {
     assert_eq!(Platform::current(), want);
 }
 
+/// The window texts that name this computer take the platform as input,
+/// so both are tested on every OS.
+#[test]
+fn window_texts_name_this_computer() {
+    use super::approvals::ray_list;
+    use super::invite::{NetworkChoice, not_coordinator_message, pick_network};
+    let lab = NetworkChoice {
+        name: "lab".into(),
+        coordinator: false,
+        coordinators: Vec::new(),
+    };
+    for (platform, this) in [(Platform::Mac, "Mac"), (Platform::Windows, "PC")] {
+        assert_eq!(
+            not_coordinator_message(&lab, platform),
+            format!("This {this} is not a coordinator of “lab”; ask a coordinator for an invite.")
+        );
+        assert_eq!(
+            pick_network(std::slice::from_ref(&lab), "gone", platform).unwrap_err(),
+            format!("That network is not active on this {this} (any more).")
+        );
+        assert_eq!(
+            ray_list(Vec::new(), 0, platform).message.unwrap(),
+            format!("This {this} coordinates no network, so no join requests come here.")
+        );
+    }
+}
+
 #[test]
 fn golden_windows_connected_says_this_pc() {
     let mut o = home();
@@ -1960,8 +1987,8 @@ This PC: mbp.home.ray >
 }
 
 /// No daemon answers: Windows cannot tell "not installed" from "stopped"
-/// (no service facts), says only what it saw, and points at the installer
-/// instead of a setup window.
+/// or a hung service (no service facts), says only what it saw, and points
+/// at the installer instead of a setup window.
 #[test]
 fn golden_windows_rayfish_not_answering_points_at_the_installer() {
     let mut v = view(None);
@@ -1972,7 +1999,7 @@ fn golden_windows_rayfish_not_answering_points_at_the_installer() {
         &i,
         "\
 [ ] Nestwork — Disconnected  (disabled)  => up
-Rayfish does not answer (it is not installed or not running)  (disabled)
+Rayfish does not answer  (disabled)
 To install, update or start Rayfish, run the Nestwork installer again with -WithRayfish  (disabled)
 ----
 [ ] Open at login  (disabled)  => open at login true
@@ -2080,15 +2107,20 @@ fn windows_menu_offers_no_setup_window_or_rayfish_app() {
     }
 }
 
-/// The app-mode line stays (it is what Rayfish answered), without the
-/// "Open Rayfish" row.
+/// App mode (what Rayfish answered) gets a Windows line of its own: there
+/// is no Rayfish app on Windows, so no "Open Rayfish" row either.
 #[test]
 fn windows_app_mode_has_no_open_rayfish_row() {
     let mut i = on_windows(reachable(home()));
     i.setup = Setup::AppMode;
     let got = text(&i);
     assert!(
-        got.contains("The Rayfish app manages this connection  (disabled)\n----\nThis PC"),
+        got.contains(&format!("{WINDOWS_APP_MODE}  (disabled)\n----\nThis PC")),
+        "{got}"
+    );
+    assert!(!got.contains("Rayfish app"), "{got}");
+    assert!(
+        got.contains("tooltip: Nestwork — Rayfish in app mode\n"),
         "{got}"
     );
     assert!(!got.contains("Open Rayfish"), "{got}");
@@ -2117,6 +2149,16 @@ WebView2 runtime needed to open Nestwork's windows  (disabled)
         ),
         "{got}"
     );
+    // The app only knows the pipe gave no answer (no engine or a hung one).
+    assert!(
+        got.contains("Nestwork engine does not answer  (disabled)\n"),
+        "{got}"
+    );
+    assert!(
+        got.contains("tooltip: Nestwork — connected; engine not answering\n"),
+        "{got}"
+    );
+    assert!(!got.contains("not running"), "{got}");
     // Not a window: still enabled.
     assert!(got.contains("[x] Nestwork — Connected  => down\n"), "{got}");
     assert!(
