@@ -3335,6 +3335,7 @@ dependencies = [
  "nest-core",
  "nest-testkit",
  "qrcode",
+ "rmp-serde",
  "serde",
  "tempfile",
  "tokio",

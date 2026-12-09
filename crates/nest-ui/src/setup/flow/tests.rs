@@ -690,6 +690,7 @@ fn menu_rows_open_the_right_step() {
     );
     assert_eq!(menu_target(OpenKind::AddDevice), MenuTarget::Other);
     assert_eq!(menu_target(OpenKind::Approvals), MenuTarget::Other);
+    assert_eq!(menu_target(OpenKind::Main), MenuTarget::Other);
 
     // Each window's step once detection says Rayfish needs it.
     let start = flow(Entry::Setup, SetupState::Stopped { safe: true }, false);

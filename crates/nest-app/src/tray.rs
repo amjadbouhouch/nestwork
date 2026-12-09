@@ -29,13 +29,16 @@
 //!   the idle devices it lists are pinged in the background, each at most
 //!   once a minute and at most four at a time (`nest_ui::view::IdleChecks`
 //!   decides which and when); the rows show "Checking…" and then the
-//!   answer.
+//!   answer. Opening the main window does the same.
+//! - The main window ([`crate::commands::main_window`]) shows the same
+//!   input: every [`refresh`] also hands it the [`MenuInput`] it built.
 //! - Windows (X-WA1): the same model ([`Platform::Windows`]: "This PC", no
-//!   setup window rows yet). There is no native switch: the switch row is
-//!   its check row `Nestwork — <state>`. The icon is the colored app icon
-//!   (no template images in the notification area); a left click opens the
-//!   menu, and that click starts the idle checks. Without a WebView2 runtime
-//!   the tray works as usual and the rows that open a window are disabled.
+//!   setup window rows yet, no main window yet). There is no native switch:
+//!   the switch row is its check row `Nestwork — <state>`. The icon is the
+//!   colored app icon (no template images in the notification area); a left
+//!   click opens the menu, and that click starts the idle checks. Without a
+//!   WebView2 runtime the tray works as usual and the rows that open a
+//!   window are disabled.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -59,6 +62,7 @@ use tauri::tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::actions::{self, ToggleOutcome};
+use crate::commands::main_window::{self, MainWindow};
 use crate::live::{self, Snapshot, Sources};
 #[cfg(target_os = "macos")]
 use crate::menu_switch;
@@ -134,7 +138,7 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
     };
     let toggle = InFlight::new();
     let login = InFlight::new();
-    let model = model_for(&mut state, Busy::default(), Instant::now());
+    let model = MenuModel::build(&input_for(&mut state, Busy::default(), Instant::now()));
     let (menu, items) = build_menu(app, &model.rows)?;
 
     let builder = TrayIconBuilder::with_id(TRAY_ID).icon(Image::from_bytes(TRAY_ICON)?);
@@ -174,6 +178,7 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
 
     let admin = RayAdmin::from_env();
     let owner = admin.socket_owner();
+    app.manage(MainWindow::new());
     app.manage(Shared {
         state: Mutex::new(state),
         toggle,
@@ -262,12 +267,19 @@ struct Busy {
     restart: bool,
 }
 
-/// The model for `state` at `now`: first drops a pending Connected change
-/// that a reading confirmed or that is too old ([`PendingToggle::settle`]).
+/// The model for `state` at `now` ([`input_for`]).
+#[cfg(test)]
 fn model_for(state: &mut State, busy: Busy, now: Instant) -> MenuModel {
+    MenuModel::build(&input_for(state, busy, now))
+}
+
+/// The menu's input for `state` at `now`: first drops a pending Connected
+/// change that a reading confirmed or that is too old
+/// ([`PendingToggle::settle`]).
+fn input_for(state: &mut State, busy: Busy, now: Instant) -> MenuInput {
     let active = state.engine.overview().map(|o| o.active);
     state.pending = PendingToggle::settle(state.pending, active, now);
-    MenuModel::build(&MenuInput {
+    MenuInput {
         platform: Platform::current(),
         webview_missing: state.webview_missing,
         setup: Setup::detect(state.engine.overview(), &state.local, state.app_refused),
@@ -282,13 +294,13 @@ fn model_for(state: &mut State, busy: Busy, now: Instant) -> MenuModel {
         engine_error: state.engine_error.clone(),
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
         idle_checks: state.checks.view(now),
-    })
+    }
 }
 
-/// Main thread: the menu is opening. Pings what [`IdleChecks::due`] returns
-/// in the background (never blocking the menu); the devices it put in line
-/// show "Checking…" until their answer comes.
-fn menu_opened<R: Runtime>(app: &AppHandle<R>) {
+/// The menu (or the main window) is opening. Pings what
+/// [`IdleChecks::due`] returns in the background (never blocking the menu);
+/// the devices it put in line show "Checking…" until their answer comes.
+pub(crate) fn menu_opened<R: Runtime>(app: &AppHandle<R>) {
     let Some(shared) = app.try_state::<Shared<R>>() else {
         return;
     };
@@ -347,16 +359,17 @@ async fn ping_once(machine: &Machine) -> bool {
 }
 
 /// Show the current state: posts a task to the main thread that builds the
-/// model from the state as it is when the task runs (module docs).
-fn refresh<R: Runtime>(app: &AppHandle<R>) {
+/// model from the state as it is when the task runs (module docs), and
+/// hands the same input to the main window.
+pub(crate) fn refresh<R: Runtime>(app: &AppHandle<R>) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let Some(shared) = handle.try_state::<Shared<R>>() else {
             return;
         };
-        let model = {
+        let input = {
             let mut state = lock(&shared.state);
-            model_for(
+            input_for(
                 &mut state,
                 Busy {
                     toggle: shared.toggle.busy(),
@@ -366,9 +379,10 @@ fn refresh<R: Runtime>(app: &AppHandle<R>) {
                 Instant::now(),
             )
         };
-        if let Err(e) = show(&handle, model) {
+        if let Err(e) = show(&handle, MenuModel::build(&input)) {
             crate::logs::error(format_args!("cannot update the menu: {e}"));
         }
+        main_window::publish(&handle, &input);
     });
 }
 

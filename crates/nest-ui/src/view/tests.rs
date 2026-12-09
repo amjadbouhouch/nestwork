@@ -176,6 +176,11 @@ fn copies(m: &MenuModel) -> Vec<String> {
     out
 }
 
+/// The device rows of a submenu (the rows with a dot).
+fn device_rows(all: &Row) -> Vec<&Row> {
+    all.children.iter().filter(|r| r.icon.is_some()).collect()
+}
+
 // -- golden: states ---------------------------------------------------------
 
 #[test]
@@ -214,6 +219,7 @@ Devices on home  (disabled)
 2 waiting for approval…  => open Approvals
 Add a device…  => open AddDevice
 ----
+Open Nestwork…  => open Main
 [x] Open at login  => open at login false
 Nestwork 0.1.0 · Rayfish 0.5.21  (disabled)
 Quit Nestwork  => quit
@@ -230,6 +236,7 @@ fn golden_starting() {
         "\
 [ ] Nestwork — Starting…  (disabled)  => up
 ----
+Open Nestwork…  => open Main
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0  (disabled)
 Quit Nestwork  => quit
@@ -253,6 +260,7 @@ fn golden_rayfish_not_installed() {
 Rayfish is not installed  (disabled)
 Set up Rayfish…  => open SetupRayfish
 ----
+Open Nestwork…  => open Main
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0  (disabled)
 Quit Nestwork  => quit
@@ -275,6 +283,7 @@ fn golden_rayfish_not_running() {
 Rayfish is not running  (disabled)
 Start Rayfish…  => open StartRayfish
 ----
+Open Nestwork…  => open Main
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0  (disabled)
 Quit Nestwork  => quit
@@ -305,6 +314,7 @@ No other devices  (disabled)
 ----
 Add a device…  => open AddDevice
 ----
+Open Nestwork…  => open Main
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0 · Rayfish 0.5.19  (disabled)
 Quit Nestwork  => quit
@@ -329,6 +339,7 @@ Not on a network yet  (disabled)
 ----
 Join a network…  => open JoinNetwork
 ----
+Open Nestwork…  => open Main
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0 · Rayfish 0.6.0  (disabled)
 Quit Nestwork  => quit
@@ -438,6 +449,7 @@ Devices on home  (disabled)
 2 waiting for approval…  => open Approvals
 Add a device…  => open AddDevice
 ----
+Open Nestwork…  => open Main
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0 · Rayfish 0.5.21  (disabled)
 Quit Nestwork  => quit
@@ -463,6 +475,7 @@ Start Rayfish…  => open StartRayfish
 Nestwork engine is not running  (disabled)
 Restart engine  => open RestartEngine
 ----
+Open Nestwork…  => open Main
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0  (disabled)
 Quit Nestwork  => quit
@@ -483,6 +496,7 @@ Not on a network yet  (disabled)
 ----
 Join a network…  => open JoinNetwork
 ----
+Open Nestwork…  => open Main
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0 · Rayfish 0.5.21  (disabled)
 Quit Nestwork  => quit
@@ -507,6 +521,7 @@ Waiting to be admitted to work…  (disabled)
 ----
 Join a network…  => open JoinNetwork
 ----
+Open Nestwork…  => open Main
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0 · Rayfish 0.5.21  (disabled)
 Quit Nestwork  => quit
@@ -562,6 +577,7 @@ Devices on work  (disabled)
 ----
 Add a device…  => open AddDevice
 ----
+Open Nestwork…  => open Main
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0 · Rayfish 0.5.21  (disabled)
 Quit Nestwork  => quit
@@ -592,9 +608,8 @@ fn device_states_link_lines_and_dots() {
     // Every device of the network is in "All devices (6)".
     let all = m.find("net/0/all").expect("all devices");
     assert_eq!(all.label, "All devices (6)");
-    let rows: Vec<(String, Option<Dot>, String)> = all
-        .children
-        .iter()
+    let rows: Vec<(String, Option<Dot>, String)> = device_rows(all)
+        .into_iter()
         .map(|r| (r.label.clone(), r.icon, r.children[0].label.clone()))
         .collect();
     let want = [
@@ -635,7 +650,7 @@ fn device_states_link_lines_and_dots() {
         .collect();
     assert_eq!(rows, want);
     // The link line is text only.
-    for r in &all.children {
+    for r in device_rows(all) {
         assert!(!r.children[0].enabled);
         assert_eq!(r.children[0].action, None);
     }
@@ -670,12 +685,29 @@ fn top_rows_are_connected_first_then_by_name_and_all_devices_lists_every_one() {
     let all = m.find("net/0/all").unwrap();
     assert_eq!(all.label, "All devices (5)");
     assert!(all.enabled);
-    let names: Vec<&str> = all
-        .children
-        .iter()
+    let names: Vec<&str> = device_rows(all)
+        .into_iter()
         .map(|r| r.label.split(' ').next().unwrap())
         .collect();
     assert_eq!(names, ["alpha", "bravo", "charlie", "delta", "echo"]);
+    // Last in the submenu: a separator, then "Open Nestwork…".
+    let n = all.children.len();
+    assert_eq!(all.children[n - 2].kind, RowKind::Separator);
+    let open = &all.children[n - 1];
+    assert_eq!(
+        (
+            open.id.as_str(),
+            open.label.as_str(),
+            open.enabled,
+            open.action.clone()
+        ),
+        (
+            "net/0/all/open",
+            "Open Nestwork…",
+            true,
+            Some(Action::Open(OpenKind::Main))
+        )
+    );
     // Each one has its own submenu with the copy rows.
     assert_eq!(
         m.find("net/0/all/1/name/0").unwrap().action,
@@ -803,7 +835,7 @@ fn a_network_lists_up_to_100_devices_and_says_how_many_more() {
     assert_eq!(top, TOP_DEVICE_ROWS);
     let all = m.find("net/0/all").unwrap();
     assert_eq!(all.label, format!("All devices ({MAX_GROUP_DEVICES})"));
-    assert_eq!(all.children.len(), MAX_GROUP_DEVICES);
+    assert_eq!(device_rows(all).len(), MAX_GROUP_DEVICES);
     let more = m.find("net/0/more").expect("more row");
     assert_eq!(more.label, "100 more devices — run `nestwork peers`");
     assert!(!more.enabled);
@@ -835,7 +867,12 @@ fn all_devices_counts_exactly_what_its_network_lists() {
     for (n, want) in [(0, 30), (1, 40)] {
         let all = m.find(&format!("net/{n}/all")).unwrap();
         assert_eq!(all.label, format!("All devices ({want})"));
-        assert_eq!(all.children.len(), want);
+        assert_eq!(device_rows(all).len(), want);
+        assert_eq!(
+            all.children.len(),
+            want + 2,
+            "plus separator and Open Nestwork…"
+        );
         assert!(m.find(&format!("net/{n}/more")).is_none());
     }
     let work: Vec<&str> = m
@@ -1664,6 +1701,7 @@ fn golden_unsafe_service_offers_update() {
 Rayfish's service is not owned by root; Nestwork will not start it  (disabled)
 Update Rayfish…  => open UpdateRayfish
 ----
+Open Nestwork…  => open Main
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0  (disabled)
 Quit Nestwork  => quit
@@ -1939,13 +1977,17 @@ This PC: mbp.home.ray >
         !got.contains("This Mac") && !got.contains("this Mac"),
         "{got}"
     );
-    // The same model as macOS apart from the name.
+    // The same model as macOS apart from the name and the main window
+    // (macOS only for now).
     let mac = text(&reachable({
         let mut o = home();
         o.machines[0].conn = Some(Conn::Direct);
         o
     }));
-    assert_eq!(got.replace("This PC", "This Mac"), mac);
+    assert_eq!(
+        got.replace("This PC", "This Mac"),
+        mac.replace(&format!("{OPEN_MAIN_LABEL}  => open Main\n"), "")
+    );
 }
 
 #[test]
@@ -2105,6 +2147,42 @@ fn windows_menu_offers_no_setup_window_or_rayfish_app() {
     ] {
         assert!(seen.contains(&k), "{k:?} never offered");
     }
+}
+
+/// The main window is macOS only for now: Windows has no "Open Nestwork…"
+/// row, in the footer or at the end of "All devices (N)".
+#[test]
+fn open_nestwork_is_offered_on_macos_only() {
+    let h = [(1, "home")];
+    let mut o = home();
+    o.machines.extend([
+        machine(5, Some("five"), &h, Online::Online),
+        machine(6, Some("six"), &h, Online::Online),
+        machine(7, Some("seven"), &h, Online::Online),
+    ]);
+    o.machines.sort_by(|a, b| a.name().cmp(b.name()));
+    assert!(Platform::Mac.has_main_window());
+    assert!(!Platform::Windows.has_main_window());
+
+    let mac = MenuModel::build(&reachable(o.clone()));
+    assert_eq!(mac.action("open-main"), Some(&Action::Open(OpenKind::Main)));
+    let all = mac.find("net/0/all").expect("all devices");
+    assert_eq!(
+        all.children.last().unwrap().action,
+        Some(Action::Open(OpenKind::Main))
+    );
+
+    let i = on_windows(reachable(o));
+    let win = MenuModel::build(&i);
+    assert!(win.find("open-main").is_none());
+    let all = win.find("net/0/all").expect("all devices");
+    assert!(
+        all.children.iter().all(|r| r.kind == RowKind::Submenu),
+        "only device rows, no separator: {:?}",
+        all.children
+    );
+    let got = text(&i);
+    assert!(!got.contains(OPEN_MAIN_LABEL), "{got}");
 }
 
 /// App mode (what Rayfish answered) gets a Windows line of its own: there
