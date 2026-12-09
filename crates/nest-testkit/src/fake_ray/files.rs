@@ -16,14 +16,17 @@ use super::{FakeStatus, Reply, err, short_hex};
 pub const INTERNAL_FILE_FRAME: &str =
     "internal file-transfer frame is not accepted at the IPC boundary";
 
-/// Largest in-band chunk (rf:src/daemon/mesh/bootstrap.rs:1893, 1917).
+/// Windows: largest in-band chunk (rf:src/daemon/mesh/bootstrap.rs:1893, 1917).
+#[cfg(windows)]
 pub const MAX_CHUNK: usize = 256 * 1024;
 
-/// Largest in-band upload (rf:src/daemon/mesh/bootstrap.rs:1712).
+/// Windows: largest in-band upload (rf:src/daemon/mesh/bootstrap.rs:1712).
+#[cfg(windows)]
 pub const MAX_UPLOAD: u64 = 4 * 1024 * 1024 * 1024;
 
 /// How long the Windows service waits for each chunk
 /// (rf:src/daemon/mesh/bootstrap.rs:1913-1915).
+#[cfg(windows)]
 pub const CHUNK_WAIT: Duration = Duration::from_secs(30);
 
 /// One offer waiting on the fake.
