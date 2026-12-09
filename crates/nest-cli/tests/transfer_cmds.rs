@@ -222,10 +222,14 @@ fn accept_saves_into_downloads_and_reject_drops() {
         &["files", "accept", &id.to_string(), "--into", "inbox"],
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // A relative --into is made absolute here, not by the daemon (from the
+    // current folder, which macOS reports through /private/var).
+    let into = PathBuf::from(ray.file_accepts()[1].output.clone().unwrap());
+    assert!(into.is_absolute(), "{}", into.display());
+    assert_eq!(into.file_name().and_then(|n| n.to_str()), Some("inbox"));
     assert_eq!(
-        ray.file_accepts()[1].output.as_deref(),
-        Some(env.user().join("inbox").to_str().unwrap()),
-        "a relative --into is made absolute here, not by the daemon"
+        std::fs::canonicalize(into.parent().unwrap()).unwrap(),
+        std::fs::canonicalize(env.user()).unwrap()
     );
 
     let id = ray.add_incoming_file(2, "spam.txt", 1);
