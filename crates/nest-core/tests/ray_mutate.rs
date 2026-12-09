@@ -114,6 +114,13 @@ async fn invalid_truncated_or_too_long_invite_is_local_error_nothing_sent() {
     ));
     assert_eq!(ray.connections(), 0, "nothing may reach the daemon");
     assert!(InviteCode::parse(&format!("  {good}\n")).is_ok());
+    // Windows PowerShell 5.1 can pipe a UTF-8 byte order mark first.
+    assert!(InviteCode::parse(&format!("\u{feff}{good}\r\n")).is_ok());
+    assert!(InviteCode::parse(&format!(" \u{feff} {good}\u{feff}")).is_ok());
+    assert!(matches!(
+        InviteCode::parse("\u{feff}\r\n"),
+        Err(NestError::InvalidInvite { reason: "empty" })
+    ));
 }
 
 fn join_sample() -> IpcMessage {

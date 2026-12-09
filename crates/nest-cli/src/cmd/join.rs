@@ -107,13 +107,35 @@ fn read_code() -> anyhow::Result<String> {
         eprint!("Paste the invite code: ");
         let _ = std::io::stderr().flush();
     }
-    let mut line = String::new();
+    let mut line = Vec::new();
     stdin
         .lock()
         .take(MAX_STDIN_BYTES)
-        .read_line(&mut line)
+        .read_until(b'\n', &mut line)
         .context("reading the invite code from standard input")?;
-    Ok(line)
+    decode_line(&line)
+}
+
+/// Text of one standard input line: UTF-8 (a UTF-8 byte order mark is left
+/// for [`InviteCode::parse`], which ignores it), or UTF-16 when the line
+/// starts with a UTF-16 byte order mark (a file that Windows PowerShell 5.1
+/// wrote with `>`, then redirected with `<`). Errors never quote the input.
+fn decode_line(bytes: &[u8]) -> anyhow::Result<String> {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| unit([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16(&units)
+            .map_err(|_| anyhow::anyhow!("the invite code on standard input is not valid UTF-16"))
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8(bytes.to_vec()).map_err(|_| {
+            anyhow::anyhow!("the invite code on standard input is not UTF-8 or UTF-16 text")
+        }),
+    }
 }
 
 pub fn render(outcome: &JoinOutcome) -> String {
@@ -153,5 +175,31 @@ mod tests {
             open_failure_code(&Ok(OpenOutcome::BlockedByDeny(vec![]))),
             1
         );
+    }
+
+    #[test]
+    fn stdin_line_is_utf8_or_utf16_with_a_byte_order_mark() {
+        assert_eq!(decode_line(b"abc\n").unwrap(), "abc\n");
+        // A UTF-8 BOM stays; InviteCode::parse ignores it.
+        assert_eq!(
+            decode_line(b"\xEF\xBB\xBFabc\r\n").unwrap(),
+            "\u{feff}abc\r\n"
+        );
+        // UTF-16 LE as read up to the first b'\n' (its 0x00 stays unread).
+        let le: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("abc\r\n".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        assert_eq!(decode_line(&le[..le.len() - 1]).unwrap(), "abc\r");
+        let be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain("abc\n".encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        assert_eq!(decode_line(&be).unwrap(), "abc\n");
+        // Errors never quote the input.
+        let err = decode_line(b"secret\xFF\n").unwrap_err().to_string();
+        assert!(!err.contains("secret"), "{err}");
+        let lone_surrogate = [0xFF, 0xFE, 0x00, 0xD8];
+        assert!(decode_line(&lone_surrogate).is_err());
     }
 }
