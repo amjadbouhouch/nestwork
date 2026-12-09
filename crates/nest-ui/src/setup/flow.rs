@@ -135,7 +135,8 @@ pub fn check_text_arg(what: &str, value: &str, max: usize) -> Result<(), String>
 
 /// The invite code the user pasted: length cap on the raw input, then every
 /// whitespace character (spaces, line breaks; a base58 code has none) is
-/// removed, then the code is decoded locally. Errors are fixed texts
+/// removed, then the code is decoded locally ([`InviteCode::parse`] also
+/// ignores a byte order mark around the code). Errors are fixed texts
 /// ([`NestError::InvalidInvite`]) that never contain any part of `raw`.
 pub fn code_from_input(raw: &str) -> Result<InviteCode, NestError> {
     if raw.len() > MAX_CODE_INPUT {
