@@ -886,6 +886,63 @@ The menu's **Add a device…** opens the Nestwork window on its `Add a device` p
   `No reading of Rayfish's status, so no devices are listed`; the `Add a device` button is disabled.
   Start both again afterwards.
 
+### Send files (`mac` ↔ `win2`, both on `home`; F-1)
+
+Use small test files you made for this (`printf 'nestwork\n' > ~/f1.txt`); never a file you care
+about. On `win2` the same checks are 22.22-22.25.
+
+- [ ] **19.38 CLI send and accept.**
+  Do: on `mac`, `nestwork send win2 ~/f1.txt`.
+  Expect: `Offered f1.txt (9 B) to win2: it waits there until someone accepts it.`, exit 0.
+  On `win2`, `nestwork.exe files`: `Waiting for you:` with an `ID`, `FROM` = `mac`'s name,
+  `9 B`, `f1.txt`, and the accept/reject hint line. `nestwork.exe files accept <id>`:
+  `Saved file <id> to C:\Users\<you>\Downloads\f1.txt`; the file has the same bytes
+  (`Get-FileHash` on `win2`, `shasum -a 256` on `mac`). `nestwork.exe files accept <id>` again:
+  `no file with id <id> is waiting for you; …`, exit 1.
+  Do: `nestwork send win2 ~/Desktop` (a folder), `nestwork send win2 ~/nope.txt` and
+  `nestwork send win2 ~/f1.txt ~/nope.txt`. Expect: `… is not a regular file (folders and devices
+  are not sent)`, then a not-found error, then `f1.txt` offered and
+  `1 of 2 files were not sent`, exit 1. `nestwork send nobody ~/f1.txt`: a no-match error, exit 1.
+- [ ] **19.39 Reject, offline queue, list.**
+  Do: send `f1.txt` again; on `win2` `nestwork.exe files reject <id>`.
+  Expect: `Rejected file <id>. Rayfish: declined f1.txt from <10 hex>`; the file is not in
+  `win2`'s Downloads. Do: take `win2` off the mesh (`ray down` there), send from `mac`. Expect: `Queued f1.txt (9 B) for
+  win2: Rayfish offers it when win2 comes online.`; `nestwork files` on `mac` lists it under
+  `Queued until the machine is online:`. `ray up` on `win2`: once Rayfish delivers it, it appears
+  under `win2`'s `Waiting for you:` and leaves `mac`'s queue.
+- [ ] **19.40 Send from the window.**
+  Do: open the Nestwork window on `Add a device`, drag `f1.txt` and a folder from Finder onto it.
+  Expect: while dragging over the window, a shown `Send files` area is highlighted; on drop
+  the window switches to `Devices`. Select `win2`: `SEND FILES` shows `2 files ready to send`, both
+  names, **Send to win2** and **Clear**. Click **Send to win2**. Expect: `Sending f1.txt…`, then
+  `f1.txt (9 B) offered to win2; it waits there until someone accepts it.` and
+  `<folder> was not sent: … is not a regular file (folders and devices are not sent)` in red; the
+  drop area goes back to `Drop files on this window to send them to win2.` Drop 60 files: the area
+  says `10 more files were dropped; Nestwork sends at most 50 at once.` **Clear** drops them
+  without sending. `This Mac` has no `SEND FILES`.
+- [ ] **19.41 Receive in the window and the menu row.**
+  Do: on `win2`, `nestwork.exe send mac C:\Users\<you>\f1.txt` (or drop it on `win2`'s window).
+  Expect within ~5 s: the menu has `1 file waiting…` above `Add a device…`; choosing it opens the
+  window on `Files` (sidebar `Files` with a `1` badge): `Accepted files are saved in
+  /Users/<you>/Downloads (Rayfish creates the folder if it is missing).`, `WAITING FOR YOU` with
+  `f1.txt`, `From <win2's name> · 9 B`, **Accept**, **Reject**.
+  Do: **Accept**. Expect: the row shows `Accepting…`, then `DONE HERE` with
+  `Saved f1.txt to /Users/<you>/Downloads/f1.txt` (the path Rayfish reports: a second copy is
+  saved as `f1 (1).txt`) and **Show Downloads folder**, which opens Finder on Downloads; the
+  menu row goes away. A second file and **Reject**: `Rejected f1.txt; it was not fetched.`; the file
+  is not in Downloads. The file is never opened by Nestwork (no app starts).
+- [ ] **19.42 Progress and a slow accept.**
+  Do: `mkfile 2g ~/big.bin` on `mac`; send it to `win2` (window or CLI); on `win2` accept it.
+  Expect on both sides' `Files` page: `TRANSFERS` with `To win2 · … of 2.0 GiB · transferring`
+  (`From mac · …` on `win2`) and a progress bar that grows (the window reads Rayfish's lists every
+  second while open); `nestwork files` shows the same row under `Transfers:` (`WAY` `to`/`from`).
+  If the accept takes over 30 s: `Rayfish took big.bin and is still receiving it into …; see
+  Transfers.`, and the transfer ends with `Saved to …`. Delete `big.bin` on both after.
+- [ ] **19.43 Peer text is cleaned.**
+  Do: on `mac`, `printf x > ~/$'evil\e[31mred.txt'` and send it to `win2`.
+  Expect: wherever `win2` shows the name (`nestwork.exe files`, the Files page, the Transfers
+  rows on both sides) it reads `evil?[31mred.txt`, never coloured text. Delete the file after.
+
 ## 20. Open networks (LAN access)
 
 Checks for [lan-access.md](lan-access.md). Machines: `mac`, `linux` and `win` (Windows 11, with
@@ -1193,3 +1250,27 @@ above.
   single-use invite code that expires in 24 hours. …`; its **Add a device…** button opens the
   Invite window. Not on any network: `This PC is not on a network yet. Join one with an invite
   code from a coordinator of that network.` and **Join a network…** opens the Join window.
+
+### Send files on Windows (`win2` ↔ `mac`, both on `home`; F-1)
+
+The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HOME\f1.txt nestwork`).
+
+- [ ] **22.22 CLI send and accept.**
+  Do: on `win2`, `nestwork.exe send mac $HOME\f1.txt`. Expect: `Offered f1.txt (10 B) to mac: it waits
+  there until someone accepts it.` On `mac`, `nestwork files accept <id>` saves it to
+  `/Users/<you>/Downloads/f1.txt` with the same bytes. `nestwork.exe send mac $HOME\Desktop` (a
+  folder): `… is not a regular file (folders and devices are not sent)`, exit 1.
+- [ ] **22.23 Window: drop, send, receive.**
+  Do: drag `f1.txt` from Explorer onto the Nestwork window; select `mac`; **Send to mac**.
+  Expect as 19.40. Then send a file from `mac` to `win2`. Expect as 19.41: the tray menu's
+  `1 file waiting…` opens the window on `Files`; the folder line names
+  `C:\Users\<you>\Downloads`; **Accept** gives `Saved f1.txt to C:\Users\<you>\Downloads\f1.txt`;
+  **Show Downloads folder** opens Explorer on that folder; **Reject** leaves nothing in Downloads.
+- [ ] **22.24 Progress.**
+  Do: `$f = [IO.File]::Create("$HOME\big.bin"); $f.SetLength(2GB); $f.Close()` and send
+  `big.bin` to `mac`; accept on `mac`. Expect: the progress bar on both sides, as 19.42. Delete
+  `big.bin` on both after.
+- [ ] **22.25 4 GiB limit.**
+  Do: `$f = [IO.File]::Create("$HOME\huge.bin"); $f.SetLength(4GB + 1); $f.Close()`, then `nestwork.exe send mac
+  $HOME\huge.bin`. Expect: `… is larger than 4 GiB, the most Rayfish takes on Windows`, exit 1, and
+  nothing in `mac`'s `nestwork files`. Delete `huge.bin`.

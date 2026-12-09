@@ -13,6 +13,10 @@
 //! picks a copy target by kind and index; the text comes from the view Rust
 //! built ([`MainView::copy_text`]), and the machine to ping from the
 //! reading ([`ping_target`]).
+//!
+//! Files (F-1, [`files`]): the Files page and a device's "Send files"
+//! area. Dropped files' paths stay in Rust; the page sends a drop number
+//! and a device key ([`send_target`]), or an offer id the reading lists.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -21,12 +25,16 @@ use nest_core::ray::client::{DEFAULT_TIMEOUT, ping_timeout};
 use nest_core::ray::model::{Machine, Overview, PingReport, clean_message, clean_name};
 use serde::{Deserialize, Serialize};
 
+use self::files::{DropView, FileActions, FilesView, SendLine};
 use super::invite::INVITE_EXPIRY;
 use super::{
     DnsNames, Dot, EngineState, MAX_PENDING_JOIN_ROWS, MAX_RUNNING_CHECKS, MenuInput, Platform,
     clean_capped, conn_label, copy_ipv6, device_groups, device_name, device_state, engine_down,
     link_line, name_counts, rtt_text, setup_step, switch_row,
 };
+
+/// The window's files: the Files page, drops and sends (F-1).
+pub mod files;
 
 /// The main window's label; its commands refuse every other window.
 pub const WINDOW_LABEL: &str = "main";
@@ -82,6 +90,8 @@ fn secs_text(d: Duration) -> String {
 pub enum Page {
     Devices,
     AddDevice,
+    /// Files waiting for this computer, queued sends, transfers (F-1).
+    Files,
 }
 
 /// One message from Rust to the page (through the window's channel).
@@ -92,6 +102,8 @@ pub enum MainPush {
     View { view: Box<MainView> },
     /// Switch to this page (the menu asked for it).
     Show { page: Page },
+    /// Files are dragged over the window (true) or no longer (false).
+    Drag { over: bool },
 }
 
 /// Everything the window shows.
@@ -110,6 +122,14 @@ pub struct MainView {
     pub groups: Vec<GroupView>,
     /// The Add-a-device page.
     pub add: AddView,
+    /// The Files page (F-1).
+    pub files: FilesView,
+    /// Files waiting for this computer (the sidebar's count).
+    pub files_waiting: usize,
+    /// Files dropped on the window, not sent yet.
+    pub drop: Option<DropView>,
+    /// Files sent from this window, newest first (each names its device).
+    pub sends: Vec<SendLine>,
 }
 
 /// One network's devices (or "Other devices").
@@ -221,8 +241,21 @@ pub enum AddTarget {
 // ---------------------------------------------------------------------------
 
 impl MainView {
-    /// The view for the menu's `input` and the window's `pings` at `now`.
+    /// The view for the menu's `input` and the window's `pings` at `now`,
+    /// with no file actions and no folder to accept into.
     pub fn build(input: &MenuInput, pings: &Pings, now: Instant) -> MainView {
+        Self::build_with_files(input, pings, &FileActions::new(), None, now)
+    }
+
+    /// [`MainView::build`] with the window's file actions and the folder
+    /// accepted files go to (`None`: unknown, accepting is off).
+    pub fn build_with_files(
+        input: &MenuInput,
+        pings: &Pings,
+        files: &FileActions,
+        folder: Option<&str>,
+        now: Instant,
+    ) -> MainView {
         let overview = input.engine.overview();
         let switch = switch_row(input, overview);
         let mut view = MainView {
@@ -232,6 +265,10 @@ impl MainView {
             this_device: None,
             groups: Vec::new(),
             add: add_view(input, overview),
+            files: files.page(&input.files, folder),
+            files_waiting: input.files.waiting(),
+            drop: files.drop_view(),
+            sends: files.send_lines(),
         };
         let Some(o) = overview else {
             return view;
@@ -511,6 +548,17 @@ pub fn ping_target<'a>(o: Option<&'a Overview>, key: &str) -> Result<&'a Machine
         .iter()
         .find(|m| m.endpoint_id == key)
         .ok_or_else(|| "That device is not in the list (any more).".to_owned())
+}
+
+/// The machine with endpoint id `key` in the reading `o`: where the
+/// window sends dropped files (never this computer).
+pub fn send_target<'a>(o: Option<&'a Overview>, key: &str) -> Result<&'a Machine, String> {
+    let key = check_device_key(key)?;
+    let o = o.ok_or_else(|| "No reading of Rayfish's status; nothing was sent.".to_owned())?;
+    o.machines
+        .iter()
+        .find(|m| m.endpoint_id == key)
+        .ok_or_else(|| "That device is not in the list (any more); nothing was sent.".to_owned())
 }
 
 // ---------------------------------------------------------------------------

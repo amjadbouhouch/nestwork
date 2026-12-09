@@ -117,6 +117,7 @@ fn input(engine: EngineState) -> MenuInput {
         engine_error: None,
         app_version: "0.1.0".into(),
         idle_checks: HashMap::new(),
+        files: FilesReading::NotRead,
     }
 }
 
@@ -2281,4 +2282,60 @@ WebView2 runtime needed to open Nestwork's windows  (disabled)
     // With a runtime: no such line.
     i.webview_missing = false;
     assert!(MenuModel::build(&i).find("webview").is_none());
+}
+
+fn files_waiting(n: u64) -> FilesReading {
+    use nest_core::ray::transfer::{FilePeer, IncomingFile};
+    FilesReading::Read(nest_core::ray::transfer::FileQueues {
+        waiting: (0..n)
+            .map(|id| IncomingFile {
+                id,
+                from: FilePeer {
+                    id: "0123456789".into(),
+                    key: None,
+                    name: None,
+                },
+                name: "f".into(),
+                size: 1,
+                own_device: false,
+            })
+            .collect(),
+        ..Default::default()
+    })
+}
+
+/// F-1: files waiting for this computer get one row that opens the
+/// window on its Files page; none when nothing waits or nothing was read.
+#[test]
+fn files_waiting_row_opens_the_files_page() {
+    let mut i = reachable(home());
+    assert!(MenuModel::build(&i).find("files").is_none());
+    i.files = FilesReading::Failed("down".into());
+    assert!(MenuModel::build(&i).find("files").is_none());
+    i.files = files_waiting(0);
+    assert!(MenuModel::build(&i).find("files").is_none());
+
+    i.files = files_waiting(1);
+    let m = MenuModel::build(&i);
+    let row = m.find("files").unwrap();
+    assert_eq!(row.label, "1 file waiting…");
+    assert_eq!(m.action("files"), Some(&Action::Open(OpenKind::Files)));
+    let got = m.render_text();
+    assert!(
+        got.contains("1 file waiting…  => open Files\nAdd a device…  => open AddDevice\n"),
+        "{got}"
+    );
+
+    i.files = files_waiting(3);
+    assert_eq!(
+        MenuModel::build(&i).find("files").unwrap().label,
+        "3 files waiting…"
+    );
+
+    // Windows without a webview: the row is there but cannot open.
+    let mut w = on_windows(i.clone());
+    w.webview_missing = true;
+    let m = MenuModel::build(&w);
+    assert!(!m.find("files").unwrap().enabled);
+    assert_eq!(m.action("files"), None);
 }

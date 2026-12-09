@@ -92,6 +92,16 @@ pub use ray_proto::ipc::{
 };
 use tokio::sync::oneshot;
 
+/// File sharing (F-1): `ListFiles`, sends, accept, reject.
+mod files;
+
+/// `ray_proto`'s framed connection over `S`.
+mod tokio_util_framed {
+    pub type Framed<S> =
+        tokio_util::codec::Framed<S, ray_proto::ipc::MsgpackCodec<ray_proto::ipc::IpcMessage>>;
+}
+pub use files::{FakeAccept, FakeIncoming, FakeSent, INTERNAL_FILE_FRAME};
+
 /// Which request a script entry answers: an `IpcMessage` variant, matched by
 /// `std::mem::discriminant`, so a typo cannot compile.
 ///
@@ -544,6 +554,58 @@ impl FakeRay {
             .unwrap_or_default()
     }
 
+    /// F-1: a file offered to this node by the peer of `from_seed`
+    /// (waiting for accept or reject). Returns its id.
+    pub fn add_incoming_file(&self, from_seed: u8, filename: &str, size: u64) -> u64 {
+        let mut script = self.shared.script.lock().unwrap();
+        let files = &mut script.state.files;
+        files.next_id += 1;
+        let id = files.next_id;
+        files.pending.push(FakeIncoming {
+            id,
+            from_seed,
+            filename: filename.to_owned(),
+            size,
+        });
+        id
+    }
+
+    /// F-1: the offers still waiting.
+    pub fn incoming_files(&self) -> Vec<FakeIncoming> {
+        self.shared
+            .script
+            .lock()
+            .unwrap()
+            .state
+            .files
+            .pending
+            .clone()
+    }
+
+    /// F-1: every file the fake took for sending, in order.
+    pub fn files_sent(&self) -> Vec<FakeSent> {
+        self.shared.script.lock().unwrap().state.files.sent.clone()
+    }
+
+    /// F-1: every accept the fake answered (id and the folder sent).
+    pub fn file_accepts(&self) -> Vec<FakeAccept> {
+        self.shared
+            .script
+            .lock()
+            .unwrap()
+            .state
+            .files
+            .accepts
+            .clone()
+    }
+
+    /// F-1: answer each accept only after `delay` (the offer leaves the
+    /// waiting list at once, as Rayfish's receive task takes it).
+    pub fn set_accept_delay(&self, delay: Duration) -> &Self {
+        self.shared.script.lock().unwrap().state.files.accept_delay = delay;
+        self
+    }
+
     /// Mesh SSH server state (default: off, port 22, no grants).
     pub fn set_ssh(&self, enabled: bool, port: u16) -> &Self {
         let mut script = self.shared.script.lock().unwrap();
@@ -853,28 +915,177 @@ fn unique_pipe_name(what: &str) -> String {
     )
 }
 
-async fn handle<S: AsyncRead + AsyncWrite + Unpin>(stream: S, shared: Arc<Shared>) {
+/// Unix: read the request fd-aware, as Rayfish reads every request
+/// (rf:src/daemon/mesh/bootstrap.rs:1502-1506): `SendFileFd` carries the
+/// open file as SCM_RIGHTS data.
+#[cfg(unix)]
+async fn handle(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
+    let read = tokio::time::timeout(READ_TIMEOUT, ipc::recv_with_fds(&stream)).await;
+    let mut framed = ipc::framed(stream);
+    let (request, fds) = match read {
+        Ok(Ok(v)) => v,
+        Ok(Err(_)) => return undecodable(&mut framed).await,
+        Err(_) => return,
+    };
+    let upload = match &request {
+        IpcMessage::SendFileFd { filename, peer } => {
+            Some(fd_upload(&shared, &request, filename, peer, fds).await)
+        }
+        _ => None,
+    };
+    respond(framed, request, upload, shared).await
+}
+
+/// Windows: read the request; a `SendFileBegin` is followed by its chunks
+/// on the same pipe (rf:src/daemon/mesh/bootstrap.rs:1849-1945).
+#[cfg(windows)]
+async fn handle(stream: tokio::net::windows::named_pipe::NamedPipeServer, shared: Arc<Shared>) {
     let mut framed = ipc::framed(stream);
     let request = match tokio::time::timeout(READ_TIMEOUT, ipc::recv(&mut framed)).await {
         Ok(Ok(msg)) => msg,
-        // Undecodable request: answer like the real daemon does.
-        Ok(Err(_)) => {
-            let _ = ipc::send(
-                &mut framed,
-                IpcMessage::Error {
-                    message: "fake ray: cannot decode request".into(),
-                },
-            )
-            .await;
-            return;
-        }
+        Ok(Err(_)) => return undecodable(&mut framed).await,
         Err(_) => return,
     };
-    // Same order as Rayfish: caller check (rf:src/daemon/ipc_dispatch.rs:52),
-    // then the handler's own checks, then the scripted or stateful answer.
-    let reply = {
+    let upload = match &request {
+        IpcMessage::SendFileBegin { filename, peer, .. } => {
+            Some(pipe_upload(&shared, &request, filename, peer, &mut framed).await)
+        }
+        _ => None,
+    };
+    respond(framed, request, upload, shared).await
+}
+
+/// Answer an undecodable request like the real daemon does.
+async fn undecodable<S: AsyncRead + AsyncWrite + Unpin>(framed: &mut tokio_util_framed::Framed<S>) {
+    let _ = ipc::send(
+        framed,
+        IpcMessage::Error {
+            message: "fake ray: cannot decode request".into(),
+        },
+    )
+    .await;
+}
+
+/// The caller check for a file send, then `None` to go on.
+fn upload_refused(shared: &Shared, request: &IpcMessage) -> Option<Reply> {
+    shared.script.lock().unwrap().state.reject_caller(request)
+}
+
+/// `SendFileFd` (rf:src/daemon/ipc_dispatch.rs:696-711,
+/// rf:src/daemon/file_service.rs:1232-1286): the caller check, a
+/// descriptor must come with it, it must be a regular file; then the bytes
+/// are read from it and the offer is queued.
+#[cfg(unix)]
+async fn fd_upload(
+    shared: &Shared,
+    request: &IpcMessage,
+    filename: &str,
+    peer: &str,
+    mut fds: Vec<std::os::fd::OwnedFd>,
+) -> Reply {
+    use tokio::io::AsyncReadExt;
+    if let Some(refused) = upload_refused(shared, request) {
+        return refused;
+    }
+    let Some(fd) = fds.pop() else {
+        return Reply::error("SendFileFd request carried no file descriptor");
+    };
+    let file = std::fs::File::from(fd);
+    match file.metadata() {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Reply::error("not a regular file"),
+        Err(e) => return Reply::error(format!("cannot stat file: {e}")),
+    }
+    let mut data = Vec::new();
+    if let Err(e) = tokio::fs::File::from_std(file).read_to_end(&mut data).await {
+        return Reply::error(format!("blob store error: {e}"));
+    }
+    let mut script = shared.script.lock().unwrap();
+    let script = &mut *script;
+    script
+        .state
+        .files
+        .send(script.roster.as_ref(), filename, peer, data)
+}
+
+/// `SendFileBegin` and its chunks (rf:src/daemon/mesh/bootstrap.rs:1885-1945):
+/// the caller check first, then the name (1-255 bytes), then each chunk
+/// within 30 s, at most 256 KiB, a non-final one never empty, at most
+/// 4 GiB in all, any other frame refused; the final `done` chunk queues
+/// the offer (`SendFileStaged` → `send_file_named`).
+#[cfg(windows)]
+async fn pipe_upload(
+    shared: &Shared,
+    request: &IpcMessage,
+    filename: &str,
+    peer: &str,
+    framed: &mut tokio_util_framed::Framed<tokio::net::windows::named_pipe::NamedPipeServer>,
+) -> Reply {
+    if let Some(refused) = upload_refused(shared, request) {
+        return refused;
+    }
+    let failed = |why: String| Reply::error(format!("in-band file upload failed: {why}"));
+    if filename.is_empty() || filename.len() > 255 {
+        return failed("invalid file name".into());
+    }
+    let mut data: Vec<u8> = Vec::new();
+    loop {
+        let frame = match tokio::time::timeout(files::CHUNK_WAIT, ipc::recv(framed)).await {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(e)) => return failed(format!("{e:#}")),
+            Err(_) => return failed("timed out waiting for in-band file chunk".into()),
+        };
+        match frame {
+            IpcMessage::SendFileChunk { data: chunk, done } => {
+                if chunk.len() > files::MAX_CHUNK {
+                    return failed("in-band file chunk exceeds 256 KiB".into());
+                }
+                if !done && chunk.is_empty() {
+                    return failed("empty non-final file chunk".into());
+                }
+                if data.len() as u64 + chunk.len() as u64 > files::MAX_UPLOAD {
+                    return failed("in-band file exceeds 4 GiB limit".into());
+                }
+                data.extend_from_slice(&chunk);
+                if done {
+                    break;
+                }
+            }
+            other => return failed(format!("unexpected in-band file frame: {other:?}")),
+        }
+    }
+    let mut script = shared.script.lock().unwrap();
+    let script = &mut *script;
+    script
+        .state
+        .files
+        .send(script.roster.as_ref(), filename, peer, data)
+}
+
+/// Answer `request` (after any file upload: `upload` is its reply).
+async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
+    mut framed: tokio_util_framed::Framed<S>,
+    request: IpcMessage,
+    upload: Option<Reply>,
+    shared: Arc<Shared>,
+) {
+    // Same order as Rayfish: internal frames and path sends are refused
+    // before the caller check (rf:src/daemon/mesh/bootstrap.rs:953-955,
+    // 1850-1852; rf:src/daemon/ipc_dispatch.rs:72-78), then the caller
+    // check (rf:src/daemon/ipc_dispatch.rs:52), then the handler's own
+    // checks, then the scripted or stateful answer.
+    let reply = upload.or_else(|| {
         let mut script = shared.script.lock().unwrap();
         let script = &mut *script;
+        let early = matches!(
+            request,
+            IpcMessage::SendFileChunk { .. }
+                | IpcMessage::SendFileStaged { .. }
+                | IpcMessage::SendFile { .. }
+        );
+        if early {
+            return script.state.files.answer(&request);
+        }
         script
             .state
             .reject_caller(&request)
@@ -888,7 +1099,8 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(stream: S, shared: Arc<Shared
             .or_else(|| script.next(&std::mem::discriminant(&request)))
             .or_else(|| script.state.answer_node(script.roster.as_ref(), &request))
             .or_else(|| script.state.answer(script.roster.as_ref(), &request))
-    };
+            .or_else(|| script.state.files.answer(&request))
+    });
     let kind = kind_name(&request);
     shared.requests.lock().unwrap().push(request);
     let reply =
@@ -1373,6 +1585,8 @@ struct FakeState {
     minted: u32,
     /// S-M1: data plane on/off, app mode, created networks.
     node: FakeNode,
+    /// F-1: offers, sends, transfers.
+    files: files::FakeFiles,
 }
 
 /// Rayfish's open reads (rf:src/daemon/ipc_dispatch.rs:15-42).

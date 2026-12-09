@@ -65,7 +65,7 @@ pub(crate) type RayStream = tokio::net::UnixStream;
 pub(crate) type RayStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 /// A connection with `ray_proto`'s codec (length prefix + msgpack, 1 MiB cap).
-type RayFramed = Framed<RayStream, ipc::MsgpackCodec<IpcMessage>>;
+pub(crate) type RayFramed = Framed<RayStream, ipc::MsgpackCodec<IpcMessage>>;
 
 /// Default per-request timeout.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -270,10 +270,49 @@ impl RayClient {
 
     #[cfg(unix)]
     async fn connect_socket(&self) -> Result<RayFramed> {
+        self.connect_stream().await.map(ipc::framed)
+    }
+
+    /// The raw socket (Unix), for an exchange that is not one framed
+    /// request and one reply (a file send passes a descriptor:
+    /// [`super::transfer`]). The caller runs it under
+    /// [`RayClient::within`].
+    #[cfg(unix)]
+    pub(crate) async fn connect_stream(&self) -> Result<RayStream> {
         tokio::net::UnixStream::connect(&self.socket)
             .await
-            .map(ipc::framed)
             .map_err(|e| self.connect_error(e))
+    }
+
+    /// The framed pipe (Windows), for an exchange that is not one request
+    /// and one reply (a file send streams chunks: [`super::transfer`]).
+    /// The same open as every request ([`RayClient::request_verified`]);
+    /// the caller runs it under [`RayClient::within`].
+    #[cfg(windows)]
+    pub(crate) async fn connect_framed(&self) -> Result<RayFramed> {
+        self.connect_pipe().await
+    }
+
+    /// Run a whole exchange `fut` under one `timeout`, as
+    /// [`RayClient::request_verified`] does (same timeout error), and map a
+    /// daemon `Error{..}` reply like it.
+    pub(crate) async fn within(
+        &self,
+        op: &str,
+        timeout: Duration,
+        fut: impl std::future::Future<Output = Result<IpcMessage>>,
+    ) -> Result<IpcMessage> {
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(Ok(IpcMessage::Error { message })) => Err(daemon_error(&message)),
+            Ok(reply) => reply,
+            Err(_) => {
+                tracing::debug!(op, ?timeout, "rayfish request timed out");
+                Err(NestError::Timeout {
+                    op: format!("Rayfish {op}"),
+                    after: timeout,
+                })
+            }
+        }
     }
 
     /// Open the Windows pipe (under the caller's timeout). Shipped builds:
@@ -521,14 +560,14 @@ mod test_pipe {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Stage {
+pub(crate) enum Stage {
     Send,
     Reply,
 }
 
 /// Classify a failure of `ipc::send`/`ipc::recv` (an `anyhow` chain from
 /// `ray_proto`). Never panics, never echoes raw bytes.
-fn transport_error<'a>(
+pub(crate) fn transport_error<'a>(
     stage: Stage,
     mut chain: impl Iterator<Item = &'a (dyn StdError + 'static)>,
 ) -> NestError {
@@ -604,7 +643,7 @@ pub const APP_MODE_FIX: &str = "The Rayfish app runs the network on this Mac and
 
 /// Map a daemon `Error{message}`: permission problems get their own kind,
 /// with one fix per daemon mode (see [`permission_fix`]).
-fn daemon_error(message: &str) -> NestError {
+pub(crate) fn daemon_error(message: &str) -> NestError {
     let message = clean_message(message);
     if message.to_ascii_lowercase().contains("permission denied") {
         NestError::RayPermission {

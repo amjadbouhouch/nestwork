@@ -9,6 +9,7 @@ On top of the network, Nestwork lets you:
 - let your machines reach each other's services, like a home network
   ([docs/lan-access.md](docs/lan-access.md));
 - copy text on one machine and paste it on another;
+- send files to another machine, where they wait until someone accepts them (see below);
 - list folders, read files, run commands or open a shell on another machine;
 - share a local port with your networks, or forward a peer's port to this machine;
 - decide which machines may use this one: every other Nestwork engine needs your approval.
@@ -25,6 +26,27 @@ Supported today: macOS and Linux (command line and engine), macOS (menu bar app)
 Linux desktop app are planned.
 
 Nestwork talks to a running Rayfish daemon (v0.5.21) and never modifies it.
+
+## Send files
+
+Nestwork sends files with Rayfish's own file sharing (the same as `ray files`): the file is
+offered to the other machine and waits there until someone on it accepts or rejects it. Nothing is
+saved on a machine until someone there accepts it.
+
+```sh
+nestwork send laptop report.pdf photo.jpg   # offer files to `laptop` (queued if it is offline)
+nestwork files                              # what waits for you, what is queued, what is moving
+nestwork files accept 3                     # save file 3 into your Downloads folder
+nestwork files reject 4                     # drop file 4 without fetching it
+```
+
+In the app window (macOS, Windows), drop files on the window, select a device and click
+**Send to …**; the **Files** page lists what waits for you with **Accept** and **Reject**, and the
+menu shows `N files waiting…` when files wait. Accepted files go into your `Downloads` folder
+(`<home>/Downloads`; on Windows a Downloads folder moved elsewhere is not followed); the window
+and `nestwork files accept` say the exact path Rayfish saved to. Received files are never opened
+or run by Nestwork. Sending needs Rayfish operator rights, like `ray files send`; on Windows
+Rayfish takes files up to 4 GiB.
 
 ## Install
 

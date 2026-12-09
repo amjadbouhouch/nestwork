@@ -36,5 +36,10 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         main_window::main_ping,
         main_window::main_copy,
         main_window::main_add_device,
+        main_window::main_send_files,
+        main_window::main_clear_drop,
+        main_window::main_accept_file,
+        main_window::main_reject_file,
+        main_window::main_show_folder,
     ]
 }

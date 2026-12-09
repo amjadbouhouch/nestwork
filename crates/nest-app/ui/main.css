@@ -159,3 +159,28 @@ button { font: inherit; }
 button:disabled { opacity: .5; }
 .lead { color: var(--muted); margin: 6px 0 16px; }
 .error { background: var(--error-bg); border-radius: 6px; padding: 6px 8px; }
+
+/* Files (F-1) */
+.count { display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 4px; border-radius: 9px; background: var(--accent); color: var(--accent-text); font-size: 11px; text-align: center; font-weight: 600; }
+.files { padding: 24px 28px; overflow-y: auto; height: 100vh; }
+.files h1 { font-size: 20px; font-weight: 600; margin: 0; }
+.files h2 { font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin: 22px 0 6px; }
+.file-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-top: 1px solid var(--border); }
+.file-row:first-child { border-top: 0; }
+.file-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.file-name { font-weight: 500; word-break: break-all; }
+.file-sub { font-size: 12px; color: var(--muted); word-break: break-all; }
+.file-actions { display: flex; gap: 6px; flex: none; }
+.progress { width: 100%; height: 4px; background: var(--border); border-radius: 2px; margin-top: 4px; }
+.progress-bar { height: 4px; background: var(--accent); border-radius: 2px; }
+.p0 { width: 0; } .p10 { width: 10%; } .p20 { width: 20%; } .p30 { width: 30%; } .p40 { width: 40%; } .p50 { width: 50%; }
+.p60 { width: 60%; } .p70 { width: 70%; } .p80 { width: 80%; } .p90 { width: 90%; } .p100 { width: 100%; }
+.results { margin: 10px 0 0; padding: 0; list-style: none; }
+.results li { padding: 3px 0; word-break: break-all; }
+.drop-area { border: 2px dashed var(--border); border-radius: 8px; padding: 14px; text-align: center; color: var(--muted); background: var(--bg); }
+.dragging .drop-area { border-color: var(--accent); color: var(--text); background: var(--select); }
+.drop-names { margin: 8px 0; padding: 0; list-style: none; color: var(--text); word-break: break-all; }
+.drop-buttons { display: flex; gap: 8px; justify-content: center; margin-top: 8px; }
+.send-lines { margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; }
+.send-lines li { padding: 2px 0; word-break: break-all; }
+.send-lines .failed { color: var(--danger); }

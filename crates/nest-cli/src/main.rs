@@ -18,7 +18,8 @@ struct Cli {
 }
 
 /// The command list, fixed by slice S0 except where the owner decided
-/// otherwise (recorded in the CHANGELOG: `open`/`close`, L2). Help text and
+/// otherwise (recorded in the CHANGELOG: `open`/`close`, L2; `send`/`files`,
+/// F-1). Help text and
 /// arguments live in each `cmd/<name>.rs`, so slices never edit this enum.
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -30,6 +31,9 @@ enum Command {
     Join(cmd::join::Args),
     Requests(cmd::requests::Args),
     SshAccess(cmd::ssh_access::Args),
+    // Send files (Rayfish file sharing)
+    Send(cmd::send::Args),
+    Files(cmd::files::Args),
     // Files and terminal (mesh SSH)
     Ls(cmd::ls::Args),
     Cat(cmd::cat::Args),
@@ -64,6 +68,8 @@ async fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         Command::Join(a) => cmd::join::run(a).await,
         Command::Requests(a) => cmd::requests::run(a).await,
         Command::SshAccess(a) => cmd::ssh_access::run(a).await,
+        Command::Send(a) => cmd::send::run(a).await,
+        Command::Files(a) => cmd::files::run(a).await,
         Command::Ls(a) => cmd::ls::run(a).await,
         Command::Cat(a) => cmd::cat::run(a).await,
         Command::Shell(a) => cmd::shell::run(a).await,

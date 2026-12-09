@@ -9,7 +9,7 @@ use nest_core::engine::EngineView;
 use nest_core::ray::model::{Conn, Machine, MachineNetwork, NetworkInfo, Online, Overview};
 
 use super::*;
-use crate::view::{IdleCheck, LocalFacts, MenuModel, Platform, Row, Setup};
+use crate::view::{FilesReading, IdleCheck, LocalFacts, MenuModel, Platform, Row, Setup};
 
 // -- fixtures ---------------------------------------------------------------
 
@@ -112,6 +112,7 @@ fn input(engine: EngineState) -> MenuInput {
         engine_error: None,
         app_version: "0.1.0".into(),
         idle_checks: HashMap::new(),
+        files: FilesReading::NotRead,
     }
 }
 

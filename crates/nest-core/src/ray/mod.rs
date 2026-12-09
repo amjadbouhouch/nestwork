@@ -6,10 +6,13 @@
 //! - [`model`]: [`Machine`]/[`Overview`] built from `Status`, dedupe by endpoint id,
 //!   online/unknown/offline, name lookup.
 //! - `mutate`: invites, join, grants (slice S2).
+//! - [`transfer`]: send files to a machine, list, accept and reject the files
+//!   sent to this one, through Rayfish's own file sharing (slice F-1).
 
 pub mod client;
 pub mod model;
 pub mod mutate;
+pub mod transfer;
 
 pub use client::RayClient;
 pub use model::{Conn, Machine, MachineNetwork, NetworkInfo, Online, Overview, PingReport};

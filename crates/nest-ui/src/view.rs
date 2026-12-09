@@ -43,6 +43,7 @@ use nest_core::ray::model::{
     Conn, Machine, Online, Overview, PingReport, clean_message, clean_name,
 };
 use nest_core::ray::mutate::check_ray_label;
+use nest_core::ray::transfer::FileQueues;
 
 use crate::setup::{Arch, RayProbe, Refusal, ServiceFacts, SetupFacts, SetupState, SocketFact};
 
@@ -352,6 +353,34 @@ pub struct MenuInput {
     /// stand now ([`IdleChecks::view`]). A device not in the map has no
     /// running check and no answer that still counts.
     pub idle_checks: HashMap<String, IdleCheck>,
+    /// The app's last read of Rayfish's file lists (`ListFiles`, F-1).
+    pub files: FilesReading,
+}
+
+/// What the app last read of Rayfish's file lists (F-1).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum FilesReading {
+    /// Not read yet.
+    #[default]
+    NotRead,
+    Read(FileQueues),
+    /// The last read failed with this (cleaned) message.
+    Failed(String),
+}
+
+impl FilesReading {
+    /// The lists, when the last read worked.
+    pub fn queues(&self) -> Option<&FileQueues> {
+        match self {
+            FilesReading::Read(q) => Some(q),
+            _ => None,
+        }
+    }
+
+    /// Files waiting for this computer to accept or reject (0 unless read).
+    pub fn waiting(&self) -> usize {
+        self.queues().map_or(0, |q| q.waiting.len())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -381,6 +410,8 @@ pub enum OpenKind {
     Approvals,
     /// The main window, on its "Add a device" page.
     AddDevice,
+    /// The main window, on its Files page (F-1).
+    Files,
     JoinNetwork,
     SetupRayfish,
     StartRayfish,
@@ -1361,6 +1392,14 @@ fn action_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
             Some(Action::Open(OpenKind::Approvals)),
         ));
     }
+    let files = input.files.waiting();
+    if files > 0 && input.platform.has_main_window() {
+        rows.push(Row::item(
+            "files",
+            files_waiting_label(files),
+            Some(Action::Open(OpenKind::Files)),
+        ));
+    }
     if o.networks.is_empty() {
         rows.push(Row::item(
             "add",
@@ -1375,6 +1414,16 @@ fn action_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
         ));
     }
     rows
+}
+
+/// "1 file waiting…" / "3 files waiting…": offers Rayfish lists as
+/// waiting for this computer (F-1).
+pub fn files_waiting_label(n: usize) -> String {
+    if n == 1 {
+        "1 file waiting…".to_owned()
+    } else {
+        format!("{n} files waiting…")
+    }
 }
 
 fn footer_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {

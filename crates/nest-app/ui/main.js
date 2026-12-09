@@ -1,7 +1,10 @@
 // Main window (M-R2). Plain JS, no dependencies. Every text comes from Rust
 // (nest_ui::view::main_window) and goes in with textContent, never as HTML;
 // this page only lays it out, filters it by the search box and sends ids
-// back (a device key, a copy kind and an index).
+// back (a device key, a copy kind and an index; for files, a drop number and
+// a device key, or an offer id). File paths never pass through this page:
+// files dropped on the window reach Rust through Tauri's native drag-and-drop
+// event; the page gets their names only.
 //
 // The view arrives through a channel handed to 'main_subscribe': Rust sends
 // it whenever the menu's reading changes. The page has no timer of its own.
@@ -20,6 +23,10 @@
   const asked = new Set();
   // A refused Ping click's error, by device key (until its next click).
   const pingErrors = new Map();
+  // The drop last shown (a new one brings the Devices page forward).
+  let lastDrop = null;
+  // A refused files click's error (until the next click).
+  let filesError = null;
 
   function byId(id) {
     return document.getElementById(id);
@@ -54,14 +61,17 @@
   // -- pages ----------------------------------------------------------------
 
   function showPage(p) {
-    page = p === 'add_device' ? 'add_device' : 'devices';
+    page = p === 'add_device' || p === 'files' ? p : 'devices';
     byId('page-devices').hidden = page !== 'devices';
+    byId('page-files').hidden = page !== 'files';
     byId('page-add').hidden = page !== 'add_device';
     byId('nav-devices').setAttribute('aria-current', page === 'devices' ? 'page' : 'false');
+    byId('nav-files').setAttribute('aria-current', page === 'files' ? 'page' : 'false');
     byId('nav-add').setAttribute('aria-current', page === 'add_device' ? 'page' : 'false');
   }
 
   byId('nav-devices').addEventListener('click', function () { showPage('devices'); });
+  byId('nav-files').addEventListener('click', function () { showPage('files'); });
   byId('nav-add').addEventListener('click', function () { showPage('add_device'); });
 
   // -- list -----------------------------------------------------------------
@@ -252,10 +262,145 @@
     if (d.ping) {
       box.append(el('h2', null, 'Ping'), pingSection(d));
     }
+    if (!d.this_device) {
+      box.append(el('h2', null, 'Send files'), sendSection(d));
+    }
     const nets = el('div', 'card');
     d.networks.forEach(function (n) { nets.append(row('Network', n, true)); });
     nets.append(row('Rayfish id', d.short_id));
     box.append(el('h2', null, 'Networks'), nets);
+  }
+
+  // -- files ----------------------------------------------------------------
+
+  function filesCall(cmd, args) {
+    filesError = null;
+    invoke(cmd, args)
+      .catch(function (e) {
+        filesError = errorText(e);
+      })
+      .finally(render);
+  }
+
+  // A device's "Send files" area: the dropped files (names from Rust) and
+  // what this window sent to this device.
+  function sendSection(d) {
+    const box = el('div');
+    const area = el('div', 'drop-area');
+    const drop = view && view.drop;
+    if (drop) {
+      area.append(el('p', 'text', drop.title));
+      const ul = el('ul', 'drop-names');
+      drop.names.forEach(function (n) { ul.append(el('li', null, n)); });
+      area.append(ul);
+      if (drop.left_out) area.append(el('p', 'text muted', drop.left_out));
+      const buttons = el('div', 'drop-buttons');
+      buttons.append(
+        button('Send to ' + d.name, 'primary', function () {
+          filesCall('main_send_files', { device: d.key, drop: drop.id });
+        }),
+        button('Clear', 'btn', function () {
+          filesCall('main_clear_drop', { drop: drop.id });
+        })
+      );
+      area.append(buttons);
+    } else {
+      area.append(el('p', 'text', 'Drop files on this window to send them to ' + d.name + '.'));
+      area.append(el('p', 'text', 'They wait on ' + d.name + ' until someone accepts them there.'));
+    }
+    box.append(area);
+    if (filesError) box.append(el('p', 'error', filesError));
+    const lines = view ? view.sends.filter(function (l) { return l.device === d.key; }) : [];
+    if (lines.length) {
+      const ul = el('ul', 'send-lines');
+      lines.forEach(function (l) { ul.append(el('li', l.state, l.text)); });
+      box.append(ul);
+    }
+    return box;
+  }
+
+  function fileRow(name, sub, actions) {
+    const r = el('div', 'file-row');
+    const text = el('div', 'file-text');
+    text.append(el('span', 'file-name', name));
+    if (sub) text.append(el('span', 'file-sub', sub));
+    r.append(text);
+    if (actions) r.append(actions);
+    return { row: r, text: text };
+  }
+
+  function progressBar(percent) {
+    const bar = el('div', 'progress');
+    const tens = Math.max(0, Math.min(10, Math.round(percent / 10))) * 10;
+    bar.append(el('div', 'progress-bar p' + tens));
+    return bar;
+  }
+
+  function renderFiles() {
+    const count = byId('files-count');
+    count.hidden = !view || view.files_waiting === 0;
+    count.textContent = view ? String(view.files_waiting) : '';
+    const body = byId('files-body');
+    const notice = byId('files-notice');
+    body.replaceChildren();
+    notice.replaceChildren();
+    if (!view) return;
+    const f = view.files;
+    byId('files-folder').textContent = f.folder;
+    if (f.notice) notice.append(el('p', 'notice', f.notice));
+    if (filesError) notice.append(el('p', 'error', filesError));
+
+    if (f.waiting.length) {
+      body.append(el('h2', null, 'Waiting for you'));
+      const card = el('div', 'card');
+      f.waiting.forEach(function (w) {
+        const actions = el('div', 'file-actions');
+        const accept = button('Accept', 'primary', function () {
+          accept.disabled = true;
+          filesCall('main_accept_file', { id: w.id });
+        });
+        const reject = button('Reject', 'btn', function () {
+          reject.disabled = true;
+          filesCall('main_reject_file', { id: w.id });
+        });
+        accept.disabled = !!w.busy || !f.can_accept;
+        reject.disabled = !!w.busy;
+        actions.append(accept, reject);
+        const sub = 'From ' + w.from + ' · ' + w.size + (w.busy ? ' · ' + w.busy : '');
+        card.append(fileRow(w.name, sub, actions).row);
+      });
+      body.append(card);
+    }
+    if (f.results.length) {
+      const bar = el('div', 'ping-bar');
+      bar.append(button('Show Downloads folder', 'btn', function () {
+        filesCall('main_show_folder', {});
+      }));
+      const ul = el('ul', 'results');
+      f.results.forEach(function (r) { ul.append(el('li', null, r)); });
+      body.append(el('h2', null, 'Done here'), ul, bar);
+    }
+    if (f.transfers.length) {
+      body.append(el('h2', null, 'Transfers'));
+      const card = el('div', 'card');
+      f.transfers.forEach(function (t) {
+        const r = fileRow(t.name, t.line);
+        if (t.percent !== null && t.state === 'transferring') r.text.append(progressBar(t.percent));
+        if (t.error) r.text.append(el('span', 'file-sub', t.error));
+        if (t.saved_to) r.text.append(el('span', 'file-sub', t.saved_to));
+        card.append(r.row);
+      });
+      body.append(card);
+    }
+    if (f.queued.length) {
+      body.append(el('h2', null, 'Queued until the device is online'));
+      const card = el('div', 'card');
+      f.queued.forEach(function (q) {
+        card.append(fileRow(q.name, 'To ' + q.to + ' · ' + q.size).row);
+      });
+      body.append(card);
+    }
+    if (f.empty) body.append(el('p', 'empty', f.empty));
   }
 
   // -- add a device ---------------------------------------------------------
@@ -288,6 +433,7 @@
     renderNotices();
     renderList();
     renderDetail();
+    renderFiles();
     renderAdd();
   }
 
@@ -300,9 +446,18 @@
   channel.onmessage = function (msg) {
     if (msg.kind === 'view') {
       view = msg.view;
+      const drop = view.drop ? view.drop.id : null;
+      if (drop !== null && drop !== lastDrop) {
+        // New files were dropped: show where they can be sent.
+        filesError = null;
+        showPage('devices');
+      }
+      lastDrop = drop;
       render();
     } else if (msg.kind === 'show') {
       showPage(msg.page);
+    } else if (msg.kind === 'drag') {
+      byId('app').classList.toggle('dragging', !!msg.over);
     }
   };
   invoke('main_subscribe', { channel: channel }).catch(function (e) {

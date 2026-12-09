@@ -417,7 +417,7 @@ pub enum SocketOwner {
 
 #[cfg(unix)]
 impl SocketOwner {
-    fn uid(self) -> Result<u32> {
+    pub(super) fn uid(self) -> Result<u32> {
         match self {
             SocketOwner::Root => Ok(0),
             SocketOwner::CurrentUser => current_uid(),
@@ -481,7 +481,7 @@ fn owner_name(uid: u32) -> String {
 
 /// The process serving the connected socket must run as `uid`.
 #[cfg(unix)]
-fn check_peer(stream: &UnixStream, socket: &Path, uid: u32) -> Result<()> {
+pub(super) fn check_peer(stream: &UnixStream, socket: &Path, uid: u32) -> Result<()> {
     let cred = stream.peer_cred()?;
     if cred.uid() != uid {
         return Err(NestError::RaySocketUntrusted {
@@ -728,7 +728,7 @@ pub fn machine_on<'a>(overview: &'a Overview, network: &str, name: &str) -> Resu
 /// (`FirewallAdd` resolves by Magic DNS name on any network,
 /// rf:src/daemon/network_registry.rs:1714-1738). Compared without case, as
 /// DNS names are.
-fn refuse_id_spoof(status: &NodeStatus, network: Option<&str>, id: &str) -> Result<()> {
+pub(super) fn refuse_id_spoof(status: &NodeStatus, network: Option<&str>, id: &str) -> Result<()> {
     let spoof = status
         .networks
         .iter()
@@ -841,7 +841,12 @@ impl RayAdmin {
     /// Send a change: socket check, then one request whose connection must be
     /// served by the expected uid.
     #[cfg(unix)]
-    async fn mutate(&self, op: &str, msg: IpcMessage, timeout: Duration) -> Result<IpcMessage> {
+    pub(super) async fn mutate(
+        &self,
+        op: &str,
+        msg: IpcMessage,
+        timeout: Duration,
+    ) -> Result<IpcMessage> {
         let uid = self.owner.uid()?;
         let socket = self.client.socket().to_owned();
         check_socket(&socket, uid)?;
@@ -856,7 +861,12 @@ impl RayAdmin {
     /// docs say what it proves) replace the socket and peer checks.
     /// `timeout` covers the whole exchange: pipe open, send and reply.
     #[cfg(windows)]
-    async fn mutate(&self, op: &str, msg: IpcMessage, timeout: Duration) -> Result<IpcMessage> {
+    pub(super) async fn mutate(
+        &self,
+        op: &str,
+        msg: IpcMessage,
+        timeout: Duration,
+    ) -> Result<IpcMessage> {
         tracing::debug!(op, "sending rayfish change");
         self.client.request_with_timeout(op, msg, timeout).await
     }

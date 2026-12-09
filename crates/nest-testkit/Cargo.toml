@@ -16,5 +16,6 @@ nest-core = { workspace = true, features = ["test-boundary"] } # S5/S6: two_engi
 ray-proto.workspace = true     # S1: fake_ray.rs decodes requests, encodes replies
 russh.workspace = true         # S3: ssh_server.rs
 tokio.workspace = true         # S1/S3: listeners in fake_ray.rs and ssh_server.rs
+tokio-util.workspace = true    # F-1: fake_ray.rs names ray-proto's framed connection type
 rand.workspace = true          # S3: random test host keys in ssh_server.rs
 ed25519-dalek.workspace = true # S1: fake_ray.rs derives valid endpoint ids
