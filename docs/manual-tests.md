@@ -615,7 +615,7 @@ the engine. Open `/Applications/Nestwork.app`.
 - [ ] **19.3 Rows.**
   Expect, top to bottom: a row with `Nestwork` in bold, `Connected` in small grey text under it
   and a switch on the right, turned on; a line; `This Mac: <host>.home.ray`; a line; the devices
-  under `Devices on <network>`; `Add a device…`; `Open at login`; `Nestwork <version> · Rayfish 0.5.21`;
+  under `Devices on <network>`; `Add a device…`; `Open Nestwork…`; `Open at login`; `Nestwork <version> · Rayfish 0.5.21`;
   `Quit Nestwork`. Hover the icon: tooltip `Nestwork — connected`.
   Write down if the first row shows as a plain `✓ Nestwork — Connected` row instead of the switch
   (the switch view was not attached) and whether it changes after closing and opening the menu.
@@ -728,7 +728,7 @@ Install the app there by app-install.md (copy the bundle: section 6 of that file
   the menu shows `This Mac: …` and `Add a device…`. Total password dialogs in 19.15: one.
 - [ ] **19.16 Join with a code.**
   Setup: on `fresh`, leave `home` (`ray leave home`); menu shows `Not on a network yet` and
-  `Join a network…`. On `mac`: **Add a device…** → **Create invite** for `home`; copy the code.
+  `Join a network…`. On `mac`: **Add a device…** → **Add a device…** (Nestwork window) → **Create invite** for `home`; copy the code.
   Do on `fresh`: **Join a network…** (window `Join a network`), paste the code with a space in the
   middle and a line break at the end, **Join**.
   Expect: the field empties at once; `Joining… (this can take up to 30 seconds)`; then
@@ -752,6 +752,9 @@ Install the app there by app-install.md (copy the bundle: section 6 of that file
   account use **Grant access…** once to take it back.
 
 ### Invite window (`mac`, coordinator of `home`)
+
+The menu's **Add a device…** opens the Nestwork window on its `Add a device` page (19.35); its
+**Add a device…** button opens the invite window. In 19.19-19.24, **Add a device…** means both clicks.
 
 - [ ] **19.19 Create.**
   Do: **Add a device…** (window `Add a device`), network `home`, name empty, **Create invite**.
@@ -829,6 +832,52 @@ Install the app there by app-install.md (copy the bundle: section 6 of that file
   choose the same menu row again.
   Expect: the existing window comes to the front with keyboard focus; no second window. Write down
   any case where it stays behind other apps.
+
+### Nestwork window (`mac` on `home` with `linux`; M-R2)
+
+- [ ] **19.32 Open.**
+  Do: menu **Open Nestwork…** (above `Open at login`).
+  Expect: one window titled `Nestwork`: a sidebar with `Devices` (selected) and `Add a device`, and at
+  its bottom a green dot and `Connected`; a search box; first `mbp`-style row for this Mac with
+  `This Mac`; then `DEVICES ON HOME` with `linux`, its `.ray` name (or its IPv6 address when the menu
+  shows no `.ray` name for it) and the same state word as its menu row. Choose **Open Nestwork…**
+  again with the window behind Terminal: the same window comes to the front, no second one. In a
+  network with more than three devices, **All devices (N)** ends with a line and `Open Nestwork…`,
+  which does the same.
+- [ ] **19.33 Same words as the menu, live.**
+  Do: compare each device's dot and state word with its menu row; then on `linux` run `ray down`
+  (or stop its daemon) and wait (the engine polls every 5 s).
+  Expect: the window changes without a click, to the same word the menu shows (`Not connected`, or
+  `Not checked` once Rayfish marks it idle). `ray up` on `linux` brings `Connected` back.
+  An idle device shows `Checking…` when the window opens, as when the menu opens.
+- [ ] **19.34 Detail, Copy, Ping.**
+  Do: click `linux`. Expect: `ADDRESSES` with `Name` (`linux.home.ray`, only when the menu shows it)
+  and `IPv6`, each with **Copy**; `LINK` with the menu's link line; `PING` with
+  `Asks Rayfish to send 5 probes to this device, 0.5 s apart, and shows the round trip of each reply.`;
+  `NETWORKS` with `home` and `Rayfish id` (10 hex).
+  Do: each **Copy**, then `pbpaste`. Expect: `Copied` for a moment; `pbpaste` prints exactly that
+  name / address. Do: **Ping**, then click it again at once. Expect: the button reads `Pinging…` and
+  stays disabled; `Waiting for Rayfish's answer (at most 28 s)…`; then a bar per probe,
+  `Probe 1: … ms` … `Probe 5: …`, `5 of 5 probes answered (0% lost); round trip min …, avg …, max ….`
+  and `Direct link on home` (or `Relayed link on home`); `nestwork ping linux -c 5` gives similar
+  times; the double click gave one result, not two. With `linux` down: `No reply to any of the
+  5 probes.` or `The ping did not finish: …`. Select `This Mac`: no `LINK`, no `PING`.
+- [ ] **19.35 Add a device.**
+  Do: menu **Add a device…**. Expect: the Nestwork window on `Add a device`, the text
+  `Invite another device to one of this Mac's networks. …` and **Add a device…**, which opens the
+  `Add a device` invite window (19.19). On `fresh` with no network the button is **Join a network…**
+  and opens the `Join a network` window.
+- [ ] **19.36 Search.**
+  Do: type part of a name, a `.ray` name, an IPv6 address part and the start of a Rayfish id.
+  Expect: only matching devices stay, group titles of empty groups disappear; `No device matches.`
+  when none does; clearing the box brings the full list back.
+- [ ] **19.37 Down states.**
+  Do: `launchctl bootout gui/$(id -u)/app.nestwork.Nestwork.engine` with the window open.
+  Expect within ~5 s: `Nestwork engine is not running` above the list; the list stays (the app's own
+  Rayfish reading). Then **Restart engine** in the menu: the line goes away. Stop Rayfish
+  (`sudo launchctl bootout system/<rayfish label>`): `Rayfish is not running`,
+  `No reading of Rayfish's status, so no devices are listed`; the `Add a device` button is disabled.
+  Start both again afterwards.
 
 ## 20. Open networks (LAN access)
 

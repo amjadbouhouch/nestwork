@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nestwork</title>
+  <link rel="stylesheet" href="../ui/main.css">
+</head>
+<body>
+  <div class="app">
+    <nav class="sidebar" aria-label="Sections">
+      <button id="nav-devices" class="nav" type="button" aria-current="page">Devices</button>
+      <button id="nav-add" class="nav" type="button">Add a device</button>
+      <div class="side-status" role="status" aria-live="polite">
+        <span id="status-dot" class="dot off" aria-hidden="true"></span>
+        <span id="status">Loading…</span>
+      </div>
+    </nav>
+
+    <section id="page-devices" class="page devices" aria-label="Devices">
+      <div class="list-col">
+        <input id="search" type="search" placeholder="Search devices" aria-label="Search devices"
+               autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+        <div id="notices" class="notices"></div>
+        <div id="list" class="list"></div>
+      </div>
+      <div id="detail" class="detail" aria-live="polite"></div>
+    </section>
+
+    <section id="page-add" class="page add" aria-label="Add a device" hidden>
+      <h1>Add a device</h1>
+      <p id="add-text" class="lead"></p>
+      <button id="add-button" class="primary" type="button" disabled>Add a device…</button>
+      <p id="add-error" class="error" role="alert" hidden></p>
+    </section>
+  </div>
+  <script src="mock-main.js"></script>
+  <script src="../ui/main.js"></script>
+</body>
+</html>

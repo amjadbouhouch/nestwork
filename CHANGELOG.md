@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- macOS: a Nestwork window (`Open Nestwork…` in the menu, and at the end of each `All devices (N)` submenu): this Mac and every device grouped by network with a search box, each with the menu's dot and state word; for the selected device its `.ray` names and IPv6 addresses with Copy buttons, the link Rayfish reports, the networks it is on, and a Ping button that asks Rayfish for 5 probes and shows each round trip, a small chart and a summary. It updates from the menu's own live reading. `Add a device…` now opens this window on its `Add a device` page, whose button opens the invite window (or the join window when this Mac is on no network).
+
 ## [0.2.2] - 2026-12-09
 
 ### Changed

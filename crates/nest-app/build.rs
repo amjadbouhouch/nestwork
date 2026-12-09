@@ -23,6 +23,10 @@ const APP_COMMANDS: &[&str] = &[
     "approvals_load",
     "approvals_decide_request",
     "approvals_decide_engine",
+    "main_subscribe",
+    "main_ping",
+    "main_copy",
+    "main_add_device",
 ];
 
 fn main() {
