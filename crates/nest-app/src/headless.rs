@@ -69,7 +69,8 @@ async fn serve() -> Result<()> {
     );
     let paths = Paths::from_env()?;
     // The IPv4 bridge runs on Windows only (Rayfish bridges elsewhere).
-    // The OS answer (M-R5) runs everywhere.
+    // The OS answer (M-R5) runs everywhere; it reads Rayfish's status every
+    // 15 s even while nothing uses the engine.
     let config = EngineConfig {
         ipv4_bridge: true,
         device_os: true,

@@ -8,20 +8,24 @@
 //!   (`200::/7`, from Rayfish's status; never `::`, never a LAN or loopback
 //!   address), port [`PORT`]. None while Rayfish is on standby. A connection
 //!   from an address outside `200::/7` is closed at once. The request is at
-//!   most [`MAX_REQUEST`] bytes read within [`REQUEST_TIMEOUT`] and must be
-//!   exactly [`REQUEST`]; anything else is closed without a reply. The reply
-//!   is one line, `macos`, `windows`, `linux` or `other` ([`DeviceOs`], from
-//!   the build), then the connection closes. At most [`MAX_CONNECTIONS`] at
-//!   once; more are closed as soon as they are accepted. Nothing from a
-//!   request is logged, nor any address.
+//!   most [`MAX_REQUEST`] bytes and must be exactly [`REQUEST`]; anything
+//!   else is closed without a reply. The reply is one line, `macos`,
+//!   `windows`, `linux` or `other` ([`DeviceOs`], from the build), then the
+//!   connection closes. The whole exchange (request read, reply written)
+//!   has [`REQUEST_TIMEOUT`]. At most [`MAX_CONNECTIONS`] at once; more are
+//!   closed as soon as they are accepted. A listener whose `accept` fails
+//!   [`MAX_ACCEPT_ERRORS`] times in a row is dropped and bound again at the
+//!   next check. A failed bind is logged once per engine start. Nothing
+//!   from a request is logged, nor any address.
 //! - **Client** ([`ask`]): connect within [`CONNECT_TIMEOUT`], send
 //!   [`REQUEST`], read at most [`MAX_REPLY`] bytes within [`REPLY_TIMEOUT`];
 //!   anything but one of the four lines is no answer.
 //! - **When to ask** ([`ProbeBook`]): a peer is asked when Rayfish first
 //!   shows it connected (`Active`) after the engine starts, and again each
-//!   time it connects again, at most once per [`MIN_INTERVAL`] (failures
-//!   count), [`MAX_PROBES`] at once, only while this machine's Rayfish is up
-//!   (not on standby).
+//!   time it connects again; while it stays connected without an answer,
+//!   again every [`RETRY_INTERVAL`]. At most once per [`MIN_INTERVAL`]
+//!   (failures count), [`MAX_PROBES`] at once, only while this machine's
+//!   Rayfish is up (not on standby).
 //!
 //! The word is shown, never checked: there is no signature. Rayfish ties a
 //! mesh address to its peer; whatever answers on that address and port is
@@ -61,12 +65,19 @@ pub const REQUEST: &[u8] = b"nestwork-os/1\n";
 /// Most request bytes the server reads.
 pub const MAX_REQUEST: usize = 32;
 
-/// Time the server gives a client to send the request (and to take the
-/// reply).
+/// Time the server gives one connection in all: to send the request and
+/// take the reply.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Most connections the server answers at once.
 pub const MAX_CONNECTIONS: usize = 4;
+
+/// A listener whose `accept` fails this many times in a row is dropped;
+/// the next check binds it again.
+pub const MAX_ACCEPT_ERRORS: u32 = 10;
+
+/// Pause after a failed `accept`.
+pub const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(200);
 
 /// The server checks this machine's mesh addresses this often (and when the
 /// engine's own Rayfish reading shows them changed).
@@ -86,6 +97,10 @@ pub const MAX_PROBES: usize = 2;
 
 /// A peer is asked at most once in this long.
 pub const MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A peer that stays connected without an answer (its last ask failed) is
+/// asked again this long after that ask.
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// What a device's Nestwork says it runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -177,16 +192,16 @@ pub fn accepts(peer: &SocketAddr) -> bool {
 }
 
 /// Answer one connection: read the request (at most [`MAX_REQUEST`] bytes,
-/// up to the first newline, within `limit`), and if it is exactly
-/// [`REQUEST`], write `os`'s line (within `limit`) and close. Returns
-/// whether it answered. Nothing is logged.
+/// up to the first newline), and if it is exactly [`REQUEST`], write `os`'s
+/// line and close; all of it within `limit`. Returns whether it answered.
+/// Nothing is logged.
 pub async fn answer<S>(mut stream: S, os: DeviceOs, limit: Duration) -> bool
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut buf = [0u8; MAX_REQUEST];
-    let mut len = 0;
-    let read = timeout(limit, async {
+    let exchange = async {
+        let mut buf = [0u8; MAX_REQUEST];
+        let mut len = 0;
         while len < buf.len() {
             let n = stream.read(&mut buf[len..]).await?;
             if n == 0 {
@@ -197,18 +212,14 @@ where
                 break;
             }
         }
-        Ok::<_, std::io::Error>(())
-    })
-    .await;
-    if !matches!(read, Ok(Ok(()))) || &buf[..len] != REQUEST {
-        return false;
-    }
-    let wrote = timeout(limit, async {
+        if &buf[..len] != REQUEST {
+            return Ok(false);
+        }
         stream.write_all(os.reply()).await?;
-        stream.shutdown().await
-    })
-    .await;
-    matches!(wrote, Ok(Ok(())))
+        stream.shutdown().await?;
+        Ok::<_, std::io::Error>(true)
+    };
+    matches!(timeout(limit, exchange).await, Ok(Ok(true)))
 }
 
 /// Server settings. [`ServeOptions::default`] is what the engine uses.
@@ -219,6 +230,8 @@ pub struct ServeOptions {
     pub request_timeout: Duration,
     pub max_connections: usize,
     pub rescan: Duration,
+    /// [`ACCEPT_ERROR_PAUSE`].
+    pub accept_error_pause: Duration,
     /// Listen on and accept from mesh addresses (`200::/7`) only. Always on
     /// outside tests (theirs use `::1`).
     pub mesh_only: bool,
@@ -232,6 +245,7 @@ impl Default for ServeOptions {
             request_timeout: REQUEST_TIMEOUT,
             max_connections: MAX_CONNECTIONS,
             rescan: RESCAN,
+            accept_error_pause: ACCEPT_ERROR_PAUSE,
             mesh_only: true,
         }
     }
@@ -260,8 +274,10 @@ impl ServerHandle {
 /// [`listen_addrs`] of a fresh Rayfish reading); it is called at start,
 /// every [`ServeOptions::rescan`] and on [`ServerHandle::rescan`].
 /// Listeners whose address is gone are closed with their connections; a
-/// new address is bound. A failed bind is logged once (no address) and
-/// tried again at the next check. Everything closes when `cancel` fires.
+/// new address is bound, and so is one whose listener gave up after
+/// [`MAX_ACCEPT_ERRORS`]. A failed bind is tried again at the next check;
+/// the first one of this run is logged (no address). Everything closes
+/// when `cancel` fires.
 pub fn serve<F, Fut>(
     addrs: F,
     opts: ServeOptions,
@@ -276,7 +292,7 @@ where
     let task = tokio::spawn(async move {
         let permits = Arc::new(Semaphore::new(opts.max_connections));
         let mut listeners: BTreeMap<Ipv6Addr, (CancellationToken, SocketAddr)> = BTreeMap::new();
-        let mut failed: BTreeSet<Ipv6Addr> = BTreeSet::new();
+        let mut warned = false;
         loop {
             let wanted = tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -287,21 +303,20 @@ where
                 .filter(|ip| !ip.is_unspecified() && (!opts.mesh_only || is_mesh_addr(*ip)))
                 .collect();
             let before = listeners.len();
+            // A cancelled token: its accept loop gave up; bind again below.
             listeners.retain(|ip, (token, _)| {
-                let keep = wanted.contains(ip);
+                let keep = keeps_listener(&wanted, ip, token);
                 if !keep {
                     token.cancel();
                 }
                 keep
             });
-            failed.retain(|ip| wanted.contains(ip));
             for &ip in &wanted {
                 if listeners.contains_key(&ip) {
                     continue;
                 }
                 match bind(ip, opts.port) {
                     Ok((listener, local)) => {
-                        failed.remove(&ip);
                         let token = cancel.child_token();
                         tokio::spawn(accept_loop(
                             listener,
@@ -312,12 +327,14 @@ where
                         listeners.insert(ip, (token, local));
                     }
                     Err(e) => {
-                        if failed.insert(ip) {
+                        if !warned {
+                            warned = true;
                             tracing::warn!(
                                 port = opts.port,
                                 error = ?e.kind(),
                                 "device OS: cannot listen on a mesh address of this machine; \
-                                 other devices see no OS for it until it can"
+                                 other devices see no OS for it until it can (tried again \
+                                 every check, not logged again until the engine restarts)"
                             );
                         }
                     }
@@ -345,6 +362,12 @@ where
     (handle, task)
 }
 
+/// Whether the listener on `ip` stays: its address is still wanted and its
+/// accept loop has not given up (cancelled its token).
+fn keeps_listener(wanted: &BTreeSet<Ipv6Addr>, ip: &Ipv6Addr, token: &CancellationToken) -> bool {
+    wanted.contains(ip) && !token.is_cancelled()
+}
+
 /// A listener on exactly `[ip]:port` (never `::`).
 fn bind(ip: Ipv6Addr, port: u16) -> std::io::Result<(TcpListener, SocketAddr)> {
     let std = std::net::TcpListener::bind(SocketAddrV6::new(ip, port, 0, 0))?;
@@ -353,24 +376,53 @@ fn bind(ip: Ipv6Addr, port: u16) -> std::io::Result<(TcpListener, SocketAddr)> {
     Ok((TcpListener::from_std(std)?, local))
 }
 
-async fn accept_loop(
-    listener: TcpListener,
+/// Where an accept loop gets connections: a [`TcpListener`], or a test
+/// double.
+trait Accept: Send + 'static {
+    fn accept(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
+}
+
+impl Accept for TcpListener {
+    fn accept(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send {
+        TcpListener::accept(self)
+    }
+}
+
+/// Answer connections until `token` is cancelled. After
+/// [`MAX_ACCEPT_ERRORS`] failed accepts in a row it cancels `token` itself
+/// and ends (closing the listener), so the server binds the address again.
+async fn accept_loop<L: Accept>(
+    listener: L,
     permits: Arc<Semaphore>,
     opts: ServeOptions,
     token: CancellationToken,
 ) {
+    let mut errors = 0u32;
     loop {
         let accepted = tokio::select! {
             _ = token.cancelled() => break,
             a = listener.accept() => a,
         };
         let (stream, peer) = match accepted {
-            Ok(v) => v,
-            Err(_) => {
+            Ok(v) => {
+                errors = 0;
+                v
+            }
+            Err(e) => {
+                errors += 1;
+                if errors >= MAX_ACCEPT_ERRORS {
+                    tracing::debug!(
+                        error = ?e.kind(),
+                        "device OS: accept keeps failing; listener dropped, bound again \
+                         at the next check"
+                    );
+                    token.cancel();
+                    break;
+                }
                 // Out of descriptors and the like: wait a little.
                 tokio::select! {
                     _ = token.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+                    _ = tokio::time::sleep(opts.accept_error_pause) => continue,
                 }
             }
         };
@@ -445,6 +497,8 @@ struct Entry {
     /// Connected (again) since the last ask: ask when allowed.
     due: bool,
     running: bool,
+    /// The last ask got no answer.
+    failed: bool,
 }
 
 /// Which peers to ask and what they answered, per Rayfish endpoint id.
@@ -455,21 +509,23 @@ pub struct ProbeBook {
     running: usize,
     max_running: usize,
     min_interval: Duration,
+    retry_interval: Duration,
 }
 
 impl Default for ProbeBook {
     fn default() -> Self {
-        Self::new(MAX_PROBES, MIN_INTERVAL)
+        Self::new(MAX_PROBES, MIN_INTERVAL, RETRY_INTERVAL)
     }
 }
 
 impl ProbeBook {
-    pub fn new(max_running: usize, min_interval: Duration) -> Self {
+    pub fn new(max_running: usize, min_interval: Duration, retry_interval: Duration) -> Self {
         Self {
             peers: BTreeMap::new(),
             running: 0,
             max_running,
             min_interval,
+            retry_interval,
         }
     }
 
@@ -482,6 +538,9 @@ impl ProbeBook {
     ///   is connected after that.
     /// - A peer that connects (first time since start, or again) is due;
     ///   it is asked once its last ask is [`MIN_INTERVAL`] old.
+    /// - A peer that stays connected while its last ask got no answer is
+    ///   due again [`RETRY_INTERVAL`] after that ask (a network opened
+    ///   later, a firewall fixed).
     /// - A peer Rayfish shows offline loses its answer; peers no longer
     ///   listed are forgotten.
     pub fn plan(&mut self, reading: Option<&Overview>, now: Instant) -> Vec<(String, Ipv6Addr)> {
@@ -509,6 +568,12 @@ impl ProbeBook {
             if active && !e.was_active {
                 e.due = true;
             }
+            let retry = e
+                .last_try
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.retry_interval);
+            if active && e.was_active && e.failed && !e.running && retry {
+                e.due = true;
+            }
             if !active {
                 e.due = false;
             }
@@ -533,7 +598,11 @@ impl ProbeBook {
                     self.running += 1;
                     start.push((id.clone(), ip));
                 }
-                _ => e.os = None,
+                _ => {
+                    e.os = None;
+                    e.failed = true;
+                    e.last_try = Some(now);
+                }
             }
         }
         start
@@ -548,6 +617,7 @@ impl ProbeBook {
         {
             e.running = false;
             self.running = self.running.saturating_sub(1);
+            e.failed = os.is_none();
             if e.was_active {
                 e.os = os;
             }

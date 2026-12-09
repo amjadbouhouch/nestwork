@@ -232,6 +232,7 @@ fn test_opts(os: DeviceOs) -> ServeOptions {
         request_timeout: Duration::from_millis(500),
         max_connections: MAX_CONNECTIONS,
         rescan: Duration::from_millis(50),
+        accept_error_pause: Duration::from_millis(1),
         mesh_only: false,
     }
 }
@@ -663,4 +664,131 @@ fn scans_never_list_the_os_answer_as_a_service() {
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         PORT
     )));
+}
+
+// -- review round 1 ------------------------------------------------------------
+
+#[tokio::test]
+async fn one_limit_covers_reading_the_request_and_writing_the_reply() {
+    // A 1-byte pipe: the request gets through, the reply blocks because the
+    // client never reads. The whole exchange ends at one limit, not two.
+    let limit = Duration::from_millis(300);
+    let (mut client, server) = duplex(1);
+    let started = Instant::now();
+    let task = tokio::spawn(answer(server, DeviceOs::Windows, limit));
+    client.write_all(REQUEST).await.unwrap();
+    assert!(!task.await.unwrap());
+    let took = started.elapsed();
+    assert!(took >= limit, "{took:?}");
+    assert!(took < limit * 2 - Duration::from_millis(50), "{took:?}");
+    drop(client);
+}
+
+/// An acceptor that always fails, counting its calls.
+struct Failing(Arc<std::sync::atomic::AtomicU32>);
+
+impl Accept for Failing {
+    fn accept(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Err(std::io::Error::other("no descriptors")) }
+    }
+}
+
+#[tokio::test]
+async fn an_accept_loop_that_keeps_failing_gives_up_and_cancels_its_token() {
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let token = CancellationToken::new();
+    let done = timeout(
+        Duration::from_secs(5),
+        accept_loop(
+            Failing(calls.clone()),
+            Arc::new(Semaphore::new(4)),
+            test_opts(DeviceOs::Linux),
+            token.clone(),
+        ),
+    )
+    .await;
+    assert!(done.is_ok(), "the loop must end on its own");
+    assert!(token.is_cancelled());
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        MAX_ACCEPT_ERRORS
+    );
+}
+
+#[test]
+fn a_listener_that_gave_up_is_bound_again_at_the_next_check() {
+    let wanted: BTreeSet<Ipv6Addr> = [Ipv6Addr::LOCALHOST].into_iter().collect();
+    let live = CancellationToken::new();
+    assert!(keeps_listener(&wanted, &Ipv6Addr::LOCALHOST, &live));
+    // The accept loop cancelled its token: dropped, so the address is bound
+    // again in the same check.
+    let gave_up = CancellationToken::new();
+    gave_up.cancel();
+    assert!(!keeps_listener(&wanted, &Ipv6Addr::LOCALHOST, &gave_up));
+    // An address no longer wanted: dropped.
+    assert!(!keeps_listener(
+        &BTreeSet::new(),
+        &Ipv6Addr::LOCALHOST,
+        &live
+    ));
+}
+
+#[test]
+fn a_connected_peer_without_an_answer_is_asked_again_every_five_minutes() {
+    let mut book = ProbeBook::default();
+    let t0 = Instant::now();
+    let t = |s| t0 + Duration::from_secs(s);
+    let on = overview(true, &[MESH], vec![machine(1, Online::Online, PEER_IP)]);
+    assert_eq!(book.plan(Some(&on), t(0)).len(), 1);
+    book.finish(&id(1), None);
+    // Still connected: not before five minutes after the ask.
+    for s in [1, 60, 120, 299] {
+        assert!(book.plan(Some(&on), t(s)).is_empty(), "{s}");
+    }
+    assert_eq!(book.plan(Some(&on), t(300)).len(), 1);
+    book.finish(&id(1), None);
+    assert!(book.plan(Some(&on), t(599)).is_empty());
+    assert_eq!(book.plan(Some(&on), t(600)).len(), 1);
+    // An answer stops the retries.
+    book.finish(&id(1), Some(DeviceOs::Windows));
+    assert!(book.plan(Some(&on), t(10_000)).is_empty());
+    assert_eq!(book.shown().len(), 1);
+}
+
+#[test]
+fn retries_keep_the_two_at_once_cap() {
+    let mut book = ProbeBook::default();
+    let t0 = Instant::now();
+    let o = overview(
+        true,
+        &[MESH],
+        (1..=3)
+            .map(|n| machine(n, Online::Online, &format!("200:1::{n}")))
+            .collect(),
+    );
+    let mut asked = book.plan(Some(&o), t0);
+    assert_eq!(asked.len(), MAX_PROBES);
+    for (pid, _) in asked.drain(..) {
+        book.finish(&pid, None);
+    }
+    let third = book.plan(Some(&o), t0 + Duration::from_secs(61));
+    assert_eq!(third.len(), 1);
+    // At the retry time the two failed ones are due while the third still
+    // runs: only one more starts.
+    let retry = book.plan(Some(&o), t0 + RETRY_INTERVAL);
+    assert_eq!(retry.len(), 1);
+}
+
+#[test]
+fn a_peer_that_reconnects_after_a_failed_ask_waits_only_the_minute() {
+    let mut book = ProbeBook::default();
+    let t0 = Instant::now();
+    let t = |s| t0 + Duration::from_secs(s);
+    let on = overview(true, &[MESH], vec![machine(1, Online::Online, PEER_IP)]);
+    let idle = overview(true, &[MESH], vec![machine(1, Online::Unknown, PEER_IP)]);
+    assert_eq!(book.plan(Some(&on), t(0)).len(), 1);
+    book.finish(&id(1), None);
+    book.plan(Some(&idle), t(30));
+    assert_eq!(book.plan(Some(&on), t(61)).len(), 1);
 }

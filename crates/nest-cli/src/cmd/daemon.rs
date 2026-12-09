@@ -7,6 +7,11 @@
 //!
 //! Windows: Ctrl-C and closing the console stop it (X-W0). The engine serves
 //! its control pipe (X-W1) and has no link socket yet (X-W3).
+//!
+//! The engine runs with `device_os` on (M-R5): it answers other devices'
+//! OS question on this machine's mesh addresses, so it reads Rayfish's
+//! status every 15 s even while nothing uses it (otherwise only while a
+//! client or link session is open).
 
 use std::process::ExitCode;
 
@@ -33,7 +38,8 @@ pub async fn run(_args: Args) -> anyhow::Result<ExitCode> {
     );
     let paths = Paths::from_env()?;
     // The IPv4 bridge runs on Windows only (Rayfish bridges elsewhere).
-    // The OS answer (M-R5) runs everywhere.
+    // The OS answer (M-R5) runs everywhere; it reads Rayfish's status every
+    // 15 s even while nothing uses the engine.
     let config = EngineConfig {
         ipv4_bridge: true,
         device_os: true,
