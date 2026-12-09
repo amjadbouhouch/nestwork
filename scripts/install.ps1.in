@@ -5,6 +5,8 @@
 #
 # Options, as environment variables (iex takes no arguments) or as switches:
 #   $env:NESTWORK_WITH_RAYFISH = '1'   -WithRayfish   also install Rayfish and the firewall rule (x64; one UAC prompt)
+#   $env:NESTWORK_NO_AUTOSTART = '1'   -NoAutostart   do not turn on Open at login for the app
+#   $env:NESTWORK_NO_START = '1'       -NoStart       do not start the app at the end
 #   $env:NESTWORK_UNINSTALL = '1'      -Uninstall     remove Nestwork; keeps %USERPROFILE%\.nestwork
 #   $env:NESTWORK_PURGE = '1'          -Purge         with -Uninstall: delete %USERPROFILE%\.nestwork too (asks first)
 #   $env:NESTWORK_YES = '1'            -Yes           with -Uninstall -Purge: do not ask
@@ -19,6 +21,13 @@
 # -WithRayfish asks Windows for administrator permission, once. Without it,
 # it prints the firewall rule script to run once as Administrator.
 #
+# The tray app (X-WA5): nestwork-app.exe goes next to nestwork.exe, with a
+# Start-menu shortcut Nestwork.lnk (per user). The first time this folder
+# gets the app, Open at login is turned on with the app's own Run value
+# (crates/nest-ui/src/agents/windows.rs: HKCU Run, value Nestwork, REG_SZ
+# `"<app exe>" --autostart`); a value of that name Nestwork did not write is
+# never changed or removed. At the end the app is started.
+#
 # Everything is inside one function; the last line calls it, so a download
 # cut short runs nothing.
 # The switches are read by Invoke-NestworkInstaller, from this scope.
@@ -28,7 +37,9 @@ param(
     [switch]$Uninstall,
     [switch]$Purge,
     [switch]$Yes,
-    [switch]$WithRayfish
+    [switch]$WithRayfish,
+    [switch]$NoAutostart,
+    [switch]$NoStart
 )
 
 function Invoke-NestworkInstaller {
@@ -92,13 +103,26 @@ try {
     # the same pattern (scripts/install-test.ps1 compares the two).
     $SidPattern = '^S-1-(5-21|12-1)-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}\z'
     $VersionPattern = '(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})'
-    $Files = @('nestwork.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-LICENSES.html')
+    $Files = @('nestwork.exe', 'nestwork-app.exe', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-LICENSES.html')
+    # The two programs: a running one is renamed aside, not overwritten.
+    $Programs = @('nestwork.exe', 'nestwork-app.exe')
+    # Open at login, as the app writes it (crates/nest-ui/src/agents/windows.rs:
+    # RUN_VALUE, AUTOSTART_ARG, APP_EXE_NAME, MAX_RUN_COMMAND,
+    # MAX_RUN_VALUE_BYTES; scripts/install-test.ps1 compares them).
+    $RunValue = 'Nestwork'
+    $AutostartArg = '--autostart'
+    $AppExeName = 'nestwork-app.exe'
+    $MaxRunCommand = 260
+    $MaxRunValueBytes = 65536
     # Where the elevated script keeps msiexec's log after a failed install.
     $MsiLog = Join-Path -Path ([Environment]::GetFolderPath('CommonApplicationData')) -ChildPath 'Nestwork\setup\msiexec.log'
     # Tmp: this run's download folder; Stopped: pids this run stopped;
-    # Engines: how many of them were `nestwork daemon`; RuleDone: the
-    # elevated run took care of the firewall rule (added it, or said why not).
-    $State = @{ Tmp = ''; Stopped = @(); Engines = 0; RuleDone = $false }
+    # Engines: how many of them were engines (`nestwork daemon`,
+    # `nestwork-app.exe --engine`); Apps: how many were the tray app;
+    # AppInUse: the old nestwork-app.exe was still running after the swap;
+    # RuleDone: the elevated run took care of the firewall rule (added it,
+    # or said why not).
+    $State = @{ Tmp = ''; Stopped = @(); Engines = 0; Apps = 0; AppInUse = $false; RuleDone = $false }
 
     function Show-Line([string]$Text) {
         Write-Host "nestwork-install: $Text"
@@ -220,6 +244,20 @@ try {
         }
         'unknown'
     }
+    # The key that holds Open at login's value: this user's Run key.
+    function Get-RunKey {
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    }
+    # Starts the tray app on its own, in its folder, and does not wait for
+    # it. $false (nothing started) when this session has no desktop to show
+    # it on (a service, a scheduled task without a signed-in user).
+    function Start-NestworkApp([string]$AppExe) {
+        if (-not [Environment]::UserInteractive) {
+            return $false
+        }
+        $null = Start-Process -FilePath $AppExe -WorkingDirectory (Split-Path -Parent $AppExe)
+        $true
+    }
     # <<< system calls
 
     # True when the environment variable Name is 1, false when unset or empty.
@@ -294,16 +332,24 @@ try {
         $r
     }
 
-    # The version nestwork.exe at Path reports, or ''.
-    function Get-CliVersion([string]$Path) {
+    # The version the program at Path reports (`<Name> X.Y.Z`), or ''.
+    function Get-ProgramVersion([string]$Path, [string]$Name) {
         if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
             return ''
         }
         $r = Invoke-Captured -FilePath $Path -Arguments '--version' -Seconds 10
-        if ($r.Code -eq 0 -and $r.Out -cmatch "^nestwork ($VersionPattern)\r?\n?$") {
+        if ($r.Code -eq 0 -and $r.Out -cmatch "^$Name ($VersionPattern)\r?\n?$") {
             return $Matches[1]
         }
         ''
+    }
+    # nestwork.exe --version: `nestwork X.Y.Z`.
+    function Get-CliVersion([string]$Path) {
+        Get-ProgramVersion $Path 'nestwork'
+    }
+    # nestwork-app.exe --version: `Nestwork X.Y.Z` (crates/nest-app/src/main.rs).
+    function Get-AppVersion([string]$Path) {
+        Get-ProgramVersion $Path 'Nestwork'
     }
 
     # Paths equal after expanding %VAR% and dropping a trailing backslash.
@@ -379,8 +425,9 @@ try {
     }
 
     # Stops this user's processes started from InstallDir (the engine, a
-    # shell), by pid, and counts the engines (`nestwork daemon`) among them.
-    # A process of another account is left alone.
+    # shell, the tray app), by pid, and counts the engines (`nestwork daemon`,
+    # `nestwork-app.exe --engine`) and tray apps (nestwork-app.exe without
+    # --engine) among them. A process of another account is left alone.
     function Stop-InstalledProgram([string]$InstallDir) {
         $prefix = $InstallDir + '\'
         $sid = Get-UserSid
@@ -410,8 +457,11 @@ try {
             try {
                 Stop-Process -Id $p.Id -Force
                 $State.Stopped += $p.Id
-                if ($words -ccontains 'daemon') {
+                $isApp = [string]::Equals([IO.Path]::GetFileName($path), $AppExeName, [StringComparison]::OrdinalIgnoreCase)
+                if ($words -ccontains 'daemon' -or ($isApp -and $words -ccontains '--engine')) {
                     $State.Engines++
+                } elseif ($isApp) {
+                    $State.Apps++
                 }
             } catch {
                 Show-Warning "could not stop pid $($p.Id): $($_.Exception.Message)"
@@ -422,12 +472,13 @@ try {
         }
     }
 
-    # Old copies of nestwork.exe a running program kept in use last time.
+    # Old copies of nestwork.exe and nestwork-app.exe a running program kept
+    # in use last time, and copies a failed run left half done.
     function Remove-Leftover([string]$InstallDir) {
         if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
             return
         }
-        foreach ($f in @(Get-ChildItem -LiteralPath $InstallDir -Force -File | Where-Object { $_.Name -like '*.old' -or $_.Name -eq 'nestwork.exe.new' })) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $InstallDir -Force -File | Where-Object { $_.Name -like '*.old' -or $_.Name -eq 'nestwork.exe.new' -or $_.Name -eq 'nestwork-app.exe.new' })) {
             try {
                 Remove-Item -LiteralPath $f.FullName -Force
             } catch {
@@ -437,7 +488,7 @@ try {
     }
 
     # Download, check, unpack; then stop running copies and swap the files.
-    function Install-Archive([string]$InstallDir, [string]$Exe) {
+    function Install-Archive([string]$InstallDir, [string]$Exe, [string]$AppExe) {
         $archive = "nestwork-v$NestworkVersion-windows-x86_64.zip"
         $State.Tmp = Join-Path -Path (Read-Folder 'TEMP') -ChildPath ('nestwork-' + [Guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $State.Tmp
@@ -472,27 +523,44 @@ try {
             $null = New-Item -ItemType Directory -Path $InstallDir -Force
         }
         foreach ($f in $Files) {
-            if ($f -ne 'nestwork.exe') {
+            if ($Programs -notcontains $f) {
                 Copy-Item -LiteralPath (Join-Path -Path $unpacked -ChildPath $f) -Destination (Join-Path -Path $InstallDir -ChildPath $f) -Force
             }
         }
-        # Windows lets a running program's file be renamed, not replaced: the
-        # old one moves aside, the new one takes its name.
-        $new = "$Exe.new"
-        Copy-Item -LiteralPath (Join-Path -Path $unpacked -ChildPath 'nestwork.exe') -Destination $new -Force
-        $old = ''
-        if (Test-Path -LiteralPath $Exe) {
-            $old = "$Exe.old"
-            if (Test-Path -LiteralPath $old) {
-                $old = Join-Path -Path $InstallDir -ChildPath ('nestwork-' + [Guid]::NewGuid().ToString('N') + '.old')
+        foreach ($f in $Programs) {
+            $inUse = Install-Program -Source (Join-Path -Path $unpacked -ChildPath $f) -Dest (Join-Path -Path $InstallDir -ChildPath $f)
+            if ($inUse -and $f -eq $AppExeName) {
+                $State.AppInUse = $true
             }
-            Move-Item -LiteralPath $Exe -Destination $old
+        }
+        Show-Line "installed $Exe and $AppExe"
+        if ((Get-CliVersion $Exe) -cne $NestworkVersion) {
+            Show-Warning "$Exe --version does not report $NestworkVersion"
+        }
+        if ((Get-AppVersion $AppExe) -cne $NestworkVersion) {
+            Show-Warning "$AppExe --version does not report $NestworkVersion"
+        }
+    }
+
+    # Puts Source at Dest. Windows lets a running program's file be renamed,
+    # not replaced: the old one moves aside, the new one takes its name.
+    # True when the old copy is still in use (it stays as *.old).
+    function Install-Program([string]$Source, [string]$Dest) {
+        $new = "$Dest.new"
+        Copy-Item -LiteralPath $Source -Destination $new -Force
+        $old = ''
+        if (Test-Path -LiteralPath $Dest) {
+            $old = "$Dest.old"
+            if (Test-Path -LiteralPath $old) {
+                $old = Join-Path -Path (Split-Path -Parent $Dest) -ChildPath ([IO.Path]::GetFileNameWithoutExtension($Dest) + '-' + [Guid]::NewGuid().ToString('N') + '.old')
+            }
+            Move-Item -LiteralPath $Dest -Destination $old
         }
         try {
-            Move-Item -LiteralPath $new -Destination $Exe
+            Move-Item -LiteralPath $new -Destination $Dest
         } catch {
             if ($old) {
-                Move-Item -LiteralPath $old -Destination $Exe
+                Move-Item -LiteralPath $old -Destination $Dest
             }
             throw
         }
@@ -500,20 +568,186 @@ try {
             try {
                 Remove-Item -LiteralPath $old -Force
             } catch {
-                Show-Warning "the old nestwork.exe is still in use; it stays as $old until the next time the installer runs"
+                Show-Warning "the old $([IO.Path]::GetFileName($Dest)) is still in use; it stays as $old until the next time the installer runs"
+                return $true
             }
         }
-        Show-Line "installed $Exe"
-        if ((Get-CliVersion $Exe) -cne $NestworkVersion) {
-            Show-Warning "$Exe --version does not report $NestworkVersion"
+        $false
+    }
+
+    # --- The tray app: Start-menu shortcut and Open at login ---------------
+
+    # The target of the shortcut at Path, or '' when it is a link or not a
+    # shortcut that can be read.
+    function Get-ShortcutTarget([string]$Path) {
+        try {
+            $item = Get-Item -LiteralPath $Path -Force
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                return ''
+            }
+            $shell = New-Object -ComObject WScript.Shell
+            return [string]$shell.CreateShortcut($Path).TargetPath
+        } catch {
+            return ''
         }
-        if ($State.Engines -gt 0) {
-            Show-Line 'the Nestwork engine was stopped; start it again with: nestwork daemon'
+    }
+
+    # Adds the Start-menu shortcut Lnk to AppExe when there is none. One that
+    # starts something else is left alone.
+    function Install-Shortcut([string]$Lnk, [string]$AppExe) {
+        if (Test-Path -LiteralPath $Lnk) {
+            $target = Get-ShortcutTarget $Lnk
+            if (-not $target -or -not (Test-SamePath $target $AppExe)) {
+                Show-Warning "$Lnk is there and does not start $AppExe; it was left alone"
+            }
+            return
         }
-        $others = $State.Stopped.Count - $State.Engines
-        if ($others -gt 0) {
-            Show-Line "stopped $others other Nestwork program(s) that ran from $InstallDir"
+        $dir = Split-Path -Parent $Lnk
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            $null = New-Item -ItemType Directory -Path $dir -Force
         }
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($Lnk)
+        $link.TargetPath = $AppExe
+        $link.WorkingDirectory = Split-Path -Parent $AppExe
+        $link.Description = 'Nestwork'
+        $link.Save()
+        Show-Line "added Nestwork to your Start menu ($Lnk)"
+    }
+
+    # Removes the shortcut Lnk when it starts AppExe.
+    function Remove-Shortcut([string]$Lnk, [string]$AppExe) {
+        if (-not (Test-Path -LiteralPath $Lnk)) {
+            return $false
+        }
+        $target = Get-ShortcutTarget $Lnk
+        if (-not $target -or -not (Test-SamePath $target $AppExe)) {
+            Show-Line "kept ${Lnk}: it does not start $AppExe"
+            return $false
+        }
+        Remove-Item -LiteralPath $Lnk -Force
+        Show-Line "removed Nestwork from your Start menu ($Lnk)"
+        $true
+    }
+
+    # A path on a drive (C:\ or C:/), by text, as the app checks it.
+    function Test-DrivePath([string]$Path) {
+        $Path -cmatch '\A[A-Za-z]:[\\/]'
+    }
+
+    # Open at login's value data for AppExe, as the app writes it
+    # (run_command): `"<exe>" --autostart`; '' when the app would refuse the
+    # path (not on a drive, a quote or control character, a command longer
+    # than $MaxRunCommand UTF-16 units).
+    function Get-RunCommand([string]$AppExe) {
+        if (-not (Test-DrivePath $AppExe) -or $AppExe -cmatch '["\p{Cc}]') {
+            return ''
+        }
+        $command = '"' + $AppExe + '" ' + $AutostartArg
+        if ($command.Length -gt $MaxRunCommand) {
+            return ''
+        }
+        $command
+    }
+
+    # The exe a value of ours names (parse_run_command): exactly
+    # `"<path>" --autostart`, the path on a drive and its file name
+    # nestwork-app.exe (ASCII, any case); '' for anything else.
+    function Get-RunValueExe([string]$Data) {
+        $m = [regex]::Match($Data, '\A"([^"]*)"(.*)\z', [Text.RegularExpressions.RegexOptions]::Singleline)
+        if (-not $m.Success -or $m.Groups[2].Value -cne " $AutostartArg") {
+            return ''
+        }
+        $path = $m.Groups[1].Value
+        $leaf = @($path -split '[\\/]')[-1]
+        if (-not (Test-DrivePath $path) -or $leaf -cnotmatch '\A[\x00-\x7F]*\z' -or -not [string]::Equals($leaf, $AppExeName, [StringComparison]::OrdinalIgnoreCase)) {
+            return ''
+        }
+        $path
+    }
+
+    # The value named $RunValue under the Run key: $null when there is none
+    # (or no key); else .Data, which is $null when the value is not a plain
+    # string (REG_SZ) or is larger than the app reads (both: not ours).
+    function Read-RunValue {
+        $key = Get-RunKey
+        if (-not (Test-Path -LiteralPath $key)) {
+            return $null
+        }
+        $k = Get-Item -LiteralPath $key
+        if (@($k.GetValueNames()) -notcontains $RunValue) {
+            return $null
+        }
+        $data = $null
+        if ([string]$k.GetValueKind($RunValue) -ceq 'String') {
+            $v = [string]$k.GetValue($RunValue, $null, 'DoNotExpandEnvironmentNames')
+            if (($v.Length + 1) * 2 -le $MaxRunValueBytes) {
+                $data = $v
+            }
+        }
+        [pscustomobject]@{ Data = $data }
+    }
+
+    function Write-RunValue([string]$Command) {
+        $key = Get-RunKey
+        if (-not (Test-Path -LiteralPath $key)) {
+            $null = New-Item -Path $key
+        }
+        $null = New-ItemProperty -LiteralPath $key -Name $RunValue -Value $Command -PropertyType String -Force
+    }
+
+    # Turns Open at login on for AppExe by the app's rules (set_open_at_login):
+    # no value, or one of ours that names another nestwork-app.exe, is
+    # (re)written; a value Nestwork did not write is left alone.
+    function Enable-OpenAtLogin([string]$AppExe) {
+        $command = Get-RunCommand $AppExe
+        if (-not $command) {
+            Show-Warning "Open at login was not turned on: Windows would not start $AppExe at sign-in (it must be a path on a drive without quotes, and `"<path>`" $AutostartArg at most $MaxRunCommand characters)"
+            return
+        }
+        $v = Read-RunValue
+        if ($null -ne $v -and $v.Data -ceq $command) {
+            Show-Line 'Open at login is on (value Nestwork in your Run key; the app''s menu turns it off)'
+            return
+        }
+        $other = ''
+        if ($null -ne $v -and $null -ne $v.Data) {
+            $other = Get-RunValueExe $v.Data
+        }
+        if ($null -ne $v -and -not $other) {
+            Show-Warning "your Run key has a $RunValue value that Nestwork did not write; it was left alone, so Open at login stays off"
+            return
+        }
+        Write-RunValue $command
+        if ($other) {
+            Show-Line "Open at login now starts $AppExe (it started $other)"
+        } else {
+            Show-Line 'turned on Open at login (value Nestwork in your Run key; the app''s menu turns it off)'
+        }
+    }
+
+    # Removes Open at login's value when it starts AppExe; any other value
+    # (another copy of the app, or not Nestwork's) stays.
+    function Remove-OpenAtLogin([string]$AppExe) {
+        $v = Read-RunValue
+        if ($null -eq $v) {
+            return $false
+        }
+        $other = ''
+        if ($null -ne $v.Data) {
+            $other = Get-RunValueExe $v.Data
+        }
+        if (-not $other) {
+            Show-Line "kept the $RunValue value in your Run key: Nestwork did not write it"
+            return $false
+        }
+        if (-not (Test-SamePath $other $AppExe)) {
+            Show-Line "kept Open at login: it starts $other, not $AppExe"
+            return $false
+        }
+        Remove-ItemProperty -LiteralPath (Get-RunKey) -Name $RunValue
+        Show-Line 'removed Open at login (value Nestwork in your Run key)'
+        $true
     }
 
     # The 64-bit Windows PowerShell 5.1 (from 32-bit PowerShell: Sysnative).
@@ -736,7 +970,7 @@ try {
         }
     }
 
-    function Invoke-Uninstall([string]$InstallDir, [bool]$DoPurge, [bool]$DoYes) {
+    function Invoke-Uninstall([string]$InstallDir, [string]$AppExe, [string]$Lnk, [bool]$DoPurge, [bool]$DoYes) {
         $data = Join-Path -Path (Read-Folder 'USERPROFILE') -ChildPath '.nestwork'
         if ($DoPurge) {
             Confirm-Purge $data $DoYes
@@ -754,6 +988,12 @@ try {
         }
         if (Remove-UserPathEntry $InstallDir) {
             Show-Line "removed $InstallDir from your user PATH"
+            $removed = $true
+        }
+        if (Remove-Shortcut -Lnk $Lnk -AppExe $AppExe) {
+            $removed = $true
+        }
+        if (Remove-OpenAtLogin $AppExe) {
             $removed = $true
         }
         if ($DoPurge) {
@@ -782,13 +1022,54 @@ try {
         }
     }
 
+    # The last step of an install: start the tray app (which starts the
+    # engine when it does not answer), and say what this run stopped.
+    function Start-AppAtEnd([string]$AppExe, [bool]$DoNoStart) {
+        $started = $false
+        if ($State.AppInUse) {
+            Show-Line 'the Nestwork app that was running could not be stopped and still runs the old version; restart the Nestwork app to use the new version (Quit Nestwork in its menu, then start Nestwork from the Start menu)'
+        } elseif ($DoNoStart) {
+            Show-Line 'the Nestwork app was not started (-NoStart); start Nestwork from the Start menu'
+        } else {
+            try {
+                if (Start-NestworkApp $AppExe) {
+                    $started = $true
+                    Show-Line "started the Nestwork app ($AppExe); look for its icon in the taskbar's notification area"
+                } else {
+                    Show-Line 'the Nestwork app was not started: this session has no desktop; start Nestwork from the Start menu after you sign in'
+                }
+            } catch {
+                Show-Warning "could not start $AppExe ($($_.Exception.Message)); start Nestwork from the Start menu"
+            }
+        }
+        if ($State.Engines -gt 0) {
+            if ($started) {
+                Show-Line 'the Nestwork engine was stopped; the Nestwork app starts it again when it does not answer'
+            } else {
+                Show-Line 'the Nestwork engine was stopped; start it again with the Nestwork app (Start menu) or: nestwork daemon'
+            }
+        }
+        if ($State.Apps -gt 0 -and -not $started -and -not $State.AppInUse) {
+            Show-Line 'the Nestwork app was stopped; start it again from the Start menu'
+        }
+        $others = $State.Stopped.Count - $State.Engines - $State.Apps
+        if ($others -gt 0) {
+            Show-Line "stopped $others other Nestwork program(s) that ran from $(Split-Path -Parent $AppExe)"
+        }
+    }
+
     function Invoke-Main {
         $DoUninstall = $Uninstall.IsPresent -or (Read-Flag 'NESTWORK_UNINSTALL')
         $DoPurge = $Purge.IsPresent -or (Read-Flag 'NESTWORK_PURGE')
         $DoYes = $Yes.IsPresent -or (Read-Flag 'NESTWORK_YES')
         $DoRayfish = $WithRayfish.IsPresent -or (Read-Flag 'NESTWORK_WITH_RAYFISH')
+        $DoNoAutostart = $NoAutostart.IsPresent -or (Read-Flag 'NESTWORK_NO_AUTOSTART')
+        $DoNoStart = $NoStart.IsPresent -or (Read-Flag 'NESTWORK_NO_START')
         if ($DoUninstall -and $DoRayfish) {
             Exit-Installer 2 '-Uninstall (NESTWORK_UNINSTALL) does not go with -WithRayfish (NESTWORK_WITH_RAYFISH)'
+        }
+        if ($DoUninstall -and ($DoNoAutostart -or $DoNoStart)) {
+            Exit-Installer 2 '-Uninstall (NESTWORK_UNINSTALL) does not go with -NoAutostart (NESTWORK_NO_AUTOSTART) or -NoStart (NESTWORK_NO_START)'
         }
         if (($DoPurge -or $DoYes) -and -not $DoUninstall) {
             Exit-Installer 2 '-Purge (NESTWORK_PURGE) and -Yes (NESTWORK_YES) go with -Uninstall (NESTWORK_UNINSTALL)'
@@ -805,9 +1086,11 @@ try {
         }
         $installDir = Join-Path -Path (Read-Folder 'LOCALAPPDATA') -ChildPath 'Programs\Nestwork'
         $exe = Join-Path -Path $installDir -ChildPath 'nestwork.exe'
+        $appExe = Join-Path -Path $installDir -ChildPath $AppExeName
+        $lnk = Join-Path -Path (Read-Folder 'APPDATA') -ChildPath 'Microsoft\Windows\Start Menu\Programs\Nestwork.lnk'
 
         if ($DoUninstall) {
-            Invoke-Uninstall -InstallDir $installDir -DoPurge $DoPurge -DoYes $DoYes
+            Invoke-Uninstall -InstallDir $installDir -AppExe $appExe -Lnk $lnk -DoPurge $DoPurge -DoYes $DoYes
             return 0
         }
         if ($arch -eq 'Arm64') {
@@ -815,17 +1098,28 @@ try {
         }
         Remove-Leftover $installDir
         $installed = $false
+        # Open at login is turned on only the first time this folder gets
+        # the app; later runs keep what the person chose in the app's menu.
+        $firstApp = -not (Test-Path -LiteralPath $appExe)
         $current = Get-CliVersion $exe
-        if ($current -ceq $NestworkVersion) {
+        if ($current -ceq $NestworkVersion -and (Get-AppVersion $appExe) -ceq $NestworkVersion) {
             Show-Line "Nestwork $NestworkVersion is already installed"
         } else {
             if ($current -and (Compare-Version $NestworkVersion $current) -lt 0) {
                 Show-Warning "Nestwork $current is installed; going back to $NestworkVersion. Settings that only $current knows are dropped when $NestworkVersion rewrites them."
             }
-            Install-Archive -InstallDir $installDir -Exe $exe
+            Install-Archive -InstallDir $installDir -Exe $exe -AppExe $appExe
             $installed = $true
         }
         Add-UserPathEntry -InstallDir $installDir -Exe $exe
+        Install-Shortcut -Lnk $lnk -AppExe $appExe
+        if ($firstApp) {
+            if ($DoNoAutostart) {
+                Show-Line 'Open at login was not turned on (-NoAutostart); the app''s menu turns it on'
+            } else {
+                Enable-OpenAtLogin $appExe
+            }
+        }
         $code = 0
         if ($DoRayfish) {
             $code = Install-RayfishElevated -Arch $arch
@@ -833,6 +1127,7 @@ try {
         if (-not $State.RuleDone) {
             Show-RuleHint
         }
+        Start-AppAtEnd -AppExe $appExe -DoNoStart $DoNoStart
         if ($installed -and $code -eq 0) {
             Show-Line "Nestwork $NestworkVersion is installed. Next: docs/install.md (https://github.com/amjadbouhouch/nestwork/blob/main/docs/install.md)"
         }
