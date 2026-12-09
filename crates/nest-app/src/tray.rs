@@ -20,25 +20,39 @@
 //!   open menu stays open; otherwise the menu is rebuilt with `set_menu`
 //!   (plan R6).
 //! - Clicks arrive on the main thread with the item id; the action comes
-//!   from the model on screen, so a click does what the row said.
+//!   from the model on screen, so a click does what the row said. The
+//!   switch row's view ([`crate::menu_switch`]) sends its clicks through the
+//!   same path, as a click on the Connected row it is drawn over.
+//! - Device rows carry a dot image (green / grey / ring, made from
+//!   `nest_ui::view::dot_rgba`). When the menu opens (menu tracking begins,
+//!   seen by [`crate::menu_switch`]; the tray icon's click as a fallback),
+//!   the idle devices it lists are pinged in the background, each at most
+//!   once a minute and at most four at a time (`nest_ui::view::IdleChecks`
+//!   decides which and when); the rows show "Checking…" and then the
+//!   answer.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nest_core::Paths;
+use nest_core::ray::RayClient;
+use nest_core::ray::model::Machine;
 use nest_core::ray::mutate::RayAdmin;
 use nest_ui::view::{
-    Action, EngineState, InFlight, LocalFacts, MenuInput, MenuModel, PENDING_TOGGLE_FOR,
-    PendingToggle, Row, RowKind, Setup, menu_text,
+    Action, DOT_IMAGE_PX, Dot, EngineState, IDLE_CHECK_PROBES, IDLE_CHECK_TIMEOUT,
+    IDLE_CHECK_VALID_FOR, IdleChecks, InFlight, LocalFacts, MenuInput, MenuModel,
+    PENDING_TOGGLE_FOR, PendingToggle, Row, RowKind, SWITCH_ROW_ID, Setup, dot_rgba,
+    idle_check_replied, menu_text,
 };
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::actions::{self, ToggleOutcome};
 use crate::live::{self, Snapshot, Sources};
+use crate::menu_switch;
 use crate::windows;
 
 /// Template image: black + alpha only; macOS tints it for light/dark menu bars.
@@ -61,6 +75,8 @@ struct State {
     login_error: Option<String>,
     /// The last "Restart engine" failed; cleared once the engine answers.
     engine_error: Option<String>,
+    /// The menu's pings of idle devices (started when the menu opens).
+    checks: IdleChecks,
 }
 
 /// Tauri-managed state of the tray.
@@ -97,20 +113,56 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
         open_at_login: None,
         login_error: None,
         engine_error: None,
+        checks: IdleChecks::new(),
     };
     let toggle = InFlight::new();
     let login = InFlight::new();
     let model = model_for(&mut state, Busy::default(), Instant::now());
     let (menu, items) = build_menu(app, &model.rows)?;
 
-    TrayIconBuilder::with_id(TRAY_ID)
+    let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(Image::from_bytes(TEMPLATE_ICON)?)
         .icon_as_template(true)
         .tooltip(&model.tooltip)
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| on_click(app, event.id().as_ref()))
+        // Fallback for the start of menu tracking (menu_switch.rs, the early
+        // path). tray-icon emits the button-down click before `performClick`
+        // (tray-icon-0.25.1 src/platform_impl/macos/mod.rs:320-330, 350-360),
+        // but Tauri forwards tray events through its event loop proxy
+        // (tauri-2.12.7 src/app.rs:2528-2530), so this runs after the menu
+        // has opened. A second call pings nothing new (`IdleChecks::due`).
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button_state: MouseButtonState::Down,
+                ..
+            } = event
+            {
+                menu_opened(tray.app_handle());
+            }
+        })
         .build(app)?;
+
+    // The native switch row (menu_switch.rs). The closure runs on the main
+    // thread (we are on it: the setup hook).
+    let handle = app.clone();
+    let switch = model.switch.clone();
+    tray.with_inner_tray_icon(move |inner| {
+        let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
+            return;
+        };
+        if let Some(item) = inner.ns_status_item() {
+            let opened = handle.clone();
+            menu_switch::install(
+                mtm,
+                &item,
+                switch,
+                move || on_click(&handle, SWITCH_ROW_ID),
+                move || menu_opened(&opened),
+            );
+        }
+    })?;
 
     let admin = RayAdmin::from_env();
     let owner = admin.socket_owner();
@@ -180,7 +232,69 @@ fn model_for(state: &mut State, busy: Busy, now: Instant) -> MenuModel {
         engine_busy: busy.restart,
         engine_error: state.engine_error.clone(),
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        idle_checks: state.checks.view(now),
     })
+}
+
+/// Main thread: the menu is opening. Pings what [`IdleChecks::due`] returns
+/// in the background (never blocking the menu); the devices it put in line
+/// show "Checking…" until their answer comes.
+fn menu_opened<R: Runtime>(app: &AppHandle<R>) {
+    let Some(shared) = app.try_state::<Shared<R>>() else {
+        return;
+    };
+    let start = {
+        let mut s = lock(&shared.state);
+        let State { engine, checks, .. } = &mut *s;
+        let Some(o) = engine.overview() else {
+            return;
+        };
+        checks.due(o, Instant::now())
+    };
+    refresh(app);
+    start_checks(app, start);
+}
+
+/// Pings each of `machines` in the background; each ended ping reports to
+/// [`IdleChecks::record`] and pings what that returns (the next in line).
+fn start_checks<R: Runtime>(app: &AppHandle<R>, machines: Vec<Machine>) {
+    for machine in machines {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let replied = ping_once(&machine).await;
+            let next = match handle.try_state::<Shared<R>>() {
+                Some(shared) => {
+                    let mut s = lock(&shared.state);
+                    let State { engine, checks, .. } = &mut *s;
+                    checks.record(
+                        &machine.endpoint_id,
+                        replied,
+                        engine.overview(),
+                        Instant::now(),
+                    )
+                }
+                None => return,
+            };
+            refresh(&handle);
+            start_checks(&handle, next);
+            // Redraw when the answer stops counting ("Not checked").
+            tokio::time::sleep(IDLE_CHECK_VALID_FOR).await;
+            refresh(&handle);
+        });
+    }
+}
+
+/// One Rayfish `Ping` request to `machine` (its full endpoint id), within
+/// [`IDLE_CHECK_TIMEOUT`] for the whole exchange, dial included; what
+/// counts as an answer is [`idle_check_replied`]'s call.
+async fn ping_once(machine: &Machine) -> bool {
+    let client = RayClient::from_env().with_timeout(IDLE_CHECK_TIMEOUT);
+    let ping = client.ping_machine(machine, IDLE_CHECK_PROBES, Duration::ZERO);
+    let report = tokio::time::timeout(IDLE_CHECK_TIMEOUT, ping)
+        .await
+        .ok()
+        .and_then(Result::ok);
+    idle_check_replied(report.as_ref())
 }
 
 /// Show the current state: posts a task to the main thread that builds the
@@ -233,8 +347,16 @@ fn show<R: Runtime>(app: &AppHandle<R>, model: MenuModel) -> tauri::Result<()> {
     {
         t.set_tooltip(Some(&model.tooltip))?;
     }
+    if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+        menu_switch::show(mtm, &model.switch);
+    }
     shown.model = model;
     Ok(())
+}
+
+/// The image of a device row's dot (`nest_ui::view::dot_rgba`).
+fn dot_image(dot: Dot) -> Image<'static> {
+    Image::new_owned(dot_rgba(dot), DOT_IMAGE_PX, DOT_IMAGE_PX)
 }
 
 fn update_in_place<R: Runtime>(
@@ -273,6 +395,9 @@ fn update_in_place<R: Runtime>(
                 }
                 if o.enabled != n.enabled {
                     i.set_enabled(n.enabled)?;
+                }
+                if o.icon != n.icon {
+                    i.set_icon(n.icon.map(dot_image))?;
                 }
                 update_in_place(items, &o.children, &n.children)?;
             }
@@ -321,7 +446,18 @@ fn build_item<R: Runtime>(
             Box::new(i)
         }
         RowKind::Submenu => {
-            let s = Submenu::with_id(app, row.id.as_str(), text, row.enabled)?;
+            // A dot is the item's image (tauri-2.12.7 src/menu/submenu.rs:171-197,
+            // set_icon :411-417; muda draws it 18 pt high).
+            let s = match row.icon {
+                Some(dot) => Submenu::with_id_and_icon(
+                    app,
+                    row.id.as_str(),
+                    text,
+                    row.enabled,
+                    Some(dot_image(dot)),
+                )?,
+                None => Submenu::with_id(app, row.id.as_str(), text, row.enabled)?,
+            };
             for child in &row.children {
                 let c = build_item(app, child, items)?;
                 s.append(c.as_ref())?;
@@ -492,11 +628,12 @@ mod tests {
             open_at_login: None,
             login_error: None,
             engine_error: None,
+            checks: IdleChecks::new(),
         }
     }
 
     fn toggle_row(m: &MenuModel) -> (String, RowKind, bool) {
-        let r = m.find("connected").unwrap();
+        let r = m.find(SWITCH_ROW_ID).unwrap();
         (r.label.clone(), r.kind, r.enabled)
     }
 
@@ -515,7 +652,11 @@ mod tests {
         let m = model_for(&mut s, Busy::default(), t0 + Duration::from_secs(1));
         assert_eq!(
             toggle_row(&m),
-            ("Disconnecting…".into(), RowKind::Check(false), false)
+            (
+                "Nestwork — Disconnecting…".into(),
+                RowKind::Check(false),
+                false
+            )
         );
         assert_eq!(s.pending, pending, "kept while the reading is old");
 
@@ -524,7 +665,11 @@ mod tests {
         let m = model_for(&mut s, Busy::default(), t0 + Duration::from_secs(2));
         assert_eq!(
             toggle_row(&m),
-            ("Connected".into(), RowKind::Check(false), true)
+            (
+                "Nestwork — Disconnected".into(),
+                RowKind::Check(false),
+                true
+            )
         );
         assert_eq!(s.pending, None);
 
@@ -533,7 +678,7 @@ mod tests {
         let m = model_for(&mut s, Busy::default(), t0 + PENDING_TOGGLE_FOR);
         assert_eq!(
             toggle_row(&m),
-            ("Connected".into(), RowKind::Check(true), true)
+            ("Nestwork — Connected".into(), RowKind::Check(true), true)
         );
         assert_eq!(s.pending, None);
     }

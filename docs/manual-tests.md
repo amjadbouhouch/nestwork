@@ -613,30 +613,60 @@ the engine. Open `/Applications/Nestwork.app`.
   `ls -l ~/Library/LaunchAgents/app.nestwork.Nestwork.engine.plist` exists and names
   `/Applications/Nestwork.app/Contents/MacOS/Nestwork`.
 - [ ] **19.3 Rows.**
-  Expect, top to bottom: `Connected` with a check mark; `This Mac: <host> — <ipv6>`; the devices
-  (with more than one network, under `Devices on <network>`); `Add a device…`; `Open at login`;
-  `Nestwork 0.1.0 · Rayfish 0.5.21`; `Quit Nestwork`. Hover the icon: tooltip `Nestwork — connected`.
+  Expect, top to bottom: a row with `Nestwork` in bold, `Connected` in small grey text under it
+  and a switch on the right, turned on; a line; `This Mac: <host>.home.ray`; a line; the devices
+  under `Devices on <network>`; `Add a device…`; `Open at login`; `Nestwork <version> · Rayfish 0.5.21`;
+  `Quit Nestwork`. Hover the icon: tooltip `Nestwork — connected`.
+  Write down if the first row shows as a plain `✓ Nestwork — Connected` row instead of the switch
+  (the switch view was not attached) and whether it changes after closing and opening the menu.
 - [ ] **19.4 Device rows.**
-  Expect: `linux` as `● linux — direct` (or `— relay`); a device that is up but idle as
-  `◐ <name> — idle`; one that is off as `○ <name> — offline`. Stop `linux`'s Rayfish
-  (`sudo ray stop` there): the row turns `○ … — offline` without reopening the app (write down
-  how long it took); `sudo ray start` brings it back.
-  Two devices with the same name show `<name> (<short id>)`. With more than 25 devices:
-  `<n> more devices — run `nestwork peers``.
+  Expect: `linux` as a green dot and `linux — linux.home.ray — Connected`; its submenu starts with
+  `Direct link, <n> ms round trip` (or `Relayed link, …`), greyed. A device that is off shows a
+  grey dot and `<name> — <name>.home.ray — Not connected`, submenu `No live link`.
+  Stop `linux`'s Rayfish (`sudo ray stop` there): the row turns grey `… — Not connected` without
+  reopening the app (write down how long it took); `sudo ray start` brings it back.
+  Two devices with the same name show `<name> (<short id>)`.
+- [ ] **19.4a Idle devices are checked when the menu opens.**
+  Prepare: a device Rayfish lists as idle (`ray status` on `mac` shows it without a link; wait a
+  few minutes after the last traffic to it). Close the menu.
+  Do: open the menu.
+  Expect: its row shows a grey ring and `<name> — <name>.home.ray — Checking…` (write down if it
+  shows `Not checked` for a moment first: the check then started from the tray click, which Tauri
+  delivers after the menu opened, not from the start of menu tracking), then within 8 s a
+  green dot and `Connected` (submenu `Answered a ping`) if the device is up, or a grey dot and
+  `Not connected` (submenu `No answer to a ping`) if it is off. The menu never freezes while it
+  checks. Close and open the menu again within a minute: no new `Checking…` (one check per
+  device per minute). Keep the menu open for more than a minute after the answer: the row turns
+  to a grey ring and `Not checked` (unless Rayfish now reports a link).
+  With more than 4 idle devices: all show `Checking…`, and every one gets its answer (at most 4
+  are pinged at the same time, the others wait their turn; the limit is unit-tested in nest-ui).
+- [ ] **19.4b Top three and All devices.**
+  With more than 3 devices on `home`: 3 device rows under `Devices on home`, `Connected` ones
+  first, then by name; then `All devices (<n>)` with every device listed under `home` (a device
+  on several networks is listed under the first one only), each with its own submenu; `<n>` is
+  exactly the number of rows in it. With 3 or fewer, no `All devices` row. With more than 100
+  devices on one network: `All devices (100)` and under it `<n> more devices — run `nestwork peers``.
 - [ ] **19.5 Copy name / Copy IPv6 address.**
   Do: `linux` row → **Copy name**, then in Terminal: `pbpaste; echo '|'`.
-  Expect: exactly `linux.home.ray|` (no space, no newline before `|`).
+  Expect: exactly `linux.home.ray|` (no space, no newline before `|`), and
+  `ping6 -c1 linux.home.ray` answers (the shown name resolves).
   Do: **Copy IPv6 address**, `pbpaste; echo '|'`.
   Expect: exactly `linux`'s address as `ray status` shows it, then `|`.
-  Same for the `This Mac: …` row (this Mac's name and address).
-- [ ] **19.6 Connected toggle.**
-  Do: click `Connected`.
-  Expect: `Disconnecting…` (greyed) at once, then `Connected` without a check mark and
+  Same for the `This Mac: …` row (this Mac's name and address); `This Mac: <name>` is exactly
+  the copied name.
+- [ ] **19.6 Connected switch.**
+  Do: click the switch.
+  Expect: the switch greys out at once, then the line says `Disconnecting…` (switch off, grey),
+  then `Disconnected` with the switch off and clickable, and
   `Standby: mesh traffic off; peers still see this Mac`; tooltip
-  `Nestwork — standby (mesh traffic off; peers still see this Mac)`. On `linux`: `ray status`
-  still lists `mac`; `ping6 -c2 <mac's mesh address>` gets no reply. No password dialog.
-  Do: click `Connected` again.
-  Expect: `Connecting…`, then `Connected` with a check mark; `ping6` from `linux` works again.
+  `Nestwork — standby (mesh traffic off; peers still see this Mac)`. The menu may close when
+  the `Standby` line comes (a new row rebuilds the menu). On `linux`: `ray status` still lists
+  `mac`; `ping6 -c2 <mac's mesh address>` gets no reply. No password dialog.
+  Do: click the switch again.
+  Expect: `Connecting…`, then `Connected` with the switch on; `ping6` from `linux` works again.
+  Do: click the switch twice quickly. Expect: one change only (the second click finds it busy).
+  Do: with VoiceOver on (Cmd-F5), move to the switch. Expect: it is read as
+  `Nestwork connection`, switch, on/off.
 - [ ] **19.7 Engine stopped.**
   Do: `launchctl bootout gui/$(id -u)/app.nestwork.Nestwork.engine`
   Expect within ~5 s: `Nestwork engine is not running` and **Restart engine**; the device rows stay

@@ -771,6 +771,7 @@ fn machine(endpoint_id: &str, name: &str) -> Machine {
             name: "home".into(),
             ipv6: Ipv6Addr::LOCALHOST,
             is_coordinator: false,
+            hostname: None,
         }],
         state: Online::Online,
         conn: None,

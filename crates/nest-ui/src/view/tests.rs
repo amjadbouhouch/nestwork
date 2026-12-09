@@ -29,6 +29,7 @@ fn machine(seed: u8, host: Option<&str>, nets: &[(u16, &str)], state: Online) ->
                 name: (*name).to_owned(),
                 ipv6: ip(*n, u16::from(seed)),
                 is_coordinator: false,
+                hostname: host.map(str::to_owned),
             })
             .collect(),
         state,
@@ -113,6 +114,7 @@ fn input(engine: EngineState) -> MenuInput {
         engine_busy: false,
         engine_error: None,
         app_version: "0.1.0".into(),
+        idle_checks: HashMap::new(),
     }
 }
 
@@ -187,19 +189,23 @@ fn golden_connected_with_devices() {
     golden(
         &i,
         "\
-[x] Connected  => down
-This Mac: mbp — fd00:1::1 >
+[x] Nestwork — Connected  => down
+----
+This Mac: mbp.home.ray >
     Copy name  => copy \"mbp.home.ray\"
     Copy IPv6 address  => copy \"fd00:1::1\"
 ----
 Devices on home  (disabled)
-● desktop — direct >
+(green) desktop — desktop.home.ray — Connected >
+    Direct link, 4 ms round trip  (disabled)
     Copy name  => copy \"desktop.home.ray\"
     Copy IPv6 address  => copy \"fd00:1::2\"
-◐ laptop — idle >
+(ring) laptop — laptop.home.ray — Not checked >
+    No live link  (disabled)
     Copy name  => copy \"laptop.home.ray\"
     Copy IPv6 address  => copy \"fd00:1::3\"
-○ nas — offline >
+(grey) nas — nas.home.ray — Not connected >
+    No live link  (disabled)
     Copy name  => copy \"nas.home.ray\"
     Copy IPv6 address  => copy \"fd00:1::4\"
 ----
@@ -210,6 +216,7 @@ Add a device…  => open AddDevice
 Nestwork 0.1.0 · Rayfish 0.5.21  (disabled)
 Quit Nestwork  => quit
 tooltip: Nestwork — connected
+switch: Nestwork / Connected [on]
 ",
     );
 }
@@ -219,13 +226,13 @@ fn golden_starting() {
     golden(
         &input(EngineState::Unknown),
         "\
-[ ] Connected  (disabled)  => up
-Starting…  (disabled)
+[ ] Nestwork — Starting…  (disabled)  => up
 ----
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0  (disabled)
 Quit Nestwork  => quit
 tooltip: Nestwork
+switch: Nestwork / Starting… [off] (disabled)
 ",
     );
 }
@@ -240,7 +247,7 @@ fn golden_rayfish_not_installed() {
     golden(
         &i,
         "\
-[ ] Connected  (disabled)  => up
+[ ] Nestwork — Disconnected  (disabled)  => up
 Rayfish is not installed  (disabled)
 Set up Rayfish…  => open SetupRayfish
 ----
@@ -248,6 +255,7 @@ Set up Rayfish…  => open SetupRayfish
 Nestwork 0.1.0  (disabled)
 Quit Nestwork  => quit
 tooltip: Nestwork — Rayfish not installed
+switch: Nestwork / Disconnected [off] (disabled)
 ",
     );
 }
@@ -261,7 +269,7 @@ fn golden_rayfish_not_running() {
     golden(
         &i,
         "\
-[ ] Connected  (disabled)  => up
+[ ] Nestwork — Disconnected  (disabled)  => up
 Rayfish is not running  (disabled)
 Start Rayfish…  => open StartRayfish
 ----
@@ -269,6 +277,7 @@ Start Rayfish…  => open StartRayfish
 Nestwork 0.1.0  (disabled)
 Quit Nestwork  => quit
 tooltip: Nestwork — Rayfish not running
+switch: Nestwork / Disconnected [off] (disabled)
 ",
     );
 }
@@ -281,10 +290,11 @@ fn golden_rayfish_older_version() {
     golden(
         &i,
         "\
-[x] Connected  => down
+[x] Nestwork — Connected  => down
 Rayfish 0.5.19 is older than this Nestwork supports (0.5.21)  (disabled)
 Update Rayfish…  => open UpdateRayfish
-This Mac: mbp — fd00:1::1 >
+----
+This Mac: mbp.home.ray >
     Copy name  => copy \"mbp.home.ray\"
     Copy IPv6 address  => copy \"fd00:1::1\"
 ----
@@ -297,6 +307,7 @@ Add a device…  => open AddDevice
 Nestwork 0.1.0 · Rayfish 0.5.19  (disabled)
 Quit Nestwork  => quit
 tooltip: Nestwork — Rayfish 0.5.19 not supported
+switch: Nestwork / Connected [on]
 ",
     );
 }
@@ -309,8 +320,9 @@ fn golden_rayfish_newer_version_offers_no_downgrade() {
     golden(
         &i,
         "\
-[x] Connected  => down
+[x] Nestwork — Connected  => down
 Rayfish 0.6.0 is newer than this Nestwork supports (0.5.21)  (disabled)
+----
 Not on a network yet  (disabled)
 ----
 Join a network…  => open JoinNetwork
@@ -319,6 +331,7 @@ Join a network…  => open JoinNetwork
 Nestwork 0.1.0 · Rayfish 0.6.0  (disabled)
 Quit Nestwork  => quit
 tooltip: Nestwork — Rayfish 0.6.0 not supported
+switch: Nestwork / Connected [on]
 ",
     );
 }
@@ -339,17 +352,27 @@ fn golden_app_mode() {
     assert!(
         got.starts_with(
             "\
-[x] Connected  (disabled)  => down
+[x] Nestwork — Connected  (disabled)  => down
 The Rayfish app manages this connection  (disabled)
 Open Rayfish  => open OpenRayfishApp
-This Mac: mbp — fd00:1::1 >
+----
+This Mac: mbp.home.ray >
 "
         ),
         "{got}"
     );
     // Devices are still listed: Status works in app mode.
-    assert!(got.contains("● desktop — direct >"), "{got}");
-    assert!(got.ends_with("tooltip: Nestwork — managed by the Rayfish app\n"));
+    assert!(
+        got.contains("(green) desktop — desktop.home.ray — Connected >"),
+        "{got}"
+    );
+    assert!(
+        got.ends_with(
+            "tooltip: Nestwork — managed by the Rayfish app\n\
+             switch: Nestwork / Connected [on] (disabled)\n"
+        ),
+        "{got}"
+    );
 }
 
 #[test]
@@ -362,15 +385,20 @@ fn golden_standby() {
     assert!(
         got.starts_with(
             "\
-[ ] Connected  => up
+[ ] Nestwork — Disconnected  => up
 Standby: mesh traffic off; peers still see this Mac  (disabled)
-This Mac: mbp — fd00:1::1 >
+----
+This Mac: mbp.home.ray >
 "
         ),
         "{got}"
     );
     assert!(
-        got.ends_with("tooltip: Nestwork — standby (mesh traffic off; peers still see this Mac)\n")
+        got.ends_with(
+            "tooltip: Nestwork — standby (mesh traffic off; peers still see this Mac)\n\
+             switch: Nestwork / Disconnected [off]\n"
+        ),
+        "{got}"
     );
 }
 
@@ -383,21 +411,25 @@ fn golden_engine_down_shows_fallback_and_restart() {
     golden(
         &i,
         "\
-[x] Connected  => down
+[x] Nestwork — Connected  => down
 Nestwork engine is not running  (disabled)
 Restart engine  => open RestartEngine
-This Mac: mbp — fd00:1::1 >
+----
+This Mac: mbp.home.ray >
     Copy name  => copy \"mbp.home.ray\"
     Copy IPv6 address  => copy \"fd00:1::1\"
 ----
 Devices on home  (disabled)
-● desktop — direct >
+(green) desktop — desktop.home.ray — Connected >
+    Direct link, 4 ms round trip  (disabled)
     Copy name  => copy \"desktop.home.ray\"
     Copy IPv6 address  => copy \"fd00:1::2\"
-◐ laptop — idle >
+(ring) laptop — laptop.home.ray — Not checked >
+    No live link  (disabled)
     Copy name  => copy \"laptop.home.ray\"
     Copy IPv6 address  => copy \"fd00:1::3\"
-○ nas — offline >
+(grey) nas — nas.home.ray — Not connected >
+    No live link  (disabled)
     Copy name  => copy \"nas.home.ray\"
     Copy IPv6 address  => copy \"fd00:1::4\"
 ----
@@ -408,6 +440,7 @@ Add a device…  => open AddDevice
 Nestwork 0.1.0 · Rayfish 0.5.21  (disabled)
 Quit Nestwork  => quit
 tooltip: Nestwork — connected; engine not running
+switch: Nestwork / Connected [on]
 ",
     );
 }
@@ -422,7 +455,7 @@ fn golden_engine_and_rayfish_down() {
     golden(
         &i,
         "\
-[ ] Connected  (disabled)  => up
+[ ] Nestwork — Disconnected  (disabled)  => up
 Rayfish is not running  (disabled)
 Start Rayfish…  => open StartRayfish
 Nestwork engine is not running  (disabled)
@@ -432,6 +465,7 @@ Restart engine  => open RestartEngine
 Nestwork 0.1.0  (disabled)
 Quit Nestwork  => quit
 tooltip: Nestwork — Rayfish not running; engine not running
+switch: Nestwork / Disconnected [off] (disabled)
 ",
     );
 }
@@ -441,7 +475,8 @@ fn golden_no_networks() {
     golden(
         &reachable(overview(vec![], vec![])),
         "\
-[x] Connected  => down
+[x] Nestwork — Connected  => down
+----
 Not on a network yet  (disabled)
 ----
 Join a network…  => open JoinNetwork
@@ -450,6 +485,7 @@ Join a network…  => open JoinNetwork
 Nestwork 0.1.0 · Rayfish 0.5.21  (disabled)
 Quit Nestwork  => quit
 tooltip: Nestwork — connected
+switch: Nestwork / Connected [on]
 ",
     );
 }
@@ -461,7 +497,8 @@ fn golden_pending_join() {
     golden(
         &reachable(o),
         "\
-[x] Connected  => down
+[x] Nestwork — Connected  => down
+----
 Not on a network yet  (disabled)
 ----
 Waiting to be admitted to work…  (disabled)
@@ -472,6 +509,7 @@ Join a network…  => open JoinNetwork
 Nestwork 0.1.0 · Rayfish 0.5.21  (disabled)
 Quit Nestwork  => quit
 tooltip: Nestwork — connected
+switch: Nestwork / Connected [on]
 ",
     );
 }
@@ -499,21 +537,24 @@ fn golden_two_networks_machine_on_both_listed_once() {
     golden(
         &reachable(o),
         "\
-[x] Connected  => down
-This Mac: mbp — fd00:1::1 >
+[x] Nestwork — Connected  => down
+----
+This Mac: mbp.home.ray >
     Copy name on home  => copy \"mbp.home.ray\"
     Copy IPv6 address on home  => copy \"fd00:1::1\"
     Copy name on work  => copy \"mbp.work.ray\"
     Copy IPv6 address on work  => copy \"fd00:2::1\"
 ----
 Devices on home  (disabled)
-● desktop — direct >
+(green) desktop — desktop.home.ray — Connected >
+    Direct link, 4 ms round trip  (disabled)
     Copy name on home  => copy \"desktop.home.ray\"
     Copy IPv6 address on home  => copy \"fd00:1::2\"
     Copy name on work  => copy \"desktop.work.ray\"
     Copy IPv6 address on work  => copy \"fd00:2::2\"
 Devices on work  (disabled)
-● server — direct >
+(green) server — server.work.ray — Connected >
+    Direct link, 4 ms round trip  (disabled)
     Copy name  => copy \"server.work.ray\"
     Copy IPv6 address  => copy \"fd00:2::5\"
 ----
@@ -523,6 +564,7 @@ Add a device…  => open AddDevice
 Nestwork 0.1.0 · Rayfish 0.5.21  (disabled)
 Quit Nestwork  => quit
 tooltip: Nestwork — connected
+switch: Nestwork / Connected [on]
 ",
     );
 }
@@ -530,62 +572,281 @@ tooltip: Nestwork — connected
 // -- devices ----------------------------------------------------------------
 
 #[test]
-fn online_idle_offline_and_link_types_are_distinct_and_no_rtt() {
+fn device_states_link_lines_and_dots() {
     let h = [(1, "home")];
     let mut relay = machine(5, Some("relayed"), &h, Online::Online);
     relay.conn = Some(Conn::Relay);
     relay.rtt_ms = Some(123.4);
     let mut tor = machine(6, Some("onion"), &h, Online::Online);
     tor.conn = Some(Conn::Tor);
+    tor.rtt_ms = None;
     let mut unknown_link = machine(7, Some("plain"), &h, Online::Online);
     unknown_link.conn = None;
+    unknown_link.rtt_ms = Some(0.4);
     let mut o = home();
     o.machines.extend([relay, tor, unknown_link]);
     o.machines.sort_by(|a, b| a.name().cmp(b.name()));
     let m = MenuModel::build(&reachable(o));
-    let l = labels(&m);
-    for want in [
-        "● desktop — direct",
-        "● relayed — relay",
-        "● onion — tor",
-        "● plain — online",
-        "◐ laptop — idle",
-        "○ nas — offline",
-    ] {
-        assert!(l.iter().any(|x| x == want), "missing {want:?} in {l:?}");
+    // Every device of the network is in "All devices (6)".
+    let all = m.find("net/0/all").expect("all devices");
+    assert_eq!(all.label, "All devices (6)");
+    let rows: Vec<(String, Option<Dot>, String)> = all
+        .children
+        .iter()
+        .map(|r| (r.label.clone(), r.icon, r.children[0].label.clone()))
+        .collect();
+    let want = [
+        (
+            "desktop — desktop.home.ray — Connected",
+            Dot::Green,
+            "Direct link, 4 ms round trip",
+        ),
+        (
+            "laptop — laptop.home.ray — Not checked",
+            Dot::Ring,
+            "No live link",
+        ),
+        (
+            "nas — nas.home.ray — Not connected",
+            Dot::Grey,
+            "No live link",
+        ),
+        (
+            "onion — onion.home.ray — Connected",
+            Dot::Green,
+            "Link over Tor",
+        ),
+        (
+            "plain — plain.home.ray — Connected",
+            Dot::Green,
+            "Link type unknown, <1 ms round trip",
+        ),
+        (
+            "relayed — relayed.home.ray — Connected",
+            Dot::Green,
+            "Relayed link, 123 ms round trip",
+        ),
+    ];
+    let want: Vec<(String, Option<Dot>, String)> = want
+        .iter()
+        .map(|(l, d, k)| ((*l).to_owned(), Some(*d), (*k).to_owned()))
+        .collect();
+    assert_eq!(rows, want);
+    // The link line is text only.
+    for r in &all.children {
+        assert!(!r.children[0].enabled);
+        assert_eq!(r.children[0].action, None);
     }
-    let all = m.render_text();
-    assert!(!all.contains("ms"), "no RTT in the menu: {all}");
-    assert!(!all.contains("123"), "no RTT in the menu: {all}");
 }
 
 #[test]
-fn two_hundred_devices_show_25_rows_and_a_more_row() {
+fn top_rows_are_connected_first_then_by_name_and_all_devices_lists_every_one() {
     let h = [(1, "home")];
-    let machines: Vec<Machine> = (0..200u16)
+    let o = overview(
+        vec![net(1, "home", "member")],
+        vec![
+            machine(2, Some("alpha"), &h, Online::Offline),
+            machine(3, Some("bravo"), &h, Online::Unknown),
+            machine(4, Some("charlie"), &h, Online::Online),
+            machine(5, Some("delta"), &h, Online::Offline),
+            machine(6, Some("echo"), &h, Online::Online),
+        ],
+    );
+    let m = MenuModel::build(&reachable(o));
+    let top: Vec<&str> = (0..TOP_DEVICE_ROWS)
+        .map(|k| m.find(&format!("net/0/dev/{k}")).unwrap().label.as_str())
+        .collect();
+    assert_eq!(
+        top,
+        [
+            "charlie — charlie.home.ray — Connected",
+            "echo — echo.home.ray — Connected",
+            "alpha — alpha.home.ray — Not connected",
+        ]
+    );
+    assert!(m.find("net/0/dev/3").is_none());
+    let all = m.find("net/0/all").unwrap();
+    assert_eq!(all.label, "All devices (5)");
+    assert!(all.enabled);
+    let names: Vec<&str> = all
+        .children
+        .iter()
+        .map(|r| r.label.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(names, ["alpha", "bravo", "charlie", "delta", "echo"]);
+    // Each one has its own submenu with the copy rows.
+    assert_eq!(
+        m.find("net/0/all/1/name/0").unwrap().action,
+        Some(Action::Copy("bravo.home.ray".into()))
+    );
+
+    // Three or fewer: no "All devices" row.
+    let m = MenuModel::build(&reachable(home()));
+    assert!(m.find("net/0/all").is_none());
+    assert!(m.find("net/0/dev/2").is_some());
+}
+
+#[test]
+fn an_answered_ping_counts_as_connected_and_moves_the_device_up() {
+    let h = [(1, "home")];
+    let o = overview(
+        vec![net(1, "home", "member")],
+        vec![
+            machine(2, Some("alpha"), &h, Online::Offline),
+            machine(3, Some("bravo"), &h, Online::Offline),
+            machine(4, Some("charlie"), &h, Online::Offline),
+            machine(5, Some("zulu"), &h, Online::Unknown),
+        ],
+    );
+    let mut i = reachable(o);
+    let zulu = id(5);
+    let first = |i: &MenuInput| {
+        let m = MenuModel::build(i);
+        let r = m.find("net/0/dev/0").unwrap().clone();
+        (r.label, r.icon, r.children[0].label.clone())
+    };
+
+    i.idle_checks.insert(zulu.clone(), IdleCheck::Running);
+    let m = MenuModel::build(&i);
+    let z = &m.find("net/0/all").unwrap().children[3];
+    assert_eq!(z.label, "zulu — zulu.home.ray — Checking…");
+    assert_eq!(z.icon, Some(Dot::Ring));
+    assert_eq!(z.children[0].label, "No live link");
+
+    i.idle_checks.insert(zulu.clone(), IdleCheck::Answered);
+    assert_eq!(
+        first(&i),
+        (
+            "zulu — zulu.home.ray — Connected".into(),
+            Some(Dot::Green),
+            "Answered a ping".into()
+        )
+    );
+
+    i.idle_checks.insert(zulu.clone(), IdleCheck::NoAnswer);
+    let m = MenuModel::build(&i);
+    let z = &m.find("net/0/all").unwrap().children[3];
+    assert_eq!(z.label, "zulu — zulu.home.ray — Not connected");
+    assert_eq!(z.icon, Some(Dot::Grey));
+    assert_eq!(z.children[0].label, "No answer to a ping");
+
+    // A check never overrides what Rayfish itself says.
+    let mut o = home();
+    o.machines[0].state = Online::Offline; // desktop
+    let mut i = reachable(o);
+    i.idle_checks.insert(id(2), IdleCheck::Answered);
+    i.idle_checks.insert(id(4), IdleCheck::Answered); // nas, offline
+    let l = labels(&MenuModel::build(&i));
+    assert!(
+        l.contains(&"desktop — desktop.home.ray — Not connected".to_string()),
+        "{l:?}"
+    );
+    assert!(
+        l.contains(&"nas — nas.home.ray — Not connected".to_string()),
+        "{l:?}"
+    );
+}
+
+/// `n` devices `<prefix>000…` on network (`net`, `name`), ids from `base`.
+fn many(n: u16, base: u16, prefix: &str, net: u16, name: &str) -> Vec<Machine> {
+    (0..n)
         .map(|i| {
             let mut m = machine(
                 (i % 250) as u8,
-                Some(&format!("dev{i:03}")),
-                &h,
+                Some(&format!("{prefix}{i:03}")),
+                &[(net, name)],
                 Online::Online,
             );
-            m.endpoint_id = format!("{i:064x}");
+            m.endpoint_id = format!("{:064x}", base + i);
             m.short_id = m.endpoint_id[..10].to_string();
             m
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn idle_devices_are_the_listed_idle_ones() {
+    let mut machines = many(105, 0, "d", 1, "home");
+    machines[1].state = Online::Unknown;
+    machines[2].state = Online::Offline;
+    machines[27].state = Online::Unknown;
+    machines[102].state = Online::Unknown; // past the 100 listed
+    let ids = |o: &Overview| -> Vec<String> {
+        idle_devices(o)
+            .iter()
+            .map(|m| m.endpoint_id.clone())
+            .collect()
+    };
     let o = overview(vec![net(1, "home", "member")], machines);
+    assert_eq!(ids(&o), vec![format!("{:064x}", 1), format!("{:064x}", 27)]);
+    assert_eq!(ids(&home()), vec![id(3)]);
+    // Not on a network: nothing listed, nothing pinged.
+    let mut alone = home();
+    alone.networks.clear();
+    assert!(idle_devices(&alone).is_empty());
+}
+
+#[test]
+fn a_network_lists_up_to_100_devices_and_says_how_many_more() {
+    let o = overview(
+        vec![net(1, "home", "member")],
+        many(200, 0, "dev", 1, "home"),
+    );
     let m = MenuModel::build(&reachable(o));
-    let devices = m.rows.iter().filter(|r| r.id.starts_with("dev/")).count();
-    assert_eq!(devices, MAX_DEVICE_ROWS);
-    let more = m.find("more").expect("more row");
-    assert_eq!(more.label, "175 more devices — run `nestwork peers`");
+    let top = m
+        .rows
+        .iter()
+        .filter(|r| r.id.starts_with("net/0/dev/"))
+        .count();
+    assert_eq!(top, TOP_DEVICE_ROWS);
+    let all = m.find("net/0/all").unwrap();
+    assert_eq!(all.label, format!("All devices ({MAX_GROUP_DEVICES})"));
+    assert_eq!(all.children.len(), MAX_GROUP_DEVICES);
+    let more = m.find("net/0/more").expect("more row");
+    assert_eq!(more.label, "100 more devices — run `nestwork peers`");
     assert!(!more.enabled);
-    // First 25 by name.
-    assert!(m.rows.iter().any(|r| r.label == "● dev000 — direct"));
-    assert!(m.rows.iter().any(|r| r.label == "● dev024 — direct"));
-    assert!(!m.rows.iter().any(|r| r.label == "● dev025 — direct"));
+    assert!(m.find("more").is_none(), "the engine sent the whole list");
+    // The first 100 by name.
+    let l = labels(&m);
+    assert!(l.contains(&"dev000 — dev000.home.ray — Connected".to_string()));
+    assert!(l.contains(&"dev099 — dev099.home.ray — Connected".to_string()));
+    assert!(!l.iter().any(|x| x.starts_with("dev100")));
+}
+
+#[test]
+fn all_devices_counts_exactly_what_its_network_lists() {
+    // 30 on home, 40 on work (one of them also on home: listed under its
+    // first network only).
+    let mut machines = many(30, 0, "h", 1, "home");
+    machines.extend(many(40, 100, "w", 2, "work"));
+    machines[69].networks.push(MachineNetwork {
+        name: "home".into(),
+        ipv6: ip(1, 99),
+        is_coordinator: false,
+        hostname: Some("w039".into()),
+    });
+    let o = overview(
+        vec![net(1, "home", "member"), net(2, "work", "member")],
+        machines,
+    );
+    let m = MenuModel::build(&reachable(o));
+    for (n, want) in [(0, 30), (1, 40)] {
+        let all = m.find(&format!("net/{n}/all")).unwrap();
+        assert_eq!(all.label, format!("All devices ({want})"));
+        assert_eq!(all.children.len(), want);
+        assert!(m.find(&format!("net/{n}/more")).is_none());
+    }
+    let work: Vec<&str> = m
+        .find("net/1/all")
+        .unwrap()
+        .children
+        .iter()
+        .map(|r| r.label.as_str())
+        .collect();
+    assert!(
+        work.contains(&"w039 — w039.work.ray — Connected"),
+        "{work:?}"
+    );
 }
 
 #[test]
@@ -635,21 +896,23 @@ fn hostile_names_become_safe_single_line_labels() {
         );
         assert!(l.chars().count() <= 63 + 30, "too long: {l:?}");
     }
+    // None is a valid Rayfish label: no Magic DNS name in any label.
     let l = labels(&m);
-    assert!(l.contains(&"● evil?gnp.exe — direct".to_string()), "{l:?}");
-    assert!(l.contains(&"● zero?width — direct".to_string()), "{l:?}");
-    assert!(l.contains(&"● two?lines — direct".to_string()), "{l:?}");
-    assert!(l.contains(&"● party 🎉 — direct".to_string()), "{l:?}");
-    assert!(l.contains(&"● R&D — direct".to_string()), "{l:?}");
+    assert!(l.contains(&"evil?gnp.exe — Connected".to_string()), "{l:?}");
+    assert!(l.contains(&"zero?width — Connected".to_string()), "{l:?}");
+    assert!(l.contains(&"two?lines — Connected".to_string()), "{l:?}");
+    assert!(l.contains(&"party 🎉 — Connected".to_string()), "{l:?}");
+    assert!(l.contains(&"R&D — Connected".to_string()), "{l:?}");
     assert!(
-        l.contains(&format!("● {}… — direct", "x".repeat(63))),
+        l.contains(&format!("{}… — Connected", "x".repeat(63))),
         "{l:?}"
     );
     assert!(
         l.contains(&"This Mac: me??x — fd00:1::1".to_string()),
         "{l:?}"
     );
-    // None of these is a valid Rayfish label: no "Copy name", only the address.
+    assert!(!l.iter().any(|x| x.contains(".ray")), "{l:?}");
+    // No "Copy name" either, only the address.
     for c in copies(&m) {
         assert!(c.parse::<Ipv6Addr>().is_ok(), "copied {c:?}");
     }
@@ -664,6 +927,7 @@ fn hostile_network_name_is_safe_and_never_copied() {
     );
     let m = MenuModel::build(&reachable(o));
     assert!(labels(&m).contains(&"Devices on w?rk&?x".to_string()));
+    assert!(labels(&m).contains(&"desktop — Connected".to_string()));
     for c in copies(&m) {
         assert!(c.parse::<Ipv6Addr>().is_ok(), "copied {c:?}");
     }
@@ -682,14 +946,18 @@ fn duplicate_names_get_the_short_id() {
     );
     let l = labels(&MenuModel::build(&reachable(o)));
     assert!(
-        l.contains(&"● desktop (0202020202) — direct".to_string()),
+        l.contains(&"desktop (0202020202) — desktop.home.ray — Connected".to_string()),
+        "{l:?}"
+    );
+    // "Desktop" is not a valid Rayfish label (upper case): no DNS name.
+    assert!(
+        l.contains(&"Desktop (0303030303) — Not connected".to_string()),
         "{l:?}"
     );
     assert!(
-        l.contains(&"○ Desktop (0303030303) — offline".to_string()),
+        l.contains(&"nas — nas.home.ray — Connected".to_string()),
         "{l:?}"
     );
-    assert!(l.contains(&"● nas — direct".to_string()), "{l:?}");
 }
 
 #[test]
@@ -699,11 +967,12 @@ fn machine_without_hostname_shows_short_id_and_copies_address_only() {
         vec![machine(2, None, &[(1, "home")], Online::Online)],
     );
     let m = MenuModel::build(&reachable(o));
-    let dev = m.find("dev/0").unwrap();
-    assert_eq!(dev.label, "● 0202020202 — direct");
-    assert_eq!(dev.children.len(), 1);
+    let dev = m.find("net/0/dev/0").unwrap();
+    assert_eq!(dev.label, "0202020202 — Connected");
+    assert_eq!(dev.children.len(), 2);
+    assert_eq!(dev.children[0].label, "Direct link, 4 ms round trip");
     assert_eq!(
-        dev.children[0].action,
+        dev.children[1].action,
         Some(Action::Copy("fd00:1::2".into()))
     );
 }
@@ -716,9 +985,333 @@ fn machine_without_networks_is_not_dropped() {
     let got = text(&reachable(o));
     assert!(got.contains("No other devices"), "{got}");
     assert!(
-        got.contains("Other devices  (disabled)\n● ghost — direct >  (disabled)\n"),
+        got.contains(
+            "Other devices  (disabled)\n(green) ghost — Connected >\n    Direct link, 4 ms round trip  (disabled)\n"
+        ),
         "{got}"
     );
+}
+
+// -- Magic DNS names ----------------------------------------------------------
+
+#[test]
+fn dns_names_follow_each_networks_own_roster_name() {
+    // Rayfish named the peer `box` on home and `box-1` on work (a clash).
+    let mut peer = machine(2, Some("box"), &[(1, "home"), (2, "work")], Online::Online);
+    peer.networks[1].hostname = Some("box-1".into());
+    let mut o = overview(
+        vec![net(1, "home", "member"), net(2, "work", "member")],
+        vec![peer],
+    );
+    // This Mac has no name on work yet: no `mbp.work.ray` (it would not
+    // resolve), only the address.
+    o.networks[1].my_hostname = None;
+    let m = MenuModel::build(&reachable(o));
+    assert_eq!(m.find("this-mac").unwrap().label, "This Mac: mbp.home.ray");
+    assert_eq!(
+        copies(&m),
+        [
+            "mbp.home.ray",
+            "fd00:1::1",
+            "fd00:2::1",
+            "box.home.ray",
+            "fd00:1::2",
+            "box-1.work.ray",
+            "fd00:2::2",
+        ]
+    );
+    assert_eq!(
+        m.find("net/0/dev/0").unwrap().label,
+        "box — box.home.ray — Connected"
+    );
+}
+
+#[test]
+fn a_name_two_machines_share_on_one_network_is_never_shown() {
+    let h = [(1, "home")];
+    let mut o = overview(
+        vec![net(1, "home", "member")],
+        vec![
+            machine(2, Some("twin"), &h, Online::Online),
+            machine(3, Some("twin"), &h, Online::Online),
+            // Same name as this Mac.
+            machine(4, Some("mbp"), &h, Online::Online),
+        ],
+    );
+    o.machines.sort_by(|a, b| a.name().cmp(b.name()));
+    let m = MenuModel::build(&reachable(o));
+    let l = labels(&m);
+    assert!(!l.iter().any(|x| x.contains(".ray")), "{l:?}");
+    assert!(
+        l.contains(&"This Mac: mbp — fd00:1::1".to_string()),
+        "{l:?}"
+    );
+    for c in copies(&m) {
+        assert!(c.parse::<Ipv6Addr>().is_ok(), "copied {c:?}");
+    }
+}
+
+#[test]
+fn this_mac_falls_back_when_its_name_is_not_a_dns_name() {
+    let mut o = home();
+    o.networks[0].my_hostname = Some("My Mac".into());
+    let m = MenuModel::build(&reachable(o));
+    assert_eq!(
+        m.find("this-mac").unwrap().label,
+        "This Mac: My Mac — fd00:1::1"
+    );
+    let mut o = home();
+    o.networks[0].my_hostname = None;
+    let m = MenuModel::build(&reachable(o));
+    assert_eq!(
+        m.find("this-mac").unwrap().label,
+        "This Mac: aaaaaaaaaa — fd00:1::1"
+    );
+}
+
+// -- small parts ------------------------------------------------------------
+
+#[test]
+fn rtt_text_shows_only_real_times() {
+    assert_eq!(rtt_text(0.0).as_deref(), Some("<1 ms"));
+    assert_eq!(rtt_text(0.4).as_deref(), Some("<1 ms"));
+    assert_eq!(rtt_text(12.5).as_deref(), Some("13 ms"));
+    assert_eq!(rtt_text(600_000.0).as_deref(), Some("600000 ms"));
+    for bad in [f64::NAN, f64::INFINITY, -1.0, 600_001.0] {
+        assert_eq!(rtt_text(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn dot_images_are_round_and_transparent_outside() {
+    let px = DOT_IMAGE_PX as usize;
+    let at = |img: &[u8], x: usize, y: usize| {
+        let i = (y * px + x) * 4;
+        [img[i], img[i + 1], img[i + 2], img[i + 3]]
+    };
+    for dot in [Dot::Green, Dot::Grey, Dot::Ring] {
+        let img = dot_rgba(dot);
+        assert_eq!(img.len(), px * px * 4);
+        assert_eq!(at(&img, 0, 0)[3], 0, "{dot:?} corner");
+        assert_eq!(at(&img, px - 1, px - 1)[3], 0, "{dot:?} corner");
+        // On the circle's edge band.
+        assert_eq!(at(&img, px / 2, px / 2 - 7)[3], 255, "{dot:?} edge");
+    }
+    assert_eq!(
+        at(&dot_rgba(Dot::Green), px / 2, px / 2),
+        [0x34, 0xc7, 0x59, 255]
+    );
+    assert_eq!(
+        at(&dot_rgba(Dot::Grey), px / 2, px / 2),
+        [0x8e, 0x8e, 0x93, 255]
+    );
+    // A ring is empty in the middle.
+    assert_eq!(at(&dot_rgba(Dot::Ring), px / 2, px / 2)[3], 0);
+}
+
+// -- idle checks ------------------------------------------------------------
+
+#[test]
+fn idle_checks_ping_each_device_at_most_once_a_minute() {
+    let t0 = Instant::now();
+    let ids = vec![id(2), id(3), id(2)];
+    let mut c = IdleChecks::new();
+    assert_eq!(c.due_ids(&ids, t0), vec![id(2), id(3)], "once each");
+    assert_eq!(
+        c.view(t0),
+        HashMap::from([(id(2), IdleCheck::Running), (id(3), IdleCheck::Running)])
+    );
+    // The menu opens again: nothing new to ping.
+    assert!(c.due_ids(&ids, t0 + Duration::from_secs(10)).is_empty());
+    assert!(
+        c.due_ids(&ids, t0 + IDLE_CHECK_EVERY - Duration::from_millis(1))
+            .is_empty()
+    );
+
+    c.record_id(&id(2), true, t0 + Duration::from_secs(1));
+    c.record_id(&id(3), false, t0 + Duration::from_secs(8));
+    c.record_id(&id(9), true, t0); // never started: ignored
+    let now = t0 + Duration::from_secs(9);
+    assert_eq!(
+        c.view(now),
+        HashMap::from([(id(2), IdleCheck::Answered), (id(3), IdleCheck::NoAnswer)])
+    );
+
+    // After a minute: pinged again; the old answer counts until it expires.
+    let again = t0 + IDLE_CHECK_EVERY;
+    assert_eq!(c.due_ids(&ids, again), vec![id(2), id(3)]);
+    assert_eq!(c.view(again).get(&id(2)), Some(&IdleCheck::Answered));
+    // id(2)'s answer (at t0+1s) expired; its new ping runs.
+    let later = t0 + Duration::from_secs(1) + IDLE_CHECK_VALID_FOR;
+    assert_eq!(c.view(later).get(&id(2)), Some(&IdleCheck::Running));
+    assert_eq!(c.view(later).get(&id(3)), Some(&IdleCheck::NoAnswer));
+}
+
+#[test]
+fn idle_check_results_expire_and_a_lost_ping_stops_running() {
+    let t0 = Instant::now();
+    let mut c = IdleChecks::new();
+    c.due_ids(&[id(2), id(3)], t0);
+    c.record_id(&id(2), true, t0 + Duration::from_secs(2));
+    // id(3)'s ping never reports.
+    let limit = t0 + IDLE_CHECK_TIMEOUT + IDLE_CHECK_GRACE;
+    assert_eq!(
+        c.view(limit - Duration::from_millis(1)).get(&id(3)),
+        Some(&IdleCheck::Running)
+    );
+    assert_eq!(c.view(limit).get(&id(3)), None, "not running forever");
+    let expiry = t0 + Duration::from_secs(2) + IDLE_CHECK_VALID_FOR;
+    assert_eq!(
+        c.view(expiry - Duration::from_millis(1)).get(&id(2)),
+        Some(&IdleCheck::Answered)
+    );
+    assert_eq!(c.view(expiry), HashMap::new(), "Not checked again");
+}
+
+#[test]
+fn at_most_four_pings_run_at_once_and_the_rest_wait_their_turn() {
+    let t0 = Instant::now();
+    let ids: Vec<String> = (2..9u8).map(id).collect(); // 7 devices
+    let mut c = IdleChecks::new();
+    let first = c.due_ids(&ids, t0);
+    assert_eq!(first, ids[..MAX_RUNNING_CHECKS].to_vec());
+    // Waiting ones show "Checking…" too.
+    let v = c.view(t0);
+    assert_eq!(v.len(), 7);
+    assert!(v.values().all(|s| *s == IdleCheck::Running));
+    // Opening the menu again starts nothing more: the slots are taken.
+    assert!(c.due_ids(&ids, t0 + Duration::from_secs(1)).is_empty());
+
+    // Each ended ping hands its slot to the next in line, oldest first.
+    let t1 = t0 + Duration::from_secs(2);
+    assert_eq!(c.record_id(&ids[0], true, t1), vec![ids[4].clone()]);
+    assert_eq!(c.record_id(&ids[1], false, t1), vec![ids[5].clone()]);
+    assert_eq!(c.record_id(&ids[2], false, t1), vec![ids[6].clone()]);
+    assert!(c.record_id(&ids[3], true, t1).is_empty(), "line is empty");
+    // A second report for the same ping changes nothing.
+    assert!(c.record_id(&ids[3], false, t1).is_empty());
+    assert_eq!(c.view(t1).get(&ids[3]), Some(&IdleCheck::Answered));
+}
+
+#[test]
+fn a_lost_ping_frees_its_slot_after_the_time_limit_and_grace() {
+    let t0 = Instant::now();
+    let ids: Vec<String> = (2..8u8).map(id).collect(); // 6 devices
+    let mut c = IdleChecks::new();
+    assert_eq!(c.due_ids(&ids, t0).len(), MAX_RUNNING_CHECKS);
+    // None of the four ever reports.
+    let before = t0 + IDLE_CHECK_TIMEOUT + IDLE_CHECK_GRACE - Duration::from_millis(1);
+    assert!(c.record_id(&id(99), true, before).is_empty());
+    let after = t0 + IDLE_CHECK_TIMEOUT + IDLE_CHECK_GRACE;
+    assert_eq!(
+        c.record_id(&id(99), true, after),
+        vec![ids[4].clone(), ids[5].clone()]
+    );
+}
+
+#[test]
+fn due_and_record_return_the_machines_to_ping() {
+    let t0 = Instant::now();
+    let mut machines = many(6, 0, "d", 1, "home");
+    for m in &mut machines {
+        m.state = Online::Unknown;
+    }
+    let o = overview(vec![net(1, "home", "member")], machines);
+    let names = |ms: &[Machine]| -> Vec<String> { ms.iter().map(|m| m.display_name()).collect() };
+    let mut c = IdleChecks::new();
+    assert_eq!(names(&c.due(&o, t0)), ["d000", "d001", "d002", "d003"]);
+    // The newest reading: d004 left the list, d005 is still idle.
+    let mut newer = o.clone();
+    newer.machines.retain(|m| m.display_name() != "d004");
+    let next = c.record(&o.machines[0].endpoint_id, true, Some(&newer), t0);
+    assert_eq!(
+        names(&next),
+        ["d005"],
+        "d004 is dropped, its turn passes on"
+    );
+    assert_eq!(c.view(t0).get(&o.machines[4].endpoint_id), None);
+    // Rayfish now reports d005 online: not pinged either.
+    let mut c = IdleChecks::new();
+    c.due(&o, t0);
+    let mut online = o.clone();
+    online.machines[4].state = Online::Online;
+    online.machines[5].state = Online::Online;
+    assert!(
+        c.record(&o.machines[0].endpoint_id, true, Some(&online), t0)
+            .is_empty()
+    );
+    // No reading at all: nothing to ping.
+    let mut c = IdleChecks::new();
+    c.due(&o, t0);
+    assert!(
+        c.record(&o.machines[0].endpoint_id, true, None, t0)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_ping_counts_as_answered_only_with_a_reply() {
+    let report = |probes: Vec<Option<f64>>| PingReport {
+        peer_name: "desktop".into(),
+        network: "home".into(),
+        conn: Conn::Direct,
+        probes,
+    };
+    assert!(!idle_check_replied(None), "error or time limit");
+    assert!(!idle_check_replied(Some(&report(vec![]))));
+    assert!(!idle_check_replied(Some(&report(vec![None]))));
+    assert!(idle_check_replied(Some(&report(vec![Some(3.0)]))));
+    assert!(idle_check_replied(Some(&report(vec![None, Some(3.0)]))));
+}
+
+// -- switch -----------------------------------------------------------------
+
+#[test]
+fn switch_row_says_what_rayfish_reports_and_matches_the_fallback_row() {
+    let check = |i: &MenuInput, line: &str, on: bool, enabled: bool| {
+        let m = MenuModel::build(i);
+        assert_eq!(
+            m.switch,
+            SwitchRow {
+                title: "Nestwork".into(),
+                line: line.into(),
+                on,
+                enabled,
+                accessibility_label: "Nestwork connection".into(),
+            }
+        );
+        assert_eq!(m.switch.item_title(), format!("Nestwork — {line}"));
+        // The fallback check row carries the same facts.
+        let r = m.find(SWITCH_ROW_ID).unwrap();
+        assert_eq!(r.label, format!("Nestwork — {line}"));
+        assert_eq!(r.kind, RowKind::Check(on));
+        assert_eq!(r.enabled, enabled);
+        assert_eq!(r.action, Some(Action::SetConnected(!on)));
+    };
+    check(&reachable(home()), "Connected", true, true);
+    let mut standby = home();
+    standby.active = false;
+    check(&reachable(standby), "Disconnected", false, true);
+
+    let mut i = reachable(home());
+    i.pending_connected = Some(false);
+    check(&i, "Disconnecting…", false, false);
+    i.pending_connected = Some(true);
+    check(&i, "Connecting…", true, false);
+    let mut i = reachable(home());
+    i.toggle_busy = true;
+    check(&i, "Connected", true, false);
+
+    check(&input(EngineState::Unknown), "Starting…", false, false);
+    // No daemon: no mesh traffic.
+    let mut i = input(EngineState::Reachable(view(None)));
+    i.setup = Setup::NotInstalled;
+    check(&i, "Disconnected", false, false);
+    i.setup = Setup::NotRunning;
+    check(&i, "Disconnected", false, false);
+    // Rayfish may run but could not be read: no claim either way.
+    i.setup = Setup::Problem("Rayfish does not answer: timed out".into());
+    check(&i, "Status unknown", false, false);
 }
 
 // -- copy -------------------------------------------------------------------
@@ -831,7 +1424,9 @@ fn golden_disconnecting_while_reading_still_says_active() {
     i.pending_connected = Some(false);
     let got = text(&i);
     assert!(
-        got.starts_with("[ ] Disconnecting…  (disabled)  => up\nThis Mac: mbp — fd00:1::1 >\n"),
+        got.starts_with(
+            "[ ] Nestwork — Disconnecting…  (disabled)  => up\n----\nThis Mac: mbp.home.ray >\n"
+        ),
         "{got}"
     );
 }
@@ -846,7 +1441,7 @@ fn golden_connecting_while_reading_still_says_standby() {
     assert!(
         got.starts_with(
             "\
-[x] Connecting…  (disabled)  => down
+[x] Nestwork — Connecting…  (disabled)  => down
 Standby: mesh traffic off; peers still see this Mac  (disabled)
 "
         ),
@@ -1063,7 +1658,7 @@ fn golden_unsafe_service_offers_update() {
     golden(
         &i,
         "\
-[ ] Connected  (disabled)  => up
+[ ] Nestwork — Disconnected  (disabled)  => up
 Rayfish's service is not owned by root; Nestwork will not start it  (disabled)
 Update Rayfish…  => open UpdateRayfish
 ----
@@ -1071,6 +1666,7 @@ Update Rayfish…  => open UpdateRayfish
 Nestwork 0.1.0  (disabled)
 Quit Nestwork  => quit
 tooltip: Nestwork — Rayfish service not safe to start
+switch: Nestwork / Disconnected [off] (disabled)
 ",
     );
 }
@@ -1083,14 +1679,21 @@ fn golden_problem_is_one_line_without_action() {
     assert!(
         got.starts_with(
             "\
-[x] Connected  => down
+[x] Nestwork — Connected  => down
 The Rayfish socket is not owned by root; Nestwork sends it no changes  (disabled)
-This Mac: mbp — fd00:1::1 >
+----
+This Mac: mbp.home.ray >
 "
         ),
         "{got}"
     );
-    assert!(got.ends_with("tooltip: Nestwork — Rayfish needs attention\n"));
+    assert!(
+        got.ends_with(
+            "tooltip: Nestwork — Rayfish needs attention\n\
+             switch: Nestwork / Connected [on]\n"
+        ),
+        "{got}"
+    );
 }
 
 /// "Restart engine" (S-M6): disabled with "Restarting engine…" while it

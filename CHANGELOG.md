@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- macOS menu: a switch at the top connects and disconnects this Mac (it replaces the `Connected` row); `This Mac` and each device show their `.ray` name when the name Rayfish reports for them on that network is a valid DNS label that no other machine on that network reports (the rule Rayfish's Magic DNS table uses); devices show a colored dot and `Connected`, `Not connected`, `Checking…` or `Not checked` (an idle device is pinged when the menu opens, at most once a minute and at most four at a time), the link type and round trip in their submenu, and at most three per network, with every device listed under that network (up to 100, then a line says how many more) under `All devices (N)`.
+
 ## [0.2.1] - 2026-12-09
 
 ### Fixed

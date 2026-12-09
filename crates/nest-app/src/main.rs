@@ -22,6 +22,8 @@ mod headless;
 #[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
+mod menu_switch;
+#[cfg(target_os = "macos")]
 mod privileged;
 #[cfg(target_os = "macos")]
 mod tray;

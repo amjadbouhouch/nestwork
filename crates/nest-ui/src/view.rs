@@ -11,19 +11,32 @@
 //! ([`Action::Copy`]) is exactly a mesh name that passed Rayfish's own label
 //! rule, or an IPv6 address: never a label.
 //!
+//! The top row is the switch ([`SwitchRow`]: title, state line, on/off,
+//! enabled), drawn natively by nest-app over a check row with the same facts.
+//! Device rows say `Connected` / `Not connected` from Rayfish's state; an
+//! idle device (Rayfish `Idle`: no live link, nothing checked) says
+//! `Checking…`, then what the menu's own ping found ([`IdleChecks`]), and
+//! `Not checked` when no answer counts. A `.ray` name is shown only when
+//! the name Rayfish reports for the machine on that network is a valid DNS
+//! label and no other machine on that network reports the same name: the
+//! rule Rayfish's Magic DNS table is built by (`DnsNames`). Nothing here
+//! sends a DNS query.
+//!
 //! `Setup` is the menu's summary of the Rayfish install state. There is one
 //! detection, S-M3's [`crate::setup::detect`]: [`Setup::detect`] feeds it the
 //! local facts and what the engine's (or the app's own) `Status` read said,
 //! and maps the [`SetupState`] onto `Setup` ([`Setup::of`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use nest_core::engine::EngineView;
-use nest_core::ray::model::{Conn, Machine, Online, Overview, clean_message, clean_name};
+use nest_core::ray::model::{
+    Conn, Machine, Online, Overview, PingReport, clean_message, clean_name,
+};
 use nest_core::ray::mutate::check_ray_label;
 
 use crate::setup::{Arch, RayProbe, Refusal, ServiceFacts, SetupFacts, SetupState, SocketFact};
@@ -37,8 +50,44 @@ pub mod invite;
 /// [`crate::install::RAYFISH_VERSION`] (next to the binary hashes).
 pub const SUPPORTED_RAYFISH: &str = crate::install::RAYFISH_VERSION;
 
-/// Device rows shown at most; the rest are summed up in one row.
-pub const MAX_DEVICE_ROWS: usize = 25;
+/// Devices listed per network at most (a machine is listed under its first
+/// network); past it, one line says how many more there are.
+pub const MAX_GROUP_DEVICES: usize = 100;
+
+/// Device rows per network at the top level; a network with more also gets
+/// an "All devices (N)" submenu: exactly the devices listed under that
+/// network (all of them, up to [`MAX_GROUP_DEVICES`]), N their count.
+pub const TOP_DEVICE_ROWS: usize = 3;
+
+/// The menu pings an idle device at most once in this time (when it opens).
+pub const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// A ping's answer (or its lack) counts this long; after that the device is
+/// "Not checked" until the menu checks it again.
+pub const IDLE_CHECK_VALID_FOR: Duration = Duration::from_secs(60);
+
+/// Time limit of one idle check (one Rayfish `Ping` probe, dial included).
+/// No answer within it counts as "Not connected".
+pub const IDLE_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Probes in one idle check (one Rayfish `Ping` request).
+pub const IDLE_CHECK_PROBES: u32 = 1;
+
+/// Idle checks running at the same time at most (one Rayfish connection
+/// each); the others wait in line and start as running ones end.
+pub const MAX_RUNNING_CHECKS: usize = 4;
+
+/// A started check that never reports (its task was lost) stops counting
+/// as running, and frees its slot, this long after [`IDLE_CHECK_TIMEOUT`]:
+/// the ping itself always ends within the timeout, so a check still open
+/// past it plus this margin will not report.
+pub const IDLE_CHECK_GRACE: Duration = Duration::from_secs(2);
+
+/// The title of the switch row.
+pub const SWITCH_TITLE: &str = "Nestwork";
+
+/// What VoiceOver says for the switch.
+pub const SWITCH_ACCESSIBILITY_LABEL: &str = "Nestwork connection";
 
 /// "Waiting to join …" rows shown at most.
 pub const MAX_PENDING_JOIN_ROWS: usize = 5;
@@ -225,6 +274,10 @@ pub struct MenuInput {
     pub engine_error: Option<String>,
     /// This app's version (`CARGO_PKG_VERSION`).
     pub app_version: String,
+    /// The menu's own pings of idle devices, by full endpoint id, as they
+    /// stand now ([`IdleChecks::view`]). A device not in the map has no
+    /// running check and no answer that still counts.
+    pub idle_checks: HashMap<String, IdleCheck>,
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +329,17 @@ impl RowKind {
     }
 }
 
+/// A colored dot in front of a device row (a menu item image).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dot {
+    /// Connected: green, filled.
+    Green,
+    /// Not connected: grey, filled.
+    Grey,
+    /// Checking… / Not checked: grey ring.
+    Ring,
+}
+
 /// One menu row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -289,6 +353,8 @@ pub struct Row {
     pub enabled: bool,
     pub action: Option<Action>,
     pub children: Vec<Row>,
+    /// Image in front of the label (device rows only).
+    pub icon: Option<Dot>,
 }
 
 impl Row {
@@ -300,6 +366,7 @@ impl Row {
             enabled: action.is_some(),
             action,
             children: Vec::new(),
+            icon: None,
         }
     }
 
@@ -316,6 +383,7 @@ impl Row {
             enabled: !children.is_empty(),
             action: None,
             children,
+            icon: None,
         }
     }
 
@@ -327,15 +395,47 @@ impl Row {
             enabled: false,
             action: None,
             children: Vec::new(),
+            icon: None,
         }
     }
 }
+
+/// What the native switch row at the top of the menu shows (nest-app draws
+/// it over the [`SWITCH_ROW_ID`] row, a check row with the same meaning
+/// that stays as the fallback and for the in-place update).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchRow {
+    /// [`SWITCH_TITLE`].
+    pub title: String,
+    /// The line under the title: "Connected", "Disconnected",
+    /// "Connecting…", "Disconnecting…", "Starting…" or "Status unknown".
+    pub line: String,
+    /// The switch is on.
+    pub on: bool,
+    /// The switch can be clicked (exactly when the fallback row is enabled).
+    pub enabled: bool,
+    /// The switch's accessibility label ([`SWITCH_ACCESSIBILITY_LABEL`]).
+    pub accessibility_label: String,
+}
+
+impl SwitchRow {
+    /// The label of the fallback check row, and so the title of the menu
+    /// item the view is drawn over: `<title> — <line>`.
+    pub fn item_title(&self) -> String {
+        format!("{} — {}", self.title, self.line)
+    }
+}
+
+/// Id of the switch row (the Connected toggle).
+pub const SWITCH_ROW_ID: &str = "connected";
 
 /// The whole tray menu plus the icon's tooltip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuModel {
     pub rows: Vec<Row>,
     pub tooltip: String,
+    /// The switch row's view; the same facts as the [`SWITCH_ROW_ID`] row.
+    pub switch: SwitchRow,
 }
 
 impl MenuModel {
@@ -344,9 +444,12 @@ impl MenuModel {
         let overview = input.engine.overview();
         let mut sections: Vec<Vec<Row>> = Vec::new();
 
-        sections.push(status_section(input, overview));
+        let (status, switch) = status_section(input, overview);
+        sections.push(status);
         if let Some(o) = overview {
-            sections.push(device_section(o, input));
+            let names = DnsNames::of(o);
+            sections.push(vec![this_mac_row(o, &names)]);
+            sections.push(device_section(o, input, &names));
         }
         sections.push(action_section(input, overview));
         sections.push(footer_section(input, overview));
@@ -361,6 +464,7 @@ impl MenuModel {
         MenuModel {
             rows,
             tooltip: tooltip(input),
+            switch,
         }
     }
 
@@ -400,8 +504,9 @@ impl MenuModel {
     }
 
     /// Plain-text rendering for golden tests and logs: one line per row,
-    /// `[x]`/`[ ]` for check items, `>` for submenus (children indented),
-    /// `(disabled)` and `=> action` at the end.
+    /// `[x]`/`[ ]` for check items, `(green)`/`(grey)`/`(ring)` for dots,
+    /// `>` for submenus (children indented), `(disabled)` and `=> action` at
+    /// the end; then the tooltip and the switch row's view.
     pub fn render_text(&self) -> String {
         fn walk(out: &mut String, rows: &[Row], depth: usize) {
             for r in rows {
@@ -415,7 +520,13 @@ impl MenuModel {
                     RowKind::Check(false) => "[ ] ",
                     _ => "",
                 };
-                let _ = write!(out, "{indent}{mark}{}", r.label);
+                let dot = match r.icon {
+                    Some(Dot::Green) => "(green) ",
+                    Some(Dot::Grey) => "(grey) ",
+                    Some(Dot::Ring) => "(ring) ",
+                    None => "",
+                };
+                let _ = write!(out, "{indent}{mark}{dot}{}", r.label);
                 if r.kind == RowKind::Submenu {
                     out.push_str(" >");
                 }
@@ -432,6 +543,15 @@ impl MenuModel {
         let mut out = String::new();
         walk(&mut out, &self.rows, 0);
         let _ = writeln!(out, "tooltip: {}", self.tooltip);
+        let s = &self.switch;
+        let _ = writeln!(
+            out,
+            "switch: {} / {} [{}]{}",
+            s.title,
+            s.line,
+            if s.on { "on" } else { "off" },
+            if s.enabled { "" } else { " (disabled)" }
+        );
         out
     }
 }
@@ -470,32 +590,56 @@ fn toggle_allowed(input: &MenuInput, overview: Option<&Overview>) -> bool {
         )
 }
 
-fn status_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
-    let mut rows = Vec::new();
-    let active = overview.is_some_and(|o| o.active);
-    rows.push(match input.pending_connected {
+/// The switch row: Rayfish's data plane is up (`Status.active`), or the
+/// change Rayfish accepted and no reading shows yet.
+fn switch_row(input: &MenuInput, overview: Option<&Overview>) -> SwitchRow {
+    let (line, on, enabled) = match (input.pending_connected, overview) {
         // Accepted, not visible in a reading yet: show where it is going.
-        Some(wanted) => Row {
-            id: "connected".into(),
-            kind: RowKind::Check(wanted),
-            label: if wanted {
-                "Connecting…"
+        (Some(true), _) => ("Connecting…", true, false),
+        (Some(false), _) => ("Disconnecting…", false, false),
+        (None, Some(o)) => (
+            if o.active {
+                "Connected"
             } else {
-                "Disconnecting…"
-            }
-            .into(),
-            enabled: false,
-            action: Some(Action::SetConnected(!wanted)),
-            children: Vec::new(),
-        },
-        None => Row {
-            id: "connected".into(),
-            kind: RowKind::Check(active),
-            label: "Connected".into(),
-            enabled: toggle_allowed(input, overview) && !input.toggle_busy,
-            action: Some(Action::SetConnected(!active)),
-            children: Vec::new(),
-        },
+                "Disconnected"
+            },
+            o.active,
+            toggle_allowed(input, overview) && !input.toggle_busy,
+        ),
+        // No reading yet.
+        (None, None) if input.engine == EngineState::Unknown => ("Starting…", false, false),
+        // No daemon on this Mac or it does not run: no mesh traffic.
+        (None, None)
+            if matches!(
+                input.setup,
+                Setup::NotInstalled | Setup::NotRunning | Setup::UnsafeService
+            ) =>
+        {
+            ("Disconnected", false, false)
+        }
+        // Rayfish may run, but nothing could read it.
+        (None, None) => ("Status unknown", false, false),
+    };
+    SwitchRow {
+        title: SWITCH_TITLE.into(),
+        line: line.into(),
+        on,
+        enabled,
+        accessibility_label: SWITCH_ACCESSIBILITY_LABEL.into(),
+    }
+}
+
+fn status_section(input: &MenuInput, overview: Option<&Overview>) -> (Vec<Row>, SwitchRow) {
+    let mut rows = Vec::new();
+    let switch = switch_row(input, overview);
+    rows.push(Row {
+        id: SWITCH_ROW_ID.into(),
+        kind: RowKind::Check(switch.on),
+        label: switch.item_title(),
+        enabled: switch.enabled,
+        action: Some(Action::SetConnected(!switch.on)),
+        children: Vec::new(),
+        icon: None,
     });
     if let Some(e) = &input.toggle_error {
         rows.push(Row::info(
@@ -505,8 +649,7 @@ fn status_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
     }
 
     if input.engine == EngineState::Unknown {
-        rows.push(Row::info("state", "Starting…"));
-        return rows;
+        return (rows, switch);
     }
 
     let (line, step): (String, Option<(&str, OpenKind)>) = match &input.setup {
@@ -584,31 +727,83 @@ fn status_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
         ));
     }
 
-    if let Some(o) = overview {
-        if o.networks.is_empty() {
-            rows.push(Row::info("this-mac", "Not on a network yet"));
-        } else {
-            rows.push(this_mac_row(o));
-        }
-    }
-    rows
+    (rows, switch)
 }
 
-fn this_mac_row(o: &Overview) -> Row {
-    let host = o.my_hostname();
-    let first = &o.networks[0];
-    let label = format!(
-        "This Mac: {} — {}",
-        host.map_or_else(|| clean_name(&o.short_id), clean_name),
-        first.my_ipv6
-    );
-    let targets: Vec<(&str, Option<&str>, std::net::Ipv6Addr)> = o
+/// Which `<host>.<network>.ray` names the menu shows. Nothing is resolved:
+/// a name is shown when the name Rayfish reports for the machine on that
+/// network (one `Status` reading) is a valid label and no other machine on
+/// that network reports the same name, the rule Rayfish builds its Magic
+/// DNS table by. Rayfish fills its table from each network's
+/// roster: one name per member (Status reports the same roster name,
+/// rf:src/daemon/mesh/diagnostics.rs:626, and this node's own entry,
+/// :554-564 and :688), skips names that are not a valid label
+/// (rf:src/dns/mod.rs:177-181, `is_valid_hostname` = 1-63 of `a-z0-9-`, not
+/// starting or ending with `-`, rf:src/hostname.rs:116-125), and answers
+/// `<host>.<network>.ray` from the network's table
+/// (rf:src/dns/mod.rs:389-403, `.ray` = rf:src/lib.rs:10). The table holds
+/// one address per name, so a name two machines share on one network is
+/// never shown: it could answer for the other one.
+struct DnsNames {
+    /// (network, hostname) → how many machines (this one included) carry it.
+    count: HashMap<(String, String), usize>,
+}
+
+impl DnsNames {
+    fn of(o: &Overview) -> DnsNames {
+        let mut count: HashMap<(String, String), usize> = HashMap::new();
+        let mut add = |net: &str, host: Option<&str>| {
+            if let Some(h) = host {
+                *count.entry((net.to_owned(), h.to_owned())).or_default() += 1;
+            }
+        };
+        for n in &o.networks {
+            add(&n.name, n.my_hostname.as_deref());
+        }
+        for m in &o.machines {
+            for n in &m.networks {
+                add(&n.name, n.hostname.as_deref());
+            }
+        }
+        DnsNames { count }
+    }
+
+    /// `<host>.<network>.ray` when `host` is a valid label that only one
+    /// machine reports on `network`; else `None`.
+    fn name(&self, host: Option<&str>, network: &str) -> Option<String> {
+        let host = host?;
+        let unique = self
+            .count
+            .get(&(network.to_owned(), host.to_owned()))
+            .is_some_and(|c| *c == 1);
+        if unique {
+            mesh_name(host, network)
+        } else {
+            None
+        }
+    }
+}
+
+fn this_mac_row(o: &Overview, names: &DnsNames) -> Row {
+    let Some(first) = o.networks.first() else {
+        return Row::info("this-mac", "Not on a network yet");
+    };
+    let label = match names.name(first.my_hostname.as_deref(), &first.name) {
+        Some(name) => format!("This Mac: {name}"),
+        None => format!(
+            "This Mac: {} — {}",
+            o.my_hostname()
+                .map_or_else(|| clean_name(&o.short_id), clean_name),
+            first.my_ipv6
+        ),
+    };
+    let targets: Vec<(&str, Option<String>, std::net::Ipv6Addr)> = o
         .networks
         .iter()
         .map(|n| {
             (
                 n.name.as_str(),
-                n.my_hostname.as_deref().or(host),
+                names.name(n.my_hostname.as_deref(), &n.name),
                 n.my_ipv6,
             )
         })
@@ -616,18 +811,19 @@ fn this_mac_row(o: &Overview) -> Row {
     Row::submenu("this-mac", label, copy_rows("this-mac", &targets))
 }
 
-/// "Copy name" / "Copy IPv6 address" rows for each `(network, hostname,
-/// address)`; with more than one network each label names it.
-fn copy_rows(prefix: &str, targets: &[(&str, Option<&str>, std::net::Ipv6Addr)]) -> Vec<Row> {
+/// "Copy name" / "Copy IPv6 address" rows for each (network, `.ray` name
+/// from [`DnsNames`], address); with more than one network each label
+/// names it.
+fn copy_rows(prefix: &str, targets: &[(&str, Option<String>, std::net::Ipv6Addr)]) -> Vec<Row> {
     let many = targets.len() > 1;
     let mut rows = Vec::new();
-    for (i, (net, host, ip)) in targets.iter().enumerate() {
+    for (i, (net, name, ip)) in targets.iter().enumerate() {
         let on = if many {
             format!(" on {}", clean_name(net))
         } else {
             String::new()
         };
-        if let Some(name) = host.and_then(|h| mesh_name(h, net)) {
+        if let Some(name) = name.clone() {
             rows.push(Row::item(
                 format!("{prefix}/name/{i}"),
                 format!("Copy name{on}"),
@@ -643,7 +839,7 @@ fn copy_rows(prefix: &str, targets: &[(&str, Option<&str>, std::net::Ipv6Addr)])
     rows
 }
 
-/// `<host>.<network>.ray`, the Magic DNS name Rayfish answers
+/// `<host>.<network>.ray`, the form of Rayfish's Magic DNS names
 /// (rf:src/cli/gui.html:1097 builds it the same way; the resolver serves the
 /// `.ray` zone, rf:src/dns/mod.rs:257-270). `None` unless both parts pass
 /// Rayfish's own label rule ([`check_ray_label`]: 1-63 of `a-z0-9-`), so
@@ -658,7 +854,7 @@ pub fn copy_ipv6(ip: std::net::Ipv6Addr) -> String {
     ip.to_string()
 }
 
-fn device_section(o: &Overview, input: &MenuInput) -> Vec<Row> {
+fn device_section(o: &Overview, input: &MenuInput, names: &DnsNames) -> Vec<Row> {
     let mut rows = Vec::new();
 
     let pending = &o.pending_networks;
@@ -688,85 +884,285 @@ fn device_section(o: &Overview, input: &MenuInput) -> Vec<Row> {
     for m in &o.machines {
         *seen.entry(m.display_name().to_lowercase()).or_default() += 1;
     }
-    let shown = &o.machines[..o.machines.len().min(MAX_DEVICE_ROWS)];
-
-    // One section per network, in daemon order; a machine on several
-    // networks is listed once, under its first (`Machine::networks` keeps
-    // daemon order).
-    let mut placed = vec![false; shown.len()];
-    for (n, net) in o.networks.iter().enumerate() {
-        rows.push(Row::info(
-            format!("net/{n}"),
-            format!("Devices on {}", clean_name(&net.name)),
-        ));
-        let mut any = false;
-        for (i, m) in shown.iter().enumerate() {
-            if !placed[i] && m.networks.first().is_some_and(|f| f.name == net.name) {
-                placed[i] = true;
-                any = true;
-                rows.push(device_row(i, m, &seen));
-            }
-        }
-        if !any {
-            rows.push(Row::info(format!("net/{n}/empty"), "No other devices"));
-        }
-    }
-    // Machines whose first network is not in the list (not from Rayfish,
-    // but the view crossed a socket): still shown, never dropped silently.
-    if placed.iter().any(|p| !p) {
-        rows.push(Row::info("net/other", "Other devices"));
-        for (i, m) in shown.iter().enumerate() {
-            if !placed[i] {
-                rows.push(device_row(i, m, &seen));
-            }
-        }
-    }
-
-    let total = match &input.engine {
-        EngineState::Reachable(v) if v.truncated => v.total_machines.max(o.machines.len()),
-        _ => o.machines.len(),
+    let ctx = DeviceCtx {
+        seen: &seen,
+        names,
+        checks: &input.idle_checks,
     };
-    if total > shown.len() {
+
+    for group in device_groups(o) {
+        let prefix = group.prefix();
+        match group.network {
+            Some(n) => {
+                rows.push(Row::info(
+                    prefix.clone(),
+                    format!("Devices on {}", clean_name(&o.networks[n].name)),
+                ));
+                if group.listed.is_empty() {
+                    rows.push(Row::info(format!("{prefix}/empty"), "No other devices"));
+                }
+            }
+            // Machines whose first network is not in the list (not from
+            // Rayfish, but the view crossed a socket): still shown, never
+            // dropped silently.
+            None => rows.push(Row::info("net/other", "Other devices")),
+        }
+        group_rows(&mut rows, &prefix, &group.listed, &ctx);
+        if group.hidden > 0 {
+            rows.push(Row::info(
+                format!("{prefix}/more"),
+                format!("{} more devices — run `nestwork peers`", group.hidden),
+            ));
+        }
+    }
+
+    // The engine sent only part of the list.
+    if let EngineState::Reachable(v) = &input.engine
+        && v.truncated
+        && v.total_machines > o.machines.len()
+    {
         rows.push(Row::info(
             "more",
             format!(
                 "{} more devices — run `nestwork peers`",
-                total - shown.len()
+                v.total_machines - o.machines.len()
             ),
         ));
     }
     rows
 }
 
-fn device_row(i: usize, m: &Machine, seen: &HashMap<String, usize>) -> Row {
+/// The devices listed under one header: a network's (the machines whose
+/// first network it is: a machine on several networks is listed once, and
+/// `Machine::networks` keeps daemon order), or "Other devices".
+struct Group<'a> {
+    /// Index in `Overview::networks`; `None` for "Other devices".
+    network: Option<usize>,
+    /// The first [`MAX_GROUP_DEVICES`] of the group, in the overview's
+    /// order (by name).
+    listed: Vec<&'a Machine>,
+    /// Devices of the group past [`MAX_GROUP_DEVICES`].
+    hidden: usize,
+}
+
+impl<'a> Group<'a> {
+    fn of(network: Option<usize>, mut members: Vec<&'a Machine>) -> Self {
+        let hidden = members.len().saturating_sub(MAX_GROUP_DEVICES);
+        members.truncate(MAX_GROUP_DEVICES);
+        Group {
+            network,
+            listed: members,
+            hidden,
+        }
+    }
+
+    /// Row id prefix of the group's rows.
+    fn prefix(&self) -> String {
+        match self.network {
+            Some(n) => format!("net/{n}"),
+            None => "other".into(),
+        }
+    }
+}
+
+/// The menu's device groups, in daemon order of the networks; none when
+/// this Mac is on no network.
+fn device_groups(o: &Overview) -> Vec<Group<'_>> {
+    if o.networks.is_empty() {
+        return Vec::new();
+    }
+    let mut placed = vec![false; o.machines.len()];
+    let mut groups = Vec::new();
+    for (n, net) in o.networks.iter().enumerate() {
+        let mut members = Vec::new();
+        for (i, m) in o.machines.iter().enumerate() {
+            if !placed[i] && m.networks.first().is_some_and(|f| f.name == net.name) {
+                placed[i] = true;
+                members.push(m);
+            }
+        }
+        groups.push(Group::of(Some(n), members));
+    }
+    let others: Vec<&Machine> = o
+        .machines
+        .iter()
+        .zip(&placed)
+        .filter(|(_, p)| !**p)
+        .map(|(m, _)| m)
+        .collect();
+    if !others.is_empty() {
+        groups.push(Group::of(None, others));
+    }
+    groups
+}
+
+/// The idle devices the menu lists (Rayfish `Idle`: no live link, not
+/// checked by Rayfish), in menu order: what [`IdleChecks::due`] picks from
+/// when the menu opens.
+pub fn idle_devices(o: &Overview) -> Vec<&Machine> {
+    device_groups(o)
+        .into_iter()
+        .flat_map(|g| g.listed)
+        .filter(|m| m.state == Online::Unknown)
+        .collect()
+}
+
+struct DeviceCtx<'a> {
+    seen: &'a HashMap<String, usize>,
+    names: &'a DnsNames,
+    checks: &'a HashMap<String, IdleCheck>,
+}
+
+/// The rows of one group: the first [`TOP_DEVICE_ROWS`] of `listed`,
+/// Connected first, then by name; then, when it has more, "All devices (N)"
+/// with every one of them (N = `listed.len()`).
+fn group_rows(rows: &mut Vec<Row>, prefix: &str, listed: &[&Machine], ctx: &DeviceCtx<'_>) {
+    let mut top: Vec<&Machine> = listed.to_vec();
+    // Stable: the devices keep the overview's name order within each rank.
+    top.sort_by_key(|m| device_state(m, ctx.checks) != DeviceState::Connected);
+    for (k, m) in top.iter().take(TOP_DEVICE_ROWS).enumerate() {
+        rows.push(device_row(&format!("{prefix}/dev/{k}"), m, ctx));
+    }
+    if listed.len() > TOP_DEVICE_ROWS {
+        let all = format!("{prefix}/all");
+        let children = listed
+            .iter()
+            .enumerate()
+            .map(|(k, m)| device_row(&format!("{all}/{k}"), m, ctx))
+            .collect();
+        rows.push(Row::submenu(
+            all,
+            format!("All devices ({})", listed.len()),
+            children,
+        ));
+    }
+}
+
+/// What the menu says about a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceState {
+    /// Rayfish has a live link (`Active`), or it answered the menu's ping.
+    Connected,
+    /// Rayfish says `Offline`, or it did not answer the menu's ping.
+    NotConnected,
+    /// Idle in Rayfish; the menu's ping is running.
+    Checking,
+    /// Idle in Rayfish; no ping is running and no answer counts any more.
+    NotChecked,
+}
+
+impl DeviceState {
+    pub fn label(self) -> &'static str {
+        match self {
+            DeviceState::Connected => "Connected",
+            DeviceState::NotConnected => "Not connected",
+            DeviceState::Checking => "Checking…",
+            DeviceState::NotChecked => "Not checked",
+        }
+    }
+
+    pub fn dot(self) -> Dot {
+        match self {
+            DeviceState::Connected => Dot::Green,
+            DeviceState::NotConnected => Dot::Grey,
+            DeviceState::Checking | DeviceState::NotChecked => Dot::Ring,
+        }
+    }
+}
+
+/// Rayfish's state first; an idle device takes the menu's own check.
+pub fn device_state(m: &Machine, checks: &HashMap<String, IdleCheck>) -> DeviceState {
+    match m.state {
+        Online::Online => DeviceState::Connected,
+        Online::Offline => DeviceState::NotConnected,
+        Online::Unknown => match checks.get(&m.endpoint_id) {
+            Some(IdleCheck::Answered) => DeviceState::Connected,
+            Some(IdleCheck::NoAnswer) => DeviceState::NotConnected,
+            Some(IdleCheck::Running) => DeviceState::Checking,
+            None => DeviceState::NotChecked,
+        },
+    }
+}
+
+/// `<name> — <name>.<network>.ray — <state>` with a dot; the middle part
+/// only when [`DnsNames`] shows it. Submenu: what Rayfish
+/// says about the link, then the copy rows.
+fn device_row(id: &str, m: &Machine, ctx: &DeviceCtx<'_>) -> Row {
     let name = m.display_name();
-    let dup = seen.get(&name.to_lowercase()).copied().unwrap_or(0) > 1;
+    let dup = ctx.seen.get(&name.to_lowercase()).copied().unwrap_or(0) > 1;
     let name = if dup {
         format!("{name} ({})", clean_name(&m.short_id))
     } else {
         name
     };
-    let (dot, state) = match m.state {
-        Online::Online => (
-            "●",
-            match m.conn {
-                Some(Conn::Direct) => "direct",
-                Some(Conn::Relay) => "relay",
-                Some(Conn::Tor) => "tor",
-                Some(Conn::Unknown) | None => "online",
-            },
-        ),
-        Online::Unknown => ("◐", "idle"),
-        Online::Offline => ("○", "offline"),
+    let state = device_state(m, ctx.checks);
+    // The network the row is listed under: its first.
+    let dns = m
+        .networks
+        .first()
+        .and_then(|n| ctx.names.name(n.hostname.as_deref(), &n.name));
+    let label = match dns {
+        Some(dns) => format!("{name} — {dns} — {}", state.label()),
+        None => format!("{name} — {}", state.label()),
     };
-    let targets: Vec<(&str, Option<&str>, std::net::Ipv6Addr)> = m
+    let targets: Vec<(&str, Option<String>, std::net::Ipv6Addr)> = m
         .networks
         .iter()
-        .map(|n| (n.name.as_str(), m.hostname.as_deref(), n.ipv6))
+        .map(|n| {
+            (
+                n.name.as_str(),
+                ctx.names.name(n.hostname.as_deref(), &n.name),
+                n.ipv6,
+            )
+        })
         .collect();
-    let prefix = format!("dev/{i}");
-    let children = copy_rows(&prefix, &targets);
-    Row::submenu(prefix, format!("{dot} {name} — {state}"), children)
+    let mut children = vec![Row::info(format!("{id}/link"), link_line(m, state))];
+    children.extend(copy_rows(id, &targets));
+    let mut row = Row::submenu(id, label, children);
+    row.icon = Some(state.dot());
+    row
+}
+
+/// The submenu's first line, from the device's `state` ([`device_state`]):
+/// the link Rayfish reports, or what the menu's ping found. Rayfish's
+/// `Idle` and `Offline` both mean no live link.
+fn link_line(m: &Machine, state: DeviceState) -> String {
+    let rayfish_link = m.state == Online::Online;
+    match state {
+        // Connected without a live link in Rayfish: the ping's answer.
+        DeviceState::Connected if !rayfish_link => return "Answered a ping".into(),
+        // Not connected while Rayfish says idle: the ping found nothing.
+        DeviceState::NotConnected if m.state == Online::Unknown => {
+            return "No answer to a ping".into();
+        }
+        DeviceState::Connected => {}
+        DeviceState::NotConnected | DeviceState::Checking | DeviceState::NotChecked => {
+            return "No live link".into();
+        }
+    }
+    let kind = match m.conn {
+        Some(Conn::Direct) => "Direct link",
+        Some(Conn::Relay) => "Relayed link",
+        Some(Conn::Tor) => "Link over Tor",
+        Some(Conn::Unknown) | None => "Link type unknown",
+    };
+    match m.rtt_ms.and_then(rtt_text) {
+        Some(rtt) => format!("{kind}, {rtt} round trip"),
+        None => kind.into(),
+    }
+}
+
+/// `12 ms`, `<1 ms`; `None` for a value that is not a time (a daemon reply
+/// is input: NaN, negative, absurd).
+fn rtt_text(ms: f64) -> Option<String> {
+    if !ms.is_finite() || !(0.0..=600_000.0).contains(&ms) {
+        return None;
+    }
+    Some(if ms < 1.0 {
+        "<1 ms".into()
+    } else {
+        format!("{} ms", ms.round() as u64)
+    })
 }
 
 fn action_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
@@ -820,6 +1216,7 @@ fn footer_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
         enabled: login.is_some() && !input.login_busy,
         action: Some(Action::SetOpenAtLogin(login != Some(true))),
         children: Vec::new(),
+        icon: None,
     }];
     if let Some(e) = &input.login_error {
         rows.push(Row::info(
@@ -863,6 +1260,258 @@ fn clean_capped(s: &str, max: usize) -> String {
     let mut cut: String = cleaned.chars().take(max).collect();
     cut.push('…');
     cut
+}
+
+// ---------------------------------------------------------------------------
+// Idle checks
+// ---------------------------------------------------------------------------
+
+/// Where the menu's ping of one idle device stands (see [`IdleChecks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleCheck {
+    /// A ping runs or waits for its turn, and no earlier answer still
+    /// counts.
+    Running,
+    /// A reply came, less than [`IDLE_CHECK_VALID_FOR`] ago.
+    Answered,
+    /// No reply came (lost, refused or past [`IDLE_CHECK_TIMEOUT`]), less
+    /// than [`IDLE_CHECK_VALID_FOR`] ago.
+    NoAnswer,
+}
+
+/// The menu's own pings of idle devices (Rayfish `Idle`: no live link and
+/// nothing checked), and the order they run in. When the menu opens,
+/// nest-app calls [`IdleChecks::due`] and pings the machines it returns in
+/// the background; when a ping ends it reports with [`IdleChecks::record`]
+/// and pings the machines that returns. At most [`MAX_RUNNING_CHECKS`] run
+/// at a time; the others wait in line, oldest first. The menu shows
+/// [`IdleChecks::view`].
+#[derive(Debug, Clone, Default)]
+pub struct IdleChecks {
+    entries: HashMap<String, CheckEntry>,
+    /// Picked devices waiting for a free slot, oldest first.
+    waiting: VecDeque<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CheckEntry {
+    /// Picked for a ping then (the menu opened).
+    picked: Instant,
+    phase: Phase,
+    /// The latest answer: (replied, when).
+    result: Option<(bool, Instant)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// In line for a slot.
+    Waiting,
+    /// The ping started then and has not reported.
+    Running(Instant),
+    /// The ping reported.
+    Done,
+}
+
+impl CheckEntry {
+    /// Holds a slot: started, not reported, and not past its time limit
+    /// plus [`IDLE_CHECK_GRACE`] (a lost ping frees its slot then).
+    fn running(&self, now: Instant) -> bool {
+        match self.phase {
+            Phase::Running(started) => {
+                now.saturating_duration_since(started) < IDLE_CHECK_TIMEOUT + IDLE_CHECK_GRACE
+            }
+            Phase::Waiting | Phase::Done => false,
+        }
+    }
+}
+
+/// Entries picked longer ago than this are dropped (devices that left the
+/// list).
+const IDLE_CHECK_FORGET: Duration = Duration::from_secs(600);
+
+impl IdleChecks {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The menu opened at `now`: picks the idle devices `o` lists
+    /// ([`idle_devices`]) that are due, each at most once per
+    /// [`IDLE_CHECK_EVERY`], and returns the ones to ping now.
+    pub fn due(&mut self, o: &Overview, now: Instant) -> Vec<Machine> {
+        let ids: Vec<String> = idle_devices(o)
+            .into_iter()
+            .map(|m| m.endpoint_id.clone())
+            .collect();
+        let start = self.due_ids(&ids, now);
+        self.machines_for(start, Some(o), now)
+    }
+
+    /// The ping of `id` ended at `now`: `replied` as [`idle_check_replied`]
+    /// decided. Returns the machines to ping next, taken from `o` (the
+    /// newest reading).
+    pub fn record(
+        &mut self,
+        id: &str,
+        replied: bool,
+        o: Option<&Overview>,
+        now: Instant,
+    ) -> Vec<Machine> {
+        let start = self.record_id(id, replied, now);
+        self.machines_for(start, o, now)
+    }
+
+    /// Every device with a ping running or waiting, or an answer that
+    /// still counts.
+    pub fn view(&self, now: Instant) -> HashMap<String, IdleCheck> {
+        self.entries
+            .iter()
+            .filter_map(|(id, e)| {
+                let valid = e
+                    .result
+                    .filter(|(_, at)| now.saturating_duration_since(*at) < IDLE_CHECK_VALID_FOR);
+                let state = match valid {
+                    Some((true, _)) => IdleCheck::Answered,
+                    Some((false, _)) => IdleCheck::NoAnswer,
+                    None if e.phase == Phase::Waiting || e.running(now) => IdleCheck::Running,
+                    None => return None,
+                };
+                Some((id.clone(), state))
+            })
+            .collect()
+    }
+
+    /// Of `ids`, puts the due ones in line (marked picked at `now`) and
+    /// returns the ids to start now.
+    fn due_ids(&mut self, ids: &[String], now: Instant) -> Vec<String> {
+        self.entries
+            .retain(|_, e| now.saturating_duration_since(e.picked) < IDLE_CHECK_FORGET);
+        for id in ids {
+            let skip = self.entries.get(id).is_some_and(|e| {
+                e.phase == Phase::Waiting
+                    || e.running(now)
+                    || now.saturating_duration_since(e.picked) < IDLE_CHECK_EVERY
+            });
+            if skip {
+                continue;
+            }
+            let result = self.entries.get(id).and_then(|e| e.result);
+            self.entries.insert(
+                id.clone(),
+                CheckEntry {
+                    picked: now,
+                    phase: Phase::Waiting,
+                    result,
+                },
+            );
+            self.waiting.push_back(id.clone());
+        }
+        self.start_next(now)
+    }
+
+    /// The ping of `id` ended; returns the ids to start now. A report for a
+    /// device whose ping is not running is ignored.
+    fn record_id(&mut self, id: &str, replied: bool, now: Instant) -> Vec<String> {
+        if let Some(e) = self.entries.get_mut(id)
+            && matches!(e.phase, Phase::Running(_))
+        {
+            e.phase = Phase::Done;
+            e.result = Some((replied, now));
+        }
+        self.start_next(now)
+    }
+
+    /// Fills the free slots from the line: the ids started at `now`.
+    fn start_next(&mut self, now: Instant) -> Vec<String> {
+        let running = self.entries.values().filter(|e| e.running(now)).count();
+        let mut free = MAX_RUNNING_CHECKS.saturating_sub(running);
+        let mut out = Vec::new();
+        while free > 0 {
+            let Some(id) = self.waiting.pop_front() else {
+                break;
+            };
+            if let Some(e) = self.entries.get_mut(&id)
+                && e.phase == Phase::Waiting
+            {
+                e.phase = Phase::Running(now);
+                out.push(id);
+                free -= 1;
+            }
+        }
+        out
+    }
+
+    /// The machines for the started `ids`: each must still be an idle
+    /// device `o` lists. One that is not (it left the list, or Rayfish now
+    /// reports its state) is dropped without a result, and its slot goes
+    /// to the next in line.
+    fn machines_for(
+        &mut self,
+        ids: Vec<String>,
+        o: Option<&Overview>,
+        now: Instant,
+    ) -> Vec<Machine> {
+        let idle = o.map(idle_devices).unwrap_or_default();
+        let mut ids: VecDeque<String> = ids.into();
+        let mut out = Vec::new();
+        while let Some(id) = ids.pop_front() {
+            match idle.iter().find(|m| m.endpoint_id == id) {
+                Some(m) => out.push((*m).clone()),
+                None => {
+                    self.entries.remove(&id);
+                    ids.extend(self.start_next(now));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// What counts as an answer to an idle check: the `Ping` request finished
+/// in time (`report` is `Some`) and at least one probe got a reply. An
+/// error or the time limit (`None`) is no answer.
+pub fn idle_check_replied(report: Option<&PingReport>) -> bool {
+    report.is_some_and(|r| r.received() > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Dot images
+// ---------------------------------------------------------------------------
+
+/// Side of a dot image in pixels. muda draws a menu item image 18 points
+/// high (muda-0.20.0 src/platform_impl/macos/mod.rs:1029, icon.rs:41-60), so
+/// 36 px is sharp on a Retina screen.
+pub const DOT_IMAGE_PX: u32 = 36;
+
+/// RGBA pixels (row by row, [`DOT_IMAGE_PX`] square) of `dot`: a circle 16
+/// px across in the middle, edges smoothed; the rest transparent.
+pub fn dot_rgba(dot: Dot) -> Vec<u8> {
+    // systemGreen / systemGray (light appearance).
+    let (r, g, b) = match dot {
+        Dot::Green => (0x34, 0xc7, 0x59),
+        Dot::Grey | Dot::Ring => (0x8e, 0x8e, 0x93),
+    };
+    let size = DOT_IMAGE_PX as usize;
+    let center = DOT_IMAGE_PX as f64 / 2.0;
+    let outer = 8.0;
+    let inner = if dot == Dot::Ring { 5.5 } else { 0.0 };
+    let mut px = Vec::with_capacity(size * size * 4);
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f64 + 0.5 - center;
+            let dy = y as f64 + 0.5 - center;
+            let d = (dx * dx + dy * dy).sqrt();
+            // Coverage of the pixel by the disc (or ring), 0..=1.
+            let out_cover = (outer + 0.5 - d).clamp(0.0, 1.0);
+            let in_cover = if inner > 0.0 {
+                (inner + 0.5 - d).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let a = ((out_cover - in_cover).max(0.0) * 255.0).round() as u8;
+            px.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    px
 }
 
 // ---------------------------------------------------------------------------
