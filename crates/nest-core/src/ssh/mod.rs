@@ -468,6 +468,7 @@ mod tests {
                 name: "home".into(),
                 ipv6: ip,
                 is_coordinator: false,
+                hostname: None,
             }],
             state: Online::Online,
             conn: None,

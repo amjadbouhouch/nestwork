@@ -347,6 +347,7 @@ mod tests {
                     name: (*n).into(),
                     ipv6: Ipv6Addr::LOCALHOST,
                     is_coordinator: false,
+                    hostname: None,
                 })
                 .collect(),
             state: Online::Online,

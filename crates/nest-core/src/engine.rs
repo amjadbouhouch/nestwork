@@ -1409,6 +1409,7 @@ mod tests {
                     name: format!("net{n}"),
                     ipv6: Ipv6Addr::new(0xfd00, 0, 0, 0, 0, n as u16, 0, i as u16),
                     is_coordinator: false,
+                    hostname: None,
                 })
                 .collect(),
             state: Online::Online,

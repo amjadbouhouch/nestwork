@@ -36,6 +36,7 @@ fn machine(seed: u8, host: &str, nets: &[(&str, bool)]) -> Machine {
                 name: (*name).into(),
                 ipv6: Ipv6Addr::LOCALHOST,
                 is_coordinator: *coord,
+                hostname: None,
             })
             .collect(),
         state: Online::Online,

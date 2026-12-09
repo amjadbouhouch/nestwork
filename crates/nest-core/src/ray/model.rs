@@ -118,6 +118,12 @@ pub struct MachineNetwork {
     pub ipv6: Ipv6Addr,
     /// The machine holds this network's key.
     pub is_coordinator: bool,
+    /// The name this network's roster gives the machine (cleaned), if any:
+    /// Rayfish names a peer per network (`alice` on one, `alice-1` on
+    /// another after a clash, rf:src/hostname.rs:127-158), and Magic DNS
+    /// answers `<this>.<network>.ray` (rf:src/daemon/mesh/reconverge.rs:810-818).
+    #[serde(default)]
+    pub hostname: Option<String>,
 }
 
 /// One peer machine, merged across every network it shares with us.
@@ -333,6 +339,7 @@ pub fn machines(networks: &[NetworkStatus]) -> Vec<Machine> {
                 name: net_name.clone(),
                 ipv6: p.ipv6,
                 is_coordinator: p.is_coordinator,
+                hostname: hostname(p),
             };
             match out.iter_mut().find(|m| m.endpoint_id == id) {
                 Some(m) => merge(m, p, entry),
@@ -646,6 +653,7 @@ mod tests {
                 name: "home".into(),
                 ipv6: "fd00::1".parse().unwrap(),
                 is_coordinator: false,
+                hostname: None,
             }],
             state: Online::Online,
             conn: None,
