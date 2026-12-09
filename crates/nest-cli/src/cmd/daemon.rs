@@ -33,8 +33,10 @@ pub async fn run(_args: Args) -> anyhow::Result<ExitCode> {
     );
     let paths = Paths::from_env()?;
     // The IPv4 bridge runs on Windows only (Rayfish bridges elsewhere).
+    // The OS answer (M-R5) runs everywhere.
     let config = EngineConfig {
         ipv4_bridge: true,
+        device_os: true,
         ..EngineConfig::new(paths.clone(), RayClient::from_env())
     };
     let handle = Engine::start(config).await?;

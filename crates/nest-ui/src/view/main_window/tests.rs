@@ -880,3 +880,66 @@ fn copy_kind_comes_from_name_or_ipv6_only() {
         assert!(kind(bad).is_err(), "{bad:?}");
     }
 }
+
+// -- device OS (M-R5) ---------------------------------------------------------
+
+#[test]
+fn each_device_shows_the_os_its_nestwork_reported_and_nothing_else() {
+    use nest_core::services::device_os::DeviceOs;
+    let o = home();
+    let ids: Vec<String> = o.machines.iter().map(|m| m.endpoint_id.clone()).collect();
+    let mut i = reachable(o);
+    if let EngineState::Reachable(v) = &mut i.engine {
+        v.peer_os = [
+            (ids[0].clone(), DeviceOs::Windows),
+            (ids[1].clone(), DeviceOs::Linux),
+            (ids[2].clone(), DeviceOs::Unknown),
+        ]
+        .into_iter()
+        .collect();
+    }
+    let view = build(&i);
+    let d = |k: &str| view.device(k).unwrap();
+    assert_eq!(d(&ids[0]).os.as_deref(), Some("Windows"));
+    assert_eq!(d(&ids[0]).system.as_deref(), Some("System: Windows"));
+    assert_eq!(d(&ids[1]).os.as_deref(), Some("Linux"));
+    // A word this build does not know, and no answer: blank.
+    assert_eq!(d(&ids[2]).os, None);
+    assert_eq!(d(&ids[2]).system, None);
+    assert_eq!(d(&ids[3]).os, None);
+
+    // This computer: this build's OS.
+    let me = view.this_device.as_ref().unwrap();
+    assert_eq!(me.os, os_word(Some(DeviceOs::current())));
+    assert!(me.os.is_some());
+    assert_eq!(
+        me.system.as_deref().map(|s| s.starts_with("System: ")),
+        Some(true)
+    );
+}
+
+#[test]
+fn without_the_engine_no_peer_os_is_shown() {
+    let view = build(&input(EngineState::Unreachable {
+        fallback: Ok(home()),
+    }));
+    assert!(
+        view.groups[0]
+            .devices
+            .iter()
+            .all(|d| d.os.is_none() && d.system.is_none())
+    );
+}
+
+#[test]
+fn os_words_and_lines() {
+    use nest_core::services::device_os::DeviceOs;
+    assert_eq!(os_word(Some(DeviceOs::Macos)).as_deref(), Some("macOS"));
+    assert_eq!(os_word(Some(DeviceOs::Other)).as_deref(), Some("Other"));
+    assert_eq!(os_word(None), None);
+    assert_eq!(
+        system_line(Some(DeviceOs::Macos)).as_deref(),
+        Some("System: macOS")
+    );
+    assert_eq!(system_line(Some(DeviceOs::Unknown)), None);
+}

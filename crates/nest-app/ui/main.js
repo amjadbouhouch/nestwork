@@ -97,7 +97,11 @@
     const text = el('span', 'item-text');
     text.append(el('span', 'item-name', d.name));
     const sub = d.ray_name || (d.addresses.length ? d.addresses[0].ipv6 : d.short_id);
-    text.append(el('span', 'item-sub', sub));
+    const subLine = el('span', 'item-sub');
+    // The OS its Nestwork reported (M-R5); nothing when it did not answer.
+    if (d.os) subLine.append(el('span', 'item-os', d.os), document.createTextNode(' · '));
+    subLine.append(document.createTextNode(sub));
+    text.append(subLine);
     b.append(text, el('span', 'item-state', d.state));
     b.addEventListener('click', function () {
       selected = d.key;
@@ -252,6 +256,7 @@
     const h = el('h1');
     h.append(el('span', 'dot ' + d.dot), el('span', null, d.name));
     box.append(h, el('p', 'state', d.state));
+    if (d.system) box.append(el('p', 'state', d.system));
 
     if (d.addresses.length) {
       box.append(el('h2', null, 'Addresses'), addresses(d));

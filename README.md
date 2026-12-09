@@ -55,6 +55,18 @@ Downloads gets no Gatekeeper or SmartScreen warning: accept files only from peop
 Sending needs Rayfish operator rights, like `ray send`; on Windows Rayfish takes files up to
 4 GiB.
 
+## Each device's operating system
+
+The app window shows each device's operating system (macOS, Windows, Linux or Other) next to its
+name and as `System: …` in its details, as reported by that device's Nestwork engine. Every engine
+answers this one question on its own mesh addresses, TCP port 47318, and asks each device when
+Rayfish shows it connected (at most once a minute per device). The answer is shown as given, not
+checked. A device shows no OS when it runs no Nestwork engine or an older one, when its network
+is not open to this machine (docs/lan-access.md), when either machine is on standby, when a
+firewall on that device blocks the port, or after any error; Nestwork never guesses it. On macOS,
+if you turned on the application firewall, macOS may ask once whether the Nestwork engine may
+accept incoming connections: allow it for other devices to see this Mac's OS.
+
 ## Install
 
 macOS and Linux, for your user (no sudo):

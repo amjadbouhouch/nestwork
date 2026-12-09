@@ -103,6 +103,8 @@ Peers, names, online state (`rf:ray-proto/src/ipc.rs:1419-1730`):
 
 **Why this transport:** no new listener on the mesh, no extra firewall rule, no operator rights, reuses Rayfish's peer authorization and encryption, and works the same in tests (the testkit SSH server implements `direct-streamlocal` to a temp socket). Remote socket path: `<remote home>/.nestwork/run/link.sock`; remote home learned once via SFTP `canonicalize(".")` and cached.
 
+**Device OS (orchestrator decision M-R5):** the one exception to "no new listener on the mesh". Mesh SSH is often off on Windows peers, so the OS word (shown in the app window) does not ride nest-link: every engine listens on its own mesh addresses only (`200::/7`, none on standby), TCP 47318, accepts mesh addresses only, reads at most 32 bytes in 2 s, answers only the exact line `nestwork-os/1\n` with one of `macos`/`windows`/`linux`/`other` and closes (4 connections at once). It carries no key, name or user data, is display-only (not signed), and is reached only where Rayfish's firewall (and Windows Firewall's `Nestwork-Mesh-In` rule) lets the asker in. Engines ask connected peers at most once a minute each, 2 at a time. Code: `nest-core/src/services/device_os.rs`.
+
 **Local control boundary:** `nest daemon` (foreground engine for v1; launchd/systemd install is out of scope) owns clipboard watch + link server. The CLI talks to it over `~/.nestwork/run/control.sock`:
 - dir `~/.nestwork/run` created 0700, refused if it is a symlink or owned by another uid; socket 0600;
 - **every connection: `peer_cred().uid() == getuid()`**, else close without reading;

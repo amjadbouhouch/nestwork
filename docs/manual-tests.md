@@ -949,6 +949,30 @@ about. On `win2` the same checks are 22.22-22.25.
   Expect: wherever `win2` shows the name (`nestwork.exe files`, the Files page, the Transfers
   rows on both sides) it reads `evil?[31mred.txt`, never coloured text. Delete the file after.
 
+### Device OS (`mac` ↔ `win2`, both on `home`; M-R5)
+
+The OS comes from each device's Nestwork engine, on its mesh addresses, TCP port 47318
+(README "Each device's operating system"). Both run this build's engine.
+
+- [ ] **19.44 Mac sees the PC's OS.**
+  Do: open `home` both ways (`nestwork open home` on `mac` and on `win2`, docs/lan-access.md), make
+  sure `win2` shows `Connected` in `mac`'s window (Ping it once if it is `Not checked`), wait up to
+  a minute.
+  Expect: in `mac`'s window, `win2`'s list row reads `Windows · <its .ray name or address>` and its
+  details have `System: Windows` under the state; `This Mac` shows `macOS` and `System: macOS`. On
+  `win2`'s window: `mac` shows `macOS`, `This PC` shows `Windows`. `nestwork services` on either
+  machine does not list port 47318.
+- [ ] **19.45 Blank on standby.**
+  Do: on `mac`, `ray down`; reopen the window. Expect: no device shows an OS (only `This Mac`).
+  `ray up`: once `win2` is `Connected` again, its OS comes back within a minute or so.
+  Do: `ray down` on `win2`. Expect: once `mac` shows `win2` `Not connected`, its OS line goes
+  away within about a minute; back after `ray up` there and a reconnect.
+- [ ] **19.46 Blank without Nestwork, closed network, firewall.**
+  Do: a device on `home` that runs Rayfish but no Nestwork engine (or an older one). Expect: it
+  never shows an OS, also when `Connected`. Close `home` on `win2` (`nestwork close home`) and
+  restart `mac`'s engine: `win2` shows no OS. Expect the same when `win2`'s Windows Firewall blocks
+  the port (the `Nestwork-Mesh-In` rule removed).
+
 ## 20. Open networks (LAN access)
 
 Checks for [lan-access.md](lan-access.md). Machines: `mac`, `linux` and `win` (Windows 11, with
