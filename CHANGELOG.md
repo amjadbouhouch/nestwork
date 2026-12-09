@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-09
+
 ### Fixed
 - `nestwork join` accepts an invite code piped from Windows PowerShell 5.1, which can put an
   invisible byte order mark (BOM) in front of it; before, the code was refused as "unexpected
