@@ -10,7 +10,8 @@
 //! path are repaired in the background (`agents.rs`: LaunchAgents;
 //! `agents_windows.rs`: the Run value). On Windows the app then starts the
 //! engine when it does not answer (`engine_host.rs`); `--autostart` is how
-//! the Run value starts the app at sign-in.
+//! the Run value starts the app at sign-in. App errors go to stderr and,
+//! on Windows, to `app.log` (`logs.rs`).
 //!
 //! Windows: a GUI-subsystem exe (no console window at sign-in). Output of
 //! `--help`/`--version` reaches a pipe or file it is redirected to, not the
@@ -35,6 +36,8 @@ mod engine_host;
 mod headless;
 #[cfg(tray_app)]
 mod live;
+#[cfg(tray_app)]
+mod logs;
 #[cfg(target_os = "macos")]
 mod menu_switch;
 #[cfg(target_os = "macos")]
@@ -148,7 +151,7 @@ fn run_app() -> ExitCode {
     let paths = match nest_core::Paths::from_env() {
         Ok(paths) => paths,
         Err(e) => {
-            eprintln!("Nestwork: {e}");
+            logs::error(e);
             return ExitCode::from(exit::FAILURE);
         }
     };
@@ -159,7 +162,7 @@ fn run_app() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            eprintln!("Nestwork: {e}");
+            logs::error(e);
             return ExitCode::from(exit::FAILURE);
         }
     };
@@ -176,14 +179,14 @@ fn run_app() -> ExitCode {
             tray::create(app.handle(), &paths)?;
             // Windows: the app hosts the engine (X-WA1).
             #[cfg(windows)]
-            engine_host::start(app.handle(), &paths);
+            engine_host::start(&paths);
             Ok(())
         })
         .build(tauri::generate_context!())
     {
         Ok(app) => app,
         Err(e) => {
-            eprintln!("Nestwork: cannot start the app: {e}");
+            logs::error(format_args!("cannot start the app: {e}"));
             return ExitCode::from(exit::FAILURE);
         }
     };

@@ -14,12 +14,13 @@
 //!   refuses the second (it exits 0 with "already running").
 //! - Its stdout and stderr go to `%LOCALAPPDATA%\Nestwork\Logs\engine.log`
 //!   (moved to `engine.log.1` at 1 MiB when an engine starts); ids and paths
-//!   only (`headless.rs`).
+//!   only (`headless.rs`). It runs in the app's own folder (not the folder
+//!   the app was started from, which it would keep busy). A start that
+//!   fails is reported to `app.log` (`logs.rs`).
 //! - "Restart engine" ([`restart`]) starts one at once and waits up to
 //!   15 s for it to answer; an engine that answers is never stopped (the
 //!   row shows only while the engine does not answer).
 
-use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,9 @@ use nest_core::control::client::ControlClient;
 use nest_ui::agents::windows::{
     self as pure, ENGINE_ARG, ENGINE_CHECK_EVERY, ENGINE_START_WAIT, EngineRestarts,
 };
-use tauri::{AppHandle, Runtime};
+
+use crate::logs::{self, open_log};
+use crate::tray::lock;
 
 /// Process creation flags (Win32 `CreateProcess`): no console window, a
 /// process group of its own (Ctrl-C in a console that started the app does
@@ -55,31 +58,22 @@ struct Host {
 
 static HOST: OnceLock<Host> = OnceLock::new();
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The engine log's path: `%LOCALAPPDATA%\Nestwork\Logs\engine.log`.
-pub fn engine_log() -> Option<PathBuf> {
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    base.is_absolute()
-        .then(|| pure::engine_log(&pure::log_dir(&base)))
-}
-
 /// Start hosting: check the engine now and every [`ENGINE_CHECK_EVERY`],
 /// starting it when it does not answer. Called once, from the setup hook.
-pub fn start<R: Runtime>(_app: &AppHandle<R>, paths: &Paths) {
+pub fn start(paths: &Paths) {
     let exe = match crate::agents::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
-            eprintln!("Nestwork: cannot find this app to start the engine: {e}");
+            logs::error(format_args!(
+                "cannot find this app to start the engine: {e}"
+            ));
             return;
         }
     };
     let host = Host {
         paths: paths.clone(),
         exe,
-        log: engine_log(),
+        log: logs::engine_log(),
         restarts: Mutex::new(EngineRestarts::new()),
     };
     if HOST.set(host).is_err() {
@@ -100,10 +94,19 @@ pub fn start<R: Runtime>(_app: &AppHandle<R>, paths: &Paths) {
                 }
             };
             if start {
-                match tokio::task::spawn_blocking(|| spawn_engine(HOST.get()?).ok()).await {
+                let started = tokio::task::spawn_blocking(|| match HOST.get() {
+                    Some(host) => spawn_engine(host),
+                    None => Err(io::Error::other("the app is not hosting the engine")),
+                })
+                .await
+                .unwrap_or_else(|e| Err(io::Error::other(e)));
+                match started {
                     // Not waited for: the engine runs on its own.
-                    Ok(Some(child)) => drop(child),
-                    _ => eprintln!("Nestwork: cannot start the engine"),
+                    Ok(child) => drop(child),
+                    Err(e) => logs::error(format_args!(
+                        "cannot start the engine ({}): {e}",
+                        host.exe.display()
+                    )),
                 }
             }
             tokio::time::sleep(ENGINE_CHECK_EVERY).await;
@@ -120,18 +123,6 @@ async fn answers(client: &ControlClient) -> bool {
     )
 }
 
-/// Open the engine log for appending, moving a full one aside first.
-fn open_log(log: &Path) -> io::Result<File> {
-    if let Some(dir) = log.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    if fs::metadata(log).is_ok_and(|m| pure::rotate_log(m.len())) {
-        // Best effort: a failed move only means the log keeps growing.
-        let _ = fs::rename(log, pure::previous_log(log));
-    }
-    OpenOptions::new().create(true).append(true).open(log)
-}
-
 /// The child's stdout and stderr: the log (appended), or nothing.
 fn log_stdio(log: Option<&Path>) -> (Stdio, Stdio) {
     let Some(log) = log else {
@@ -140,19 +131,24 @@ fn log_stdio(log: Option<&Path>) -> (Stdio, Stdio) {
     match open_log(log).and_then(|f| Ok((f.try_clone()?, f))) {
         Ok((out, err)) => (out.into(), err.into()),
         Err(e) => {
-            eprintln!("Nestwork: cannot open {}: {e}", log.display());
+            logs::error(format_args!("cannot open {}: {e}", log.display()));
             (Stdio::null(), Stdio::null())
         }
     }
 }
 
-/// Start `exe args` on its own (module docs), output to `log`. Blocking
-/// (file opens).
+/// Start `exe args` on its own (module docs), output to `log`, in `exe`'s
+/// folder. Blocking (file opens).
 fn spawn_detached(exe: &Path, args: &[&str], log: Option<&Path>) -> io::Result<Child> {
+    let dir = exe
+        .parent()
+        .filter(|d| d.is_absolute())
+        .ok_or_else(|| io::Error::other(format!("no folder for {}", exe.display())))?;
     let command = |flags: u32| {
         let (out, err) = log_stdio(log);
         let mut c = Command::new(exe);
         c.args(args)
+            .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
@@ -189,7 +185,11 @@ pub fn restart() -> Result<(), String> {
         return Ok(());
     }
     lock(&host.restarts).start_now(Instant::now());
-    let mut child = spawn_engine(host).map_err(|e| format!("cannot start the engine: {e}"))?;
+    let mut child = spawn_engine(host).map_err(|e| {
+        let line = format!("cannot start the engine: {e}");
+        logs::error(&line);
+        line
+    })?;
     let log = host.log.clone().unwrap_or_else(|| PathBuf::from("(none)"));
     let deadline = Instant::now() + ENGINE_START_WAIT;
     loop {
@@ -213,6 +213,8 @@ pub fn restart() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn cmd_exe() -> PathBuf {
@@ -259,23 +261,27 @@ mod tests {
         assert!(text.contains("third") && !text.contains('x'), "{text:?}");
     }
 
+    /// The child runs in the exe's folder, whatever folder started the app.
+    #[test]
+    fn detached_child_runs_in_the_exe_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("cd.log");
+        let exe = cmd_exe();
+        let child = spawn_detached(&exe, &["/d", "/c", "cd"], Some(&log)).unwrap();
+        assert!(wait(child).success());
+        let text = fs::read_to_string(&log).unwrap();
+        let dir = exe.parent().unwrap().to_str().unwrap();
+        assert!(
+            text.trim().eq_ignore_ascii_case(dir.trim_end_matches('\\')),
+            "{text:?} vs {dir:?}"
+        );
+        // A bare name has no folder: refused, not started from ours.
+        assert!(spawn_detached(Path::new("cmd.exe"), &["/d", "/c", "exit"], None).is_err());
+    }
+
     #[test]
     fn without_a_log_the_output_is_dropped() {
         let child = spawn_detached(&cmd_exe(), &["/d", "/c", "exit", "3"], None).unwrap();
         assert_eq!(wait(child).code(), Some(3));
-    }
-
-    #[test]
-    fn engine_log_is_under_local_app_data() {
-        // The test process's own LOCALAPPDATA (read only).
-        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-            let log = engine_log().unwrap();
-            assert!(log.starts_with(base), "{}", log.display());
-            assert!(
-                log.ends_with(r"Nestwork\Logs\engine.log"),
-                "{}",
-                log.display()
-            );
-        }
     }
 }

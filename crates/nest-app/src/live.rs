@@ -73,7 +73,7 @@ impl Sources {
     pub fn new(paths: &Paths, owner: SocketOwner) -> Self {
         let ray = RayClient::from_env();
         // Windows: no uid; the probe paths are not used there (local_facts).
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
         let uid = rustix::process::getuid().as_raw();
         #[cfg(windows)]
         let uid = 0;

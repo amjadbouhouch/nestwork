@@ -136,7 +136,7 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, kind: OpenKind) {
         MenuTarget::OpenRayfishApp => {
             std::thread::spawn(|| {
                 if let Err(e) = open_rayfish_app() {
-                    eprintln!("Nestwork: {e}");
+                    crate::logs::error(e);
                 }
             });
         }
@@ -175,11 +175,11 @@ fn show_window<R: Runtime>(app: &AppHandle<R>, entry: Entry) {
         }
         Err(e) => {
             core.closed(entry);
-            eprintln!(
-                "Nestwork: cannot open the {} window: {}",
+            crate::logs::error(format_args!(
+                "cannot open the {} window: {}",
                 entry.label(),
                 clean_message(&e.to_string())
-            );
+            ));
         }
     }
 }

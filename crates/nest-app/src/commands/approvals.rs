@@ -34,7 +34,7 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>) {
         let paths = match Paths::from_env() {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("Nestwork: cannot open Approvals: {e}");
+                crate::logs::error(format_args!("cannot open Approvals: {e}"));
                 return;
             }
         };
@@ -56,7 +56,7 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>) {
         Ok(w) => {
             let _ = w.set_focus();
         }
-        Err(e) => eprintln!("Nestwork: cannot open the Approvals window: {e}"),
+        Err(e) => crate::logs::error(format_args!("cannot open the Approvals window: {e}")),
     }
 }
 

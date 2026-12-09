@@ -22,12 +22,15 @@ use nest_testkit::homes::TempHome;
 
 const BIN: &str = env!("CARGO_BIN_EXE_nestwork-app");
 
-/// The binary for `home`, with a Rayfish pipe nothing serves (env set on
-/// the child only).
+/// The binary for `home`, with a Rayfish pipe nothing serves and its logs
+/// (`%LOCALAPPDATA%\Nestwork\Logs`) inside `home`, never the user's (env set
+/// on the child only; a relative `home` gives a relative `LOCALAPPDATA`,
+/// which the app ignores).
 fn command(home: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.args(args)
         .env(NEST_HOME_ENV, home)
+        .env("LOCALAPPDATA", home.join("LocalAppData"))
         .env(
             NEST_RAY_SOCKET_ENV,
             format!(r"\\.\pipe\nestwork-test-no-rayfish-{}", std::process::id()),
@@ -167,6 +170,22 @@ fn unusable_home_fails_with_exit_1_before_any_window() {
         assert!(stderr(&out).contains("absolute"), "{out:?}");
     }
     assert_eq!(entries(t.root()), 0);
+
+    // The tray app has no console: the same line also goes to its log.
+    let local = t.root().join("LocalAppData");
+    let out = wait(
+        command(Path::new(r"relative\nest"), &[])
+            .env("LOCALAPPDATA", &local)
+            .spawn()
+            .unwrap(),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let log = std::fs::read_to_string(local.join(r"Nestwork\Logs\app.log")).unwrap();
+    assert!(
+        log.starts_with("Nestwork: ") && log.contains("absolute"),
+        "{log:?}"
+    );
 }
 
 /// The engine the app starts: it serves its pipe; killed (as at sign-out),

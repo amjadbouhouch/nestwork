@@ -58,7 +58,7 @@ pub async fn read_open_at_login() -> Option<bool> {
     tokio::task::spawn_blocking(|| {
         Agents::for_user()
             .and_then(|a| a.open_at_login())
-            .map_err(|e| eprintln!("Nestwork: cannot read Open at login: {e}"))
+            .map_err(|e| crate::logs::error(format_args!("cannot read Open at login: {e}")))
             .ok()
     })
     .await

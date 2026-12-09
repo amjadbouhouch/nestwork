@@ -250,7 +250,7 @@ fn webview_missing() -> bool {
     false
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -367,7 +367,7 @@ fn refresh<R: Runtime>(app: &AppHandle<R>) {
             )
         };
         if let Err(e) = show(&handle, model) {
-            eprintln!("Nestwork: cannot update the menu: {e}");
+            crate::logs::error(format_args!("cannot update the menu: {e}"));
         }
     });
 }
@@ -539,7 +539,7 @@ fn on_click<R: Runtime>(app: &AppHandle<R>, id: &str) {
         Some(Action::Copy(text)) => {
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = actions::copy_text(text).await {
-                    eprintln!("Nestwork: {e}");
+                    crate::logs::error(e);
                 }
             });
         }

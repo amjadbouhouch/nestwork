@@ -26,6 +26,8 @@ use nest_ui::agents::windows::{
 };
 use windows_registry::{CURRENT_USER, Key, Type};
 
+use crate::logs;
+
 /// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`: no such key or value.
 const NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
 
@@ -76,10 +78,11 @@ fn registry(what: &'static str) -> impl FnOnce(windows_registry::Result<()>) -> 
     }
 }
 
-/// This executable, as Windows names it (no `\\?\` prefix: what the Run
-/// value names must be what Explorer can start).
+/// This executable, without a `\\?\` prefix (`\\?\C:\…` becomes `C:\…`):
+/// what the Run value names must be a plain path on a drive. A share or
+/// device path stays as it is, and `run_command` refuses it.
 pub fn current_exe() -> io::Result<PathBuf> {
-    std::env::current_exe()
+    std::env::current_exe().map(|exe| pure::plain_exe_path(&exe))
 }
 
 /// The user's Run value.
@@ -194,20 +197,22 @@ impl Agents {
 }
 
 /// Repair the Run value on a background thread (registry calls must not
-/// block the UI). Errors go to stderr.
+/// block the UI). Errors go to the app log (`logs.rs`).
 pub fn repair_in_background() {
     std::thread::spawn(|| {
         let exe = match current_exe() {
             Ok(exe) => exe,
             Err(e) => {
-                eprintln!("Nestwork: cannot find this app to check Open at login: {e}");
+                logs::error(format_args!(
+                    "cannot find this app to check Open at login: {e}"
+                ));
                 return;
             }
         };
         match Agents::for_user().and_then(|a| a.repair(&exe)) {
-            Ok(true) => eprintln!("Nestwork: Open at login now starts {}", exe.display()),
+            Ok(true) => logs::error(format_args!("Open at login now starts {}", exe.display())),
             Ok(false) => {}
-            Err(e) => eprintln!("Nestwork: cannot check Open at login: {e}"),
+            Err(e) => logs::error(format_args!("cannot check Open at login: {e}")),
         }
     });
 }
@@ -265,6 +270,19 @@ mod tests {
     #[test]
     fn for_user_is_the_run_key() {
         assert_eq!(Agents::for_user().unwrap().key, RUN_KEY);
+    }
+
+    /// The test binary's own path, as the app's would be: a plain drive
+    /// path the Run value can name.
+    #[test]
+    fn current_exe_is_a_path_the_run_value_can_name() {
+        let exe = current_exe().unwrap();
+        assert!(
+            !exe.to_string_lossy().starts_with(r"\\"),
+            "{}",
+            exe.display()
+        );
+        pure::run_command(&exe).unwrap();
     }
 
     #[test]
