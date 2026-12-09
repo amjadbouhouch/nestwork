@@ -23,6 +23,8 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `crates/nest-core/src/clip/concealed.rs` | unsafe code (macOS pasteboard); password-manager skip |
 | `crates/nest-app/src/menu_switch.rs` | unsafe code (macOS AppKit): the menu's switch row view, a notification observer and the switch's target (one, never freed); runs the Connected toggle and starts the idle checks when the menu opens; every AppKit-called entry is panic-free (`try_borrow`) |
 | `crates/nest-app/src/agents_windows.rs` | writes the user's Run value (what Windows starts at sign-in); must never change or remove a value Nestwork did not write |
+| `crates/nest-core/src/ray/transfer.rs` | sends local files to peers with operator rights; accepts peer files into the user's Downloads; parses peer-supplied file names (F-1) |
+| `crates/nest-ui/src/view/main_window/files.rs` | holds dropped file paths (never from the page) and decides which offer ids the window may accept or reject; cleans peer file names (F-1) |
 | `crates/nest-core/src/clip/sync.rs` | moves possibly-secret text between machines |
 | `crates/nest-cli/src/cmd/shell.rs` | raw terminal mode and escape handling |
 | `Cargo.toml` | dependency pins (supply chain: `ray-proto` git tag, Tauri, qrcode) |

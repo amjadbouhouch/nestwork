@@ -9,6 +9,7 @@ On top of the network, Nestwork lets you:
 - let your machines reach each other's services, like a home network
   ([docs/lan-access.md](docs/lan-access.md));
 - copy text on one machine and paste it on another;
+- send files to another machine, where they wait until someone accepts them (see below);
 - list folders, read files, run commands or open a shell on another machine;
 - share a local port with your networks, or forward a peer's port to this machine;
 - decide which machines may use this one: every other Nestwork engine needs your approval.
@@ -25,6 +26,34 @@ Supported today: macOS and Linux (command line and engine), macOS (menu bar app)
 Linux desktop app are planned.
 
 Nestwork talks to a running Rayfish daemon (v0.5.21) and never modifies it.
+
+## Send files
+
+Nestwork sends files with Rayfish's own file sharing, the same offers that `ray send` makes and
+`ray files` lists, accepts and rejects: the file is offered to the other machine and waits there
+until someone on it accepts or rejects it, unless that machine accepts files from yours on its own
+(`ray files auto-accept`, or Rayfish's auto-accept for your own devices on a network): then
+Rayfish saves it there at once.
+
+```sh
+nestwork send laptop report.pdf photo.jpg   # offer files to `laptop` (queued if it is offline)
+nestwork files                              # what waits for you, what is queued, what is moving
+nestwork files accept 3                     # save file 3 into your Downloads folder
+nestwork files reject 4                     # drop file 4 without fetching it
+```
+
+In the app window (macOS, Windows), drop files on the window, select a device and click
+**Send to …**; the **Files** page lists what waits for you with **Accept** and **Reject**, and the
+menu shows `N files waiting…` when files wait. Accepted files go into your `Downloads` folder
+(`<home>/Downloads`; on Windows a Downloads folder moved elsewhere is not followed). When Rayfish
+has saved the file within 30 s, the window and `nestwork files accept` show the path Rayfish
+reports (control characters shown as `?`, cut after 400 characters); a larger file is still being
+received then, and they name the folder instead (the transfer list shows the path when it is
+done). Received files are never opened or run by Nestwork. Rayfish marks no received file as
+downloaded (no macOS quarantine flag, no Windows Mark of the Web), so a program you open from
+Downloads gets no Gatekeeper or SmartScreen warning: accept files only from people you trust.
+Sending needs Rayfish operator rights, like `ray send`; on Windows Rayfish takes files up to
+4 GiB.
 
 ## Install
 

@@ -39,7 +39,7 @@ toml.workspace = true          # S3/S5/S6: config.toml, known_peers.toml, approv
 tracing.workspace = true       # S1+: logging (never secrets; see AGENTS.md)
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true        # S6: getuid() for the control boundary and owner checks
+rustix.workspace = true        # S6: getuid() for the control boundary and owner checks; F-1: non-blocking open of a file to send
 
 [target.'cfg(windows)'.dependencies]
 same-file.workspace = true     # X-W0: identity::private_fs swap check (no (dev, ino) on Windows)

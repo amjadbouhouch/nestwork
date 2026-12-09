@@ -1,13 +1,18 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "Main window (M-R2): its own four commands only (live view through a channel, ping, copy a shown name or address, open the invite or join window). No core, event, shell, fs, http or other plugin permissions.",
+  "description": "Main window (M-R2, F-1): its own nine commands only (live view through a channel, ping, copy a shown name or address, open the invite or join window; send the files dropped on the window to a device by drop number and device key, clear a drop, accept or reject a waiting file by id, open the Downloads folder). No core, event, shell, fs, http, dialog or other plugin permissions.",
   "local": true,
   "windows": ["main"],
   "permissions": [
     "allow-main-subscribe",
     "allow-main-ping",
     "allow-main-copy",
-    "allow-main-add-device"
+    "allow-main-add-device",
+    "allow-main-send-files",
+    "allow-main-clear-drop",
+    "allow-main-accept-file",
+    "allow-main-reject-file",
+    "allow-main-show-folder"
   ]
 }

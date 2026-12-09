@@ -3326,6 +3326,7 @@ dependencies = [
  "russh",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

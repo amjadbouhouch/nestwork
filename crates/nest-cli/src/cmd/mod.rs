@@ -1,7 +1,8 @@
 //! One file per subcommand. Each file owns its `Args` (clap) and `run`;
 //! slices edit only their own file. The subcommand list lives in `main.rs`
-//! and is fixed by slice S0, except by an owner decision recorded in the
-//! CHANGELOG (`open`, `close`: L2).
+//! and is fixed by slice S0, except by a decision recorded in the CHANGELOG
+//! (`open`, `close`: owner decision, L2; `send`, `files`: orchestrator
+//! decision, F-1).
 
 use std::fmt;
 use std::process::ExitCode;
@@ -16,6 +17,7 @@ pub mod daemon;
 pub mod deny;
 pub mod engine;
 pub mod exec;
+pub mod files;
 pub mod forward;
 pub mod invite;
 pub mod join;
@@ -29,6 +31,7 @@ pub mod ping;
 pub mod remote;
 pub mod requests;
 pub mod revoke;
+pub mod send;
 pub mod services;
 /// What `shell` and `exec` share (S7). Not a subcommand.
 pub mod session;

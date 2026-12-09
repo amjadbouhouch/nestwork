@@ -28,6 +28,11 @@ const APP_COMMANDS: &[&str] = &[
     "main_ping",
     "main_copy",
     "main_add_device",
+    "main_send_files",
+    "main_clear_drop",
+    "main_accept_file",
+    "main_reject_file",
+    "main_show_folder",
 ];
 
 fn main() {

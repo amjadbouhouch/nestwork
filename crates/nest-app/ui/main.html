@@ -8,9 +8,10 @@
   <link rel="stylesheet" href="main.css">
 </head>
 <body>
-  <div class="app">
+  <div id="app" class="app">
     <nav class="sidebar" aria-label="Sections">
       <button id="nav-devices" class="nav" type="button" aria-current="page">Devices</button>
+      <button id="nav-files" class="nav" type="button">Files <span id="files-count" class="count" hidden></span></button>
       <button id="nav-add" class="nav" type="button">Add a device</button>
       <div class="side-status" role="status" aria-live="polite">
         <span id="status-dot" class="dot off" aria-hidden="true"></span>
@@ -26,6 +27,13 @@
         <div id="list" class="list"></div>
       </div>
       <div id="detail" class="detail" aria-live="polite"></div>
+    </section>
+
+    <section id="page-files" class="page files" aria-label="Files" hidden>
+      <h1>Files</h1>
+      <p id="files-folder" class="lead"></p>
+      <div id="files-notice"></div>
+      <div id="files-body"></div>
     </section>
 
     <section id="page-add" class="page add" aria-label="Add a device" hidden>

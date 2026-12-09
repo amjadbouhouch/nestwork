@@ -32,6 +32,11 @@
 //!   answer. Opening the main window does the same.
 //! - The main window ([`crate::commands::main_window`]) shows the same
 //!   input: every [`refresh`] also hands it the [`MenuInput`] it built.
+//! - Files (F-1): a background task reads Rayfish's file lists
+//!   (`ListFiles`, an open read) every [`FILES_EVERY`], every
+//!   [`FILES_EVERY_OPEN`] while the main window is open, and at once after
+//!   the window sent, accepted or rejected a file ([`files_changed`]). The
+//!   menu shows "N files waiting…" from it; the window its Files page.
 //! - Windows (X-WA1): the same model ([`Platform::Windows`]: "This PC", no
 //!   setup window rows yet, no main window yet). There is no native switch:
 //!   the switch row is its check row `Nestwork — <state>`. The icon is the
@@ -41,17 +46,17 @@
 //!   window are disabled.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nest_core::Paths;
 use nest_core::ray::RayClient;
-use nest_core::ray::model::Machine;
+use nest_core::ray::model::{Machine, clean_message};
 use nest_core::ray::mutate::RayAdmin;
 #[cfg(target_os = "macos")]
 use nest_ui::view::SWITCH_ROW_ID;
 use nest_ui::view::{
-    Action, DOT_IMAGE_PX, Dot, EngineState, IDLE_CHECK_PROBES, IDLE_CHECK_TIMEOUT,
+    Action, DOT_IMAGE_PX, Dot, EngineState, FilesReading, IDLE_CHECK_PROBES, IDLE_CHECK_TIMEOUT,
     IDLE_CHECK_VALID_FOR, IdleChecks, InFlight, LocalFacts, MenuInput, MenuModel,
     PENDING_TOGGLE_FOR, PendingToggle, Platform, Row, RowKind, Setup, dot_rgba, idle_check_replied,
     menu_text,
@@ -97,7 +102,15 @@ struct State {
     checks: IdleChecks,
     /// No WebView2 runtime (Windows; checked once at start).
     webview_missing: bool,
+    /// The last read of Rayfish's file lists (F-1).
+    files: FilesReading,
 }
+
+/// How often the file lists are read while the main window is closed.
+pub const FILES_EVERY: Duration = Duration::from_secs(5);
+
+/// How often while it is open (transfer progress).
+pub const FILES_EVERY_OPEN: Duration = Duration::from_secs(1);
 
 /// Tauri-managed state of the tray.
 pub struct Shared<R: Runtime> {
@@ -107,6 +120,15 @@ pub struct Shared<R: Runtime> {
     restart: InFlight,
     admin: RayAdmin,
     shown: Mutex<Shown<R>>,
+    /// Wakes the file-list task for a read at once.
+    files_wake: Arc<tokio::sync::Notify>,
+}
+
+impl<R: Runtime> Shared<R> {
+    /// The app's Rayfish admin (socket checks as for every change).
+    pub(crate) fn admin(&self) -> &RayAdmin {
+        &self.admin
+    }
 }
 
 /// The menu on screen: its model and the native item of every row id.
@@ -135,6 +157,7 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
         engine_error: None,
         checks: IdleChecks::new(),
         webview_missing: webview_missing(),
+        files: FilesReading::NotRead,
     };
     let toggle = InFlight::new();
     let login = InFlight::new();
@@ -179,6 +202,7 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
     let admin = RayAdmin::from_env();
     let owner = admin.socket_owner();
     app.manage(MainWindow::new());
+    let files_wake = Arc::new(tokio::sync::Notify::new());
     app.manage(Shared {
         state: Mutex::new(state),
         toggle,
@@ -186,7 +210,9 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
         restart: InFlight::new(),
         admin,
         shown: Mutex::new(Shown { model, items }),
+        files_wake: files_wake.clone(),
     });
+    tauri::async_runtime::spawn(files_loop(app.clone(), files_wake));
 
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -294,6 +320,63 @@ fn input_for(state: &mut State, busy: Busy, now: Instant) -> MenuInput {
         engine_error: state.engine_error.clone(),
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
         idle_checks: state.checks.view(now),
+        files: state.files.clone(),
+    }
+}
+
+/// Read Rayfish's file lists in a loop (module docs). Each read has the
+/// client's own time limit; the senders are named from the latest reading.
+async fn files_loop<R: Runtime>(app: AppHandle<R>, wake: Arc<tokio::sync::Notify>) {
+    let client = RayClient::from_env();
+    loop {
+        // Read only while there is a Rayfish status reading (no polling
+        // while Rayfish is missing, stopped or not set up).
+        let (overview, skipped) = app
+            .try_state::<Shared<R>>()
+            .map(|s| {
+                let s = lock(&s.state);
+                (s.engine.overview().cloned(), s.engine.files_not_read())
+            })
+            .unwrap_or((None, Some(FilesReading::NotRead)));
+        let reading = match skipped {
+            Some(not_read) => not_read,
+            None => {
+                let limit = client.timeout() + Duration::from_secs(1);
+                match tokio::time::timeout(limit, client.list_files(overview.as_ref())).await {
+                    Ok(Ok(q)) => FilesReading::Read(q),
+                    Ok(Err(e)) => FilesReading::Failed(clean_message(&e.to_string())),
+                    Err(_) => FilesReading::Failed("Rayfish did not answer in time".into()),
+                }
+            }
+        };
+        let changed = match app.try_state::<Shared<R>>() {
+            Some(shared) => {
+                let mut s = lock(&shared.state);
+                let changed = s.files != reading;
+                s.files = reading;
+                changed
+            }
+            None => false,
+        };
+        if changed {
+            refresh(&app);
+        }
+        let every = if app.get_webview_window(main_window::LABEL).is_some() {
+            FILES_EVERY_OPEN
+        } else {
+            FILES_EVERY
+        };
+        tokio::select! {
+            () = tokio::time::sleep(every) => {}
+            () = wake.notified() => {}
+        }
+    }
+}
+
+/// Read the file lists again now (after a send, accept or reject).
+pub(crate) fn files_changed<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(shared) = app.try_state::<Shared<R>>() {
+        shared.files_wake.notify_one();
     }
 }
 
@@ -698,6 +781,7 @@ mod tests {
             engine_error: None,
             checks: IdleChecks::new(),
             webview_missing: false,
+            files: FilesReading::NotRead,
         }
     }
 

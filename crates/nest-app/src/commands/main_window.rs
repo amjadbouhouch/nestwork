@@ -18,21 +18,34 @@
 //! device key (a full endpoint id, checked in nest-ui), a copy kind and an
 //! index. The copied text comes from the view Rust built; the machine to
 //! ping from the reading.
+//!
+//! Files (F-1): files dropped on the window come from Tauri's native
+//! drag-and-drop event (`WindowEvent::DragDrop`), here in Rust; their
+//! paths stay in `nest_ui::view::main_window::files::FileActions` and never
+//! reach the page, which sees cleaned names and sends back a drop number
+//! and a device key. Accept and reject take an offer id the last reading
+//! lists as waiting (and `RayAdmin` checks a fresh listing again). "Show
+//! folder" opens the folder Nestwork asks Rayfish to save into (the user's
+//! `Downloads`), never a path from Rayfish or a peer, and never a received
+//! file.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nest_core::ray::RayClient;
 use nest_core::ray::model::Overview;
+use nest_core::ray::transfer::downloads_dir;
+use nest_ui::view::main_window::files::{Decision, FileActions, waiting_target};
 use nest_ui::view::main_window::{
     AddTarget, CopyKind, MainPush, MainView, PING_INTERVAL, PING_PROBES, Page, PingRefused, Pings,
-    WINDOW_LABEL, WINDOW_TITLE, ping_error, ping_limit, ping_target, ping_timed_out,
+    WINDOW_LABEL, WINDOW_TITLE, ping_error, ping_limit, ping_target, ping_timed_out, send_target,
 };
-use nest_ui::view::{MenuInput, OpenKind};
+use nest_ui::view::{FilesReading, MenuInput, OpenKind};
 use tauri::ipc::Channel;
 use tauri::{
-    AppHandle, Manager, Runtime, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, DragDropEvent, Manager, Runtime, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
 
 use crate::actions;
@@ -49,6 +62,10 @@ const PAGE: &str = "main.html";
 pub struct MainWindow {
     inner: Mutex<Inner>,
     pings: Mutex<Pings>,
+    /// Dropped files, sends, accepts and rejects (F-1). A drop not sent is
+    /// forgotten when the window closes; sends, accepts and rejects that
+    /// run on still report into the next window.
+    files: Mutex<FileActions>,
 }
 
 #[derive(Default)]
@@ -61,6 +78,8 @@ struct Inner {
     view: Option<MainView>,
     /// The reading it was built from (what Ping looks up).
     overview: Option<Overview>,
+    /// The file lists it was built from (what Accept and Reject look up).
+    reading: FilesReading,
     /// The view last sent through `channel`.
     sent: Option<MainView>,
 }
@@ -120,6 +139,7 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>, page: Page) {
                     if let Some(mw) = handle.try_state::<MainWindow>() {
                         *lock(&mw.inner) = Inner::default();
                         lock(&mw.pings).window_closed(Instant::now());
+                        lock(&mw.files).window_closed();
                     }
                 }
                 // Back in front: check the idle devices again, as when the
@@ -127,10 +147,35 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>, page: Page) {
                 // at a time), so an open window does not drift to
                 // "Not checked".
                 WindowEvent::Focused(true) => crate::tray::menu_opened(&handle),
+                WindowEvent::DragDrop(drag) => on_drag(&handle, drag),
                 _ => {}
             });
         }
         Err(e) => eprintln!("Nestwork: cannot open the Nestwork window: {e}"),
+    }
+}
+
+/// Files dragged over or dropped on the window (native event, in Rust).
+/// A drop is kept for a Send click; the page gets its names.
+fn on_drag<R: Runtime>(app: &AppHandle<R>, drag: &DragDropEvent) {
+    let Some(mw) = app.try_state::<MainWindow>() else {
+        return;
+    };
+    let over = match drag {
+        DragDropEvent::Enter { .. } | DragDropEvent::Over { .. } => true,
+        DragDropEvent::Drop { paths, .. } => {
+            lock(&mw.files).stage(paths.clone());
+            crate::tray::refresh(app);
+            false
+        }
+        _ => false,
+    };
+    if matches!(drag, DragDropEvent::Over { .. }) {
+        return;
+    }
+    let channel = lock(&mw.inner).channel.clone();
+    if let Some(ch) = channel {
+        let _ = ch.send(MainPush::Drag { over });
     }
 }
 
@@ -144,14 +189,17 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, input: &MenuInput) {
         return;
     }
     let now = Instant::now();
+    let folder = downloads_dir().map(|d| d.display().to_string());
     let view = {
         let mut pings = lock(&mw.pings);
         pings.prune(input.engine.overview(), now);
-        MainView::build(input, &pings, now)
+        let files = lock(&mw.files);
+        MainView::build_with_files(input, &pings, &files, folder.as_deref(), now)
     };
     let send = {
         let mut inner = lock(&mw.inner);
         inner.overview = input.engine.overview().cloned();
+        inner.reading = input.files.clone();
         inner.view = Some(view.clone());
         match &inner.channel {
             Some(ch) if inner.sent.as_ref() != Some(&view) => {
@@ -297,6 +345,218 @@ pub fn main_add_device<R: Runtime>(
     .map_err(|_| "The window could not be opened.".to_owned())
 }
 
+/// Send the files of drop `drop` to the device with this key (a full
+/// endpoint id, not this computer), one after the other in the
+/// background, each through `RayAdmin::send_file` (its own checks and time
+/// limit). The drop is gone once taken; each file's outcome comes with the
+/// view.
+#[tauri::command]
+pub fn main_send_files<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    device: String,
+    drop: u64,
+) -> Result<(), String> {
+    check_window(window.label())?;
+    let machine = {
+        let inner = lock(&state.inner);
+        send_target(inner.overview.as_ref(), &device)?.clone()
+    };
+    let admin = app
+        .try_state::<crate::tray::Shared<R>>()
+        .map(|s| s.admin().clone())
+        .ok_or_else(|| "Nestwork is still starting; try again.".to_owned())?;
+    let jobs = {
+        let mut files = lock(&state.files);
+        let paths = files.take_staged(drop)?;
+        let name = machine.display_name();
+        paths
+            .into_iter()
+            .map(|p| {
+                let ticket = files.send_started(&machine.endpoint_id, &name, &p);
+                (p, ticket)
+            })
+            .collect::<Vec<_>>()
+    };
+    crate::tray::refresh(&app);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for (path, ticket) in jobs {
+            let result = admin
+                .send_file(&machine.endpoint_id, &path)
+                .await
+                .map_err(|e| e.to_string());
+            if let Some(mw) = handle.try_state::<MainWindow>() {
+                lock(&mw.files).send_finished(ticket, result);
+            }
+            crate::tray::refresh(&handle);
+            crate::tray::files_changed(&handle);
+        }
+    });
+    Ok(())
+}
+
+/// Forget drop `drop` without sending it.
+#[tauri::command]
+pub fn main_clear_drop<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    drop: u64,
+) -> Result<(), String> {
+    check_window(window.label())?;
+    lock(&state.files).clear_staged(drop);
+    crate::tray::refresh(&app);
+    Ok(())
+}
+
+/// Accept the waiting file `id` into the user's Downloads folder.
+#[tauri::command]
+pub fn main_accept_file<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    id: u64,
+) -> Result<(), String> {
+    decide(app, window, state, id, Decision::Accept)
+}
+
+/// Reject the waiting file `id` (it is not fetched; the sender is not told).
+#[tauri::command]
+pub fn main_reject_file<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    id: u64,
+) -> Result<(), String> {
+    decide(app, window, state, id, Decision::Reject)
+}
+
+/// Accept or reject offer `id`, listed as waiting by the last reading, in
+/// the background; the outcome comes with the view.
+fn decide<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    id: u64,
+    what: Decision,
+) -> Result<(), String> {
+    check_window(window.label())?;
+    let name = waiting_target(&lock(&state.inner).reading, id)?;
+    let folder = match what {
+        Decision::Accept => Some(downloads_dir().ok_or_else(|| {
+            "Nestwork cannot find your home folder, so it cannot accept files.".to_owned()
+        })?),
+        Decision::Reject => None,
+    };
+    let admin = app
+        .try_state::<crate::tray::Shared<R>>()
+        .map(|s| s.admin().clone())
+        .ok_or_else(|| "Nestwork is still starting; try again.".to_owned())?;
+    lock(&state.files).decision_started(id, what)?;
+    crate::tray::refresh(&app);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        match folder {
+            Some(folder) => {
+                let result = admin
+                    .accept_file(id, &folder)
+                    .await
+                    .map_err(|e| e.to_string());
+                if let Some(mw) = handle.try_state::<MainWindow>() {
+                    let shown = folder.display().to_string();
+                    lock(&mw.files).accept_finished(id, &name, &shown, result);
+                }
+            }
+            None => {
+                let result = admin.reject_file(id).await.map_err(|e| e.to_string());
+                if let Some(mw) = handle.try_state::<MainWindow>() {
+                    lock(&mw.files).reject_finished(id, &name, result);
+                }
+            }
+        }
+        crate::tray::refresh(&handle);
+        crate::tray::files_changed(&handle);
+    });
+    Ok(())
+}
+
+/// Open the folder accepted files go to (the user's Downloads) in Finder or
+/// File Explorer. Opens a folder only: never a received file, never a path
+/// from Rayfish or a peer. A second click within 2 s is ignored
+/// (`FileActions::show_folder`).
+#[tauri::command]
+pub async fn main_show_folder<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+) -> Result<(), String> {
+    check_window(window.label())?;
+    if !lock(&state.files).show_folder(Instant::now()) {
+        return Ok(());
+    }
+    let folder =
+        downloads_dir().ok_or_else(|| "Nestwork cannot find your home folder.".to_owned())?;
+    tauri::async_runtime::spawn_blocking(move || open_folder(&folder))
+        .await
+        .map_err(|_| "The folder could not be opened.".to_owned())?
+}
+
+/// How long opening the folder may take.
+const OPEN_FOLDER_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Open `folder` (a directory, checked) with the system's file manager:
+/// `/usr/bin/open <folder>` on macOS, `<SystemRoot>\explorer.exe <folder>`
+/// on Windows. Blocking; waits at most [`OPEN_FOLDER_DEADLINE`].
+fn open_folder(folder: &Path) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    if !folder.is_dir() {
+        return Err(
+            "Your Downloads folder does not exist yet; Rayfish creates it when it saves a file."
+                .to_owned(),
+        );
+    }
+    let failed = || "The folder could not be opened.".to_owned();
+    let program = folder_opener();
+    let mut child = Command::new(program)
+        .arg(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| failed())?;
+    let end = Instant::now() + OPEN_FOLDER_DEADLINE;
+    loop {
+        match child.try_wait() {
+            // explorer.exe exits 1 when it handed the folder to a running
+            // Explorer; only a start counts on Windows.
+            Ok(Some(status)) if status.success() || cfg!(windows) => return Ok(()),
+            Ok(Some(_)) => return Err(failed()),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                // Still running: leave it (Explorer may keep it); reap later.
+                std::thread::spawn(move || child.wait());
+                return Ok(());
+            }
+            Err(_) => return Err(failed()),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn folder_opener() -> PathBuf {
+    PathBuf::from("/usr/bin/open")
+}
+
+#[cfg(windows)]
+fn folder_opener() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("explorer.exe")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,11 +566,16 @@ mod tests {
     const MOD_RS: &str = include_str!("mod.rs");
     const HTML: &str = include_str!("../../ui/main.html");
     const JS: &str = include_str!("../../ui/main.js");
-    const COMMANDS: [&str; 4] = [
+    const COMMANDS: [&str; 9] = [
         "main_subscribe",
         "main_ping",
         "main_copy",
         "main_add_device",
+        "main_send_files",
+        "main_clear_drop",
+        "main_accept_file",
+        "main_reject_file",
+        "main_show_folder",
     ];
 
     /// The SVG namespace name the chart is made in: an identifier, never
@@ -325,7 +590,7 @@ mod tests {
         }
     }
 
-    /// The capability grants exactly our four commands, to our window only;
+    /// The capability grants exactly our nine commands, to our window only;
     /// each is in `APP_COMMANDS` and the handler.
     #[test]
     fn capability_is_scoped_to_this_window_and_these_commands() {

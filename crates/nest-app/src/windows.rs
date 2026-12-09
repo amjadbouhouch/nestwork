@@ -16,6 +16,7 @@ use crate::commands;
 pub fn open<R: Runtime>(app: &AppHandle<R>, kind: OpenKind) {
     match kind {
         OpenKind::Main => commands::main_window::open_window(app, Page::Devices),
+        OpenKind::Files => commands::main_window::open_window(app, Page::Files),
         OpenKind::AddDevice if Platform::current().has_main_window() => {
             commands::main_window::open_window(app, Page::AddDevice)
         }

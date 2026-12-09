@@ -1,0 +1,13 @@
+Waiting for you:
+ID  FROM        SIZE     FILE
+1   desktop     3.0 MiB  holiday?[31m.jpg
+2   ea4a6c63e2  12 B     from-a-stranger.txt
+Accept with `nestwork files accept <id>` (saves into your Downloads folder) or reject with `nestwork files reject <id>`. Sizes and names are what the sender says.
+
+Queued until the machine is online:
+ID    TO      SIZE  FILE
+1003  laptop  12 B  notes.txt
+
+Transfers:
+ID    WAY  MACHINE  PROGRESS   STATE    FILE
+1004  to   desktop  0 B / 4 B  offered  live.txt
