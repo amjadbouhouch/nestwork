@@ -1,8 +1,9 @@
-//! What each invite window command does (S-M7), without Tauri: nest-app's
-//! `commands/invite.rs` passes the calling window's label and the page's
-//! arguments here and returns the result as is.
+//! What each invite command of the Add a device page does (S-M7; in the
+//! main window since M-R4), without Tauri: nest-app's `commands/invite.rs`
+//! passes the calling window's label and the page's arguments here and
+//! returns the result as is.
 //!
-//! Every call first checks that it comes from the invite window
+//! Every call first checks that it comes from the main window
 //! ([`WINDOW_LABEL`]); the Tauri capability allows these commands only
 //! there too. The code is kept in the [`Session`] and never travels back
 //! from the page: QR and Copy take no argument.
@@ -21,8 +22,9 @@ use super::{
 };
 use crate::view::{InFlight, Platform};
 
-/// The invite window's commands and state. One per app; nest-app keeps it
-/// in Tauri state and tells it when the window opens and closes.
+/// The invite commands and state. One per app; nest-app keeps it in Tauri
+/// state and tells it when the Add a device page is shown and left (the
+/// window's `Destroyed` event counts as leaving).
 pub struct InviteService {
     admin: RayAdmin,
     clipboard: Arc<dyn Clipboard>,
@@ -40,7 +42,8 @@ impl std::fmt::Debug for InviteService {
 }
 
 /// The refusal for a call from any other window.
-pub const WRONG_WINDOW: &str = "This action is only available in the Add a device window.";
+pub const WRONG_WINDOW: &str =
+    "This action is only available on the Add a device page of the Nestwork window.";
 
 impl InviteService {
     /// `clipboard` must mark what it writes as concealed (the system
@@ -59,17 +62,21 @@ impl InviteService {
         self.session.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A new invite window opened.
-    pub fn window_opened(&self) {
-        self.session().opened();
+    /// The Add a device page is shown. Nothing changes when it already was
+    /// (the menu asked for the page it shows), so its code stays.
+    pub fn page_opened(&self) {
+        let mut s = self.session();
+        if !s.is_open() {
+            s.opened();
+        }
     }
 
-    /// The invite window was destroyed: the code is dropped.
-    pub fn window_closed(&self) {
+    /// The page was left, or its window destroyed: the code is dropped.
+    pub fn page_closed(&self) {
         self.session().closed();
     }
 
-    /// Calls from any window but the invite window are refused.
+    /// Calls from any window but the main window are refused.
     pub fn check_window(label: &str) -> Result<(), String> {
         if label == WINDOW_LABEL {
             Ok(())
@@ -92,10 +99,10 @@ impl InviteService {
             .overview()
             .await
             .map_err(|e| self.error(&e))?;
-        Ok(network_choices(&o))
+        Ok(network_choices(&o, Platform::current()))
     }
 
-    /// The single-use invites of `network` (empty when this Mac is not its
+    /// The single-use invites of `network` (empty when this computer is not its
     /// coordinator: Rayfish lists invites only for coordinators).
     pub async fn list(&self, label: &str, network: &str) -> Result<Vec<InviteRow>, String> {
         Self::check_window(label)?;
@@ -119,7 +126,7 @@ impl InviteService {
     }
 
     /// Mint a single-use, 24 h invite on `network` and return its code to
-    /// the invite window. A second call while one runs is refused, so a
+    /// the page; it replaces the code shown before. A second call while one runs is refused, so a
     /// double click mints one invite.
     pub async fn create(
         &self,
@@ -132,7 +139,7 @@ impl InviteService {
         let ticket = self
             .session()
             .ticket()
-            .ok_or("The Add a device window is not open.")?;
+            .ok_or("The Add a device page is not open.")?;
         let Some(_slot) = self.creating.try_start() else {
             return Err("An invite is already being created.".into());
         };
@@ -157,9 +164,11 @@ impl InviteService {
             .session()
             .store(ticket, &choice.name, &created.id, created.code)
         {
-            return Err("The window was closed before the invite was ready. \
-                        It is listed in the window with Revoke."
-                .into());
+            return Err(
+                "The Add a device page was closed before the invite was ready. \
+                        It is listed there with Revoke."
+                    .into(),
+            );
         }
         Ok(view)
     }

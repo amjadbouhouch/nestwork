@@ -730,19 +730,25 @@ Install the app there by app-install.md (copy the bundle: section 6 of that file
   the menu shows `This Mac: …` and `Add a device…`. Total password dialogs in 19.15: one.
 - [ ] **19.16 Join with a code.**
   Setup: on `fresh`, leave `home` (`ray leave home`); menu shows `Not on a network yet` and
-  `Join a network…`. On `mac`: **Add a device…** → **Add a device…** (Nestwork window) → **Create invite** for `home`; copy the code.
-  Do on `fresh`: **Join a network…** (window `Join a network`), paste the code with a space in the
-  middle and a line break at the end, **Join**.
-  Expect: the field empties at once; `Joining… (this can take up to 30 seconds)`; then
-  `Joined “home”. This Mac's address there is <ipv6>.` The menu shows `mac`.
+  `Join a network…`. On `mac`: **Add a device…** (the Nestwork window's `Add a device` page) →
+  **Create invite** for `home`; **Copy**.
+  Do on `fresh`: **Join a network…**.
+  Expect: the Nestwork window on its `Add a device` page (no other window) with
+  `This Mac is not on a network yet. Paste an invite code from a device that coordinates a network to join it, or create a new network that this Mac coordinates.`,
+  `Checking Rayfish…`, then the tabs `Join with a code` (selected) and `Create a network`.
+  Do: paste the code with a space in the middle and a line break at the end, **Join**.
+  Expect: the field empties at once; `Joining… (this can take up to 30 seconds)`; then `All set`,
+  `Joined “home”. This Mac's address there is <ipv6>.` and **Continue**. The menu shows `mac`.
+  **Continue** shows the invite part of the page (19.19), with `home` not in the picker
+  (19.24).
 - [ ] **19.17 Wrong code, used code, already joined.**
   Do: paste a code with one character changed.
   Expect: `invalid invite code: checksum mismatch (was it copied in full?)` (or another
   `invalid invite code: …` reason), shown at once: the code is checked locally.
   Do: paste the code used in 19.16 again (single use).
   Expect: Rayfish's refusal as one error line; write it down.
-  Do: with the window open, join in Terminal first (`ray join <a fresh code>`), then paste the same
-  code in the window and **Join**.
+  Do: with the page open, join in Terminal first (`ray join <a fresh code>`), then paste the same
+  code on the page and **Join** before the page turns to the invite part.
   Expect: an error line with Rayfish's `already in this network as '…'`
   (rf:src/daemon/mesh/runtime.rs:313); nothing else changes.
 - [ ] **19.18 Second account on `mac`.**
@@ -753,15 +759,19 @@ Install the app there by app-install.md (copy the bundle: section 6 of that file
   Only if you accept that your main account loses operator access: grant, then back in your main
   account use **Grant access…** once to take it back.
 
-### Invite window (`mac`, coordinator of `home`)
+### Add a device page: invite (`mac`, coordinator of `home`; M-R4)
 
-The menu's **Add a device…** opens the Nestwork window on its `Add a device` page (19.35); its
-**Add a device…** button opens the invite window. In 19.19-19.24, **Add a device…** means both clicks.
+The menu's **Add a device…** opens the Nestwork window on its `Add a device` page (19.35), which
+holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…** means that menu row.
 
 - [ ] **19.19 Create.**
-  Do: **Add a device…** (window `Add a device`), network `home`, name empty, **Create invite**.
-  Expect: the code, and `Network “home” · single use · expires in 24 hours`. No QR yet.
-  With a name `box`: the line ends in `· joins as “box”`.
+  Do: **Add a device…**; the `Network` picker lists only networks this Mac coordinates; network
+  `home`, name empty, **Create invite**.
+  Expect: the code, `Invite code: shown only while this page is open. …` above it, and
+  `Network “home” · single use · expires in 24 hours`. No QR yet. Under `Invites on this network`
+  the invite with `shown above`. With a name `box`: the line ends in `· joins as “box”`.
+  Do: **Create invite** again. Expect: a new code replaces the first; the first invite is still
+  listed, without `shown above`, with **Revoke**.
 - [ ] **19.20 QR.**
   Do: **Show QR code**; scan it with a phone camera.
   Expect: button `Hide QR code`; the phone shows exactly the code text from the window.
@@ -772,10 +782,19 @@ The menu's **Add a device…** opens the Nestwork window on its `Add a device` p
   Expect: `Copied. Clipboard history apps are asked to skip it, and Nestwork does not share it.`
   `pbpaste` gives the code. The history app does not list it. After 2 s, `nestwork clip status`
   `Sent:` is unchanged and `linux`'s clipboard did not change. `nestwork clip auto off` afterwards.
-- [ ] **19.22 Closing drops the code.**
-  Do: close the window, then **Add a device…** again.
+- [ ] **19.22 Leaving the page or closing the window drops the code.**
+  Do: with a code shown, choose **Add a device…** in the menu, then click the Dock icon (19.44),
+  then open Nestwork.app again from Finder. Expect: each time the window comes to the front,
+  still on `Add a device`, and the code stays (the page was already shown).
+  Do: click `Devices` in the sidebar, then `Add a device`.
   Expect: no code and no QR on screen; under `Invites on this network` the invite with
   `Not used yet`, `expires in …` and a **Revoke** button (no `shown above` tag).
+  Do: create a code, close the window, then **Add a device…** again. Expect: the same.
+  Do: create a code, then reload the page (right-click in the window → **Reload**, where the
+  webview offers it). Expect: no code and no QR; the invite listed without `shown above`. Rust
+  dropped the code too: Copy and QR now fail with `There is no invite code to copy.` /
+  `There is no invite code to show.` (the page offers neither button without a code; the
+  `add_page_secrets_follow_the_page` and invite service tests check this).
   `grep -r <first 6 characters of the code> ~/Library/Logs/Nestwork` finds nothing.
 - [ ] **19.23 Revoke.**
   Do: **Revoke** on that row.
@@ -783,8 +802,8 @@ The menu's **Add a device…** opens the Nestwork window on its `Add a device` p
   with that code (19.16 steps) fails. Revoke on the current invite (**Revoke** next to the code) works the same.
 - [ ] **19.24 Not a coordinator.**
   Do on `fresh` (after 19.16 it is a member of `mac`'s `home`, not a coordinator): **Add a device…**.
-  Expect: `This Mac is not a coordinator of “home”, so it cannot create invites. Ask a coordinator of this network for an invite.`
-  and `Coordinators (device ids): …`. No **Create invite**.
+  Expect: `This Mac is not a coordinator of “home”; ask a coordinator (<mac's Rayfish id>) for an invite.`
+  (the 10-hex id `ray status` shows for `mac`). No `Network` picker, no **Create invite**.
 
 ### Approvals window (`mac`)
 
@@ -828,9 +847,10 @@ The menu's **Add a device…** opens the Nestwork window on its `Add a device` p
 ### Deferred from reviews
 
 - [ ] **19.30 Invite code dropped on window close.** Covered by 19.22; also close with ⌘W and with
-  the red button, and quit the app with the window open: reopening never shows the old code.
+  the red button, and quit the app with the `Add a device` page open: reopening never shows the
+  old code.
 - [ ] **19.31 Window focus from the menu.**
-  Do: open the Setup (or Invite, Approvals) window, click a Terminal window so it covers it, then
+  Do: open the Setup (or Approvals, Nestwork) window, click a Terminal window so it covers it, then
   choose the same menu row again.
   Expect: the existing window comes to the front with keyboard focus; no second window. Write down
   any case where it stays behind other apps.
@@ -839,8 +859,8 @@ The menu's **Add a device…** opens the Nestwork window on its `Add a device` p
 
 - [ ] **19.32 Open.**
   Do: menu **Open Nestwork…** (above `Open at login`).
-  Expect: one window titled `Nestwork`: a sidebar with `Devices` (selected) and `Add a device`, and at
-  its bottom a green dot and `Connected`; a search box; first `mbp`-style row for this Mac with
+  Expect: one window titled `Nestwork`: a sidebar with `Devices` (selected), `Files` and `Add a device`,
+  and at its bottom a switch, on (green), with `Connected`; a search box; first `mbp`-style row for this Mac with
   `This Mac`; then `DEVICES ON HOME` with `linux`, its `.ray` name (or its IPv6 address when the menu
   shows no `.ray` name for it) and the same state word as its menu row. Choose **Open Nestwork…**
   again with the window behind Terminal: the same window comes to the front, no second one. In a
@@ -871,10 +891,19 @@ The menu's **Add a device…** opens the Nestwork window on its `Add a device` p
   apart lasts about 2.5 s). Expect: four show `Pinging…`; the fifth says
   `4 pings are already running in this window. Try again when one ends.` and its button works again.
 - [ ] **19.35 Add a device.**
-  Do: menu **Add a device…**. Expect: the Nestwork window on `Add a device`, the text
-  `Invite another device to one of this Mac's networks. …` and **Add a device…**, which opens the
-  `Add a device` invite window (19.19). On `fresh` with no network the button is **Join a network…**
-  and opens the `Join a network` window.
+  Do: menu **Add a device…**. Expect: the Nestwork window on `Add a device` with the text
+  `Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked.`
+  and the invite part (19.19); no other window opens. On `fresh` with no network, the menu's
+  **Join a network…** opens the same page with the join part (19.16).
+- [ ] **19.35a Connected switch in the window (M-R4).**
+  Do: with the menu's switch on, click the switch at the bottom of the window's sidebar.
+  Expect: it greys at once, then `Disconnecting…`, then off with `Disconnected` and clickable;
+  the menu's switch shows the same. Click the menu's switch: the window's switch goes through
+  `Connecting…` to on with `Connected` without a click in the window. Click the window's switch
+  twice quickly: one change only (the second click finds it busy).
+  Do: as the second account of 19.18, click the window's switch.
+  Expect: `Could not change: …` under the window's switch, and the same line under the menu's
+  switch. In app mode (19.29) or with Rayfish stopped, the window's switch is greyed as the menu's.
 - [ ] **19.36 Search.**
   Do: type part of a name, a `.ray` name, an IPv6 address part and part of a short id (the 10 hex
   shown as `Rayfish id`; the full endpoint id is not searched).
@@ -958,9 +987,10 @@ Use the bundle from `scripts/bundle-app.sh` in `/Applications` (a Dock icon need
 - [ ] **19.44 Dock icon while a window is open.**
   Do: quit Nestwork, then open `/Applications/Nestwork.app` from Finder.
   Expect: the Nestwork window opens; a Nestwork Dock icon (the app's icon) and a `Nestwork` entry
-  in Cmd-Tab; the menu bar shows the app menu `Nestwork`, `Edit`, `Window`. Open **Add a device…**
-  → **Add a device…** (the invite window) too, then close the Nestwork window: the Dock icon
-  stays. Close the invite window: the Dock icon and the Cmd-Tab entry go; the menu bar icon
+  in Cmd-Tab; the menu bar shows the app menu `Nestwork`, `Edit`, `Window`. With a join request
+  waiting (19.25), open the Approvals window too (`1 waiting for approval…`), then close the
+  Nestwork window: the Dock icon stays. Close the Approvals window: the Dock icon and the
+  Cmd-Tab entry go; the menu bar icon
   stays; the app still runs (`pgrep -x Nestwork`). Menu **Open Nestwork…**: the Dock icon is back.
 - [ ] **19.45 Keep in Dock, pinned click.**
   Do: with the window open, right-click the Dock icon → Options → **Keep in Dock**; close the
@@ -1237,10 +1267,10 @@ Setup on `win`, in PowerShell from this repo:
   notepad. Clean up:
   `reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Nestwork /f`.
 - [ ] **22.13 Windows.**
-  Do: `Add a device…`. Expect the Nestwork window on its `Add a device` page (22.21); its button
-  opens the Invite window, as in section 19's invite checks. With a join
+  Do: `Add a device…`. Expect the Nestwork window on its `Add a device` page with the invite part
+  (22.21), as in section 19's invite checks. With a join
   request waiting on a network this PC coordinates: `1 waiting for approval…` opens the Approvals
-  window. Not on any network: `Join a network…` opens the Join window.
+  window. Not on any network: `Join a network…` opens the same page with the join part.
 - [ ] **22.14 Rayfish not answering (optional, needs an Administrator PowerShell).**
   Do as Administrator: `Stop-Service rayfish`. Open the menu.
   Expect: `Nestwork — Disconnected` (greyed), `Rayfish does not answer`,
@@ -1274,8 +1304,8 @@ above.
 
 - [ ] **22.17 Open.**
   Do: menu **Open Nestwork…**.
-  Expect: one window titled `Nestwork`, as 19.32: sidebar `Devices` / `Add a device`, a green dot
-  and `Connected`; first this PC's row with `This PC`; then `DEVICES ON HOME` with each device's
+  Expect: one window titled `Nestwork`, as 19.32: sidebar `Devices` / `Files` / `Add a device`, a
+  switch, on, and `Connected`; first this PC's row with `This PC`; then `DEVICES ON HOME` with each device's
   dot and the same state word as its menu row. No `This Mac` and no `Mac` anywhere in the window.
   Select the `This PC` row: `ADDRESSES` and `NETWORKS`, no `LINK`, no `PING`.
 - [ ] **22.18 Refocus, one window.**
@@ -1301,11 +1331,20 @@ above.
   `The ping did not finish: …`.
 - [ ] **22.21 Add page.**
   Do: menu **Add a device…** (window closed, then again with it open on `Devices`).
-  Expect: the window opens (or comes to the front) on its `Add a device` page:
-  `Invite another device to one of this PC's networks. In the invite window you can create a
-  single-use invite code that expires in 24 hours. …`; its **Add a device…** button opens the
-  Invite window. Not on any network: `This PC is not on a network yet. Join one with an invite
-  code from a coordinator of that network.` and **Join a network…** opens the Join window.
+  Expect: the window opens (or comes to the front) on its `Add a device` page with
+  `Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked.`
+  and the invite part: create, **Show QR code**, **Copy** (Notepad gets the code; Win+V does not
+  list it), **Revoke**, as 19.19-19.23; `Devices` then `Add a device` again drops the code (19.22).
+  On a PC on no network:
+  `This PC is not on a network yet. Paste an invite code from a device that coordinates a network
+  to join it, or create a new network that this PC coordinates.` with `Join with a code` and
+  `Create a network`; joining with a code from `mac` works as 19.16.
+- [ ] **22.21a Connected switch in the window (M-R4).**
+  Do: click the switch at the bottom of the window's sidebar; then the menu's
+  `Nestwork — Connected` row.
+  Expect: as 19.35a: the window and the menu always show the same state (`Disconnecting…`,
+  `Disconnected`, `Connecting…`, `Connected`); a double click makes one change; a failed click
+  shows `Could not change: …` in both. With Rayfish stopped (22.14) the window's switch is greyed.
 
 ### Send files on Windows (`win2` ↔ `mac`, both on `home`; F-1)
 

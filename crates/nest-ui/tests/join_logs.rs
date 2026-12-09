@@ -1,5 +1,6 @@
-//! The Join window's path (S-M6) never puts the invite code in a log, an
-//! error or the window's view. This file holds exactly one test, in its own
+//! The join path of the setup flow (S-M6; the main window's Add a device
+//! page since M-R4) never puts the invite code in a log, an error or the
+//! page's view. This file holds exactly one test, in its own
 //! test binary, so its subscriber is the process-wide default and no other
 //! test shares the global dispatcher: tracing-core caches each callsite's
 //! interest process-wide, and a callsite first hit by another test thread
@@ -87,7 +88,7 @@ async fn invite_code_never_in_logs_errors_or_view() {
     let code = invite_code(7, 8, 9);
     let pasted = format!("  {code}\n");
 
-    let mut flow = Flow::new(Entry::Join);
+    let mut flow = Flow::new(Entry::AddDevice);
     flow.detected(
         SetupState::Ready {
             active: true,

@@ -1,4 +1,4 @@
-//! The invite window never puts the invite code in tracing output (S-M7).
+//! The Add a device page's invite commands never put the invite code in tracing output (S-M7).
 //! This file holds exactly one test, in its own test binary, so its
 //! subscriber is the process-wide default and no other test shares the
 //! global dispatcher (tracing-core caches each callsite's interest
@@ -76,7 +76,7 @@ async fn invite_code_never_in_tracing_output() {
         RayAdmin::new(RayClient::new(ray.socket())).with_socket_owner(SocketOwner::CurrentUser);
     let clip = MemoryClipboard::new();
     let svc = InviteService::new(admin, Arc::new(clip.clone()));
-    svc.window_opened();
+    svc.page_opened();
 
     // Create → show → copy → list → a failing create → revoke → close.
     let created = svc
@@ -103,7 +103,7 @@ async fn invite_code_never_in_tracing_output() {
     assert!(!err.contains(&code), "{err}");
     assert!(svc.qr("setup").is_err());
     svc.revoke(WINDOW_LABEL, "home", &created.id).await.unwrap();
-    svc.window_closed();
+    svc.page_closed();
     assert!(!format!("{svc:?}").contains(&code));
 
     let logs = capture.0.lock().unwrap().clone();

@@ -1,6 +1,7 @@
-//! The Setup and Join windows' flow (S-M6): one step machine, decided here
-//! and table-tested; `nest-app` only runs the steps it asks for and shows
-//! the [`View`] it returns.
+//! The flow of the Setup window and of the main window's Add a device page
+//! when this computer is on no network (S-M6; the Join window until M-R4):
+//! one step machine, decided here and table-tested; `nest-app` only runs the
+//! steps it asks for and shows the [`View`] it returns.
 //!
 //! ```text
 //! detect ─┬─ Install / Update / Start / Grant (admin prompt, on a click only)
@@ -63,18 +64,20 @@ pub enum Entry {
     /// First run and the menu's "Set up / Start / Update Rayfish…" rows: the
     /// network step is skipped when this Mac is on a network already.
     Setup,
-    /// "Join a network…": the network step opens on Join.
-    Join,
+    /// The main window's Add a device page when this computer is on no
+    /// network ("Join a network…" in the menu opens it, M-R4): the network
+    /// step opens on Join. The flow lives while the page is shown.
+    AddDevice,
 }
 
 impl Entry {
-    pub const ALL: [Entry; 2] = [Entry::Setup, Entry::Join];
+    pub const ALL: [Entry; 2] = [Entry::Setup, Entry::AddDevice];
 
     /// The window label.
     pub fn label(self) -> &'static str {
         match self {
             Entry::Setup => "setup",
-            Entry::Join => "join",
+            Entry::AddDevice => crate::view::main_window::WINDOW_LABEL,
         }
     }
 
@@ -83,11 +86,12 @@ impl Entry {
         Entry::ALL.into_iter().find(|e| e.label() == label)
     }
 
-    /// The window title (fixed text: never anything the user typed).
+    /// The window title (fixed text: never anything the user typed). The
+    /// Add a device page does not show it (it has its own heading).
     pub fn title(self) -> &'static str {
         match self {
             Entry::Setup => "Set up Nestwork",
-            Entry::Join => "Join a network",
+            Entry::AddDevice => "Join a network",
         }
     }
 }
@@ -101,7 +105,7 @@ pub enum MenuTarget {
     OpenRayfishApp,
     /// Restart the engine LaunchAgent; no window, the menu shows the result.
     RestartEngine,
-    /// Not a setup row (Invite, Approvals: other windows).
+    /// Not a setup row (the main window, Approvals: other windows).
     Other,
 }
 
@@ -111,12 +115,14 @@ pub fn menu_target(kind: OpenKind) -> MenuTarget {
         OpenKind::SetupRayfish | OpenKind::StartRayfish | OpenKind::UpdateRayfish => {
             MenuTarget::Window(Entry::Setup)
         }
-        OpenKind::JoinNetwork => MenuTarget::Window(Entry::Join),
         OpenKind::OpenRayfishApp => MenuTarget::OpenRayfishApp,
         OpenKind::RestartEngine => MenuTarget::RestartEngine,
-        OpenKind::Main | OpenKind::Approvals | OpenKind::AddDevice | OpenKind::Files => {
-            MenuTarget::Other
-        }
+        // "Join a network…" opens the main window's Add a device page (M-R4).
+        OpenKind::Main
+        | OpenKind::Approvals
+        | OpenKind::AddDevice
+        | OpenKind::JoinNetwork
+        | OpenKind::Files => MenuTarget::Other,
     }
 }
 
@@ -671,12 +677,12 @@ impl Flow {
             };
         };
         let need_network =
-            self.network.is_none() && (self.entry == Entry::Join || !self.on_network);
+            self.network.is_none() && (self.entry == Entry::AddDevice || !self.on_network);
         if need_network {
             return Screen::Network {
                 pick: match self.entry {
                     Entry::Setup => Pick::Create,
-                    Entry::Join => Pick::Join,
+                    Entry::AddDevice => Pick::Join,
                 },
                 default_name: DEFAULT_NETWORK_NAME,
             };

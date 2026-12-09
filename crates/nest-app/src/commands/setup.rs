@@ -1,11 +1,13 @@
-//! Setup and Join window commands (S-M6, High review: invite code input,
-//! the admin prompt, webview → Rust boundary).
+//! Setup flow commands (S-M6, High review: invite code input, the admin
+//! prompt, webview → Rust boundary): the Setup window's, and since M-R4 the
+//! main window's Add a device page's when this computer is on no network
+//! (it replaced the Join window).
 //!
 //! - The flow is `nest_ui::setup::flow` (pure, tested there); this file runs
 //!   the steps it asks for: detection (S-M3), the admin prompt
 //!   (`privileged::run`), `create_network` / `join` (`RayAdmin`), and the
 //!   engine LaunchAgent (S-M4 `install_engine`).
-//! - Every command checks the calling window's label (`setup` or `join`) on
+//! - Every command checks the calling window's label (`setup` or `main`) on
 //!   top of the capability, and refuses any other window. String arguments
 //!   are capped before use; the invite code is decoded in Rust, never
 //!   echoed, never logged (`flow::join`). Replies are a [`View`] whose texts
@@ -15,12 +17,16 @@
 //! - Create and Join run in their own task: closing the window does not stop
 //!   them. A result for a window that was closed (or closed and opened
 //!   again) is dropped; the menu shows the new network from the engine's
-//!   Watch.
+//!   Watch. The Add a device page's flow exists only while the page is
+//!   shown ([`add_page`]: made when it is shown, dropped when it is left or
+//!   the main window is destroyed); a call from `main` without it is
+//!   refused ([`PAGE_CLOSED`]) and makes none, also for the reply of a step
+//!   that ran on after the page was left.
 //! - Windows (X-WA1): the same flow and commands. The host has no Rayfish
 //!   install facts and no admin step yet (X-WA2; the admin step fails with a
 //!   line naming the installer's `-WithRayfish`), and its engine step starts
-//!   the engine the app hosts (`engine_host.rs`). The menu opens these
-//!   windows only for Join (it offers no setup rows on Windows).
+//!   the engine the app hosts (`engine_host.rs`). The menu offers no setup
+//!   rows on Windows; the Add a device page runs the flow there.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -44,11 +50,15 @@ use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindo
 #[cfg(target_os = "macos")]
 use crate::agents::{Agents, current_exe};
 
-/// The page both windows load.
+/// The Setup window's page.
 const PAGE: &str = "setup.html";
 
 /// Reply to a call from any other window.
 const REFUSED: &str = "This window may not use the setup commands.";
+
+/// Reply to a call from the main window while its Add a device page is not
+/// shown (or was left before the reply was ready).
+const PAGE_CLOSED: &str = "The Add a device page is not open.";
 
 /// Rayfish.app (plan §1.1); opened with `/usr/bin/open`, no other input.
 #[cfg(target_os = "macos")]
@@ -117,10 +127,11 @@ pub async fn setup_open_rayfish<R: Runtime>(window: WebviewWindow<R>) -> Reply {
     core_for(&window)?.open_rayfish(window.label()).await
 }
 
-/// "Close" on the last screen.
+/// "Close" on the last screen of the Setup window (never the main window,
+/// whose page has no Close).
 #[tauri::command]
 pub async fn setup_close<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
-    core_for(&window)?;
+    close_allowed(window.label())?;
     window
         .close()
         .map_err(|_| "The window could not be closed.".to_owned())
@@ -142,6 +153,18 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, kind: OpenKind) {
         }
         MenuTarget::RestartEngine => crate::tray::restart_engine(app),
         MenuTarget::Other => {}
+    }
+}
+
+/// The main window's Add a device page was shown (`true`: a fresh flow) or
+/// left, or the window destroyed (`false`: the flow is dropped; a step still
+/// running finishes, its result is not shown).
+pub fn add_page<R: Runtime>(app: &AppHandle<R>, shown: bool) {
+    if shown {
+        core(app).opened(Entry::AddDevice);
+    } else if let Some(core) = app.try_state::<Core<SystemHost>>() {
+        // Nothing to drop when no flow ever ran (no state made on close).
+        core.closed(Entry::AddDevice);
     }
 }
 
@@ -364,6 +387,14 @@ struct Inner<H> {
     finished: AtomicU64,
 }
 
+/// `setup_close` closes the Setup window only, never the main window.
+fn close_allowed(label: &str) -> Result<(), String> {
+    match entry_of(label)? {
+        Entry::Setup => Ok(()),
+        Entry::AddDevice => Err(REFUSED.to_owned()),
+    }
+}
+
 fn entry_of(label: &str) -> Result<Entry, String> {
     Entry::of_label(label).ok_or_else(|| REFUSED.to_owned())
 }
@@ -403,14 +434,21 @@ impl<H: Host> Core<H> {
         self.inner.flows.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `f` on the window's current flow (created if missing).
-    fn current<T>(&self, entry: Entry, f: impl FnOnce(&mut Slot) -> T) -> T {
+    /// `f` on the window's current flow. The Setup window's is made when
+    /// missing (its window is open: only it may call); the Add a device
+    /// page's only by [`Core::opened`] (the page is shown): without it the
+    /// call is refused with [`PAGE_CLOSED`] and nothing is made, so a reply
+    /// built after the page was left does not bring the flow back.
+    fn current<T>(&self, entry: Entry, f: impl FnOnce(&mut Slot) -> T) -> Result<T, String> {
         let mut flows = self.flows();
+        if entry == Entry::AddDevice && !flows.contains_key(&entry) {
+            return Err(PAGE_CLOSED.to_owned());
+        }
         let slot = flows.entry(entry).or_insert_with(|| Slot {
             id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
             flow: Flow::new(entry),
         });
-        f(slot)
+        Ok(f(slot))
     }
 
     /// `f` on the flow `id`, if that window is still open.
@@ -422,28 +460,28 @@ impl<H: Host> Core<H> {
             .map(|s| f(&mut s.flow))
     }
 
-    fn view_of(&self, entry: Entry) -> View {
+    fn view_of(&self, entry: Entry) -> Reply {
         self.current(entry, |s| s.flow.view())
     }
 
     /// Start `busy` on the window's flow: its id, or `None` when a step
     /// already runs (a double click).
-    fn begin(&self, entry: Entry, busy: Busy) -> Option<u64> {
+    fn begin(&self, entry: Entry, busy: Busy) -> Result<Option<u64>, String> {
         self.current(entry, |s| s.flow.begin(busy).then_some(s.id))
     }
 
     pub fn view(&self, label: &str) -> Reply {
-        Ok(self.view_of(entry_of(label)?))
+        self.view_of(entry_of(label)?)
     }
 
     pub async fn check(&self, label: &str) -> Reply {
         let entry = entry_of(label)?;
-        if let Some(id) = self.begin(entry, Busy::Checking) {
+        if let Some(id) = self.begin(entry, Busy::Checking)? {
             self.detect(entry, id).await;
             self.same(entry, id, Flow::end);
             self.run_tasks(entry, id).await;
         }
-        Ok(self.view_of(entry))
+        self.view_of(entry)
     }
 
     pub async fn rayfish(&self, label: &str) -> Reply {
@@ -451,10 +489,10 @@ impl<H: Host> Core<H> {
         let started = self.current(entry, |s| {
             let mode = s.flow.privileged_mode()?;
             s.flow.begin(Busy::Rayfish(mode)).then_some((s.id, mode))
-        });
+        })?;
         let Some((id, mode)) = started else {
             // Not a Rayfish step, a step runs, or "Check again" is due.
-            return Ok(self.view_of(entry));
+            return self.view_of(entry);
         };
         let core = self.clone();
         detached(async move {
@@ -470,17 +508,17 @@ impl<H: Host> Core<H> {
             core.run_tasks(entry, id).await;
         })
         .await;
-        Ok(self.view_of(entry))
+        self.view_of(entry)
     }
 
     pub async fn create(&self, label: &str, name: String) -> Reply {
         let entry = entry_of(label)?;
         if let Err(e) = flow::check_text_arg("network name", &name, MAX_NAME_INPUT) {
-            self.current(entry, |s| s.flow.fail(&e));
-            return Ok(self.view_of(entry));
+            self.current(entry, |s| s.flow.fail(&e))?;
+            return self.view_of(entry);
         }
-        let Some(id) = self.begin(entry, Busy::Creating) else {
-            return Ok(self.view_of(entry));
+        let Some(id) = self.begin(entry, Busy::Creating)? else {
+            return self.view_of(entry);
         };
         let core = self.clone();
         detached(async move {
@@ -488,7 +526,7 @@ impl<H: Host> Core<H> {
             core.network_done(entry, id, result).await;
         })
         .await;
-        Ok(self.view_of(entry))
+        self.view_of(entry)
     }
 
     /// `code` is the raw paste: capped here, then decoded by `flow::join`
@@ -501,11 +539,11 @@ impl<H: Host> Core<H> {
                 s.flow.fail(
                     "invalid invite code: too long (an invite code has at most 120 characters)",
                 )
-            });
-            return Ok(self.view_of(entry));
+            })?;
+            return self.view_of(entry);
         }
-        let Some(id) = self.begin(entry, Busy::Joining) else {
-            return Ok(self.view_of(entry));
+        let Some(id) = self.begin(entry, Busy::Joining)? else {
+            return self.view_of(entry);
         };
         let core = self.clone();
         detached(async move {
@@ -514,22 +552,22 @@ impl<H: Host> Core<H> {
             core.network_done(entry, id, result).await;
         })
         .await;
-        Ok(self.view_of(entry))
+        self.view_of(entry)
     }
 
     pub async fn engine(&self, label: &str) -> Reply {
         let entry = entry_of(label)?;
-        let retry = self.current(entry, |s| s.flow.retry_engine().then_some(s.id));
+        let retry = self.current(entry, |s| s.flow.retry_engine().then_some(s.id))?;
         if let Some(id) = retry {
             self.run_tasks(entry, id).await;
         }
-        Ok(self.view_of(entry))
+        self.view_of(entry)
     }
 
     pub async fn open_rayfish(&self, label: &str) -> Reply {
         let entry = entry_of(label)?;
-        let Some(id) = self.begin(entry, Busy::OpeningApp) else {
-            return Ok(self.view_of(entry));
+        let Some(id) = self.begin(entry, Busy::OpeningApp)? else {
+            return self.view_of(entry);
         };
         let host = self.inner.clone();
         let result = tokio::task::spawn_blocking(move || host.host.open_rayfish_app())
@@ -541,7 +579,7 @@ impl<H: Host> Core<H> {
             }
             f.end();
         });
-        Ok(self.view_of(entry))
+        self.view_of(entry)
     }
 
     async fn network_done(

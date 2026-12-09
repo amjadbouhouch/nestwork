@@ -1,6 +1,12 @@
 //! Main window logic (M-R2, "Open Nestwork…"): what the device list shows,
-//! each device's detail, the window's Ping and the Add-a-device page.
-//! nest-app's `commands/main_window.rs` only wires these to Tauri.
+//! each device's detail, the window's Ping, its Connected switch and the
+//! Add-a-device page. nest-app's `commands/main_window.rs` only wires these
+//! to Tauri.
+//!
+//! The Add a device page (M-R4) holds the invite flow (`super::invite`)
+//! when this computer is on a network, and the setup flow's join step
+//! (`crate::setup::flow`, [`crate::setup::flow::Entry::AddDevice`]) when it
+//! is on none; [`AddView`] says which.
 //!
 //! The window shows the same reading as the menu: [`MainView::build`] takes
 //! the menu's own [`MenuInput`], so a device has the same state word, dot,
@@ -30,7 +36,7 @@ use super::invite::INVITE_EXPIRY;
 use super::{
     DnsNames, Dot, EngineState, MAX_PENDING_JOIN_ROWS, MAX_RUNNING_CHECKS, MenuInput, Platform,
     clean_capped, conn_label, copy_ipv6, device_groups, device_name, device_state, engine_down,
-    link_line, name_counts, rtt_text, setup_step, switch_row,
+    link_line, name_counts, rtt_text, setup_step, switch_row, toggle_error_line,
 };
 
 /// The window's files: the Files page, drops and sends (F-1).
@@ -84,8 +90,8 @@ fn secs_text(d: Duration) -> String {
 // What the page gets
 // ---------------------------------------------------------------------------
 
-/// Which page of the window to show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Which page of the window to show (from the page: which one it shows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Page {
     Devices,
@@ -113,6 +119,10 @@ pub struct MainView {
     pub status: String,
     /// The switch is on (Rayfish's data plane is up, or going up).
     pub connected: bool,
+    /// The switch can be clicked: exactly when the menu's switch can.
+    pub switch_enabled: bool,
+    /// Why the last switch click failed, as the menu says it.
+    pub toggle_error: Option<String>,
     /// Lines about the state of Rayfish and the engine, as in the menu.
     pub notices: Vec<String>,
     /// This computer ("This Mac" / "This PC"), at the top of the list (when
@@ -207,14 +217,76 @@ pub struct PingView {
 /// The Add-a-device page.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AddView {
+    /// One or two sentences: what to do here and on the other device.
     pub text: String,
-    /// The button's label.
-    pub button: String,
-    /// The button can be clicked.
-    pub enabled: bool,
-    /// What the button opens.
-    #[serde(skip)]
-    pub target: Option<AddTarget>,
+    /// Which flow the page shows.
+    pub mode: AddMode,
+}
+
+/// What the Add-a-device page shows (M-R4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddMode {
+    /// The invite flow: this computer is on a network.
+    Invite,
+    /// The join flow (paste a code, or create a network): it is on none.
+    Join,
+    /// Neither: Rayfish's status is not known (only the text).
+    Wait,
+}
+
+/// The Add a device page as the window's page reported it (M-R4), and
+/// whether its secrets may live: the join flow while the page is shown,
+/// the invite code while it is shown with the invite part (the view asks
+/// for [`AddMode::Invite`]). nest-app keeps one per window and acts on what
+/// these methods return.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AddPage {
+    shown: bool,
+}
+
+/// What a report changed for the Add page's secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddChange {
+    /// The page is shown now: start a fresh join flow (and invite session,
+    /// when [`AddPage::invite_live`]).
+    Shown,
+    /// The page is no longer shown: drop the invite code and the join flow.
+    Left,
+    /// Nothing changed (the page that was shown is shown again).
+    Same,
+}
+
+impl AddPage {
+    /// The page reports it shows `page`.
+    pub fn page(&mut self, page: Page) -> AddChange {
+        let shown = page == Page::AddDevice;
+        match (std::mem::replace(&mut self.shown, shown), shown) {
+            (false, true) => AddChange::Shown,
+            (true, false) => AddChange::Left,
+            _ => AddChange::Same,
+        }
+    }
+
+    /// A new page instance subscribed (a reload): what the old one showed
+    /// is gone, so the page counts as left until the new one reports.
+    pub fn reloaded(&mut self) -> AddChange {
+        if std::mem::take(&mut self.shown) {
+            AddChange::Left
+        } else {
+            AddChange::Same
+        }
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    /// Whether an invite code may be kept: the page is shown and the last
+    /// view (`None`: none yet) asks for the invite part.
+    pub fn invite_live(&self, mode: Option<AddMode>) -> bool {
+        self.shown && mode == Some(AddMode::Invite)
+    }
 }
 
 /// Which text a Copy button copies (from the page: `"name"` or `"ipv6"`).
@@ -225,15 +297,6 @@ pub enum CopyKind {
     Name,
     /// The IPv6 address.
     Ipv6,
-}
-
-/// What the Add-a-device button opens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AddTarget {
-    /// The invite window (this computer is on a network).
-    Invite,
-    /// The join window (this computer is on no network yet).
-    Join,
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +324,8 @@ impl MainView {
         let mut view = MainView {
             status: switch.line,
             connected: switch.on,
+            switch_enabled: switch.enabled,
+            toggle_error: toggle_error_line(input),
             notices: notices(input, overview),
             this_device: None,
             groups: Vec::new(),
@@ -331,9 +396,16 @@ impl MainView {
         }
     }
 
-    /// What the Add-a-device button opens, if anything.
-    pub fn add_target(&self) -> Option<AddTarget> {
-        self.add.target
+    /// Which flow the Add-a-device page shows.
+    pub fn add_mode(&self) -> AddMode {
+        self.add.mode
+    }
+
+    /// Whether a click on the switch asking for `up` may run now: the
+    /// switch can be clicked and `up` is the other state (the menu's
+    /// switch asks for exactly that).
+    pub fn switch_allows(&self, up: bool) -> bool {
+        self.switch_enabled && up != self.connected
     }
 }
 
@@ -391,20 +463,16 @@ fn add_view(input: &MenuInput, overview: Option<&Overview>) -> AddView {
     match overview {
         Some(o) if !o.networks.is_empty() => AddView {
             text: format!(
-                "Invite another device to one of {this_lower}'s networks. In the invite window you can create a single-use invite code that expires in {} hours. It is shown as text, and as a QR code if you ask for one. Only a coordinator of a network can create invites for it.",
+                "Create a single-use invite code here; it expires in {} hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked.",
                 INVITE_EXPIRY.as_secs() / 3_600
             ),
-            button: "Add a device…".to_owned(),
-            enabled: true,
-            target: Some(AddTarget::Invite),
+            mode: AddMode::Invite,
         },
         Some(_) => AddView {
             text: format!(
-                "{this} is not on a network yet. Join one with an invite code from a coordinator of that network."
+                "{this} is not on a network yet. Paste an invite code from a device that coordinates a network to join it, or create a new network that {this_lower} coordinates."
             ),
-            button: "Join a network…".to_owned(),
-            enabled: true,
-            target: Some(AddTarget::Join),
+            mode: AddMode::Join,
         },
         None => AddView {
             text: if input.engine == EngineState::Unknown {
@@ -414,9 +482,7 @@ fn add_view(input: &MenuInput, overview: Option<&Overview>) -> AddView {
                     "Nestwork cannot read Rayfish's status now, so it cannot tell which networks {this_lower} is on."
                 )
             },
-            button: "Add a device…".to_owned(),
-            enabled: false,
-            target: None,
+            mode: AddMode::Wait,
         },
     }
 }

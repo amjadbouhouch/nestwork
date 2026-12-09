@@ -1,4 +1,4 @@
-/* Setup and Join windows (S-M6). System font, light/dark from the system. */
+/* Setup window (S-M6; the Join window until M-R4). System font, light/dark from the system. */
 :root {
   color-scheme: light dark;
   --bg: #f5f5f7;

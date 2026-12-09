@@ -1,4 +1,4 @@
-//! Invite window logic (S-M7).
+//! Invite logic of the main window's Add a device page (S-M7, M-R4).
 
 use std::net::Ipv6Addr;
 
@@ -96,7 +96,7 @@ fn coordinator_networks_first_others_name_coordinators_by_short_id() {
             machine(9, "pi", &[("work", false)]),
         ],
     );
-    let choices = network_choices(&o);
+    let choices = network_choices(&o, Platform::Mac);
     assert_eq!(
         choices,
         vec![
@@ -104,16 +104,26 @@ fn coordinator_networks_first_others_name_coordinators_by_short_id() {
                 name: "home".into(),
                 coordinator: true,
                 coordinators: vec![],
+                note: None,
             },
             NetworkChoice {
                 name: "lab".into(),
                 coordinator: false,
                 coordinators: vec![],
+                note: Some(
+                    "This Mac is not a coordinator of “lab”; ask a coordinator for an invite."
+                        .into()
+                ),
             },
             NetworkChoice {
                 name: "work".into(),
                 coordinator: false,
                 coordinators: vec![id(3)[..10].to_string(), id(7)[..10].to_string()],
+                note: Some(
+                    "This Mac is not a coordinator of “work”; ask a coordinator \
+                     (0303030303, 0707070707) for an invite."
+                        .into()
+                ),
             },
         ]
     );
@@ -132,12 +142,15 @@ fn coordinator_networks_first_others_name_coordinators_by_short_id() {
 
 #[test]
 fn no_networks_no_choices() {
-    assert!(network_choices(&overview(vec![], vec![])).is_empty());
+    assert!(network_choices(&overview(vec![], vec![]), Platform::Mac).is_empty());
 }
 
 #[test]
 fn pick_network_checks_the_argument_and_membership() {
-    let choices = network_choices(&overview(vec![net("home", "coordinator")], vec![]));
+    let choices = network_choices(
+        &overview(vec![net("home", "coordinator")], vec![]),
+        Platform::Mac,
+    );
     assert_eq!(
         pick_network(&choices, "home", Platform::Mac).unwrap().name,
         "home"

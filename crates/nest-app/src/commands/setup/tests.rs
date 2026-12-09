@@ -1,4 +1,5 @@
-//! Setup/Join command handlers (S-M6) against a fake Rayfish and a fake
+//! Setup flow command handlers (S-M6; the Add a device page's since M-R4)
+//! against a fake Rayfish and a fake
 //! host (no admin prompt, no launchctl, no window).
 
 use std::collections::VecDeque;
@@ -90,8 +91,11 @@ fn admin(ray: &FakeRay) -> RayAdmin {
     RayAdmin::new(RayClient::new(ray.socket())).with_socket_owner(SocketOwner::CurrentUser)
 }
 
+/// A core with the main window's Add a device page shown (its flow open).
 fn core_with(ray: &FakeRay, host: FakeHost) -> Core<FakeHost> {
-    Core::new(host, admin(ray))
+    let core = Core::new(host, admin(ray));
+    core.opened(Entry::AddDevice);
+    core
 }
 
 fn join_kind() -> Kind {
@@ -147,7 +151,7 @@ async fn other_windows_are_refused_and_nothing_runs() {
     let ray = fake_ray();
     let core = core_with(&ray, FakeHost::default());
     let code = invite_code(7, 8, 9);
-    for label in ["invite", "approvals", "main", "", "setup2"] {
+    for label in ["invite", "approvals", "join", "", "setup2", "Main"] {
         assert_eq!(core.view(label).unwrap_err(), REFUSED);
         assert_eq!(core.check(label).await.unwrap_err(), REFUSED);
         assert_eq!(core.rayfish(label).await.unwrap_err(), REFUSED);
@@ -173,14 +177,14 @@ async fn other_windows_are_refused_and_nothing_runs() {
 async fn join_code_with_spaces_and_newline_is_accepted() {
     let ray = fake_ray();
     let core = core_with(&ray, FakeHost::default());
-    assert_eq!(step(&core.check("join").await.unwrap()), "network");
+    assert_eq!(step(&core.check("main").await.unwrap()), "network");
     ray.once(
         join_kind(),
         Reply::joined("home", "fd00:1::7".parse().unwrap()),
     );
     let code = invite_code(7, 8, 9);
     let (a, b) = code.split_at(30);
-    let v = core.join("join", format!("  {a}\n{b} \r\n")).await.unwrap();
+    let v = core.join("main", format!("  {a}\n{b} \r\n")).await.unwrap();
     assert_eq!(step(&v), "done", "{v:?}");
     assert_eq!(
         ray.request_kinds()
@@ -197,7 +201,7 @@ async fn join_code_with_spaces_and_newline_is_accepted() {
 async fn bad_codes_send_nothing_and_are_not_echoed() {
     let ray = fake_ray();
     let core = core_with(&ray, FakeHost::default());
-    core.check("join").await.unwrap();
+    core.check("main").await.unwrap();
     ray.take_requests();
     let code = invite_code(7, 8, 9);
     let mut wrong: Vec<char> = code.chars().collect();
@@ -210,7 +214,7 @@ async fn bad_codes_send_nothing_and_are_not_echoed() {
         format!("{code}{}", " ".repeat(MAX_CODE_INPUT)),
         format!("{code}\u{0}"),
     ] {
-        let v = core.join("join", raw.clone()).await.unwrap();
+        let v = core.join("main", raw.clone()).await.unwrap();
         let shown = format!("{v:?}");
         let msg = message(&v);
         assert!(msg.starts_with("invalid invite code"), "{msg}");
@@ -238,20 +242,21 @@ async fn join_timeout_spinner_then_error_then_enabled() {
         FakeHost::default(),
         admin(&ray).with_join_timeout(Duration::from_millis(400)),
     );
-    core.check("join").await.unwrap();
+    core.opened(Entry::AddDevice);
+    core.check("main").await.unwrap();
     ray.once(join_kind(), Reply::hang());
     let running = tokio::spawn({
         let core = core.clone();
-        async move { core.join("join", invite_code(7, 8, 9)).await }
+        async move { core.join("main", invite_code(7, 8, 9)).await }
     });
     until(Duration::from_secs(5), || {
-        core.view("join").unwrap().busy.is_some()
+        core.view("main").unwrap().busy.is_some()
     })
     .await;
-    let mid = core.view("join").unwrap();
+    let mid = core.view("main").unwrap();
     assert_eq!(mid.busy, Some("Joining… (this can take up to 30 seconds)"));
     // A second click meanwhile changes nothing and sends nothing.
-    let again = core.join("join", invite_code(7, 8, 9)).await.unwrap();
+    let again = core.join("main", invite_code(7, 8, 9)).await.unwrap();
     assert!(again.busy.is_some());
 
     let v = running.await.unwrap().unwrap();
@@ -272,7 +277,7 @@ async fn join_timeout_spinner_then_error_then_enabled() {
 async fn queued_join_installs_the_engine_and_says_waiting() {
     let ray = fake_ray();
     let core = core_with(&ray, FakeHost::default());
-    core.check("join").await.unwrap();
+    core.check("main").await.unwrap();
     // rf:src/daemon/mesh/create_join.rs:444
     ray.once(
         join_kind(),
@@ -280,7 +285,7 @@ async fn queued_join_installs_the_engine_and_says_waiting() {
             "join request sent - waiting for coordinator approval (run `ray status` to check)",
         ),
     );
-    let v = core.join("join", invite_code(7, 8, 9)).await.unwrap();
+    let v = core.join("main", invite_code(7, 8, 9)).await.unwrap();
     match &v.screen {
         Screen::Done { text } => {
             assert!(
@@ -297,13 +302,13 @@ async fn queued_join_installs_the_engine_and_says_waiting() {
 async fn already_on_that_network_passes_rayfish_error_through() {
     let ray = fake_ray();
     let core = core_with(&ray, FakeHost::default());
-    core.check("join").await.unwrap();
+    core.check("main").await.unwrap();
     // rf:src/daemon/mesh/create_join.rs:596-599
     ray.once(
         join_kind(),
         Reply::error("already in this network as 'home'\u{1b}[2J"),
     );
-    let v = core.join("join", invite_code(7, 8, 9)).await.unwrap();
+    let v = core.join("main", invite_code(7, 8, 9)).await.unwrap();
     assert_eq!(
         message(&v),
         "Rayfish: already in this network as 'home'?[2J"
@@ -319,15 +324,15 @@ async fn already_on_that_network_passes_rayfish_error_through() {
 async fn window_closed_mid_join_still_completes() {
     let ray = fake_ray();
     let core = core_with(&ray, FakeHost::default());
-    core.opened(Entry::Join);
-    core.check("join").await.unwrap();
+    core.opened(Entry::AddDevice);
+    core.check("main").await.unwrap();
     ray.once(
         join_kind(),
         Reply::joined("home", "fd00:1::7".parse().unwrap()).delay(Duration::from_millis(400)),
     );
     let call = tokio::spawn({
         let core = core.clone();
-        async move { core.join("join", invite_code(7, 8, 9)).await }
+        async move { core.join("main", invite_code(7, 8, 9)).await }
     });
     until(Duration::from_secs(5), || {
         ray.request_kinds().contains(&"Join".to_owned())
@@ -335,14 +340,14 @@ async fn window_closed_mid_join_still_completes() {
     .await;
     // The window goes away: its command future is dropped, its flow removed.
     call.abort();
-    core.closed(Entry::Join);
-    core.opened(Entry::Join);
+    core.closed(Entry::AddDevice);
+    core.opened(Entry::AddDevice);
 
     until(Duration::from_secs(5), || {
         core.inner.finished.load(Ordering::SeqCst) == 1
     })
     .await;
-    let reopened = core.view("join").unwrap();
+    let reopened = core.view("main").unwrap();
     assert_eq!(step(&reopened), "checking", "new window, fresh flow");
     assert_eq!(reopened.busy, None);
     assert_eq!(
@@ -352,6 +357,65 @@ async fn window_closed_mid_join_still_completes() {
     );
 }
 
+/// The Add a device page's flow exists only while the page is shown: every
+/// call from `main` before it is shown is refused and sends nothing; a join
+/// still running when the page is left completes, and its reply neither
+/// shows nor brings the flow back (M-R4).
+#[tokio::test]
+async fn add_page_flow_only_while_the_page_is_shown() {
+    let ray = fake_ray();
+    let core = Core::new(FakeHost::default(), admin(&ray));
+    let code = invite_code(7, 8, 9);
+    assert_eq!(core.view("main").unwrap_err(), PAGE_CLOSED);
+    assert_eq!(core.check("main").await.unwrap_err(), PAGE_CLOSED);
+    assert_eq!(core.rayfish("main").await.unwrap_err(), PAGE_CLOSED);
+    let e = core.create("main", "home".into()).await.unwrap_err();
+    assert_eq!(e, PAGE_CLOSED);
+    assert_eq!(
+        core.join("main", code.clone()).await.unwrap_err(),
+        PAGE_CLOSED
+    );
+    assert_eq!(core.engine("main").await.unwrap_err(), PAGE_CLOSED);
+    assert_eq!(core.open_rayfish("main").await.unwrap_err(), PAGE_CLOSED);
+    assert!(ray.request_kinds().is_empty(), "{:?}", ray.request_kinds());
+    assert_eq!(core.inner.host.detections.load(Ordering::SeqCst), 0);
+    assert!(core.inner.host.prompts.lock().unwrap().is_empty());
+    // The Setup window's flow is not affected.
+    assert!(core.view("setup").is_ok());
+
+    // Shown: the flow runs; left mid-join: the join completes, its reply is
+    // refused and no flow comes back.
+    core.opened(Entry::AddDevice);
+    assert_eq!(step(&core.check("main").await.unwrap()), "network");
+    ray.once(
+        join_kind(),
+        Reply::joined("home", "fd00:1::7".parse().unwrap()).delay(Duration::from_millis(400)),
+    );
+    let call = tokio::spawn({
+        let core = core.clone();
+        async move { core.join("main", code).await }
+    });
+    until(Duration::from_secs(5), || {
+        ray.request_kinds().contains(&"Join".to_owned())
+    })
+    .await;
+    core.closed(Entry::AddDevice);
+    assert_eq!(call.await.unwrap().unwrap_err(), PAGE_CLOSED);
+    assert_eq!(core.inner.finished.load(Ordering::SeqCst), 1);
+    assert_eq!(core.view("main").unwrap_err(), PAGE_CLOSED, "no flow made");
+    assert_eq!(core.inner.host.engine_calls.load(Ordering::SeqCst), 0);
+}
+
+/// `setup_close` closes the Setup window only (M-R4: never the main
+/// window, whose Add a device page uses the other setup commands).
+#[test]
+fn setup_close_refuses_the_main_window() {
+    assert_eq!(close_allowed("setup"), Ok(()));
+    for label in ["main", "invite", "approvals", "join", "", "Setup"] {
+        assert_eq!(close_allowed(label).unwrap_err(), REFUSED, "{label:?}");
+    }
+}
+
 /// Not operator → the Grant step; its prompt runs only on the click, with
 /// mode `grant`; afterwards the join step is back.
 #[tokio::test]
@@ -359,8 +423,8 @@ async fn not_operator_leads_to_grant_access() {
     let ray = fake_ray();
     ray.set_auth(Auth::NotOperator);
     let core = core_with(&ray, FakeHost::default());
-    core.check("join").await.unwrap();
-    let v = core.join("join", invite_code(7, 8, 9)).await.unwrap();
+    core.check("main").await.unwrap();
+    let v = core.join("main", invite_code(7, 8, 9)).await.unwrap();
     assert_eq!(step(&v), "grant", "{v:?}");
     assert!(!v.message.as_ref().unwrap().error, "not a generic error");
     assert!(
@@ -369,10 +433,10 @@ async fn not_operator_leads_to_grant_access() {
     );
 
     // Rechecking keeps the refusal: still the Grant step.
-    assert_eq!(step(&core.check("join").await.unwrap()), "grant");
+    assert_eq!(step(&core.check("main").await.unwrap()), "grant");
 
     ray.set_auth(Auth::Operator);
-    let v = core.rayfish("join").await.unwrap();
+    let v = core.rayfish("main").await.unwrap();
     assert_eq!(*core.inner.host.prompts.lock().unwrap(), [Mode::Grant]);
     assert_eq!(step(&v), "network");
     assert_eq!(message(&v), "Your account may now change Rayfish settings.");
@@ -390,7 +454,7 @@ async fn create_errors_are_one_line_and_success_moves_on() {
     // On a network already: Setup skips the network step...
     assert_eq!(step(&core.check("setup").await.unwrap()), "done");
     // ...Join does not.
-    assert_eq!(step(&core.check("join").await.unwrap()), "network");
+    assert_eq!(step(&core.check("main").await.unwrap()), "network");
     ray.take_requests();
 
     let cases = [
@@ -401,21 +465,21 @@ async fn create_errors_are_one_line_and_success_moves_on() {
         ("ho\nme", "The network name contains control characters."),
     ];
     for (name, want) in cases {
-        let v = core.create("join", name.into()).await.unwrap();
+        let v = core.create("main", name.into()).await.unwrap();
         let msg = message(&v);
         assert!(msg.starts_with(want), "{name:?}: {msg}");
         assert!(!msg.contains('\n'));
         assert_eq!(step(&v), "network");
     }
     let long = core
-        .create("join", "a".repeat(MAX_NAME_INPUT + 1))
+        .create("main", "a".repeat(MAX_NAME_INPUT + 1))
         .await
         .unwrap();
     assert_eq!(message(&long), "The network name is too long.");
     // Only "home" reached Rayfish; every other case was refused locally.
     assert_eq!(ray.request_kinds(), ["Create"]);
 
-    let v = core.create("join", "lab".into()).await.unwrap();
+    let v = core.create("main", "lab".into()).await.unwrap();
     assert_eq!(step(&v), "done", "{v:?}");
     assert_eq!(ray.created_networks(), ["lab"]);
 }
@@ -566,14 +630,14 @@ async fn app_mode_offers_open_rayfish_and_never_prompts() {
     assert_eq!(v.busy, None);
 }
 
-/// `setup` and `join` windows have their own flows.
+/// The Setup window and the Add a device page have their own flows.
 #[tokio::test]
 async fn windows_have_separate_flows() {
     let ray = fake_ray();
     let core = core_with(&ray, FakeHost::default());
     core.check("setup").await.unwrap();
     assert_eq!(step(&core.view("setup").unwrap()), "network");
-    assert_eq!(step(&core.view("join").unwrap()), "checking");
+    assert_eq!(step(&core.view("main").unwrap()), "checking");
     core.closed(Entry::Setup);
     assert_eq!(step(&core.view("setup").unwrap()), "checking");
 }

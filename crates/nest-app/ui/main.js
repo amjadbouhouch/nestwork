@@ -8,6 +8,11 @@
 //
 // The view arrives through a channel handed to 'main_subscribe': Rust sends
 // it whenever the menu's reading changes. The page has no timer of its own.
+//
+// The sidebar's switch is the menu's Connected switch: the page sends only
+// on/off ('main_connect'); Rust runs the menu's own toggle and the result
+// comes back with the view. The Add a device page lives in add.js; this
+// file tells Rust which page shows ('main_page') before add.js starts it.
 'use strict';
 
 (function () {
@@ -18,7 +23,12 @@
   let view = null;
   let selected = null; // device key
   let query = '';
-  let page = 'devices';
+  let page = null;
+  // 'main_page' calls; only the newest one's reply starts the Add page.
+  let pageAsked = 0;
+  // A switch click waits for Rust's reply (the switch stays off).
+  let switchAsked = false;
+  let switchError = null;
   // Ping clicks waiting for Rust's reply (the button stays disabled).
   const asked = new Set();
   // A refused Ping click's error, by device key (until its next click).
@@ -61,13 +71,26 @@
   // -- pages ----------------------------------------------------------------
 
   function showPage(p) {
-    page = p === 'add_device' || p === 'files' ? p : 'devices';
+    const next = p === 'add_device' || p === 'files' ? p : 'devices';
+    const changed = next !== page;
+    page = next;
     byId('page-devices').hidden = page !== 'devices';
     byId('page-files').hidden = page !== 'files';
     byId('page-add').hidden = page !== 'add_device';
     byId('nav-devices').setAttribute('aria-current', page === 'devices' ? 'page' : 'false');
     byId('nav-files').setAttribute('aria-current', page === 'files' ? 'page' : 'false');
     byId('nav-add').setAttribute('aria-current', page === 'add_device' ? 'page' : 'false');
+    if (!changed) return;
+    // Rust keeps the Add page's invite code and join flow only while the
+    // page shows: leaving forgets them here at once; showing starts them
+    // once Rust has heard of it.
+    const ask = ++pageAsked;
+    if (page !== 'add_device') window.NestAdd.shown(false);
+    invoke('main_page', { page: page })
+      .catch(function () {})
+      .finally(function () {
+        if (ask === pageAsked && page === 'add_device') window.NestAdd.shown(true);
+      });
   }
 
   byId('nav-devices').addEventListener('click', function () { showPage('devices'); });
@@ -139,9 +162,29 @@
   }
 
   function renderStatus() {
+    const sw = byId('switch');
     byId('status').textContent = view ? view.status : 'Loading…';
-    byId('status-dot').className = 'dot ' + (view && view.connected ? 'on' : 'off');
+    sw.setAttribute('aria-checked', view && view.connected ? 'true' : 'false');
+    sw.disabled = !view || !view.switch_enabled || switchAsked;
+    const err = switchError || (view && view.toggle_error) || '';
+    byId('switch-error').textContent = err;
+    byId('switch-error').hidden = !err;
   }
+
+  byId('switch').addEventListener('click', function () {
+    if (!view || !view.switch_enabled || switchAsked) return;
+    switchAsked = true;
+    switchError = null;
+    renderStatus();
+    invoke('main_connect', { up: !view.connected })
+      .catch(function (e) {
+        switchError = errorText(e);
+      })
+      .finally(function () {
+        switchAsked = false;
+        renderStatus();
+      });
+  });
 
   // -- detail ---------------------------------------------------------------
 
@@ -404,24 +447,11 @@
     if (f.empty) body.append(el('p', 'empty', f.empty));
   }
 
-  // -- add a device ---------------------------------------------------------
+  // -- add a device (add.js) ------------------------------------------------
 
   function renderAdd() {
-    const b = byId('add-button');
-    if (!view) return;
-    byId('add-text').textContent = view.add.text;
-    b.textContent = view.add.button;
-    b.disabled = !view.add.enabled;
+    if (view) window.NestAdd.view(view.add);
   }
-
-  byId('add-button').addEventListener('click', function () {
-    const err = byId('add-error');
-    err.hidden = true;
-    invoke('main_add_device').catch(function (e) {
-      err.textContent = errorText(e);
-      err.hidden = false;
-    });
-  });
 
   // -- wiring ---------------------------------------------------------------
 

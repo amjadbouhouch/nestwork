@@ -1,7 +1,7 @@
-//! Main window ("Open Nestwork…", M-R2): the window itself and its four
-//! commands. All logic (what the list shows, every text, argument checks,
-//! one ping per device) is `nest_ui::view::main_window`; this file is the
-//! Tauri glue.
+//! Main window ("Open Nestwork…", M-R2): the window itself and its
+//! `main_*` commands. All logic (what the list shows, every text, argument
+//! checks, one ping per device) is `nest_ui::view::main_window`; this file
+//! is the Tauri glue.
 //!
 //! Live data: the window reads nothing on its own and has no timer. The
 //! tray's `refresh` ([`crate::tray`]), which runs on every live reading,
@@ -10,9 +10,23 @@
 //! handed over in `main_subscribe`. Channel messages need no capability
 //! (only the channel's own data fetch is exempt from the ACL,
 //! tauri-2.12.7 src/webview/mod.rs:2075-2082); the page can call only the
-//! four `main_*` commands, granted to this window alone in
-//! `capabilities/main.json`, and each command checks the calling window's
-//! label as well.
+//! commands `capabilities/main.json` grants to this window alone (its
+//! `main_*` commands, and the invite and setup-flow commands of the Add a
+//! device page), and each command checks the calling window's label as
+//! well.
+//!
+//! Add a device (M-R4): the page holds the invite flow
+//! (`commands/invite.rs`) or, on no network, the setup flow's join step
+//! (`commands/setup.rs`). The page reports which page it shows
+//! (`main_page`; `nest_ui::view::main_window::AddPage`): the join flow
+//! lives while the Add page is shown, the invite code while it is shown
+//! with the invite part (`publish` drops it when the view stops asking for
+//! that part). Leaving the page, a reload (`main_subscribe`) or closing the
+//! window drops both.
+//!
+//! Connected switch (M-R4): `main_connect` takes on/off only and runs the
+//! menu's own toggle (`tray::set_connected`) when the window's last view
+//! lets the switch be clicked; the result comes with the view.
 //!
 //! The page sends ids, never text that is copied or sent to Rayfish: a
 //! device key (a full endpoint id, checked in nest-ui), a copy kind and an
@@ -38,10 +52,11 @@ use nest_core::ray::model::Overview;
 use nest_core::ray::transfer::downloads_dir;
 use nest_ui::view::main_window::files::{Decision, FileActions, waiting_target};
 use nest_ui::view::main_window::{
-    AddTarget, CopyKind, MainPush, MainView, PING_INTERVAL, PING_PROBES, Page, PingRefused, Pings,
-    WINDOW_LABEL, WINDOW_TITLE, ping_error, ping_limit, ping_target, ping_timed_out, send_target,
+    AddChange, AddPage, CopyKind, MainPush, MainView, PING_INTERVAL, PING_PROBES, Page,
+    PingRefused, Pings, WINDOW_LABEL, WINDOW_TITLE, ping_error, ping_limit, ping_target,
+    ping_timed_out, send_target,
 };
-use nest_ui::view::{FilesReading, MenuInput, OpenKind};
+use nest_ui::view::{FilesReading, MenuInput};
 use tauri::ipc::Channel;
 use tauri::{
     AppHandle, DragDropEvent, Manager, Runtime, State, WebviewUrl, WebviewWindow,
@@ -49,7 +64,8 @@ use tauri::{
 };
 
 use crate::actions;
-use crate::commands::{invite, setup};
+use crate::commands::invite::Invite;
+use crate::commands::setup;
 
 /// The window's fixed label (and the only one its commands answer).
 pub const LABEL: &str = WINDOW_LABEL;
@@ -82,6 +98,10 @@ struct Inner {
     reading: FilesReading,
     /// The view last sent through `channel`.
     sent: Option<MainView>,
+    /// Whether the page reported it shows Add a device (`main_page`; a
+    /// reload counts as leaving): the join flow lives while it does, the
+    /// invite code while it does with the invite part.
+    add: AddPage,
 }
 
 impl MainWindow {
@@ -92,6 +112,20 @@ impl MainWindow {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Bring the main window to the front on the page it shows, or open it on
+/// `page` when it is not open (M-R3's Dock click and second start). Unlike
+/// [`open_window`] it never switches pages: leaving the Add a device page
+/// would drop the invite code shown there (M-R4).
+pub fn show_window<R: Runtime>(app: &AppHandle<R>, page: Page) {
+    if let Some(w) = app.get_webview_window(LABEL) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    open_window(app, page);
 }
 
 /// Open the main window on `page`, or bring it to the front on that page
@@ -141,6 +175,8 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>, page: Page) {
                         lock(&mw.pings).window_closed(Instant::now());
                         lock(&mw.files).window_closed();
                     }
+                    // The invite code and the join flow go with the window.
+                    add_page_left(&handle);
                 }
                 // Back in front: check the idle devices again, as when the
                 // menu opens (same limits: once a minute per device, four
@@ -196,20 +232,30 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, input: &MenuInput) {
         let files = lock(&mw.files);
         MainView::build_with_files(input, &pings, &files, folder.as_deref(), now)
     };
-    let send = {
+    let (send, invite_live) = {
         let mut inner = lock(&mw.inner);
         inner.overview = input.engine.overview().cloned();
         inner.reading = input.files.clone();
         inner.view = Some(view.clone());
-        match &inner.channel {
+        let invite_live = inner
+            .add
+            .is_shown()
+            .then(|| inner.add.invite_live(Some(view.add_mode())));
+        let send = match &inner.channel {
             Some(ch) if inner.sent.as_ref() != Some(&view) => {
                 let ch = ch.clone();
                 inner.sent = Some(view.clone());
                 Some(ch)
             }
             _ => None,
-        }
+        };
+        (send, invite_live)
     };
+    // The Add page shows the invite part only while this view asks for it:
+    // the invite code is dropped when it stops (before the page hears).
+    if let Some(live) = invite_live {
+        invite_follow(app, live);
+    }
     if let Some(ch) = send {
         let _ = ch.send(MainPush::View {
             view: Box::new(view),
@@ -237,12 +283,17 @@ pub fn main_subscribe<R: Runtime>(
     channel: Channel<MainPush>,
 ) -> Result<(), String> {
     check_window(window.label())?;
-    let page = {
+    let (page, change) = {
         let mut inner = lock(&state.inner);
         inner.channel = Some(channel.clone());
         inner.sent = None;
-        inner.page.unwrap_or(Page::Devices)
+        // A new page instance (a reload): the old one's Add page, invite
+        // code and join flow are gone until the new one reports its page.
+        (inner.page.unwrap_or(Page::Devices), inner.add.reloaded())
     };
+    if change == AddChange::Left {
+        add_page_left(&app);
+    }
     let _ = channel.send(MainPush::Show { page });
     crate::tray::refresh(&app);
     crate::tray::menu_opened(&app);
@@ -322,27 +373,72 @@ pub async fn main_copy<R: Runtime>(
         .map_err(|_| "The clipboard could not be written.".to_owned())
 }
 
-/// The Add-a-device page's button: the invite window when this computer is
-/// on a network, the join window when it is on none (Rust decides from the view).
+/// The page shows `page` (a nav click, or the page the menu asked for):
+/// remembered for a reload. Showing Add a device starts a fresh join flow,
+/// and a fresh invite session when the view asks for the invite part
+/// (`publish` follows that part from then on); leaving it drops them (the
+/// invite code too).
 #[tauri::command]
-pub fn main_add_device<R: Runtime>(
+pub fn main_page<R: Runtime>(
     app: AppHandle<R>,
     window: WebviewWindow<R>,
     state: State<'_, MainWindow>,
+    page: Page,
 ) -> Result<(), String> {
     check_window(window.label())?;
-    let target = lock(&state.inner)
+    let (change, invite_live) = {
+        let mut inner = lock(&state.inner);
+        inner.page = Some(page);
+        let change = inner.add.page(page);
+        let mode = inner.view.as_ref().map(MainView::add_mode);
+        (change, inner.add.invite_live(mode))
+    };
+    match change {
+        AddChange::Shown => {
+            invite_follow(&app, invite_live);
+            setup::add_page(&app, true);
+        }
+        AddChange::Left => add_page_left(&app),
+        AddChange::Same => {}
+    }
+    Ok(())
+}
+
+/// Open (`live`) or drop the Add page's invite session.
+fn invite_follow<R: Runtime>(app: &AppHandle<R>, live: bool) {
+    if let Some(invite) = app.try_state::<Invite>() {
+        invite.page(live);
+    }
+}
+
+/// Drop the Add page's invite code and join flow (page left or reloaded,
+/// window gone).
+fn add_page_left<R: Runtime>(app: &AppHandle<R>) {
+    invite_follow(app, false);
+    setup::add_page(app, false);
+}
+
+/// The window's Connected switch: `up` is the state asked for. Runs the
+/// menu's own toggle when the window's last view lets the switch be clicked
+/// and `up` is the other state; otherwise (greyed, a click already running,
+/// already in that state) nothing happens, as in the menu.
+#[tauri::command]
+pub fn main_connect<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    up: bool,
+) -> Result<(), String> {
+    check_window(window.label())?;
+    let allowed = lock(&state.inner)
         .view
         .as_ref()
-        .and_then(MainView::add_target);
-    let target = target.ok_or_else(|| "Nestwork cannot read Rayfish's status now.".to_owned())?;
-    let handle = app.clone();
-    // Windows are made on the main thread, as from a menu click.
-    app.run_on_main_thread(move || match target {
-        AddTarget::Invite => invite::open_window(&handle),
-        AddTarget::Join => setup::open(&handle, OpenKind::JoinNetwork),
-    })
-    .map_err(|_| "The window could not be opened.".to_owned())
+        .is_some_and(|v| v.switch_allows(up));
+    if allowed {
+        // Main thread (a sync command), as the menu's click.
+        crate::tray::set_connected(&app, up);
+    }
+    Ok(())
 }
 
 /// Send the files of drop `drop` to the device with this key (a full
@@ -566,17 +662,44 @@ mod tests {
     const MOD_RS: &str = include_str!("mod.rs");
     const HTML: &str = include_str!("../../ui/main.html");
     const JS: &str = include_str!("../../ui/main.js");
-    const COMMANDS: [&str; 9] = [
+    const COMMANDS: [&str; 10] = [
         "main_subscribe",
         "main_ping",
         "main_copy",
-        "main_add_device",
+        "main_page",
+        "main_connect",
         "main_send_files",
         "main_clear_drop",
         "main_accept_file",
         "main_reject_file",
         "main_show_folder",
     ];
+
+    /// The Add a device page's invite commands (`commands/invite.rs`).
+    const INVITE_COMMANDS: [&str; 6] = [
+        "invite_networks",
+        "invite_list",
+        "invite_create",
+        "invite_qr",
+        "invite_copy",
+        "invite_revoke",
+    ];
+    /// The setup flow's commands the Add a device page uses on no network
+    /// (`commands/setup.rs`); never `setup_close`.
+    const SETUP_COMMANDS: [&str; 7] = [
+        "setup_view",
+        "setup_check",
+        "setup_rayfish",
+        "setup_create",
+        "setup_join",
+        "setup_engine",
+        "setup_open_rayfish",
+    ];
+    const ADD_JS: &str = include_str!("../../ui/add.js");
+
+    fn permission(command: &str) -> String {
+        format!("allow-{}", command.replace('_', "-"))
+    }
 
     /// The SVG namespace name the chart is made in: an identifier, never
     /// loaded.
@@ -590,8 +713,9 @@ mod tests {
         }
     }
 
-    /// The capability grants exactly our nine commands, to our window only;
-    /// each is in `APP_COMMANDS` and the handler.
+    /// The capability grants exactly our ten commands and the Add page's
+    /// invite and setup-flow commands, to our window only; each is in
+    /// `APP_COMMANDS` and the handler.
     #[test]
     fn capability_is_scoped_to_this_window_and_these_commands() {
         let compact: String = CAPABILITY.split_whitespace().collect();
@@ -605,32 +729,46 @@ mod tests {
         let granted: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
         let want: Vec<String> = COMMANDS
             .iter()
-            .map(|c| format!("allow-{}", c.replace('_', "-")))
+            .chain(&INVITE_COMMANDS)
+            .chain(&SETUP_COMMANDS)
+            .map(|c| permission(c))
             .collect();
         assert_eq!(granted, want, "no other permission, no core:/plugin grants");
-        for c in COMMANDS {
-            assert!(
-                BUILD_RS.contains(&format!("\"{c}\"")),
-                "{c} missing from APP_COMMANDS"
-            );
-            assert!(
-                MOD_RS.contains(&format!("main_window::{c}")),
-                "{c} missing from the handler"
-            );
+        assert!(!CAPABILITY.contains("allow-setup-close"));
+        for (module, commands) in [
+            ("main_window", &COMMANDS[..]),
+            ("invite", &INVITE_COMMANDS[..]),
+            ("setup", &SETUP_COMMANDS[..]),
+        ] {
+            for c in commands {
+                assert!(
+                    BUILD_RS.contains(&format!("\"{c}\"")),
+                    "{c} missing from APP_COMMANDS"
+                );
+                assert!(
+                    MOD_RS.contains(&format!("{module}::{c}")),
+                    "{c} missing from the handler"
+                );
+            }
         }
+        // The Invite and Join windows are gone (M-R4): no command opens
+        // another window from this page.
+        assert!(!BUILD_RS.contains("main_add_device"));
+        assert!(!MOD_RS.contains("main_add_device"));
     }
 
-    /// No other window's capability grants these commands.
+    /// No other window's capability grants these commands, or the invite
+    /// commands; only the Setup window shares the setup flow's.
     #[test]
     fn no_other_capability_grants_them() {
         for other in [
             include_str!("../../capabilities/default.json"),
-            include_str!("../../capabilities/invite.json"),
             include_str!("../../capabilities/approvals.json"),
             include_str!("../../capabilities/setup.json"),
-            include_str!("../../capabilities/join.json"),
         ] {
             assert!(!other.contains("allow-main-"), "{other}");
+            assert!(!other.contains("allow-invite-"), "{other}");
+            assert!(!other.contains(r#""main""#), "{other}");
         }
     }
 
@@ -643,7 +781,8 @@ mod tests {
         assert!(!HTML.contains("<script>"), "no inline script");
         assert!(!HTML.contains("<style"), "no inline style");
         assert!(!HTML.contains("style="), "no style attributes");
-        let js = JS.replace(SVG_NS, "");
+        assert!(HTML.contains(r#"<script src="add.js"></script>"#));
+        let js = format!("{}\n{}", JS.replace(SVG_NS, ""), ADD_JS);
         for page in [HTML, js.as_str()] {
             assert!(
                 !page.contains("http:") && !page.contains("https:"),
@@ -663,10 +802,16 @@ mod tests {
             ".href",
             ".src",
         ] {
-            assert!(!JS.contains(sink), "{sink}");
+            assert!(!js.contains(sink), "{sink}");
         }
-        for c in COMMANDS {
-            assert!(JS.contains(&format!("'{c}'")), "{c} not used by the page");
+        for c in COMMANDS
+            .iter()
+            .chain(&INVITE_COMMANDS)
+            .chain(&SETUP_COMMANDS)
+        {
+            assert!(js.contains(&format!("'{c}'")), "{c} not used by the page");
         }
+        // The Connected switch sends on/off only.
+        assert!(JS.contains("invoke('main_connect', { up: "), "{JS}");
     }
 }

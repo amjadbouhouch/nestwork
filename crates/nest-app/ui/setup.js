@@ -1,4 +1,5 @@
-// Setup and Join windows (S-M6). The flow lives in Rust (nest_ui::setup::flow);
+// Setup window (S-M6; the Join window's flow is on the main window's Add a
+// device page, add.js, since M-R4). The flow lives in Rust (nest_ui::setup::flow);
 // this page only shows the View it gets back and sends clicks.
 // - Text from Rust goes in with textContent only.
 // - One call at a time: every button is off while a call runs (a double click

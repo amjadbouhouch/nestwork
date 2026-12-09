@@ -1,13 +1,14 @@
-//! Invite window logic (S-M7): which networks may invite, the page's
-//! argument checks, invite list rows, and the one invite code the window
+//! Invite logic of the main window's Add a device page (S-M7's invite
+//! window; on that page since M-R4): which networks may invite, the page's
+//! argument checks, invite list rows, and the one invite code the page
 //! shows ([`Session`]). nest-app's `commands/invite.rs` only wires these to
 //! Tauri and Rayfish.
 //!
 //! The invite code is a secret (plan §2.5): it lives in [`Session`] (redacted
 //! `Debug`, no `Display`, no `Serialize`) from the click that created it
-//! until the window closes or the invite is revoked. Only [`CreatedView`]
-//! carries it, and only as the reply to the invite window's own Create
-//! call. Errors shown to the page go through [`clean_error`], which drops
+//! until the page is left, the window closes, a new code is made or the
+//! invite is revoked. Only [`CreatedView`] carries it, and only as the reply
+//! to the page's own Create call. Errors shown to the page go through [`clean_error`], which drops
 //! the code if any text ever contained it.
 //!
 //! Network names and statuses come from Rayfish and pass through
@@ -25,8 +26,9 @@ use serde::Serialize;
 mod service;
 pub use service::{InviteService, WRONG_WINDOW};
 
-/// The invite window's label; every invite command refuses other windows.
-pub const WINDOW_LABEL: &str = "invite";
+/// The label of the window whose Add a device page holds the invite flow
+/// (the main window, M-R4); every invite command refuses other windows.
+pub const WINDOW_LABEL: &str = super::main_window::WINDOW_LABEL;
 
 /// Lifetime of an invite made here: single use, 24 h (plan §10 Q7).
 pub const INVITE_EXPIRY: Duration = Duration::from_secs(24 * 3_600);
@@ -39,7 +41,7 @@ pub const MAX_ARG_LEN: usize = 64;
 /// Most invites listed (newest first).
 pub const MAX_ROWS: usize = 50;
 
-/// Longest error line shown in the window.
+/// Longest error line shown on the page.
 pub const MAX_ERROR_CHARS: usize = 300;
 
 /// What replaces an invite code that turns up in an error text.
@@ -49,20 +51,25 @@ const CODE_REDACTED: &str = "[invite code]";
 // Networks
 // ---------------------------------------------------------------------------
 
-/// One network in the window's picker.
+/// One active network of this computer. The page's picker lists the ones
+/// it coordinates; the others show their `note`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NetworkChoice {
     /// The network's name (cleaned).
     pub name: String,
-    /// This Mac holds the network key: it can mint invites.
+    /// This computer holds the network key: it can mint invites.
     pub coordinator: bool,
-    /// Short ids of the coordinators this Mac can see (only when
+    /// Short ids of the coordinators this computer can see (only when
     /// `coordinator` is false), for "ask a coordinator".
     pub coordinators: Vec<String>,
+    /// Why no invite can be made here ([`not_coordinator_message`]); only
+    /// when `coordinator` is false.
+    pub note: Option<String>,
 }
 
-/// Every active network, coordinator networks first, each in name order.
-pub fn network_choices(o: &Overview) -> Vec<NetworkChoice> {
+/// Every active network, coordinator networks first, each in name order
+/// (`platform`: which computer this is, for the notes).
+pub fn network_choices(o: &Overview, platform: super::Platform) -> Vec<NetworkChoice> {
     let mut out: Vec<NetworkChoice> = o
         .networks
         .iter()
@@ -83,11 +90,16 @@ pub fn network_choices(o: &Overview) -> Vec<NetworkChoice> {
             };
             coordinators.sort();
             coordinators.dedup();
-            NetworkChoice {
+            let mut choice = NetworkChoice {
                 name: clean_name(&n.name),
                 coordinator,
                 coordinators,
+                note: None,
+            };
+            if !coordinator {
+                choice.note = Some(not_coordinator_message(&choice, platform));
             }
+            choice
         })
         .collect();
     out.sort_by(|a, b| b.coordinator.cmp(&a.coordinator).then(a.name.cmp(&b.name)));
@@ -200,15 +212,16 @@ impl fmt::Debug for CreatedView {
     }
 }
 
-/// Proof that a Create started while the window had a given generation;
-/// [`Session::store`] keeps the code only if that window is still the open one.
+/// Proof that a Create started while the page had a given generation;
+/// [`Session::store`] keeps the code only if the page is still the one shown
+/// then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket(u64);
 
-/// The invite window's secret state: at most one code, for the window that
-/// is open now. Closing (or reopening) the window starts a new generation
-/// and forgets the code; a Create that finishes for an older generation is
-/// not stored.
+/// The Add a device page's secret state: at most one code, while the page
+/// is shown. Leaving the page (or the window closing) starts a new
+/// generation and forgets the code; a Create that finishes for an older
+/// generation is not stored. "Open" below means: the page is shown.
 #[derive(Default)]
 pub struct Session {
     generation: u64,
@@ -237,14 +250,14 @@ impl Session {
         Self::default()
     }
 
-    /// A new invite window opened: nothing shown yet.
+    /// The page was shown (again): nothing shown yet.
     pub fn opened(&mut self) {
         self.generation += 1;
         self.open = true;
         self.shown = None;
     }
 
-    /// The invite window was destroyed: forget the code.
+    /// The page was left or its window destroyed: forget the code.
     pub fn closed(&mut self) {
         self.generation += 1;
         self.open = false;
@@ -255,18 +268,18 @@ impl Session {
         self.open
     }
 
-    /// Start a Create for the window open now (`None` when none is).
+    /// Start a Create for the page shown now (`None` when it is not).
     pub fn ticket(&self) -> Option<Ticket> {
         self.open.then_some(Ticket(self.generation))
     }
 
-    /// Whether `ticket`'s window is still the open one.
+    /// Whether `ticket`'s page is still the one shown.
     pub fn current(&self, ticket: Ticket) -> bool {
         self.open && ticket.0 == self.generation
     }
 
-    /// Keep `code` for the window of `ticket`. `false` (nothing kept) when
-    /// that window has closed since.
+    /// Keep `code` for the page of `ticket` (it replaces the code shown
+    /// before). `false` (nothing kept) when that page was left since.
     pub fn store(&mut self, ticket: Ticket, network: &str, id: &str, code: String) -> bool {
         if !self.current(ticket) {
             return false;
@@ -304,7 +317,7 @@ impl Session {
 // Invite list
 // ---------------------------------------------------------------------------
 
-/// One row of the window's invite list.
+/// One row of the page's invite list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InviteRow {
     pub id: String,
@@ -315,12 +328,12 @@ pub struct InviteRow {
     pub hostname: Option<String>,
     /// A Revoke button makes sense (unused, not expired).
     pub revocable: bool,
-    /// The invite whose code this window shows now.
+    /// The invite whose code the page shows now.
     pub current: bool,
 }
 
 /// Rows for the single-use invites of `entries` (reusable keys are not part
-/// of this window, v1), newest first, at most [`MAX_ROWS`]. `now` is Unix
+/// of this page, v1), newest first, at most [`MAX_ROWS`]. `now` is Unix
 /// seconds; `current` is the id of the invite whose code is shown.
 pub fn invite_rows(entries: &[InviteEntry], now: u64, current: Option<&str>) -> Vec<InviteRow> {
     let mut list: Vec<&InviteEntry> = entries.iter().filter(|e| !e.reusable).collect();
@@ -388,7 +401,7 @@ pub fn span(secs: u64) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RevokeView {
     pub id: String,
-    /// One line for the window.
+    /// One line for the page.
     pub message: String,
 }
 
@@ -411,7 +424,7 @@ impl RevokeView {
 // Errors
 // ---------------------------------------------------------------------------
 
-/// One clean line for the window: control characters replaced, capped at
+/// One clean line for the page: control characters replaced, capped at
 /// [`MAX_ERROR_CHARS`], and `secret` (the shown code) replaced if it is in
 /// the text at all.
 pub fn clean_error(msg: &str, secret: Option<&str>) -> String {

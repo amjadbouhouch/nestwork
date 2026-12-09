@@ -54,7 +54,7 @@ fn first_screen_table() {
     let s = |v: &str| v.to_owned();
     let table: Vec<(SetupState, bool, Entry, &str)> = vec![
         (SetupState::NotInstalled, false, Entry::Setup, "install"),
-        (SetupState::NotInstalled, false, Entry::Join, "install"),
+        (SetupState::NotInstalled, false, Entry::AddDevice, "install"),
         (
             SetupState::Outdated {
                 version: s("0.5.3"),
@@ -84,7 +84,7 @@ fn first_screen_table() {
                 needs_operator: true,
             },
             false,
-            Entry::Join,
+            Entry::AddDevice,
             "grant",
         ),
         (
@@ -96,7 +96,7 @@ fn first_screen_table() {
         (
             SetupState::AppMode { running: false },
             true,
-            Entry::Join,
+            Entry::AddDevice,
             "app",
         ),
         (
@@ -128,8 +128,8 @@ fn first_screen_table() {
         // Ready: the network step unless Setup finds this Mac on a network.
         (ready(true), false, Entry::Setup, "network:create"),
         (ready(true), true, Entry::Setup, "engine"),
-        (ready(true), false, Entry::Join, "network:join"),
-        (ready(true), true, Entry::Join, "network:join"),
+        (ready(true), false, Entry::AddDevice, "network:join"),
+        (ready(true), true, Entry::AddDevice, "network:join"),
         // Standby does not stop setup.
         (ready(false), false, Entry::Setup, "network:create"),
     ];
@@ -312,7 +312,7 @@ fn successful_prompt_then_detection_moves_on() {
 /// next detection (with the refusal cleared) is back on the network step.
 #[test]
 fn not_operator_refusal_leads_to_grant() {
-    let mut f = flow(Entry::Join, ready(true), false);
+    let mut f = flow(Entry::AddDevice, ready(true), false);
     f.network_done(Err(StepError::Refused(Refusal::NotOperator)));
     assert_eq!(step(&f), "grant");
     assert_eq!(f.privileged_mode(), Some(Mode::Grant));
@@ -395,7 +395,7 @@ const OPENED: OpenStep = OpenStep::Opened {
 };
 
 fn done_of(network: Option<NetworkDone>, active: bool) -> String {
-    let mut f = flow(Entry::Join, ready(active), true);
+    let mut f = flow(Entry::AddDevice, ready(active), true);
     if let Some(n) = network {
         f.network_done(Ok(n));
     } else {
@@ -677,10 +677,6 @@ fn menu_rows_open_the_right_step() {
         MenuTarget::Window(Entry::Setup)
     );
     assert_eq!(
-        menu_target(OpenKind::JoinNetwork),
-        MenuTarget::Window(Entry::Join)
-    );
-    assert_eq!(
         menu_target(OpenKind::OpenRayfishApp),
         MenuTarget::OpenRayfishApp
     );
@@ -691,6 +687,9 @@ fn menu_rows_open_the_right_step() {
     assert_eq!(menu_target(OpenKind::AddDevice), MenuTarget::Other);
     assert_eq!(menu_target(OpenKind::Approvals), MenuTarget::Other);
     assert_eq!(menu_target(OpenKind::Main), MenuTarget::Other);
+    // M-R4: the main window's Add a device page holds the join flow.
+    assert_eq!(menu_target(OpenKind::JoinNetwork), MenuTarget::Other);
+    assert_eq!(menu_target(OpenKind::Files), MenuTarget::Other);
 
     // Each window's step once detection says Rayfish needs it.
     let start = flow(Entry::Setup, SetupState::Stopped { safe: true }, false);
@@ -723,8 +722,8 @@ fn probe_paths_trust_what_the_admin_trusts() {
 #[test]
 fn window_labels() {
     assert_eq!(Entry::of_label("setup"), Some(Entry::Setup));
-    assert_eq!(Entry::of_label("join"), Some(Entry::Join));
-    for other in ["invite", "approvals", "main", "", "Setup", "setup "] {
+    assert_eq!(Entry::of_label("main"), Some(Entry::AddDevice));
+    for other in ["invite", "approvals", "join", "", "Setup", "setup ", "Main"] {
         assert_eq!(Entry::of_label(other), None, "{other:?}");
     }
 }
@@ -1133,7 +1132,7 @@ async fn open_refused_still_counts_as_done() {
             if why == "Rayfish did not let your account change its firewall"),
         "{done:?}"
     );
-    let mut f = flow(Entry::Join, ready(true), false);
+    let mut f = flow(Entry::AddDevice, ready(true), false);
     f.network_done(Ok(done));
     assert_eq!(
         f.refusal(),
