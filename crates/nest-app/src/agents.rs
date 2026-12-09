@@ -225,8 +225,9 @@ impl Agents {
         }
     }
 
-    /// On every app start: an agent plist of ours that names another exe
-    /// (the app moved) is rewritten for `exe`; the engine agent is then
+    /// On every app start: an agent plist of ours that differs from what
+    /// this version writes (the app moved, or an older version wrote it,
+    /// e.g. an app agent without `--autostart`, M-R3) is rewritten for `exe`; the engine agent is then
     /// booted out and bootstrapped again so launchd runs the new path.
     /// Missing plists stay missing (setup's job). Skipped for a translocated
     /// exe and for an exe outside an app bundle (`cargo run` must not repoint
@@ -447,7 +448,7 @@ pub fn repair_in_background() {
             Ok(fixed) => {
                 for agent in fixed {
                     eprintln!(
-                        "Nestwork: updated LaunchAgent {} (app moved)",
+                        "Nestwork: updated LaunchAgent {} (app moved or older agent)",
                         agent.label()
                     );
                 }

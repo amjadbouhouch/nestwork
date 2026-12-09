@@ -148,15 +148,18 @@ fn unknown_or_extra_arguments_are_usage_errors() {
 }
 
 /// What the Run value starts at sign-in, and a second start of the app:
-/// exit 0 at once while another app holds the lock, no tray.
+/// exit 0 at once while another app holds the lock, no tray. By hand it
+/// first asks that app to open its window (M-R3); `--autostart` asks
+/// nothing.
 #[test]
 fn second_instance_and_autostart_exit_0_while_the_lock_is_held() {
     let t = TempHome::new().unwrap();
-    let _first = AppLock::try_acquire(t.paths()).unwrap().expect("lock");
-    for args in [&[][..], &["--autostart"]] {
+    let first = AppLock::try_acquire(t.paths()).unwrap().expect("lock");
+    for (args, asks) in [(&[][..], true), (&["--autostart"], false)] {
         let out = run(t.paths().home(), args);
         assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
         assert!(stderr(&out).contains("already running"), "{out:?}");
+        assert_eq!(first.take_open_request().unwrap(), asks, "{args:?}");
     }
 }
 

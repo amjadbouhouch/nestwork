@@ -24,7 +24,9 @@ pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Our value's name under [`RUN_KEY`].
 pub const RUN_VALUE: &str = "Nestwork";
 
-/// The argument the Run value passes: the app was started at sign-in.
+/// The argument the Run value passes: the app was started at sign-in (the
+/// macOS app agent passes the same, `super::AUTOSTART_ARG`; install.ps1's
+/// tests read this line).
 pub const AUTOSTART_ARG: &str = "--autostart";
 
 /// The argument that runs the engine headless.

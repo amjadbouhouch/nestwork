@@ -270,6 +270,13 @@ fn install_switch<R: Runtime>(
     })
 }
 
+/// A window can open: false without a WebView2 runtime (Windows), when the
+/// menu greys its window rows too.
+pub fn windows_available<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.try_state::<Shared<R>>()
+        .is_none_or(|shared| !lock(&shared.state).webview_missing)
+}
+
 /// No WebView2 runtime is installed: `GetAvailableCoreWebView2BrowserVersionString`
 /// found none (wry `webview_version`).
 #[cfg(windows)]
