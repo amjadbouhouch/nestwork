@@ -162,7 +162,7 @@ fn send_refusals_and_exit_codes() {
     assert!(ray.files_sent().is_empty());
 
     let out = env.run(
-        &stale_socket(&env.home.root().join("stale")),
+        &stale_socket(env.home.root()),
         &["send", "desktop", "a.txt"],
     );
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
