@@ -43,8 +43,9 @@ curl -fsSL https://github.com/amjadbouhouch/nestwork/releases/latest/download/in
 | `--purge` | with `--uninstall`: also deletes `~/.nestwork`; asks first unless `--yes` |
 | `--help` | lists the options |
 
-On macOS the script then opens Nestwork: the menu bar icon appears and its Setup installs
-Rayfish and the engine ([app-install.md](app-install.md) §3). On Linux run the engine with
+On macOS the script then opens Nestwork: the menu bar icon appears, the Nestwork window opens
+(with a Dock icon while a Nestwork window is open; the app is menu bar only otherwise) and the
+menu's Setup installs Rayfish and the engine ([app-install.md](app-install.md) §3). On Linux run the engine with
 `nestwork daemon`, or as a systemd user service in your desktop session (section 10); see
 `nestwork --help`.
 
@@ -193,7 +194,9 @@ What it does:
   to the current window. New terminals find `nestwork`. If another `nestwork.exe` comes first on
   `PATH`, it warns.
 - Adds a Start menu shortcut, `Nestwork`, for your account
-  (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Nestwork.lnk`), which starts the tray app.
+  (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Nestwork.lnk`), which starts the tray app
+  and opens its window when WebView2 is installed (when the app already runs, it asks the running
+  app to open its window).
   A `Nestwork.lnk` already there that starts something else is left alone (it warns). When
   `APPDATA` is not set to a folder (on a drive or a share), there is no shortcut and one warning;
   the rest of the install (and `-Uninstall`) goes on.
@@ -206,9 +209,10 @@ What it does:
   (upgrades) leave Open at login as you set it in the app's menu. `-NoAutostart` skips it (the
 app, once started, still points a value that starts another copy of the app at itself, as it
 does at every start).
-- Starts the tray app at the end (`-NoStart` skips it; so does a session with no desktop, such
-  as a service) and looks at it 2 seconds later: still running, exited at once with code 0 (which
-  the app does when a Nestwork app already runs for your account), or exited with another code
+- Starts the tray app at the end, which opens the Nestwork window (`-NoStart` skips it; so does a
+  session with no desktop, such as a service) and looks at it 2 seconds later: still running,
+  exited at once with code 0 (which the app does when a Nestwork app already runs for your
+  account, after asking that app to open its window), or exited with another code
   (it warns and names `%LOCALAPPDATA%\Nestwork\Logs\app.log`). The app starts the engine when
   the engine does not answer
   (docs/manual-tests.md section 22). `nestwork daemon` still runs the engine without the app.
@@ -224,7 +228,7 @@ does at every start).
 Same version already installed (both `nestwork.exe` and `nestwork-app.exe` report it): it says
 so and replaces nothing; it only deletes old copies left by an earlier upgrade (below), puts the
 `PATH` entry and the Start menu shortcut back if they are missing, and starts the app (a second
-copy of the app exits at once when one already runs). Upgrade: it stops your own programs that
+copy of the app opens the running app's window and exits at once when one already runs). Upgrade: it stops your own programs that
 run from `%LOCALAPPDATA%\Programs\Nestwork` (the tray app, the engine it started, a
 `nestwork daemon`, a `nestwork shell`), by process id (the tray app first, so it cannot start its
 engine again in between), and replaces `nestwork.exe` and

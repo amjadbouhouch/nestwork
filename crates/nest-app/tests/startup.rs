@@ -80,14 +80,43 @@ fn unknown_argument_is_a_usage_error() {
     assert_eq!(entries(t.path()), 0);
 }
 
+/// A second start exits 0 while another app holds the lock. By hand it
+/// first asks that app to open its window (M-R3); a login start (the app
+/// agent's `--autostart`, or an agent from before M-R3, seen by launchd's
+/// job name) asks nothing.
 #[test]
 fn second_instance_exits_0_while_the_lock_is_held() {
     let t = tmp();
     let paths = Paths::at(t.path().join("nest")).unwrap();
-    let _first = AppLock::try_acquire(&paths).unwrap().expect("lock");
-    let out = run(t.path(), &[]);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("already running"));
+    let first = AppLock::try_acquire(&paths).unwrap().expect("lock");
+    let by_hand = wait(
+        command(t.path(), &[])
+            .env_remove("XPC_SERVICE_NAME")
+            .spawn()
+            .unwrap(),
+        &[],
+    );
+    assert_eq!(by_hand.status.code(), Some(0), "{by_hand:?}");
+    assert!(stderr(&by_hand).contains("already running"), "{by_hand:?}");
+    assert!(first.take_open_request().unwrap(), "no open request");
+
+    for (args, job) in [
+        (&["--autostart"][..], None),
+        (&[][..], Some("app.nestwork.Nestwork.app")),
+    ] {
+        let mut cmd = command(t.path(), args);
+        cmd.env_remove("XPC_SERVICE_NAME");
+        if let Some(job) = job {
+            cmd.env("XPC_SERVICE_NAME", job);
+        }
+        let out = wait(cmd.spawn().unwrap(), args);
+        assert_eq!(out.status.code(), Some(0), "{args:?} {job:?}: {out:?}");
+        assert!(stderr(&out).contains("already running"), "{out:?}");
+        assert!(
+            !paths.app_open_request().exists(),
+            "{args:?} {job:?}: a login start asked for a window"
+        );
+    }
 }
 
 #[test]
