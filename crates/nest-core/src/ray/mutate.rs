@@ -118,9 +118,11 @@ impl fmt::Debug for InviteCode {
 impl InviteCode {
     /// Check and decode a code locally (length cap, base58, checksum, keys)
     /// with `ray_proto::invite::decode_invite_code`. Errors never contain any
-    /// part of `code`.
+    /// part of `code`. Whitespace and byte order marks (U+FEFF) around the
+    /// code are ignored: Windows PowerShell 5.1 can put a BOM in front of
+    /// text it pipes to a program.
     pub fn parse(code: &str) -> Result<Self> {
-        let code = code.trim();
+        let code = code.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
         if code.is_empty() {
             return Err(NestError::InvalidInvite { reason: "empty" });
         }

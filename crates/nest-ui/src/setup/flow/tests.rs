@@ -754,8 +754,10 @@ fn code_with_spaces_and_newlines_is_accepted() {
         format!("{code}\r\n"),
         format!("\t{a} {b}"),
         format!("{a}\n{b}\n"),
+        // A byte order mark, as Windows PowerShell 5.1 can put first.
+        format!("\u{feff}{code}\r\n"),
     ] {
-        let parsed = code_from_input(&raw).expect("whitespace is removed");
+        let parsed = code_from_input(&raw).expect("whitespace and a BOM are removed");
         assert_eq!(parsed.len(), code.len());
     }
 }

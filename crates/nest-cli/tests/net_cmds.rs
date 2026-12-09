@@ -366,6 +366,35 @@ fn join_from_stdin_golden() {
 }
 
 #[test]
+fn join_accepts_a_code_piped_with_a_byte_order_mark() {
+    // Windows PowerShell 5.1 can pipe "\u{feff}" first and ends lines in CRLF.
+    let ray = fake();
+    ray.on(
+        Kind::status(),
+        Reply::status(roster().network(network("office", NetworkRole::Member, vec![]))),
+    );
+    ray.once(
+        Kind::of(&join_sample()),
+        Reply::joined("office", ipv6(9, 1)),
+    );
+    let code = invite_code(200, 7, 9);
+    let out = Run::new(&ray)
+        .stdin(&format!("\u{feff}{code}\r\n"))
+        .args(&["join"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stdout(&out).contains(&code) && !stderr(&out).contains(&code));
+    match changes(&ray).as_slice() {
+        [
+            IpcMessage::Join { network_key, .. },
+            IpcMessage::FirewallAdd { .. },
+        ] => {
+            assert_eq!(network_key, &endpoint_hex(200));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn expired_or_used_invite_passes_daemon_error_through() {
     let ray = fake();
     ray.once(

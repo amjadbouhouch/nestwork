@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `nestwork join` accepts an invite code piped from Windows PowerShell 5.1, which can put an
+  invisible byte order mark (BOM) in front of it; before, the code was refused as "unexpected
+  characters". A code redirected from a UTF-16 file (`nestwork join < code.txt` in `cmd`, for a
+  file that Windows PowerShell 5.1 wrote with `>`) works too.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added
