@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::error::{NestError, Result};
+use crate::link::rpc::ClipFault;
 
 pub use arboard_backend::ArboardClipboard;
 pub use memory::MemoryClipboard;
@@ -203,11 +204,12 @@ impl GatedClipboard {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let count = CallCount(self.calls.clone());
         let deadline = tokio::time::Instant::now() + self.timeout;
-        let late = || {
-            NestError::Clipboard(format!(
+        let late = || NestError::ClipboardFault {
+            fault: ClipFault::NotAnswering,
+            message: format!(
                 "{what} did not finish within {} s; the clipboard is not answering",
                 self.timeout.as_secs_f32()
-            ))
+            ),
         };
         let permit = tokio::time::timeout_at(deadline, self.gate.clone().acquire_owned())
             .await

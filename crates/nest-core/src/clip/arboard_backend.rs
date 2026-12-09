@@ -24,10 +24,12 @@
 //! On macOS and Windows our own writes read back as concealed and are never
 //! forwarded again from here.
 
+use std::ffi::OsStr;
 use std::sync::Mutex;
 
 use super::{Clipboard, Content, Snapshot, concealed};
 use crate::error::{NestError, Result};
+use crate::link::rpc::ClipFault;
 
 /// The system clipboard.
 #[derive(Default)]
@@ -46,26 +48,68 @@ impl ArboardClipboard {
         Self::default()
     }
 
-    fn with<T>(&self, f: impl FnOnce(&mut arboard::Clipboard) -> Result<T>) -> Result<T> {
+    /// Run `f` on the clipboard, opening it first if needed. Errors stay
+    /// arboard's, so the caller decides what to log and what to say.
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&mut arboard::Clipboard) -> std::result::Result<T, arboard::Error>,
+    ) -> std::result::Result<T, arboard::Error> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
-            *g = Some(arboard::Clipboard::new().map_err(|e| unavailable(&e))?);
+            *g = Some(arboard::Clipboard::new()?);
         }
         let cb = g.as_mut().expect("opened above");
         f(cb)
     }
 }
 
+/// No graphical session to reach (NW-64): neither `DISPLAY` nor
+/// `WAYLAND_DISPLAY` holds a non-empty value. Pure, so every OS tests it.
+pub fn no_graphical_session(display: Option<&OsStr>, wayland: Option<&OsStr>) -> bool {
+    let unset = |v: Option<&OsStr>| v.is_none_or(OsStr::is_empty);
+    unset(display) && unset(wayland)
+}
+
+/// [`no_graphical_session`] for this process. Only Unix other than macOS
+/// reaches its clipboard through `DISPLAY` / `WAYLAND_DISPLAY`; elsewhere
+/// always `false`.
+fn session_missing_here() -> bool {
+    cfg!(all(unix, not(target_os = "macos")))
+        && no_graphical_session(
+            std::env::var_os("DISPLAY").as_deref(),
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        )
+}
+
+/// What kind of failure an arboard error is. `session_missing`:
+/// [`session_missing_here`], passed in so tests choose it.
+fn fault_of(e: &arboard::Error, session_missing: bool) -> ClipFault {
+    match e {
+        arboard::Error::ClipboardOccupied => ClipFault::Busy,
+        _ if session_missing => ClipFault::NoGraphicalSession,
+        _ => ClipFault::Other,
+    }
+}
+
 /// arboard error → our error. Only the error kind is kept: arboard's
-/// messages come from the OS and are not ours to vouch for.
-fn unavailable(e: &arboard::Error) -> NestError {
-    let why = match e {
-        arboard::Error::ClipboardNotSupported => "not supported in this session",
-        arboard::Error::ClipboardOccupied => "busy (held by another program); try again",
-        arboard::Error::ConversionFailure => "its text could not be converted",
+/// messages come from the OS and are not ours to vouch for (they go to the
+/// log only, [`Clipboard::write`]).
+fn unavailable(e: &arboard::Error, session_missing: bool) -> NestError {
+    let fault = fault_of(e, session_missing);
+    let why = match (fault, e) {
+        (ClipFault::Busy, _) => "is busy (held by another program); try again",
+        (ClipFault::NoGraphicalSession, _) => {
+            "cannot be used: this engine has no graphical session \
+             (DISPLAY and WAYLAND_DISPLAY are both unset or empty)"
+        }
+        (_, arboard::Error::ClipboardNotSupported) => "is not supported in this session",
+        (_, arboard::Error::ConversionFailure) => "could not convert its text",
         _ => "cannot be opened (is there a desktop session?)",
     };
-    NestError::Clipboard(format!("the system clipboard is {why}"))
+    NestError::ClipboardFault {
+        fault,
+        message: format!("the system clipboard {why}"),
+    }
 }
 
 impl Clipboard for ArboardClipboard {
@@ -76,12 +120,17 @@ impl Clipboard for ArboardClipboard {
             self.with(|cb| match cb.get_text() {
                 Ok(t) => Ok(Content::Text(t)),
                 Err(arboard::Error::ContentNotAvailable) => Ok(Content::NoText),
-                Err(e) => Err(unavailable(&e)),
+                Err(e) => Err(e),
             })
+            .map_err(|e| unavailable(&e, session_missing_here()))
         })?;
         Ok(Snapshot { content, concealed })
     }
 
+    /// A failed write is logged here with arboard's own error text (it
+    /// names the OS failure, never the text being written): writes are
+    /// rare (received or pulled text), so the line cannot flood the log,
+    /// unlike a read failure on every watcher poll (NW-63).
     fn write(&self, text: &str) -> Result<()> {
         self.with(|cb| {
             let set = cb.set();
@@ -102,7 +151,14 @@ impl Clipboard for ArboardClipboard {
                     .exclude_from_cloud()
                     .exclude_from_monitoring()
             };
-            set.text(text).map_err(|e| unavailable(&e))
+            set.text(text)
+        })
+        .map_err(|e| {
+            let session_missing = session_missing_here();
+            let fault = fault_of(&e, session_missing);
+            let detail = crate::approvals::clean(&e.to_string(), 300);
+            tracing::warn!(?fault, backend_error = %detail, "system clipboard: write failed");
+            unavailable(&e, session_missing)
         })
     }
 
@@ -160,9 +216,66 @@ mod tests {
 
     #[test]
     fn errors_keep_only_the_kind() {
-        let e = unavailable(&arboard::Error::Unknown {
-            description: "secret os text".into(),
-        });
-        assert!(!e.to_string().contains("secret"), "{e}");
+        for missing in [false, true] {
+            let e = unavailable(
+                &arboard::Error::Unknown {
+                    description: "secret os text".into(),
+                },
+                missing,
+            );
+            assert!(!e.to_string().contains("secret"), "{e}");
+        }
+    }
+
+    #[test]
+    fn no_graphical_session_needs_both_unset_or_empty() {
+        let v = |s: &'static str| Some(OsStr::new(s));
+        assert!(no_graphical_session(None, None));
+        assert!(no_graphical_session(v(""), None));
+        assert!(no_graphical_session(None, v("")));
+        assert!(no_graphical_session(v(""), v("")));
+        assert!(!no_graphical_session(v(":0"), None));
+        assert!(!no_graphical_session(None, v("wayland-0")));
+        assert!(!no_graphical_session(v(":1"), v("wayland-0")));
+    }
+
+    #[test]
+    fn faults_follow_the_error_kind_and_the_session() {
+        let unknown = || arboard::Error::Unknown {
+            description: "x".into(),
+        };
+        // Busy is busy, session or not.
+        for missing in [false, true] {
+            assert_eq!(
+                fault_of(&arboard::Error::ClipboardOccupied, missing),
+                ClipFault::Busy
+            );
+        }
+        // Without a session every other failure is that.
+        for e in [
+            unknown(),
+            arboard::Error::ClipboardNotSupported,
+            arboard::Error::ConversionFailure,
+        ] {
+            assert_eq!(fault_of(&e, true), ClipFault::NoGraphicalSession);
+            assert_eq!(fault_of(&e, false), ClipFault::Other);
+        }
+        let e = unavailable(&unknown(), true);
+        assert_eq!(e.clip_fault(), ClipFault::NoGraphicalSession);
+        assert_eq!(
+            e.to_string(),
+            "clipboard: the system clipboard cannot be used: this engine has no graphical \
+             session (DISPLAY and WAYLAND_DISPLAY are both unset or empty)"
+        );
+        let e = unavailable(&unknown(), false);
+        assert_eq!(e.clip_fault(), ClipFault::Other);
+        assert!(e.to_string().contains("cannot be opened"), "{e}");
+    }
+
+    /// Only Unix other than macOS looks at DISPLAY / WAYLAND_DISPLAY.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn session_check_is_linux_only() {
+        assert!(!session_missing_here());
     }
 }

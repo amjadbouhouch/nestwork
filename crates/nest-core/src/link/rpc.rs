@@ -192,6 +192,12 @@ pub struct RpcError {
     pub code: ErrorCode,
     #[serde(default)]
     pub message: String,
+    /// Why the clipboard there could not be set or read (NW-63): a fixed
+    /// code, never backend text. Left out of the frame when `None`, so an
+    /// error without it is byte-for-byte what older engines sent; older
+    /// engines ignore it when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ClipFault>,
 }
 
 impl RpcError {
@@ -199,8 +205,33 @@ impl RpcError {
         Self {
             code,
             message: message.into(),
+            reason: None,
         }
     }
+
+    pub fn with_reason(mut self, reason: ClipFault) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+}
+
+/// Why a clipboard call failed (NW-63). Goes on the wire as
+/// [`RpcError::reason`]; the asking side writes its own sentence for it and
+/// never shows backend text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipFault {
+    /// The backend failed and the engine's environment has neither
+    /// `DISPLAY` nor `WAYLAND_DISPLAY` set to a non-empty value (Linux and
+    /// other Unix but macOS; NW-64).
+    NoGraphicalSession,
+    /// Another program holds the clipboard (arboard `ClipboardOccupied`).
+    Busy,
+    /// The clipboard call did not return within its deadline
+    /// (`clip::CLIPBOARD_TIMEOUT`).
+    NotAnswering,
+    /// Any other failure, and any reason this build does not know.
+    #[serde(other)]
+    Other,
 }
 
 impl fmt::Display for RpcError {
@@ -399,6 +430,121 @@ mod tests {
             name: "n".into(),
         };
         assert!(decode::<ClientHello>(&encode(&h).unwrap()).is_err());
+    }
+
+    /// NW-63 wire format, pinned: the reason is one more key of the error
+    /// map, a plain string; without a reason the frame is what older engines
+    /// sent.
+    #[test]
+    fn error_reason_golden_bytes() {
+        let f = ResponseFrame {
+            id: 7,
+            result: Response::Error(
+                RpcError::new(ErrorCode::Internal, "m").with_reason(ClipFault::NoGraphicalSession),
+            ),
+        };
+        let body = encode(&f).unwrap();
+        // {"id": 7, "result": {"type": "Error", "code": "Internal",
+        //  "message": "m", "reason": "NoGraphicalSession"}}
+        let mut want = vec![0x82, 0xa2];
+        want.extend(b"id");
+        want.push(0x07);
+        want.push(0xa6);
+        want.extend(b"result");
+        want.push(0x84);
+        for (k, v) in [
+            ("type", "Error"),
+            ("code", "Internal"),
+            ("message", "m"),
+            ("reason", "NoGraphicalSession"),
+        ] {
+            want.push(0xa0 | k.len() as u8);
+            want.extend(k.as_bytes());
+            want.push(0xa0 | v.len() as u8);
+            want.extend(v.as_bytes());
+        }
+        assert_eq!(body, want);
+        assert_eq!(decode::<ResponseFrame>(&body).unwrap(), f);
+
+        // No reason: {"code": "Internal", "message": "m"}, as before NW-63.
+        let mut plain = vec![0x82];
+        for (k, v) in [("code", "Internal"), ("message", "m")] {
+            plain.push(0xa0 | k.len() as u8);
+            plain.extend(k.as_bytes());
+            plain.push(0xa0 | v.len() as u8);
+            plain.extend(v.as_bytes());
+        }
+        assert_eq!(
+            encode(&RpcError::new(ErrorCode::Internal, "m")).unwrap(),
+            plain
+        );
+    }
+
+    /// An engine from before NW-63 parses a reply that carries a reason:
+    /// the key is ignored, code and message stay.
+    #[test]
+    fn older_engine_ignores_the_reason() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct OldError {
+            code: ErrorCode,
+            #[serde(default)]
+            message: String,
+        }
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(tag = "type")]
+        enum OldResponse {
+            Ok,
+            Error(OldError),
+            #[serde(other)]
+            Unknown,
+        }
+        #[derive(Debug, Deserialize)]
+        struct OldFrame {
+            id: u64,
+            result: OldResponse,
+        }
+        let body = encode(&ResponseFrame {
+            id: 3,
+            result: Response::Error(
+                RpcError::new(
+                    ErrorCode::Internal,
+                    "the clipboard could not be set on that machine",
+                )
+                .with_reason(ClipFault::Busy),
+            ),
+        })
+        .unwrap();
+        let old: OldFrame = decode(&body).unwrap();
+        assert_eq!(old.id, 3);
+        assert_eq!(
+            old.result,
+            OldResponse::Error(OldError {
+                code: ErrorCode::Internal,
+                message: "the clipboard could not be set on that machine".into(),
+            })
+        );
+        // And a reason from a newer engine decodes as `Other` here.
+        #[derive(Serialize)]
+        struct Future {
+            code: &'static str,
+            reason: &'static str,
+        }
+        let e: RpcError = decode(
+            &encode(&Future {
+                code: "Internal",
+                reason: "Sleeping",
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(e.reason, Some(ClipFault::Other));
+        // From an older engine: no reason.
+        #[derive(Serialize)]
+        struct Old {
+            code: &'static str,
+        }
+        let e: RpcError = decode(&encode(&Old { code: "Internal" }).unwrap()).unwrap();
+        assert_eq!(e.reason, None);
     }
 
     #[test]
