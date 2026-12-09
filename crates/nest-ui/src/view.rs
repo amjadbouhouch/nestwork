@@ -162,11 +162,14 @@ impl Platform {
         }
     }
 
-    /// The Nestwork main window ("Open Nestwork…", M-R2) is offered: macOS
-    /// only for now (its texts name this Mac). On Windows "Add a device…"
-    /// opens the invite window itself.
+    /// The Nestwork main window ("Open Nestwork…", M-R2) is offered: on
+    /// macOS and, since X-WA4, on Windows (its texts name this computer,
+    /// [`main_window::MainView::build`] takes the platform). "Add a device…"
+    /// opens it on its Add page.
     pub fn has_main_window(self) -> bool {
-        self == Platform::Mac
+        match self {
+            Platform::Mac | Platform::Windows => true,
+        }
     }
 }
 
@@ -532,7 +535,12 @@ impl MenuModel {
             actions.push(Row::info("webview", WEBVIEW_MISSING));
         }
         sections.push(actions);
-        sections.push(footer_section(input, overview));
+        let mut footer = footer_section(input, overview);
+        if input.webview_missing {
+            // "Open Nestwork…" opens a window too.
+            disable_window_rows(std::slice::from_mut(&mut footer));
+        }
+        sections.push(footer);
 
         let mut rows = Vec::new();
         for section in sections.into_iter().filter(|s| !s.is_empty()) {

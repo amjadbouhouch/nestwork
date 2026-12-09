@@ -1977,16 +1977,27 @@ This PC: mbp.home.ray >
         !got.contains("This Mac") && !got.contains("this Mac"),
         "{got}"
     );
-    // The same model as macOS apart from the name and the main window
-    // (macOS only for now).
+    // The same model as macOS apart from the name, main window included
+    // (X-WA4).
     let mac = text(&reachable({
         let mut o = home();
         o.machines[0].conn = Some(Conn::Direct);
         o
     }));
-    assert_eq!(
-        got.replace("This PC", "This Mac"),
-        mac.replace(&format!("{OPEN_MAIN_LABEL}  => open Main\n"), "")
+    assert_eq!(got.replace("This PC", "This Mac"), mac);
+    assert!(
+        got.ends_with(
+            "\
+----
+Open Nestwork…  => open Main
+[ ] Open at login  (disabled)  => open at login true
+Nestwork 0.1.0 · Rayfish 0.5.21  (disabled)
+Quit Nestwork  => quit
+tooltip: Nestwork — connected
+switch: Nestwork / Connected [on]
+"
+        ),
+        "{got}"
     );
 }
 
@@ -2044,6 +2055,7 @@ fn golden_windows_rayfish_not_answering_points_at_the_installer() {
 Rayfish does not answer  (disabled)
 To install, update or start Rayfish, run the Nestwork installer again with -WithRayfish  (disabled)
 ----
+Open Nestwork…  => open Main
 [ ] Open at login  (disabled)  => open at login true
 Nestwork 0.1.0  (disabled)
 Quit Nestwork  => quit
@@ -2080,8 +2092,8 @@ This PC: mbp.home.ray >
 }
 
 /// Every model state on Windows: no row opens a setup step or Rayfish.app
-/// (both macOS only until X-WA2); Join, Add a device, Approvals and Restart
-/// engine stay.
+/// (both macOS only until X-WA2); Join, Add a device, Approvals, Restart
+/// engine and the main window (X-WA4) stay.
 #[test]
 fn windows_menu_offers_no_setup_window_or_rayfish_app() {
     fn opens(rows: &[Row], out: &mut Vec<OpenKind>) {
@@ -2132,6 +2144,7 @@ fn windows_menu_offers_no_setup_window_or_rayfish_app() {
                         | OpenKind::AddDevice
                         | OpenKind::Approvals
                         | OpenKind::RestartEngine
+                        | OpenKind::Main
                 ),
                 "{k:?} offered on Windows:\n{}",
                 text(i)
@@ -2144,15 +2157,17 @@ fn windows_menu_offers_no_setup_window_or_rayfish_app() {
         OpenKind::AddDevice,
         OpenKind::Approvals,
         OpenKind::RestartEngine,
+        OpenKind::Main,
     ] {
         assert!(seen.contains(&k), "{k:?} never offered");
     }
 }
 
-/// The main window is macOS only for now: Windows has no "Open Nestwork…"
-/// row, in the footer or at the end of "All devices (N)".
+/// The main window is offered on macOS and Windows (X-WA4): "Open
+/// Nestwork…" in the footer and at the end of "All devices (N)", and "Add a
+/// device…" opens its Add page (nest-app `windows.rs`).
 #[test]
-fn open_nestwork_is_offered_on_macos_only() {
+fn open_nestwork_is_offered_on_macos_and_windows() {
     let h = [(1, "home")];
     let mut o = home();
     o.machines.extend([
@@ -2162,27 +2177,19 @@ fn open_nestwork_is_offered_on_macos_only() {
     ]);
     o.machines.sort_by(|a, b| a.name().cmp(b.name()));
     assert!(Platform::Mac.has_main_window());
-    assert!(!Platform::Windows.has_main_window());
+    assert!(Platform::Windows.has_main_window());
 
-    let mac = MenuModel::build(&reachable(o.clone()));
-    assert_eq!(mac.action("open-main"), Some(&Action::Open(OpenKind::Main)));
-    let all = mac.find("net/0/all").expect("all devices");
-    assert_eq!(
-        all.children.last().unwrap().action,
-        Some(Action::Open(OpenKind::Main))
-    );
-
-    let i = on_windows(reachable(o));
-    let win = MenuModel::build(&i);
-    assert!(win.find("open-main").is_none());
-    let all = win.find("net/0/all").expect("all devices");
-    assert!(
-        all.children.iter().all(|r| r.kind == RowKind::Submenu),
-        "only device rows, no separator: {:?}",
-        all.children
-    );
-    let got = text(&i);
-    assert!(!got.contains(OPEN_MAIN_LABEL), "{got}");
+    for i in [reachable(o.clone()), on_windows(reachable(o.clone()))] {
+        let m = MenuModel::build(&i);
+        assert_eq!(m.action("open-main"), Some(&Action::Open(OpenKind::Main)));
+        assert_eq!(m.find("open-main").unwrap().label, OPEN_MAIN_LABEL);
+        assert_eq!(m.action("add"), Some(&Action::Open(OpenKind::AddDevice)));
+        let all = m.find("net/0/all").expect("all devices");
+        let last = all.children.last().unwrap();
+        assert_eq!(last.action, Some(Action::Open(OpenKind::Main)));
+        assert_eq!(last.label, OPEN_MAIN_LABEL);
+        assert!(last.enabled);
+    }
 }
 
 /// App mode (what Rayfish answered) gets a Windows line of its own: there
@@ -2243,6 +2250,13 @@ WebView2 runtime needed to open Nestwork's windows  (disabled)
         got.contains("Restart engine  => open RestartEngine\n"),
         "{got}"
     );
+    // "Open Nestwork…" opens a window: disabled, in the footer and at the
+    // end of "All devices (N)" alike.
+    assert!(
+        got.contains("----\nOpen Nestwork…  (disabled)  => open Main\n[ ] Open at login"),
+        "{got}"
+    );
+    assert!(!got.contains("Open Nestwork…  => open Main"), "{got}");
     assert!(
         got.contains("Copy name  => copy \"mbp.home.ray\"\n"),
         "{got}"

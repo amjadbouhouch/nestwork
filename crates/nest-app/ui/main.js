@@ -68,7 +68,7 @@
 
   function allDevices() {
     if (!view) return [];
-    const out = view.this_mac ? [view.this_mac] : [];
+    const out = view.this_device ? [view.this_device] : [];
     view.groups.forEach(function (g) {
       g.devices.forEach(function (d) { out.push(d); });
     });
@@ -101,8 +101,8 @@
     list.replaceChildren();
     if (!view) return;
     let shown = 0;
-    if (view.this_mac && matches(view.this_mac)) {
-      list.append(listItem(view.this_mac));
+    if (view.this_device && matches(view.this_device)) {
+      list.append(listItem(view.this_device));
       shown++;
     }
     view.groups.forEach(function (g) {
