@@ -48,7 +48,7 @@
       ] }
     ],
     add: {
-      text: "Invite another device to one of this Mac's networks. The invite window creates a single-use invite code that expires in 24 hours and shows it as text and as a QR code. Only a coordinator of a network can create invites for it.",
+      text: "Invite another device to one of this Mac's networks. In the invite window you can create a single-use invite code that expires in 24 hours. It is shown as text, and as a QR code if you ask for one. Only a coordinator of a network can create invites for it.",
       button: 'Add a device…', enabled: scenario !== 'down'
     }
   };

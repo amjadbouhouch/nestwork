@@ -25,8 +25,8 @@ use std::time::Instant;
 use nest_core::ray::RayClient;
 use nest_core::ray::model::Overview;
 use nest_ui::view::main_window::{
-    AddTarget, MainPush, MainView, PING_INTERVAL, PING_PROBES, Page, Pings, WINDOW_LABEL,
-    WINDOW_TITLE, ping_error, ping_limit, ping_target, ping_timed_out,
+    AddTarget, CopyKind, MainPush, MainView, PING_INTERVAL, PING_PROBES, Page, PingRefused, Pings,
+    WINDOW_LABEL, WINDOW_TITLE, ping_error, ping_limit, ping_target, ping_timed_out,
 };
 use nest_ui::view::{MenuInput, OpenKind};
 use tauri::ipc::Channel;
@@ -115,12 +115,19 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>, page: Page) {
             // the new window to the front.
             let _ = w.set_focus();
             let handle = app.clone();
-            w.on_window_event(move |event| {
-                if matches!(event, WindowEvent::Destroyed)
-                    && let Some(mw) = handle.try_state::<MainWindow>()
-                {
-                    *lock(&mw.inner) = Inner::default();
+            w.on_window_event(move |event| match event {
+                WindowEvent::Destroyed => {
+                    if let Some(mw) = handle.try_state::<MainWindow>() {
+                        *lock(&mw.inner) = Inner::default();
+                        lock(&mw.pings).window_closed(Instant::now());
+                    }
                 }
+                // Back in front: check the idle devices again, as when the
+                // menu opens (same limits: once a minute per device, four
+                // at a time), so an open window does not drift to
+                // "Not checked".
+                WindowEvent::Focused(true) => crate::tray::menu_opened(&handle),
+                _ => {}
             });
         }
         Err(e) => eprintln!("Nestwork: cannot open the Nestwork window: {e}"),
@@ -136,9 +143,11 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, input: &MenuInput) {
     if lock(&mw.inner).channel.is_none() {
         return;
     }
+    let now = Instant::now();
     let view = {
-        let pings = lock(&mw.pings);
-        MainView::build(input, &pings, Instant::now())
+        let mut pings = lock(&mw.pings);
+        pings.prune(input.engine.overview(), now);
+        MainView::build(input, &pings, now)
     };
     let send = {
         let mut inner = lock(&mw.inner);
@@ -194,7 +203,8 @@ pub fn main_subscribe<R: Runtime>(
 
 /// Ping the device with this key (a full endpoint id): [`PING_PROBES`]
 /// probes in one Rayfish `Ping` request, in the background. A click while
-/// that device's ping runs does nothing. Results come with the view.
+/// that device's ping runs does nothing; a click while four run is refused
+/// and the device says so. Results come with the view.
 #[tauri::command]
 pub fn main_ping<R: Runtime>(
     app: AppHandle<R>,
@@ -210,8 +220,14 @@ pub fn main_ping<R: Runtime>(
     // The lock is released before `refresh`, which runs at once on the main
     // thread (where this command runs) and reads the pings.
     let started = lock(&state.pings).start(&machine.endpoint_id, Instant::now());
-    let Some(ticket) = started else {
-        return Ok(());
+    let ticket = match started {
+        Ok(ticket) => ticket,
+        Err(PingRefused::AlreadyRunning) => return Ok(()),
+        // The device's ping area now says why.
+        Err(PingRefused::TooMany) => {
+            crate::tray::refresh(&app);
+            return Ok(());
+        }
     };
     crate::tray::refresh(&app);
     let handle = app.clone();
@@ -234,13 +250,14 @@ pub fn main_ping<R: Runtime>(
 }
 
 /// Copy a device's `.ray` name (`what == "name"`) or IPv6 address
-/// (`"ipv6"`) on its network number `index`, exactly as the view shows it.
+/// (`"ipv6"`; anything else is refused when the arguments are read) on its
+/// network number `index`, exactly as the view shows it.
 #[tauri::command]
 pub async fn main_copy<R: Runtime>(
     window: WebviewWindow<R>,
     state: State<'_, MainWindow>,
     device: String,
-    what: String,
+    what: CopyKind,
     index: u32,
 ) -> Result<(), String> {
     check_window(window.label())?;
@@ -250,7 +267,7 @@ pub async fn main_copy<R: Runtime>(
             .view
             .as_ref()
             .ok_or_else(|| "Nothing to copy yet.".to_owned())?;
-        view.copy_text(&device, &what, index as usize)?
+        view.copy_text(&device, what, index as usize)?
     };
     actions::copy_text(text)
         .await
@@ -266,7 +283,10 @@ pub fn main_add_device<R: Runtime>(
     state: State<'_, MainWindow>,
 ) -> Result<(), String> {
     check_window(window.label())?;
-    let target = lock(&state.inner).view.as_ref().and_then(|v| v.add.target);
+    let target = lock(&state.inner)
+        .view
+        .as_ref()
+        .and_then(MainView::add_target);
     let target = target.ok_or_else(|| "Nestwork cannot read Rayfish's status now.".to_owned())?;
     let handle = app.clone();
     // Windows are made on the main thread, as from a menu click.
@@ -372,7 +392,11 @@ mod tests {
             "document.write",
             "eval(",
             "setAttribute('style'",
+            "setAttribute('on",
             ".style.",
+            "Function(",
+            ".href",
+            ".src",
         ] {
             assert!(!JS.contains(sink), "{sink}");
         }

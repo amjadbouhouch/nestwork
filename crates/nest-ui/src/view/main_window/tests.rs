@@ -365,7 +365,7 @@ fn no_reading_says_no_devices_are_listed() {
     );
     assert_eq!(view.status, "Disconnected");
     assert!(!view.add.enabled);
-    assert_eq!(view.add.target, None);
+    assert_eq!(view.add_target(), None);
 }
 
 #[test]
@@ -402,16 +402,16 @@ fn standby_and_pending_joins_and_truncation_are_noticed() {
 #[test]
 fn add_page_opens_invite_or_join() {
     let view = build(&reachable(home()));
-    assert_eq!(view.add.target, Some(AddTarget::Invite));
+    assert_eq!(view.add_target(), Some(AddTarget::Invite));
     assert_eq!(view.add.button, "Add a device…");
     assert!(view.add.enabled);
     assert_eq!(
         view.add.text,
-        "Invite another device to one of this Mac's networks. The invite window creates a single-use invite code that expires in 24 hours and shows it as text and as a QR code. Only a coordinator of a network can create invites for it."
+        "Invite another device to one of this Mac's networks. In the invite window you can create a single-use invite code that expires in 24 hours. It is shown as text, and as a QR code if you ask for one. Only a coordinator of a network can create invites for it."
     );
 
     let view = build(&reachable(overview(Vec::new(), Vec::new())));
-    assert_eq!(view.add.target, Some(AddTarget::Join));
+    assert_eq!(view.add_target(), Some(AddTarget::Join));
     assert_eq!(view.add.button, "Join a network…");
     assert_eq!(view.notices, ["This Mac is not on a network yet"]);
     assert_eq!(view.this_mac.as_ref().unwrap().addresses, Vec::new());
@@ -440,22 +440,30 @@ fn device_keys_are_full_lowercase_endpoint_ids() {
 fn copy_gives_exactly_a_shown_name_or_address() {
     let view = build(&reachable(home()));
     assert_eq!(
-        view.copy_text(&id(2), "name", 0).unwrap(),
+        view.copy_text(&id(2), CopyKind::Name, 0).unwrap(),
         "desktop.home.ray"
     );
-    assert_eq!(view.copy_text(&id(2), "ipv6", 0).unwrap(), "fd00:1::2");
-    assert_eq!(view.copy_text(&id(0xaa), "ipv6", 0).unwrap(), "fd00:1::1");
     assert_eq!(
-        view.copy_text(&id(0xaa), "name", 0).unwrap(),
+        view.copy_text(&id(2), CopyKind::Ipv6, 0).unwrap(),
+        "fd00:1::2"
+    );
+    assert_eq!(
+        view.copy_text(&id(0xaa), CopyKind::Ipv6, 0).unwrap(),
+        "fd00:1::1"
+    );
+    assert_eq!(
+        view.copy_text(&id(0xaa), CopyKind::Name, 0).unwrap(),
         "mbp.home.ray"
     );
     assert!(
-        view.copy_text(&id(2), "ipv6", 1).is_err(),
+        view.copy_text(&id(2), CopyKind::Ipv6, 1).is_err(),
         "no second network"
     );
-    assert!(view.copy_text(&id(2), "text", 0).is_err());
-    assert!(view.copy_text(&id(9), "ipv6", 0).is_err(), "not listed");
-    assert!(view.copy_text("desktop", "ipv6", 0).is_err());
+    assert!(
+        view.copy_text(&id(9), CopyKind::Ipv6, 0).is_err(),
+        "not listed"
+    );
+    assert!(view.copy_text("desktop", CopyKind::Ipv6, 0).is_err());
 
     // No .ray name shown: nothing to copy.
     let h = [(1, "home")];
@@ -464,8 +472,11 @@ fn copy_gives_exactly_a_shown_name_or_address() {
         vec![machine(2, None, &h, Online::Online)],
     );
     let view = build(&reachable(o));
-    assert!(view.copy_text(&id(2), "name", 0).is_err());
-    assert_eq!(view.copy_text(&id(2), "ipv6", 0).unwrap(), "fd00:1::2");
+    assert!(view.copy_text(&id(2), CopyKind::Name, 0).is_err());
+    assert_eq!(
+        view.copy_text(&id(2), CopyKind::Ipv6, 0).unwrap(),
+        "fd00:1::2"
+    );
 }
 
 #[test]
@@ -497,7 +508,7 @@ fn one_ping_per_device_at_a_time() {
     let mut p = Pings::new();
     let a = p.start(&id(2), t0).expect("first click");
     assert!(
-        p.start(&id(2), t0 + Duration::from_millis(5)).is_none(),
+        p.start(&id(2), t0 + Duration::from_millis(5)) == Err(PingRefused::AlreadyRunning),
         "double click"
     );
     let other = p.start(&id(3), t0).expect("another device may run at once");
@@ -533,7 +544,93 @@ fn a_ping_that_never_reports_frees_the_button() {
     let v = p.view(&id(2), late);
     assert!(!v.running);
     assert_eq!(v.summary, "The last ping did not report back.");
-    assert!(p.start(&id(2), late).is_some());
+    assert!(p.start(&id(2), late).is_ok());
+}
+
+#[test]
+fn at_most_four_pings_run_and_a_fifth_is_refused_on_its_device() {
+    let t0 = Instant::now();
+    let mut p = Pings::new();
+    let tickets: Vec<PingTicket> = (2..6u8)
+        .map(|k| p.start(&id(k), t0).expect("within the limit"))
+        .collect();
+    assert_eq!(p.running(t0), MAX_RUNNING_PINGS);
+    assert_eq!(MAX_RUNNING_PINGS, 4);
+
+    // The fifth device is refused, not queued, and says why.
+    assert_eq!(p.start(&id(6), t0), Err(PingRefused::TooMany));
+    assert_eq!(p.running(t0), 4, "nothing started");
+    let v = p.view(&id(6), t0);
+    assert!(!v.running);
+    assert_eq!(v.button, "Ping");
+    assert_eq!(
+        v.summary,
+        "4 pings are already running in this window. Try again when one ends."
+    );
+    assert_eq!(too_many_pings(), v.summary);
+    // A device whose ping runs is not affected by the refusal.
+    assert!(p.view(&id(2), t0).running);
+
+    // One ends: the fifth may start now.
+    p.finish(&id(2), tickets[0], Err("x".into()));
+    assert!(p.start(&id(6), t0).is_ok());
+    assert_eq!(p.start(&id(7), t0), Err(PingRefused::TooMany));
+
+    // A lost ping frees its slot after its limit plus the grace time.
+    let late = t0 + ping_limit() + PING_GRACE;
+    assert_eq!(p.running(late), 0);
+    assert!(p.start(&id(7), late).is_ok());
+}
+
+#[test]
+fn pings_of_devices_that_left_the_reading_are_dropped() {
+    let t0 = Instant::now();
+    let mut p = Pings::new();
+    // home() lists 02..05. 09 is not in it.
+    let a = p.start(&id(2), t0).unwrap();
+    let gone = p.start(&id(9), t0).unwrap();
+    p.finish(&id(2), a, Ok(report(vec![Some(1.0)], Conn::Direct, "home")));
+    p.finish(
+        &id(9),
+        gone,
+        Ok(report(vec![Some(1.0)], Conn::Direct, "home")),
+    );
+    assert_eq!(p.start(&id(8), t0), Ok(PingTicket(3)));
+
+    p.prune(Some(&home()), t0);
+    assert_eq!(p.view(&id(2), t0).lines, ["Probe 1: 1 ms"], "kept: listed");
+    assert_eq!(
+        p.view(&id(9), t0).summary,
+        ping_hint(),
+        "dropped: not listed"
+    );
+    assert!(
+        p.view(&id(8), t0).running,
+        "kept while running: holds its slot"
+    );
+
+    // No reading: only running pings stay.
+    p.prune(None, t0);
+    assert_eq!(p.view(&id(2), t0).summary, ping_hint());
+    assert!(p.view(&id(8), t0).running);
+    let late = t0 + ping_limit() + PING_GRACE;
+    p.prune(None, late);
+    assert_eq!(p.entries.len(), 0);
+}
+
+#[test]
+fn closing_the_window_forgets_results_but_keeps_running_slots() {
+    let t0 = Instant::now();
+    let mut p = Pings::new();
+    let a = p.start(&id(2), t0).unwrap();
+    p.finish(&id(2), a, Ok(report(vec![Some(1.0)], Conn::Direct, "home")));
+    for k in 3..7u8 {
+        p.start(&id(k), t0).unwrap();
+    }
+    p.window_closed(t0);
+    assert_eq!(p.view(&id(2), t0).summary, ping_hint(), "result forgotten");
+    assert_eq!(p.running(t0), 4, "still running, still counted");
+    assert_eq!(p.start(&id(2), t0), Err(PingRefused::TooMany));
 }
 
 #[test]
@@ -665,4 +762,14 @@ fn pushes_are_tagged_and_skip_the_add_target() {
     assert_eq!(v.this_mac.unwrap().state, "This Mac");
     assert_eq!(v.groups[0].devices[0].dot, "green");
     assert!(v.add.enabled);
+}
+
+#[test]
+fn copy_kind_comes_from_name_or_ipv6_only() {
+    let kind = |s: &str| rmp_serde::from_slice::<CopyKind>(&rmp_serde::to_vec(s).unwrap());
+    assert_eq!(kind("name").unwrap(), CopyKind::Name);
+    assert_eq!(kind("ipv6").unwrap(), CopyKind::Ipv6);
+    for bad in ["text", "Name", "IPV6", ""] {
+        assert!(kind(bad).is_err(), "{bad:?}");
+    }
 }

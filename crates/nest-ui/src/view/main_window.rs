@@ -19,13 +19,13 @@ use std::time::{Duration, Instant};
 
 use nest_core::ray::client::{DEFAULT_TIMEOUT, ping_timeout};
 use nest_core::ray::model::{Machine, Overview, PingReport, clean_message, clean_name};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::invite::INVITE_EXPIRY;
 use super::{
-    DnsNames, Dot, ENGINE_DOWN, EngineState, MAX_PENDING_JOIN_ROWS, MenuInput, clean_capped,
-    conn_label, copy_ipv6, device_groups, device_name, device_state, link_line, name_counts,
-    rtt_text, setup_step, switch_row,
+    DnsNames, Dot, ENGINE_DOWN, EngineState, MAX_PENDING_JOIN_ROWS, MAX_RUNNING_CHECKS, MenuInput,
+    clean_capped, conn_label, copy_ipv6, device_groups, device_name, device_state, link_line,
+    name_counts, rtt_text, setup_step, switch_row,
 };
 
 /// The main window's label; its commands refuse every other window.
@@ -196,6 +196,16 @@ pub struct AddView {
     pub target: Option<AddTarget>,
 }
 
+/// Which text a Copy button copies (from the page: `"name"` or `"ipv6"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CopyKind {
+    /// The `.ray` name.
+    Name,
+    /// The IPv6 address.
+    Ipv6,
+}
+
 /// What the Add-a-device button opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddTarget {
@@ -262,10 +272,10 @@ impl MainView {
             .find(|d| d.key == key)
     }
 
-    /// The text the Copy button `what` (`"name"` or `"ipv6"`) of address
+    /// The text the Copy button `what` ([`CopyKind`]) of address
     /// `index` of device `key` copies: exactly a `.ray` name or an address
     /// this view shows. Errors are fixed texts (never the arguments).
-    pub fn copy_text(&self, key: &str, what: &str, index: usize) -> Result<String, String> {
+    pub fn copy_text(&self, key: &str, what: CopyKind, index: usize) -> Result<String, String> {
         let key = check_device_key(key)?;
         let device = self
             .device(key)
@@ -275,13 +285,17 @@ impl MainView {
             .get(index)
             .ok_or_else(|| "That address is not in the list (any more).".to_owned())?;
         match what {
-            "name" => address
+            CopyKind::Name => address
                 .ray_name
                 .clone()
                 .ok_or_else(|| "That device has no .ray name on that network.".to_owned()),
-            "ipv6" => Ok(address.ipv6.clone()),
-            _ => Err("Nothing to copy.".to_owned()),
+            CopyKind::Ipv6 => Ok(address.ipv6.clone()),
         }
+    }
+
+    /// What the Add-a-device button opens, if anything.
+    pub fn add_target(&self) -> Option<AddTarget> {
+        self.add.target
     }
 }
 
@@ -332,7 +346,7 @@ fn add_view(input: &MenuInput, overview: Option<&Overview>) -> AddView {
     match overview {
         Some(o) if !o.networks.is_empty() => AddView {
             text: format!(
-                "Invite another device to one of this Mac's networks. The invite window creates a single-use invite code that expires in {} hours and shows it as text and as a QR code. Only a coordinator of a network can create invites for it.",
+                "Invite another device to one of this Mac's networks. In the invite window you can create a single-use invite code that expires in {} hours. It is shown as text, and as a QR code if you ask for one. Only a coordinator of a network can create invites for it.",
                 INVITE_EXPIRY.as_secs() / 3_600
             ),
             button: "Add a device…".to_owned(),
@@ -491,27 +505,49 @@ pub fn ping_target<'a>(o: Option<&'a Overview>, key: &str) -> Result<&'a Machine
 // Pings
 // ---------------------------------------------------------------------------
 
-/// The window's pings, by full endpoint id: at most one runs per device.
+/// The window's pings, by full endpoint id: at most one runs per device,
+/// and at most [`MAX_RUNNING_PINGS`] in all (one Rayfish connection each).
 /// nest-app calls [`Pings::start`] on a click and [`Pings::finish`] when
-/// the Rayfish request ends; a second click while one runs is ignored.
+/// the Rayfish request ends; a second click on a device whose ping runs is
+/// ignored, and a click while the limit is reached is refused (not queued)
+/// and says so on that device.
 #[derive(Debug, Default)]
 pub struct Pings {
     entries: HashMap<String, PingEntry>,
     next_ticket: u64,
 }
 
+/// Pings from the window running at the same time at most (the same
+/// limit as the menu's idle checks, [`MAX_RUNNING_CHECKS`]).
+pub const MAX_RUNNING_PINGS: usize = MAX_RUNNING_CHECKS;
+
+/// What a refused click shows on its device.
+pub fn too_many_pings() -> String {
+    format!(
+        "{MAX_RUNNING_PINGS} pings are already running in this window. Try again when one ends."
+    )
+}
+
 #[derive(Debug, Clone)]
-struct PingEntry {
-    ticket: u64,
-    started: Instant,
-    /// The answer: Rayfish's report, or why there is none (cleaned).
-    result: Option<Result<PingReport, String>>,
+enum PingEntry {
+    /// Started then with this ticket, not reported yet.
+    Running { ticket: u64, started: Instant },
+    /// Rayfish's report, or why there is none (cleaned).
+    Done(Result<PingReport, String>),
+    /// The last click was refused: [`MAX_RUNNING_PINGS`] were running.
+    Refused,
 }
 
 impl PingEntry {
+    /// Holds a slot: started, not reported, and not past [`ping_limit`]
+    /// plus [`PING_GRACE`] (a lost ping frees its slot then).
     fn running(&self, now: Instant) -> bool {
-        self.result.is_none()
-            && now.saturating_duration_since(self.started) < ping_limit() + PING_GRACE
+        match self {
+            PingEntry::Running { started, .. } => {
+                now.saturating_duration_since(*started) < ping_limit() + PING_GRACE
+            }
+            PingEntry::Done(_) | PingEntry::Refused => false,
+        }
     }
 }
 
@@ -519,39 +555,73 @@ impl PingEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PingTicket(u64);
 
+/// Why [`Pings::start`] started nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PingRefused {
+    /// This device's ping runs (a double click): nothing changes.
+    AlreadyRunning,
+    /// [`MAX_RUNNING_PINGS`] run: the device shows [`too_many_pings`].
+    TooMany,
+}
+
 impl Pings {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Start a Ping of `id` at `now`, or `None` when one already runs (a
-    /// double click). The earlier result is dropped.
-    pub fn start(&mut self, id: &str, now: Instant) -> Option<PingTicket> {
+    /// Start a Ping of `id` at `now`. The device's earlier result is
+    /// dropped; a refusal for the limit replaces it with
+    /// [`too_many_pings`].
+    pub fn start(&mut self, id: &str, now: Instant) -> Result<PingTicket, PingRefused> {
         if self.entries.get(id).is_some_and(|e| e.running(now)) {
-            return None;
+            return Err(PingRefused::AlreadyRunning);
+        }
+        if self.running(now) >= MAX_RUNNING_PINGS {
+            self.entries.insert(id.to_owned(), PingEntry::Refused);
+            return Err(PingRefused::TooMany);
         }
         self.next_ticket += 1;
         let ticket = self.next_ticket;
         self.entries.insert(
             id.to_owned(),
-            PingEntry {
+            PingEntry::Running {
                 ticket,
                 started: now,
-                result: None,
             },
         );
-        Some(PingTicket(ticket))
+        Ok(PingTicket(ticket))
+    }
+
+    /// Pings running at `now`.
+    pub fn running(&self, now: Instant) -> usize {
+        self.entries.values().filter(|e| e.running(now)).count()
     }
 
     /// The Ping `ticket` of `id` ended with `result` (an error text is
     /// cleaned here). A report for a Ping that is no longer the device's
-    /// latest is dropped.
+    /// latest (or was forgotten) is dropped.
     pub fn finish(&mut self, id: &str, ticket: PingTicket, result: Result<PingReport, String>) {
         if let Some(e) = self.entries.get_mut(id)
-            && e.ticket == ticket.0
+            && matches!(e, PingEntry::Running { ticket: t, .. } if *t == ticket.0)
         {
-            e.result = Some(result.map_err(|m| clean_capped(&m, MAX_ERROR_CHARS)));
+            *e = PingEntry::Done(result.map_err(|m| clean_capped(&m, MAX_ERROR_CHARS)));
         }
+    }
+
+    /// Keep only what the window can still show: entries of devices in
+    /// the reading `o` (none without a reading), and running pings, which
+    /// still hold their slot until they end.
+    pub fn prune(&mut self, o: Option<&Overview>, now: Instant) {
+        self.entries.retain(|id, e| {
+            e.running(now) || o.is_some_and(|o| o.machines.iter().any(|m| &m.endpoint_id == id))
+        });
+    }
+
+    /// The window closed: forget every result. Running pings stay (at most
+    /// [`MAX_RUNNING_PINGS`]): they hold their slot until they end, so a
+    /// reopened window cannot start more than the limit.
+    pub fn window_closed(&mut self, now: Instant) {
+        self.entries.retain(|_, e| e.running(now));
     }
 
     /// The Ping section of `id` at `now`.
@@ -564,11 +634,9 @@ impl Pings {
             lines: Vec::new(),
             bars: Vec::new(),
         };
-        let Some(e) = self.entries.get(id) else {
-            return idle(ping_hint());
-        };
-        match &e.result {
-            None if e.running(now) => PingView {
+        match self.entries.get(id) {
+            None => idle(ping_hint()),
+            Some(e @ PingEntry::Running { .. }) if e.running(now) => PingView {
                 running: true,
                 button: "Pinging…".to_owned(),
                 summary: format!("Waiting for Rayfish's answer (at most {} s)…", limit_secs()),
@@ -576,9 +644,12 @@ impl Pings {
                 lines: Vec::new(),
                 bars: Vec::new(),
             },
-            None => idle("The last ping did not report back.".to_owned()),
-            Some(Err(msg)) => idle(format!("The ping did not finish: {msg}")),
-            Some(Ok(report)) => report_view(report),
+            Some(PingEntry::Running { .. }) => {
+                idle("The last ping did not report back.".to_owned())
+            }
+            Some(PingEntry::Refused) => idle(too_many_pings()),
+            Some(PingEntry::Done(Err(msg))) => idle(format!("The ping did not finish: {msg}")),
+            Some(PingEntry::Done(Ok(report))) => report_view(report),
         }
     }
 }

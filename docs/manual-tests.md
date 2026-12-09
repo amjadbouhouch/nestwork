@@ -849,7 +849,10 @@ The menu's **Add a device…** opens the Nestwork window on its `Add a device` p
   (or stop its daemon) and wait (the engine polls every 5 s).
   Expect: the window changes without a click, to the same word the menu shows (`Not connected`, or
   `Not checked` once Rayfish marks it idle). `ray up` on `linux` brings `Connected` back.
-  An idle device shows `Checking…` when the window opens, as when the menu opens.
+  An idle device shows `Checking…` when the window opens or comes back to the front (click another
+  app, then the window), as when the menu opens: at most once a minute per device.
+  A device can show `Not checked` next to a finished ping result in its `PING` section: the
+  window's Ping does not change the state word (same word as the menu).
 - [ ] **19.34 Detail, Copy, Ping.**
   Do: click `linux`. Expect: `ADDRESSES` with `Name` (`linux.home.ray`, only when the menu shows it)
   and `IPv6`, each with **Copy**; `LINK` with the menu's link line; `PING` with
@@ -862,13 +865,17 @@ The menu's **Add a device…** opens the Nestwork window on its `Add a device` p
   and `Direct link on home` (or `Relayed link on home`); `nestwork ping linux -c 5` gives similar
   times; the double click gave one result, not two. With `linux` down: `No reply to any of the
   5 probes.` or `The ping did not finish: …`. Select `This Mac`: no `LINK`, no `PING`.
+  With five or more devices: click **Ping** on five of them within 2 s (a ping of 5 probes 0.5 s
+  apart lasts about 2.5 s). Expect: four show `Pinging…`; the fifth says
+  `4 pings are already running in this window. Try again when one ends.` and its button works again.
 - [ ] **19.35 Add a device.**
   Do: menu **Add a device…**. Expect: the Nestwork window on `Add a device`, the text
   `Invite another device to one of this Mac's networks. …` and **Add a device…**, which opens the
   `Add a device` invite window (19.19). On `fresh` with no network the button is **Join a network…**
   and opens the `Join a network` window.
 - [ ] **19.36 Search.**
-  Do: type part of a name, a `.ray` name, an IPv6 address part and the start of a Rayfish id.
+  Do: type part of a name, a `.ray` name, an IPv6 address part and part of a short id (the 10 hex
+  shown as `Rayfish id`; the full endpoint id is not searched).
   Expect: only matching devices stay, group titles of empty groups disappear; `No device matches.`
   when none does; clearing the box brings the full list back.
 - [ ] **19.37 Down states.**
