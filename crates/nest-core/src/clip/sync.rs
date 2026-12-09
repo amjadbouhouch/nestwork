@@ -656,11 +656,15 @@ impl ClipSync {
         // Before the write: the watcher must never see it as a new copy.
         self.mark_written(hash);
         if let Err(e) = super::write(&self.clipboard, text).await {
-            tracing::warn!(peer = %name, bytes, error = %e, "could not set the clipboard");
+            // The cause, here on the receiving machine (NW-63); the sender
+            // gets the fixed reason code only.
+            let reason = e.clip_fault();
+            tracing::warn!(peer = %name, bytes, ?reason, error = %e, "could not set the clipboard");
             return Err(RpcError::new(
                 ErrorCode::Internal,
                 "the clipboard could not be set on that machine",
-            ));
+            )
+            .with_reason(reason));
         }
         // Only once applied: a failed write does not make a retry look stale.
         if seq != 0 {
@@ -685,8 +689,10 @@ impl ClipSync {
             return Err(RpcError::new(ErrorCode::SharingOff, SHARING_OFF_MSG));
         }
         let snap = super::read(&self.clipboard).await.map_err(|e| {
-            tracing::warn!(error = %e, "clipboard read failed");
+            let reason = e.clip_fault();
+            tracing::warn!(peer = %name, ?reason, error = %e, "clipboard read failed");
             RpcError::new(ErrorCode::Internal, "the clipboard could not be read")
+                .with_reason(reason)
         })?;
         let text = match snap.sendable() {
             Ok(t) => Some(t.to_owned()),
@@ -787,6 +793,7 @@ mod tests {
     use super::*;
     use crate::clip::MemoryClipboard;
     use crate::identity::Identity;
+    use crate::link::rpc::ClipFault;
 
     struct Fx {
         _tmp: tempfile::TempDir,
@@ -1009,6 +1016,7 @@ mod tests {
             .expect("receive waited past its deadline")
             .unwrap_err();
             assert_eq!(e.code, ErrorCode::Internal, "{e:?}");
+            assert_eq!(e.reason, Some(ClipFault::NotAnswering), "{e:?}");
             assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
         }
         assert_eq!(
@@ -1077,6 +1085,31 @@ mod tests {
                 "round {round}: memory and clip.toml differ"
             );
         }
+    }
+
+    /// NW-63: the sender is told why, by a fixed code; a backend fault
+    /// without a known kind is `Other`.
+    #[tokio::test]
+    async fn failed_write_sends_its_reason() {
+        let f = fx();
+        f.clip.fail_writes_as(Some(ClipFault::NoGraphicalSession));
+        let e = f
+            .sync
+            .receive(&f.peer, manual_push("x", 1))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Internal);
+        assert_eq!(e.reason, Some(ClipFault::NoGraphicalSession));
+        assert_eq!(e.message, "the clipboard could not be set on that machine");
+        f.clip.fail_writes_as(None);
+        let e = f
+            .sync
+            .receive(&f.peer, manual_push("x", 1))
+            .await
+            .unwrap_err();
+        assert_eq!(e.reason, Some(ClipFault::Other));
+        f.clip.fail_writes(false);
+        f.sync.receive(&f.peer, manual_push("x", 1)).await.unwrap();
     }
 
     #[tokio::test]

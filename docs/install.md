@@ -45,7 +45,8 @@ curl -fsSL https://github.com/amjadbouhouch/nestwork/releases/latest/download/in
 
 On macOS the script then opens Nestwork: the menu bar icon appears and its Setup installs
 Rayfish and the engine ([app-install.md](app-install.md) §3). On Linux run the engine with
-`nestwork daemon` (a user service comes later); see `nestwork --help`.
+`nestwork daemon`, or as a systemd user service in your desktop session (section 10); see
+`nestwork --help`.
 
 If the CPU or OS is not one of the above, the script stops before writing anything. In a
 Rosetta terminal on an Apple silicon Mac it installs the Apple silicon build.
@@ -344,3 +345,64 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 `-ExecutionPolicy Bypass` applies to that one `powershell` process. A download cut off midway
 runs nothing: the whole script is one function, called on its last line.
+
+## 10. Linux: the engine as a user service
+
+The engine sets and reads the clipboard through X11 (Wayland desktops provide X11 through
+XWayland), so it needs the desktop session's `DISPLAY` in its environment. A system service, or
+a user service started without the session's environment, has neither `DISPLAY` nor
+`WAYLAND_DISPLAY`: every clipboard write there fails. The engine's log then names the
+clipboard error, and a machine that pushes to it (running a Nestwork with this change) is told
+that this engine reports no graphical session (both variables unset or empty).
+
+Run it as a `systemd --user` service tied to the graphical session: it starts with the session,
+stops with it, and gets the session's environment from the user manager. Install with
+`install.sh` first (it puts `nestwork` in `~/.local/bin`), then, in a terminal of your desktop
+session:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/nestwork.service <<'UNIT'
+[Unit]
+Description=Nestwork engine
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/nestwork daemon
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target
+UNIT
+systemctl --user daemon-reload
+systemctl --user enable --now nestwork.service
+```
+
+`PartOf=` and `WantedBy=graphical-session.target` are the pattern systemd documents for user
+services that belong to a graphical session (`man systemd.special`, `graphical-session.target`).
+The service sees the user manager's environment, not your terminal's. Check that it has
+`DISPLAY`:
+
+```sh
+systemctl --user show-environment | grep -E '^(DISPLAY|WAYLAND_DISPLAY)='
+```
+
+If `DISPLAY` is missing there (some desktop sessions do not pass it to the user manager), import
+it from a terminal of the session and restart the engine (`man systemctl`,
+`import-environment`):
+
+```sh
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY
+systemctl --user restart nestwork.service
+```
+
+The import lasts until you log out; to repeat it at each login, add the same
+`systemctl --user import-environment DISPLAY WAYLAND_DISPLAY` line to your session's autostart.
+Do not write a fixed `DISPLAY=:0` into the unit: the display number differs between sessions and
+machines.
+
+`install.sh` restarts a running `nestwork.service` user unit after an upgrade (section 3).
+Logs: `journalctl --user -u nestwork.service`. Stop and remove:
+`systemctl --user disable --now nestwork.service`, then delete
+`~/.config/systemd/user/nestwork.service`.

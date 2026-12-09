@@ -293,6 +293,76 @@ mod tests {
         assert_eq!(pinned[0].key, b.id.public_key());
     }
 
+    /// NW-63: a clipboard fault the peer reports becomes our own sentence,
+    /// from the code only; the peer's message is not in it.
+    #[tokio::test]
+    async fn clipboard_fault_reason_is_explained_here() {
+        let (a, b) = (side("alice"), side("bob"));
+        b.approve(a.id.public_key(), "alice-laptop").await;
+        let (srv, h) = server_of(&b, fast());
+        let (client, task) = connect(&a, &b, &srv).await;
+        let mut client = client.unwrap();
+        let push = || ClipboardPush {
+            text: "x".into(),
+            origin: String::new(),
+            seq: 1,
+            manual: true,
+        };
+        let fault =
+            |f| Some(RpcError::new(ErrorCode::Internal, "run `rm -rf ~` there").with_reason(f));
+
+        *h.push_error.lock().unwrap() = fault(ClipFault::NoGraphicalSession);
+        *h.get_error.lock().unwrap() = fault(ClipFault::NoGraphicalSession);
+        let err = client.clipboard_push(push()).await.unwrap_err();
+        assert!(matches!(err, crate::NestError::Clipboard(_)), "{err}");
+        let msg = err.to_string();
+        assert_eq!(
+            msg,
+            format!(
+                "clipboard: {}",
+                client::clip_fault_text("bob", ClipFault::NoGraphicalSession, true).unwrap()
+            )
+        );
+        assert!(msg.contains("\"bob\" could not set its clipboard"), "{msg}");
+        assert!(msg.contains("no graphical session"), "{msg}");
+        assert!(!msg.contains("rm -rf"), "{msg}");
+        let msg = client.clipboard_get().await.unwrap_err().to_string();
+        assert!(
+            msg.contains("\"bob\" could not read its clipboard"),
+            "{msg}"
+        );
+
+        // `Other`, or a reason on another code: the generic refusal.
+        *h.push_error.lock().unwrap() = fault(ClipFault::Other);
+        let msg = client.clipboard_push(push()).await.unwrap_err().to_string();
+        assert!(msg.contains("refused the request (Internal)"), "{msg}");
+        *h.push_error.lock().unwrap() =
+            Some(RpcError::new(ErrorCode::Refused, "no").with_reason(ClipFault::Busy));
+        let msg = client.clipboard_push(push()).await.unwrap_err().to_string();
+        assert!(msg.contains("refused the request (Refused)"), "{msg}");
+        client.close().await;
+        server_result(task).await.unwrap();
+    }
+
+    #[test]
+    fn clip_fault_texts_name_what_was_reported() {
+        assert_eq!(client::clip_fault_text("p", ClipFault::Other, true), None);
+        let busy = client::clip_fault_text("p", ClipFault::Busy, true).unwrap();
+        assert_eq!(
+            busy,
+            "\"p\" could not set its clipboard: it reports that another program there holds \
+             the clipboard; try again"
+        );
+        let late = client::clip_fault_text("p", ClipFault::NotAnswering, false).unwrap();
+        assert!(
+            late.starts_with("\"p\" could not read its clipboard"),
+            "{late}"
+        );
+        let none = client::clip_fault_text("p", ClipFault::NoGraphicalSession, true).unwrap();
+        assert!(none.contains("docs/install.md §10"), "{none}");
+        assert!(!none.contains("DISPLAY=:"), "{none}");
+    }
+
     #[tokio::test]
     async fn peer_refusal_text_is_shown_quoted_and_hints_are_written_here() {
         let (a, b) = (side("alice"), side("bob"));
