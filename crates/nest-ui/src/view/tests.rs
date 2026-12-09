@@ -2339,3 +2339,35 @@ fn files_waiting_row_opens_the_files_page() {
     assert!(!m.find("files").unwrap().enabled);
     assert_eq!(m.action("files"), None);
 }
+
+#[test]
+fn file_lists_are_read_only_with_a_rayfish_status_reading() {
+    assert_eq!(
+        EngineState::Unknown.files_not_read(),
+        Some(FilesReading::NotRead)
+    );
+    let no_status = Some(FilesReading::Failed(FILES_NO_STATUS.into()));
+    assert_eq!(
+        EngineState::Reachable(view(None)).files_not_read(),
+        no_status
+    );
+    assert_eq!(
+        EngineState::Unreachable {
+            fallback: Err("Rayfish is not running".into())
+        }
+        .files_not_read(),
+        no_status
+    );
+    // The engine or the app's own reading: both read the lists.
+    assert_eq!(
+        EngineState::Reachable(view(Some(home()))).files_not_read(),
+        None
+    );
+    assert_eq!(
+        EngineState::Unreachable {
+            fallback: Ok(home())
+        }
+        .files_not_read(),
+        None
+    );
+}

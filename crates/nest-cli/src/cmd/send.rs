@@ -1,4 +1,5 @@
-//! `nestwork send <machine> <file>…`. Slice F-1 (owner decision, CHANGELOG).
+//! `nestwork send <machine> <file>…`. Slice F-1 (orchestrator decision,
+//! CHANGELOG).
 //!
 //! Each file goes to Rayfish on its own connection, as `ray send` does
 //! (`RayAdmin::send_file`); a file that fails does not stop the others,
@@ -16,10 +17,11 @@ use nest_core::ray::transfer::{SentFile, find_machine_for_send, format_size};
 
 /// Send files to one of your machines
 ///
-/// Rayfish offers each file to the machine; nothing is saved there until
-/// someone accepts it (`nestwork files accept <id>` on that machine, or its
-/// Nestwork window). A machine that is offline gets the offer when it comes
-/// online. Sending needs operator rights on Rayfish.
+/// Rayfish offers each file to the machine, where it waits until someone
+/// accepts it (`nestwork files accept <id>` on that machine, or its Nestwork
+/// window), unless that machine accepts files from this one on its own
+/// (`ray files auto-accept`). A machine that is offline gets the offer when
+/// it comes online. Sending needs operator rights on Rayfish.
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Machine to send to: hostname, `<host>.<network>.ray` name, short id,
@@ -72,7 +74,8 @@ pub fn render_sent(machine: &Machine, sent: &SentFile) -> String {
     } else {
         let _ = writeln!(
             out,
-            "Offered {} ({size}) to {name}: it waits there until someone accepts it.",
+            "Offered {} ({size}) to {name}: it waits there until someone accepts it, \
+             unless {name} accepts files from this machine on its own (`ray files auto-accept`).",
             sent.name
         );
     }

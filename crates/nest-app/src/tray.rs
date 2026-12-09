@@ -329,15 +329,25 @@ fn input_for(state: &mut State, busy: Busy, now: Instant) -> MenuInput {
 async fn files_loop<R: Runtime>(app: AppHandle<R>, wake: Arc<tokio::sync::Notify>) {
     let client = RayClient::from_env();
     loop {
-        let overview = app
+        // Read only while there is a Rayfish status reading (no polling
+        // while Rayfish is missing, stopped or not set up).
+        let (overview, skipped) = app
             .try_state::<Shared<R>>()
-            .and_then(|s| lock(&s.state).engine.overview().cloned());
-        let limit = client.timeout() + Duration::from_secs(1);
-        let reading = match tokio::time::timeout(limit, client.list_files(overview.as_ref())).await
-        {
-            Ok(Ok(q)) => FilesReading::Read(q),
-            Ok(Err(e)) => FilesReading::Failed(clean_message(&e.to_string())),
-            Err(_) => FilesReading::Failed("Rayfish did not answer in time".into()),
+            .map(|s| {
+                let s = lock(&s.state);
+                (s.engine.overview().cloned(), s.engine.files_not_read())
+            })
+            .unwrap_or((None, Some(FilesReading::NotRead)));
+        let reading = match skipped {
+            Some(not_read) => not_read,
+            None => {
+                let limit = client.timeout() + Duration::from_secs(1);
+                match tokio::time::timeout(limit, client.list_files(overview.as_ref())).await {
+                    Ok(Ok(q)) => FilesReading::Read(q),
+                    Ok(Err(e)) => FilesReading::Failed(clean_message(&e.to_string())),
+                    Err(_) => FilesReading::Failed("Rayfish did not answer in time".into()),
+                }
+            }
         };
         let changed = match app.try_state::<Shared<R>>() {
             Some(shared) => {

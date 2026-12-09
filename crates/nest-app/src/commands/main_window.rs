@@ -62,8 +62,9 @@ const PAGE: &str = "main.html";
 pub struct MainWindow {
     inner: Mutex<Inner>,
     pings: Mutex<Pings>,
-    /// Dropped files, sends, accepts and rejects (F-1). Kept while the
-    /// window is closed, so a send that runs on still reports.
+    /// Dropped files, sends, accepts and rejects (F-1). A drop not sent is
+    /// forgotten when the window closes; sends, accepts and rejects that
+    /// run on still report into the next window.
     files: Mutex<FileActions>,
 }
 
@@ -138,6 +139,7 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>, page: Page) {
                     if let Some(mw) = handle.try_state::<MainWindow>() {
                         *lock(&mw.inner) = Inner::default();
                         lock(&mw.pings).window_closed(Instant::now());
+                        lock(&mw.files).window_closed();
                     }
                 }
                 // Back in front: check the idle devices again, as when the
@@ -482,10 +484,17 @@ fn decide<R: Runtime>(
 
 /// Open the folder accepted files go to (the user's Downloads) in Finder or
 /// File Explorer. Opens a folder only: never a received file, never a path
-/// from Rayfish or a peer.
+/// from Rayfish or a peer. A second click within 2 s is ignored
+/// (`FileActions::show_folder`).
 #[tauri::command]
-pub async fn main_show_folder<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
+pub async fn main_show_folder<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+) -> Result<(), String> {
     check_window(window.label())?;
+    if !lock(&state.files).show_folder(Instant::now()) {
+        return Ok(());
+    }
     let folder =
         downloads_dir().ok_or_else(|| "Nestwork cannot find your home folder.".to_owned())?;
     tauri::async_runtime::spawn_blocking(move || open_folder(&folder))

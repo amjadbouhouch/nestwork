@@ -893,7 +893,8 @@ about. On `win2` the same checks are 22.22-22.25.
 
 - [ ] **19.38 CLI send and accept.**
   Do: on `mac`, `nestwork send win2 ~/f1.txt`.
-  Expect: `Offered f1.txt (9 B) to win2: it waits there until someone accepts it.`, exit 0.
+  Expect: ``Offered f1.txt (9 B) to win2: it waits there until someone accepts it, unless win2
+  accepts files from this machine on its own (`ray files auto-accept`).`` (one line), exit 0.
   On `win2`, `nestwork.exe files`: `Waiting for you:` with an `ID`, `FROM` = `mac`'s name,
   `9 B`, `f1.txt`, and the accept/reject hint line. `nestwork.exe files accept <id>`:
   `Saved file <id> to C:\Users\<you>\Downloads\f1.txt`; the file has the same bytes
@@ -910,12 +911,17 @@ about. On `win2` the same checks are 22.22-22.25.
   win2: Rayfish offers it when win2 comes online.`; `nestwork files` on `mac` lists it under
   `Queued until the machine is online:`. `ray up` on `win2`: once Rayfish delivers it, it appears
   under `win2`'s `Waiting for you:` and leaves `mac`'s queue.
+  Auto-accept: on `win2`, `ray files auto-accept add <mac's endpoint id>`, then send again from `mac`. Expect: the same
+  `Offered …` line on `mac`; nothing under `win2`'s `Waiting for you:`; Rayfish saves the file on
+  `win2` by itself (its `Transfers:` row ends `done` with `File … was saved to …`). Then
+  `ray files auto-accept remove <mac's endpoint id>`.
 - [ ] **19.40 Send from the window.**
   Do: open the Nestwork window on `Add a device`, drag `f1.txt` and a folder from Finder onto it.
   Expect: while dragging over the window, a shown `Send files` area is highlighted; on drop
   the window switches to `Devices`. Select `win2`: `SEND FILES` shows `2 files ready to send`, both
   names, **Send to win2** and **Clear**. Click **Send to win2**. Expect: `Sending f1.txt…`, then
-  `f1.txt (9 B) offered to win2; it waits there until someone accepts it.` and
+  `f1.txt (9 B) offered to win2; it waits there until someone accepts it, unless win2 accepts
+  files from this device on its own (…)` and
   `<folder> was not sent: … is not a regular file (folders and devices are not sent)` in red; the
   drop area goes back to `Drop files on this window to send them to win2.` Drop 60 files: the area
   says `10 more files were dropped; Nestwork sends at most 50 at once.` **Clear** drops them
@@ -1257,7 +1263,7 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
 
 - [ ] **22.22 CLI send and accept.**
   Do: on `win2`, `nestwork.exe send mac $HOME\f1.txt`. Expect: `Offered f1.txt (10 B) to mac: it waits
-  there until someone accepts it.` On `mac`, `nestwork files accept <id>` saves it to
+  there until someone accepts it, unless mac …` On `mac`, `nestwork files accept <id>` saves it to
   `/Users/<you>/Downloads/f1.txt` with the same bytes. `nestwork.exe send mac $HOME\Desktop` (a
   folder): `… is not a regular file (folders and devices are not sent)`, exit 1.
 - [ ] **22.23 Window: drop, send, receive.**

@@ -19,6 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use nest_core::ray::model::{clean_message, clean_text_max};
 use nest_core::ray::transfer::{
@@ -40,6 +41,10 @@ pub const MAX_RUNNING_DECISIONS: usize = 4;
 
 /// Outcome lines of accepts and rejects kept (newest first).
 pub const MAX_RESULT_LINES: usize = 20;
+
+/// A second "Show Downloads folder" click within this long is ignored (each
+/// click would open another Finder / File Explorer window).
+pub const SHOW_FOLDER_REPEAT: Duration = Duration::from_secs(2);
 
 /// Names of a drop shown at most; the rest are counted.
 pub const MAX_DROP_NAMES: usize = 8;
@@ -91,6 +96,7 @@ pub struct FileActions {
     next_ticket: u64,
     running: HashMap<u64, Decision>,
     results: VecDeque<String>,
+    folder_shown: Option<Instant>,
 }
 
 /// A ticket for one file of a send ([`FileActions::send_started`]).
@@ -133,6 +139,26 @@ impl FileActions {
         if self.staged.as_ref().is_some_and(|s| s.id == id) {
             self.staged = None;
         }
+    }
+
+    /// The window closed: dropped files not sent are forgotten (a drop is
+    /// sent only from the window it was dropped on). Sends, accepts and
+    /// rejects that run on still report into the next window.
+    pub fn window_closed(&mut self) {
+        self.staged = None;
+    }
+
+    /// Whether a "Show Downloads folder" click at `now` opens the folder:
+    /// not within [`SHOW_FOLDER_REPEAT`] of the last one that did.
+    pub fn show_folder(&mut self, now: Instant) -> bool {
+        if self
+            .folder_shown
+            .is_some_and(|t| now.saturating_duration_since(t) < SHOW_FOLDER_REPEAT)
+        {
+            return false;
+        }
+        self.folder_shown = Some(now);
+        true
     }
 
     /// One file of a send to `device` (key; `device_name` as shown) starts.
@@ -278,9 +304,12 @@ impl FileActions {
                     SendState::Offered { size } => (
                         "sent",
                         format!(
-                            "{} ({}) offered to {}; it waits there until someone accepts it.",
+                            "{} ({}) offered to {}; it waits there until someone accepts it, \
+                             unless {} accepts files from this device on its own \
+                             (`ray files auto-accept`).",
                             e.name,
                             format_size(*size),
+                            e.device_name,
                             e.device_name
                         ),
                     ),
@@ -567,6 +596,29 @@ mod tests {
     }
 
     #[test]
+    fn closing_the_window_forgets_the_drop_but_not_the_sends() {
+        let mut a = FileActions::new();
+        let t = a.send_started("k", "desktop", std::path::Path::new("/a.txt"));
+        let drop = a.stage(vec![PathBuf::from("/b.txt")]).unwrap();
+        a.window_closed();
+        assert_eq!(a.drop_view(), None);
+        assert!(a.take_staged(drop).is_err());
+        a.send_finished(t, Err("Rayfish: unknown peer".into()));
+        assert_eq!(a.send_lines().len(), 1);
+    }
+
+    #[test]
+    fn show_folder_ignores_a_quick_second_click() {
+        let mut a = FileActions::new();
+        let t0 = Instant::now();
+        assert!(a.show_folder(t0));
+        assert!(!a.show_folder(t0 + Duration::from_millis(500)));
+        assert!(!a.show_folder(t0 + SHOW_FOLDER_REPEAT - Duration::from_millis(1)));
+        assert!(a.show_folder(t0 + SHOW_FOLDER_REPEAT));
+        assert!(!a.show_folder(t0 + SHOW_FOLDER_REPEAT + Duration::from_millis(1)));
+    }
+
+    #[test]
     fn send_lines_say_what_rayfish_did() {
         let mut a = FileActions::new();
         let key = "ab".repeat(32);
@@ -585,7 +637,8 @@ mod tests {
         let lines = a.send_lines();
         assert_eq!(
             lines[2].text,
-            "a.txt (5 B) offered to desktop; it waits there until someone accepts it."
+            "a.txt (5 B) offered to desktop; it waits there until someone accepts it, \
+             unless desktop accepts files from this device on its own (`ray files auto-accept`)."
         );
         assert_eq!(lines[2].state, "sent");
         assert!(

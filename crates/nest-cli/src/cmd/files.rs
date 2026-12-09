@@ -1,5 +1,5 @@
-//! `nestwork files [accept <id> | reject <id>]`. Slice F-1 (owner decision,
-//! CHANGELOG).
+//! `nestwork files [accept <id> | reject <id>]`. Slice F-1 (orchestrator
+//! decision, CHANGELOG).
 //!
 //! File names and machine names in the lists come from the sending machine
 //! and Rayfish: cleaned in `nest_core::ray::transfer` and never put inside

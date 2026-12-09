@@ -369,9 +369,20 @@ pub fn file_name_for_send(path: &Path) -> Result<String> {
             path.display()
         )));
     }
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+    let why = if name.is_empty() {
+        Some("it is empty")
+    } else if name == "." || name == ".." {
+        Some("`.` and `..` name a folder, not a file")
+    } else if name.contains('\0') {
+        Some("it contains a NUL character")
+    } else if name.contains(['/', '\\']) {
+        Some("it contains / or \\")
+    } else {
+        None
+    };
+    if let Some(why) = why {
         return Err(NestError::Usage(format!(
-            "{}: a receiving machine refuses this file name (it contains / or \\); rename the file to send it",
+            "{}: a receiving machine refuses this file name ({why}); rename the file to send it",
             path.display()
         )));
     }
@@ -460,6 +471,40 @@ struct Opened {
     size: u64,
 }
 
+/// Open `path` for reading. Unix: with `O_NONBLOCK`, so a FIFO swapped in
+/// after the by-path check cannot hang the open waiting for a writer; the
+/// flag is cleared again once the handle is a regular file (anything else
+/// is refused by the caller's check on the handle).
+#[cfg(unix)]
+async fn open_read(path: &Path) -> std::io::Result<tokio::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    let path = path.to_owned();
+    let file = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+        let fd = rustix::fs::open(
+            &path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let file = std::fs::File::from(fd);
+        if file.metadata()?.is_file() {
+            let flags = rustix::fs::fcntl_getfl(&file)?;
+            rustix::fs::fcntl_setfl(&file, flags.difference(OFlags::NONBLOCK))?;
+        }
+        Ok(file)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    Ok(tokio::fs::File::from_std(file))
+}
+
+/// Open `path` for reading. Windows: a plain open (named pipes live under
+/// `\\.\pipe\`, not in a folder a file could be swapped in); the caller
+/// re-checks the handle.
+#[cfg(windows)]
+async fn open_read(path: &Path) -> std::io::Result<tokio::fs::File> {
+    tokio::fs::File::open(path).await
+}
+
 /// Open `path` as this user and check it is a regular file.
 async fn open_for_send(path: &Path) -> Result<Opened> {
     let name = file_name_for_send(path)?;
@@ -474,20 +519,18 @@ async fn open_for_send(path: &Path) -> Result<Opened> {
     if tokio::fs::metadata(path).await.is_ok_and(|m| !m.is_file()) {
         return Err(not_a_file());
     }
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => NestError::NotFound {
-                path: path.display().to_string(),
-            },
-            std::io::ErrorKind::PermissionDenied => NestError::PermissionDenied {
-                path: path.display().to_string(),
-            },
-            kind => NestError::Io(std::io::Error::new(
-                kind,
-                format!("cannot read {}: {e}", path.display()),
-            )),
-        })?;
+    let file = open_read(path).await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => NestError::NotFound {
+            path: path.display().to_string(),
+        },
+        std::io::ErrorKind::PermissionDenied => NestError::PermissionDenied {
+            path: path.display().to_string(),
+        },
+        kind => NestError::Io(std::io::Error::new(
+            kind,
+            format!("cannot read {}: {e}", path.display()),
+        )),
+    })?;
     // On the open handle: what is sent is what was checked.
     let meta = file.metadata().await?;
     if !meta.is_file() {
@@ -823,10 +866,56 @@ mod tests {
         #[cfg(unix)]
         assert!(matches!(
             file_name_for_send(Path::new("a\\b")),
-            Err(NestError::Usage(_))
+            Err(NestError::Usage(m)) if m.contains("(it contains / or \\)")
         ));
         #[cfg(windows)]
         assert_eq!(ok("a\\b"), "b");
+        // Each refusal says its own reason.
+        assert!(matches!(
+            file_name_for_send(Path::new("dir/a\0b")),
+            Err(NestError::Usage(m)) if m.contains("(it contains a NUL character)")
+        ));
+        assert!(matches!(
+            file_name_for_send(Path::new("..")),
+            Err(NestError::Usage(m)) if m.ends_with("names no file")
+        ));
+    }
+
+    /// A FIFO (swapped in after the by-path check) neither hangs the open
+    /// nor gets sent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_does_not_hang_the_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let file = tokio::time::timeout(Duration::from_secs(5), open_read(&fifo))
+            .await
+            .expect("opening a FIFO must not wait for a writer")
+            .unwrap();
+        assert!(!file.metadata().await.unwrap().is_file());
+        assert!(matches!(
+            open_for_send(&fifo).await,
+            Err(NestError::Usage(m)) if m.contains("not a regular file")
+        ));
+    }
+
+    /// A regular file is read normally (the flag is cleared).
+    #[tokio::test]
+    async fn a_regular_file_opens_for_reading() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        let mut opened = open_for_send(&path).await.unwrap();
+        assert_eq!((opened.name.as_str(), opened.size), ("a.txt", 5));
+        let mut data = Vec::new();
+        opened.file.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"hello");
     }
 
     #[test]

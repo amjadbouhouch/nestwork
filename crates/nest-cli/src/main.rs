@@ -17,10 +17,10 @@ struct Cli {
     command: Command,
 }
 
-/// The command list, fixed by slice S0 except where the owner decided
-/// otherwise (recorded in the CHANGELOG: `open`/`close`, L2; `send`/`files`,
-/// F-1). Help text and
-/// arguments live in each `cmd/<name>.rs`, so slices never edit this enum.
+/// The command list, fixed by slice S0 except by a decision recorded in the
+/// CHANGELOG (`open`/`close`: owner decision, L2; `send`/`files`:
+/// orchestrator decision, F-1). Help text and arguments live in each
+/// `cmd/<name>.rs`, so slices never edit this enum.
 #[derive(Debug, Subcommand)]
 enum Command {
     // Network (Rayfish)

@@ -37,7 +37,9 @@ tracing = "0.1"
 tempfile = "3"
 # S6: safe getuid() for the control boundary and owner checks (already in the tree, 1.1.6).
 # Unix only: members take it under [target.'cfg(unix)'.dependencies].
-rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+# F-1: `fs` opens a file to send with O_NONBLOCK, then clears it (fcntl); the
+# feature is already built for other crates in the tree (listeners, tempfile).
+rustix = { version = "1.1", default-features = false, features = ["std", "process", "fs"] }
 # X-W0, Windows only: file identity (volume serial + file index of an open
 # handle) for the private_fs swap check that (dev, ino) does on Unix.
 # Already in Cargo.lock via walkdir (approved in plan-xplat §5/§10).

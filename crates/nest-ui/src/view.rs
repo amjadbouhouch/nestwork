@@ -317,7 +317,24 @@ impl EngineState {
             EngineState::Unknown => None,
         }
     }
+
+    /// F-1: what the file lists are while Rayfish's file lists are not
+    /// read, or None when they should be. The app reads them only while it
+    /// has a reading of Rayfish's status (from the engine or its own), so
+    /// nothing polls Rayfish while it is missing or not running or setup is
+    /// not done.
+    pub fn files_not_read(&self) -> Option<FilesReading> {
+        match self {
+            EngineState::Unknown => Some(FilesReading::NotRead),
+            _ if self.overview().is_none() => Some(FilesReading::Failed(FILES_NO_STATUS.into())),
+            _ => None,
+        }
+    }
 }
+
+/// The file lists' reason while no Rayfish status reading exists.
+pub const FILES_NO_STATUS: &str =
+    "Nestwork has no reading of Rayfish's status now, so it does not read Rayfish's file lists";
 
 /// Everything [`MenuModel::build`] looks at.
 #[derive(Debug, Clone, PartialEq)]
