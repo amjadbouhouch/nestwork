@@ -274,8 +274,8 @@ pub async fn main_copy<R: Runtime>(
         .map_err(|_| "The clipboard could not be written.".to_owned())
 }
 
-/// The Add-a-device page's button: the invite window when this Mac is on a
-/// network, the join window when it is on none (Rust decides from the view).
+/// The Add-a-device page's button: the invite window when this computer is
+/// on a network, the join window when it is on none (Rust decides from the view).
 #[tauri::command]
 pub fn main_add_device<R: Runtime>(
     app: AppHandle<R>,

@@ -23,9 +23,9 @@ use serde::{Deserialize, Serialize};
 
 use super::invite::INVITE_EXPIRY;
 use super::{
-    DnsNames, Dot, EngineState, MAX_PENDING_JOIN_ROWS, MAX_RUNNING_CHECKS, MenuInput, clean_capped,
-    conn_label, copy_ipv6, device_groups, device_name, device_state, engine_down, link_line,
-    name_counts, rtt_text, setup_step, switch_row,
+    DnsNames, Dot, EngineState, MAX_PENDING_JOIN_ROWS, MAX_RUNNING_CHECKS, MenuInput, Platform,
+    clean_capped, conn_label, copy_ipv6, device_groups, device_name, device_state, engine_down,
+    link_line, name_counts, rtt_text, setup_step, switch_row,
 };
 
 /// The main window's label; its commands refuse every other window.
@@ -103,8 +103,9 @@ pub struct MainView {
     pub connected: bool,
     /// Lines about the state of Rayfish and the engine, as in the menu.
     pub notices: Vec<String>,
-    /// This Mac, at the top of the list (when Rayfish was read).
-    pub this_mac: Option<DeviceView>,
+    /// This computer ("This Mac" / "This PC"), at the top of the list (when
+    /// Rayfish was read).
+    pub this_device: Option<DeviceView>,
     /// The other devices, grouped by network like the menu.
     pub groups: Vec<GroupView>,
     /// The Add-a-device page.
@@ -129,8 +130,8 @@ pub struct GroupView {
 pub struct DeviceView {
     /// Its full Rayfish endpoint id: what the page sends back.
     pub key: String,
-    /// This is this Mac.
-    pub this_mac: bool,
+    /// This is this computer.
+    pub this_device: bool,
     /// Its shown name (with the short id when another device shows the
     /// same name).
     pub name: String,
@@ -138,12 +139,12 @@ pub struct DeviceView {
     /// rule shows one.
     pub ray_name: Option<String>,
     /// "Connected", "Not connected", "Checking…", "Not checked" (as in the
-    /// menu), or "This Mac".
+    /// menu), or "This Mac" / "This PC" ([`Platform::this_device`]).
     pub state: String,
     /// "green", "grey", "ring" (as in the menu), or "self".
     pub dot: &'static str,
     /// What Rayfish says about the link, or what the menu's ping found (as
-    /// in the device's submenu). None for this Mac.
+    /// in the device's submenu). None for this computer.
     pub link: Option<String>,
     /// Its `.ray` name and mesh IPv6 address on each network.
     pub addresses: Vec<AddressView>,
@@ -154,7 +155,7 @@ pub struct DeviceView {
     pub short_id: String,
     /// Lowercase text the search box matches: names, addresses, short id.
     pub search: String,
-    /// The Ping section (None for this Mac).
+    /// The Ping section (None for this computer).
     pub ping: Option<PingView>,
 }
 
@@ -209,9 +210,9 @@ pub enum CopyKind {
 /// What the Add-a-device button opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddTarget {
-    /// The invite window (this Mac is on a network).
+    /// The invite window (this computer is on a network).
     Invite,
-    /// The join window (this Mac is on no network yet).
+    /// The join window (this computer is on no network yet).
     Join,
 }
 
@@ -228,7 +229,7 @@ impl MainView {
             status: switch.line,
             connected: switch.on,
             notices: notices(input, overview),
-            this_mac: None,
+            this_device: None,
             groups: Vec::new(),
             add: add_view(input, overview),
         };
@@ -236,7 +237,7 @@ impl MainView {
             return view;
         };
         let names = DnsNames::of(o);
-        view.this_mac = Some(this_mac(o, &names));
+        view.this_device = Some(this_device(o, &names, input.platform));
         let seen = name_counts(o);
         for group in device_groups(o) {
             let (title, empty) = match group.network {
@@ -264,9 +265,9 @@ impl MainView {
         view
     }
 
-    /// The device with `key` (this Mac included).
+    /// The device with `key` (this computer included).
     pub fn device(&self, key: &str) -> Option<&DeviceView> {
-        self.this_mac
+        self.this_device
             .iter()
             .chain(self.groups.iter().flat_map(|g| &g.devices))
             .find(|d| d.key == key)
@@ -327,7 +328,10 @@ fn notices(input: &MenuInput, overview: Option<&Overview>) -> Vec<String> {
         ));
     }
     if o.networks.is_empty() {
-        out.push("This Mac is not on a network yet".to_owned());
+        out.push(format!(
+            "{} is not on a network yet",
+            input.platform.this_device()
+        ));
     }
     if let EngineState::Reachable(v) = &input.engine
         && v.truncated
@@ -343,10 +347,14 @@ fn more_devices(n: usize) -> String {
 }
 
 fn add_view(input: &MenuInput, overview: Option<&Overview>) -> AddView {
+    let (this, this_lower) = (
+        input.platform.this_device(),
+        input.platform.this_device_lower(),
+    );
     match overview {
         Some(o) if !o.networks.is_empty() => AddView {
             text: format!(
-                "Invite another device to one of this Mac's networks. In the invite window you can create a single-use invite code that expires in {} hours. It is shown as text, and as a QR code if you ask for one. Only a coordinator of a network can create invites for it.",
+                "Invite another device to one of {this_lower}'s networks. In the invite window you can create a single-use invite code that expires in {} hours. It is shown as text, and as a QR code if you ask for one. Only a coordinator of a network can create invites for it.",
                 INVITE_EXPIRY.as_secs() / 3_600
             ),
             button: "Add a device…".to_owned(),
@@ -354,7 +362,9 @@ fn add_view(input: &MenuInput, overview: Option<&Overview>) -> AddView {
             target: Some(AddTarget::Invite),
         },
         Some(_) => AddView {
-            text: "This Mac is not on a network yet. Join one with an invite code from a coordinator of that network.".to_owned(),
+            text: format!(
+                "{this} is not on a network yet. Join one with an invite code from a coordinator of that network."
+            ),
             button: "Join a network…".to_owned(),
             enabled: true,
             target: Some(AddTarget::Join),
@@ -363,7 +373,9 @@ fn add_view(input: &MenuInput, overview: Option<&Overview>) -> AddView {
             text: if input.engine == EngineState::Unknown {
                 "Reading Rayfish's status…".to_owned()
             } else {
-                "Nestwork cannot read Rayfish's status now, so it cannot tell which networks this Mac is on.".to_owned()
+                format!(
+                    "Nestwork cannot read Rayfish's status now, so it cannot tell which networks {this_lower} is on."
+                )
             },
             button: "Add a device…".to_owned(),
             enabled: false,
@@ -389,7 +401,7 @@ fn search_text(name: &str, short_id: &str, addresses: &[AddressView]) -> String 
     parts.join(" ").to_lowercase()
 }
 
-fn this_mac(o: &Overview, names: &DnsNames) -> DeviceView {
+fn this_device(o: &Overview, names: &DnsNames, platform: Platform) -> DeviceView {
     let name = o
         .my_hostname()
         .map_or_else(|| clean_name(&o.short_id), clean_name);
@@ -405,11 +417,11 @@ fn this_mac(o: &Overview, names: &DnsNames) -> DeviceView {
     let short_id = clean_name(&o.short_id);
     DeviceView {
         key: o.endpoint_id.clone(),
-        this_mac: true,
+        this_device: true,
         search: search_text(&name, &short_id, &addresses),
         ray_name: addresses.first().and_then(|a| a.ray_name.clone()),
         name,
-        state: "This Mac".to_owned(),
+        state: platform.this_device().to_owned(),
         dot: "self",
         link: None,
         networks: o
@@ -453,7 +465,7 @@ fn device(
     let short_id = clean_name(&m.short_id);
     DeviceView {
         key: m.endpoint_id.clone(),
-        this_mac: false,
+        this_device: false,
         search: search_text(&name, &short_id, &addresses),
         // The network it is listed under: its first (as in the menu).
         ray_name: addresses.first().and_then(|a| a.ray_name.clone()),
@@ -491,7 +503,7 @@ pub fn check_device_key(key: &str) -> Result<&str, String> {
 }
 
 /// The machine with endpoint id `key` in the reading `o`: what the window
-/// pings (never this Mac).
+/// pings (never this computer).
 pub fn ping_target<'a>(o: Option<&'a Overview>, key: &str) -> Result<&'a Machine, String> {
     let key = check_device_key(key)?;
     let o = o.ok_or_else(|| "No reading of Rayfish's status; nothing to ping.".to_owned())?;
