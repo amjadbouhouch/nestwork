@@ -8,7 +8,7 @@ What runs where:
 
 | Piece | Runs as | Started by |
 |---|---|---|
-| Menu bar app (`Nestwork.app/Contents/MacOS/Nestwork`) | you | you, or "Open at login" (LaunchAgent `app.nestwork.Nestwork.app`) |
+| Menu bar app (`Nestwork.app/Contents/MacOS/Nestwork`) | you | you, or "Open at login" (LaunchAgent `app.nestwork.Nestwork.app`, which passes `--autostart`: no window opens) |
 | Nestwork engine (same executable, `--engine`) | you | LaunchAgent `app.nestwork.Nestwork.engine` (starts at login, restarts after a crash) |
 | Rayfish 0.5.21 (standalone daemon) | root | LaunchDaemon `com.rayfish.vpn`, written by `ray up` |
 
@@ -63,8 +63,12 @@ that came from another Mac.
 
 ## 3. First run
 
-1. A menu bar icon appears (three joined dots). There is no Dock icon and no window yet.
-   Only one copy runs per user; a second start exits.
+1. A menu bar icon appears (three joined dots) and the Nestwork window opens. While a Nestwork
+   window is open, Nestwork also has a Dock icon, a Cmd-Tab entry and an app menu; when the last
+   window closes it goes back to the menu bar only. Right-click the Dock icon → Options → **Keep
+   in Dock** to keep it there: a click on it then opens the Nestwork window, whether the app is
+   running or not. Only one copy runs per user; a second start opens the running copy's window
+   and exits. A start by "Open at login" opens no window.
 2. Click the icon. What the menu shows depends on Rayfish:
    - No Rayfish: `Rayfish is not installed` and **Set up Rayfish…**.
    - Rayfish installed but stopped: `Rayfish is not running` and **Start Rayfish…**.

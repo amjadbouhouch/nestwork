@@ -137,6 +137,13 @@ impl Paths {
         self.run_dir().join("app.lock")
     }
 
+    /// An empty file a second start of the app creates to ask the running app
+    /// to open its main window (M-R3, `control::server::AppLock`). Holds no
+    /// data. Owner-only: 0600 on Unix, the private DACL on Windows.
+    pub fn app_open_request(&self) -> PathBuf {
+        self.run_dir().join("app.open")
+    }
+
     /// Every path above, for checks that must cover all of them.
     pub fn all(&self) -> Vec<PathBuf> {
         #[cfg_attr(unix, allow(unused_mut))]
@@ -152,6 +159,7 @@ impl Paths {
             self.link_socket(),
             self.engine_lock(),
             self.app_lock(),
+            self.app_open_request(),
         ];
         #[cfg(windows)]
         all.push(self.control_pipe());

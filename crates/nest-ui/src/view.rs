@@ -53,6 +53,8 @@ pub mod approvals;
 pub mod invite;
 /// Main window logic (M-R2): device list, details, ping.
 pub mod main_window;
+/// Dock and Cmd-Tab presence, start kind and app menu texts (M-R3).
+pub mod presence;
 
 /// The Rayfish version this Nestwork is built against: one pin, in
 /// [`crate::install::RAYFISH_VERSION`] (next to the binary hashes).

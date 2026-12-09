@@ -121,8 +121,8 @@ mkdir -p "$contents/MacOS" "$contents/Resources"
 cp "$bin" "$contents/MacOS/$exe_name"
 chmod 0755 "$contents/MacOS/$exe_name"
 
-# Info.plist: crates/nest-app/Info.plist (LSUIElement: menu bar only, the file
-# tauri-build merges) plus the bundle keys. plutil writes the values, so
+# Info.plist: crates/nest-app/Info.plist (LSUIElement: starts menu bar only; the
+# app shows a Dock icon while a window is open, M-R3; the file tauri-build merges) plus the bundle keys. plutil writes the values, so
 # nothing is spliced into XML by hand.
 plist="$contents/Info.plist"
 cp "$crate/Info.plist" "$plist"
