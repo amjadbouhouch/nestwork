@@ -1041,9 +1041,10 @@ Setup on `win`, in PowerShell from this repo:
   Expect, top to bottom: `✓ Nestwork — Connected` (a check mark, no switch: Windows menus have
   none); a line; `This PC: <host>.home.ray`; a line; `Devices on home` and the devices with a
   colored dot, each `<name> — <name>.home.ray — Connected` (or `Not connected`, `Checking…`,
-  `Not checked`, as 19.4 and 19.4a); a line; `Add a device…`; a line; `Open at login`;
-  `Nestwork <version> · Rayfish 0.5.21`; `Quit Nestwork`. No `This Mac` and no `Open Nestwork…`
-  anywhere (also not at the end of an `All devices (N)` submenu).
+  `Not checked`, as 19.4 and 19.4a); a line; `Add a device…`; a line; `Open Nestwork…`;
+  `Open at login`; `Nestwork <version> · Rayfish 0.5.21`; `Quit Nestwork`. In a network with more
+  than three devices, `All devices (N)` ends with a line and `Open Nestwork…`. No `This Mac`
+  anywhere.
 - [ ] **22.4 Connect switch row.**
   Do: click `Nestwork — Connected`.
   Expect: `Nestwork — Disconnecting…` (greyed), then `Nestwork — Disconnected` without the check
@@ -1094,7 +1095,8 @@ Setup on `win`, in PowerShell from this repo:
   notepad. Clean up:
   `reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Nestwork /f`.
 - [ ] **22.13 Windows.**
-  Do: `Add a device…`. Expect the Invite window, as in section 19's invite checks. With a join
+  Do: `Add a device…`. Expect the Nestwork window on its `Add a device` page (22.21); its button
+  opens the Invite window, as in section 19's invite checks. With a join
   request waiting on a network this PC coordinates: `1 waiting for approval…` opens the Approvals
   window. Not on any network: `Join a network…` opens the Join window.
 - [ ] **22.14 Rayfish not answering (optional, needs an Administrator PowerShell).**
@@ -1104,11 +1106,52 @@ Setup on `win`, in PowerShell from this repo:
   `Nestwork — Rayfish not answering`; no setup window rows. Then `Start-Service rayfish`: the menu
   comes back within ~5 s.
 - [ ] **22.15 No WebView2 runtime (optional: a Windows 10 or Windows Sandbox without it).**
-  Expect: the tray works (toggle, copy, quit); `Add a device…` / `Join a network…` are greyed and
-  `WebView2 runtime needed to open Nestwork's windows` is shown under them. The app looks for the
+  Expect: the tray works (toggle, copy, quit); `Add a device…` / `Join a network…` and
+  `Open Nestwork…` are greyed and `WebView2 runtime needed to open Nestwork's windows` is shown
+  under `Add a device…`. The app looks for the
   runtime once, when it starts: after installing WebView2, quit and start the app again.
 - [ ] **22.16 `--engine`, `--help`, `--version` from PowerShell.**
   `& $app --version | Write-Output` prints `Nestwork <version>`; without the pipe nothing shows
   (a Windows app has no console of its own). With the app quit and no engine running,
   `& $app --engine` returns at once and an engine runs (Task Manager shows it; `nestwork.exe engine
   status` says `running`); end it in Task Manager.
+
+### Nestwork window on Windows (`win` on `home` with `mac` or `linux`; X-WA4)
+
+The same window as 19.32-19.34, with `This PC` for this computer. Start the app as in the setup
+above.
+
+- [ ] **22.17 Open.**
+  Do: menu **Open Nestwork…**.
+  Expect: one window titled `Nestwork`, as 19.32: sidebar `Devices` / `Add a device`, a green dot
+  and `Connected`; first this PC's row with `This PC`; then `DEVICES ON HOME` with each device's
+  dot and the same state word as its menu row. No `This Mac` and no `Mac` anywhere in the window.
+  Select the `This PC` row: `ADDRESSES` and `NETWORKS`, no `LINK`, no `PING`.
+- [ ] **22.18 Refocus, one window.**
+  Do: cover the window with Notepad, then choose **Open Nestwork…** again (and, in a network with
+  more than three devices, the `Open Nestwork…` at the end of `All devices (N)`).
+  Expect: the same window comes to the front with keyboard focus; the taskbar shows one Nestwork
+  window. Minimize it and choose **Open Nestwork…**: it is restored. An idle device shows
+  `Checking…` when the window comes back to the front (click Notepad, then the window), as when
+  the menu opens: at most once a minute per device. Close it with the X: the tray icon stays and
+  the app keeps running (Task Manager: `nestwork-app.exe` still there).
+- [ ] **22.19 Copy.**
+  Do: select another device; each **Copy** in `ADDRESSES`; after each, paste into Notepad.
+  Expect: `Copied` for a moment; Notepad gets exactly that `.ray` name / IPv6 address, the text
+  the window shows. (These are plain copies, like the menu's `Copy name`: with clipboard history
+  on, Win+V lists them.)
+- [ ] **22.20 Ping.**
+  Do: **Ping** on a connected device, then click it again at once.
+  Expect, as 19.34: `Pinging…`, disabled; `Waiting for Rayfish's answer (at most 28 s)…`; then a
+  bar per probe, `Probe 1: … ms` … `Probe 5: …`,
+  `5 of 5 probes answered (0% lost); round trip min …, avg …, max ….` and `Direct link on home`
+  (or `Relayed link on home`); one result for the double click. `nestwork.exe ping <name> -c 5`
+  gives similar times. With that device's Rayfish down: `No reply to any of the 5 probes.` or
+  `The ping did not finish: …`.
+- [ ] **22.21 Add page.**
+  Do: menu **Add a device…** (window closed, then again with it open on `Devices`).
+  Expect: the window opens (or comes to the front) on its `Add a device` page:
+  `Invite another device to one of this PC's networks. In the invite window you can create a
+  single-use invite code that expires in 24 hours. …`; its **Add a device…** button opens the
+  Invite window. Not on any network: `This PC is not on a network yet. Join one with an invite
+  code from a coordinator of that network.` and **Join a network…** opens the Join window.

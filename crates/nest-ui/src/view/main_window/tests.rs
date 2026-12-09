@@ -186,7 +186,7 @@ fn every_device_says_what_its_menu_row_says() {
 }
 
 #[test]
-fn this_mac_comes_first_with_its_addresses_and_networks() {
+fn this_device_comes_first_with_its_addresses_and_networks() {
     let both = [(1, "home"), (2, "work")];
     let o = overview(
         vec![net(1, "home", "coordinator"), net(2, "work", "member")],
@@ -196,13 +196,13 @@ fn this_mac_comes_first_with_its_addresses_and_networks() {
         ],
     );
     let view = build(&reachable(o));
-    let me = view.this_mac.as_ref().unwrap();
+    let me = view.this_device.as_ref().unwrap();
     assert_eq!(
         (
             me.name.as_str(),
             me.state.as_str(),
             me.dot,
-            me.this_mac,
+            me.this_device,
             me.key.as_str()
         ),
         ("mbp", "This Mac", "self", true, id(0xaa).as_str())
@@ -254,7 +254,7 @@ fn search_text_holds_names_addresses_and_short_id() {
     let view = build(&reachable(home()));
     let d = view.device(&id(2)).unwrap();
     assert_eq!(d.search, "desktop 0202020202 desktop.home.ray fd00:1::2");
-    let me = view.this_mac.as_ref().unwrap();
+    let me = view.this_device.as_ref().unwrap();
     assert!(me.search.contains("mbp.home.ray"), "{}", me.search);
 }
 
@@ -335,7 +335,7 @@ fn starting_shows_nothing_but_the_status() {
     let view = build(&input(EngineState::Unknown));
     assert_eq!(view.status, "Starting…");
     assert!(view.notices.is_empty());
-    assert_eq!(view.this_mac, None);
+    assert_eq!(view.this_device, None);
     assert!(view.groups.is_empty());
     assert!(!view.add.enabled);
     assert_eq!(view.add.text, "Reading Rayfish's status…");
@@ -416,7 +416,111 @@ fn add_page_opens_invite_or_join() {
     assert_eq!(view.add_target(), Some(AddTarget::Join));
     assert_eq!(view.add.button, "Join a network…");
     assert_eq!(view.notices, ["This Mac is not on a network yet"]);
-    assert_eq!(view.this_mac.as_ref().unwrap().addresses, Vec::new());
+    assert_eq!(view.this_device.as_ref().unwrap().addresses, Vec::new());
+}
+
+// -- per platform (X-WA4) ---------------------------------------------------
+
+/// `i` built for `platform`; everything else (the setup too) unchanged.
+fn on(platform: Platform, mut i: MenuInput) -> MenuInput {
+    i.platform = platform;
+    i
+}
+
+/// The window's states that name this computer: starting, ready with
+/// devices, on no network, standby, engine down with a reading, no reading.
+fn platform_cases() -> Vec<MenuInput> {
+    let mut standby = home();
+    standby.active = false;
+    let mut standby = reachable(standby);
+    standby.setup = Setup::Standby;
+    let mut no_reading = input(EngineState::Unreachable {
+        fallback: Err("Rayfish is not running".into()),
+    });
+    no_reading.setup = Setup::Ready;
+    vec![
+        input(EngineState::Unknown),
+        reachable(home()),
+        reachable(overview(Vec::new(), Vec::new())),
+        standby,
+        input(EngineState::Unreachable {
+            fallback: Ok(home()),
+        }),
+        no_reading,
+    ]
+}
+
+/// Every text of the window names this computer as the menu does: "Mac" on
+/// macOS, "PC" on Windows, and nothing else differs but the engine line
+/// (the Windows app knows only that the pipe gave no answer).
+#[test]
+fn every_text_names_this_computer_per_platform() {
+    for i in platform_cases() {
+        let mac = format!("{:?}", build(&on(Platform::Mac, i.clone())));
+        let win = format!("{:?}", build(&on(Platform::Windows, i)));
+        assert!(!win.contains("Mac"), "{win}");
+        assert!(
+            !mac.contains("This PC") && !mac.contains("this PC"),
+            "{mac}"
+        );
+        assert_eq!(
+            mac.replace("This Mac", "This PC")
+                .replace("this Mac", "this PC")
+                .replace(
+                    "Nestwork engine is not running",
+                    "Nestwork engine does not answer"
+                ),
+            win
+        );
+    }
+}
+
+/// The Windows texts, word for word.
+#[test]
+fn windows_texts_say_this_pc() {
+    let w = |i: MenuInput| build(&on(Platform::Windows, i));
+
+    let view = w(reachable(home()));
+    let me = view.this_device.as_ref().unwrap();
+    assert_eq!(me.state, "This PC");
+    assert_eq!(me.dot, "self");
+    assert_eq!(
+        view.add.text,
+        "Invite another device to one of this PC's networks. In the invite window you can create a single-use invite code that expires in 24 hours. It is shown as text, and as a QR code if you ask for one. Only a coordinator of a network can create invites for it."
+    );
+
+    let view = w(reachable(overview(Vec::new(), Vec::new())));
+    assert_eq!(view.notices, ["This PC is not on a network yet"]);
+    assert_eq!(
+        view.add.text,
+        "This PC is not on a network yet. Join one with an invite code from a coordinator of that network."
+    );
+
+    let mut o = home();
+    o.active = false;
+    let mut i = reachable(o);
+    i.setup = Setup::Standby;
+    assert_eq!(
+        w(i).notices,
+        ["Standby: mesh traffic off; peers still see this PC"]
+    );
+
+    let mut i = input(EngineState::Unreachable {
+        fallback: Err("Rayfish is not running".into()),
+    });
+    i.setup = Setup::Ready;
+    let view = w(i);
+    assert_eq!(
+        view.notices,
+        [
+            "Nestwork engine does not answer",
+            "No reading of Rayfish's status, so no devices are listed",
+        ]
+    );
+    assert_eq!(
+        view.add.text,
+        "Nestwork cannot read Rayfish's status now, so it cannot tell which networks this PC is on."
+    );
 }
 
 // -- page arguments ---------------------------------------------------------
@@ -482,7 +586,7 @@ fn copy_gives_exactly_a_shown_name_or_address() {
 }
 
 #[test]
-fn ping_target_is_a_listed_peer_never_this_mac() {
+fn ping_target_is_a_listed_peer_never_this_device() {
     let o = home();
     assert_eq!(ping_target(Some(&o), &id(3)).unwrap().endpoint_id, id(3));
     assert!(ping_target(Some(&o), &id(0xaa)).is_err(), "this Mac");
@@ -718,7 +822,7 @@ struct Push {
 
 #[derive(serde::Deserialize)]
 struct ViewShape {
-    this_mac: Option<DeviceShape>,
+    this_device: Option<DeviceShape>,
     groups: Vec<GroupShape>,
     add: AddShape,
 }
@@ -761,7 +865,7 @@ fn pushes_are_tagged_and_skip_the_add_target() {
     });
     assert_eq!(view.kind, "view");
     let v = view.view.unwrap();
-    assert_eq!(v.this_mac.unwrap().state, "This Mac");
+    assert_eq!(v.this_device.unwrap().state, "This Mac");
     assert_eq!(v.groups[0].devices[0].dot, "green");
     assert!(v.add.enabled);
 }
