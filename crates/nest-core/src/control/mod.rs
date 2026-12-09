@@ -30,6 +30,7 @@ use crate::clip::{ClipReport, ClipStatus};
 use crate::engine::{EngineEntry, EngineStatus, EngineView};
 use crate::error::{NestError, Result};
 use crate::services::PeerServices;
+use crate::services::bridge::BridgeStatus;
 
 pub use client::ControlClient;
 
@@ -97,6 +98,9 @@ pub enum ControlRequest {
         #[serde(default)]
         wait_ms: u64,
     },
+    /// [`Engine::bridge`](crate::engine::Engine::bridge) (NW-60): what the
+    /// IPv4 bridge passes on now (`nestwork services` on Windows).
+    Bridge,
     /// A request type this build does not know.
     #[serde(other)]
     Unknown,
@@ -120,6 +124,7 @@ impl ControlRequest {
             ControlRequest::ListServices { .. } => "ListServices",
             ControlRequest::Overview => "Overview",
             ControlRequest::Watch { .. } => "Watch",
+            ControlRequest::Bridge => "Bridge",
             ControlRequest::Unknown => "Unknown",
         }
     }
@@ -145,6 +150,8 @@ pub enum ControlResponse {
     Services(PeerServices),
     /// Engine state for a menu (`Overview`, `Watch`).
     View(EngineView),
+    /// The IPv4 bridge (`Bridge`).
+    Bridge(BridgeStatus),
     Error(ControlError),
     #[serde(other)]
     Unknown,

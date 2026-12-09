@@ -32,7 +32,12 @@ pub async fn run(_args: Args) -> anyhow::Result<ExitCode> {
         tokio::signal::windows::ctrl_close()?,
     );
     let paths = Paths::from_env()?;
-    let handle = Engine::start(EngineConfig::new(paths.clone(), RayClient::from_env())).await?;
+    // The IPv4 bridge runs on Windows only (Rayfish bridges elsewhere).
+    let config = EngineConfig {
+        ipv4_bridge: true,
+        ..EngineConfig::new(paths.clone(), RayClient::from_env())
+    };
+    let handle = Engine::start(config).await?;
     println!("Nestwork engine running.");
     println!(
         "  fingerprint: {}",

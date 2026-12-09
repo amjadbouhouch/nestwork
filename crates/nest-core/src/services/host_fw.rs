@@ -751,10 +751,10 @@ pub(crate) fn parse_netsh(code: Option<i32>, out: &[u8], lists: bool) -> RuleSta
 /// A child's exit code and standard output.
 #[cfg(any(windows, target_os = "linux", all(test, unix)))]
 #[derive(Debug)]
-struct Ran {
+pub(crate) struct Ran {
     /// `None` when killed (or cut).
-    code: Option<i32>,
-    out: Vec<u8>,
+    pub(crate) code: Option<i32>,
+    pub(crate) out: Vec<u8>,
     /// Output reached [`MAX_OUTPUT`]; the child was killed there. Only the
     /// Windows rule listing keeps such a run.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -773,6 +773,30 @@ async fn run(
     extra: &[&str],
     deadline: Duration,
     keep_start: bool,
+) -> Option<Ran> {
+    run_with(program, extra, deadline, keep_start, MAX_OUTPUT).await
+}
+
+/// [`run`] with another output cap (`cap` bytes), never keeping a cut
+/// output: for the IPv4 bridge's firewall reading
+/// ([`super::bridge::winfw`]), which can be longer than [`MAX_OUTPUT`].
+#[cfg(windows)]
+pub(crate) async fn run_capped(
+    program: &Program,
+    extra: &[&str],
+    deadline: Duration,
+    cap: u64,
+) -> Option<Ran> {
+    run_with(program, extra, deadline, false, cap).await
+}
+
+#[cfg(any(windows, target_os = "linux", all(test, unix)))]
+async fn run_with(
+    program: &Program,
+    extra: &[&str],
+    deadline: Duration,
+    keep_start: bool,
+    cap: u64,
 ) -> Option<Ran> {
     use std::process::Stdio;
     let mut cmd = tokio::process::Command::new(&program.exe);
@@ -798,9 +822,9 @@ async fn run(
     let stdout = child.stdout.take()?;
     let work = async {
         let mut out = Vec::new();
-        stdout.take(MAX_OUTPUT + 1).read_to_end(&mut out).await?;
-        if out.len() as u64 > MAX_OUTPUT {
-            out.truncate(MAX_OUTPUT as usize);
+        stdout.take(cap + 1).read_to_end(&mut out).await?;
+        if out.len() as u64 > cap {
+            out.truncate(usize::try_from(cap).unwrap_or(usize::MAX));
             return Ok(keep_start.then_some(Ran {
                 code: None,
                 out,

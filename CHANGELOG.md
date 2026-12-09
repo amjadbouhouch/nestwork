@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Windows: the Nestwork engine (in the app and in `nestwork daemon`) passes mesh TCP connections on to programs that listen on IPv4 only (`0.0.0.0`), as Rayfish does on Linux and macOS: TCP ports below 32768 with nothing on `::`, never Rayfish's mesh SSH ports, to the program at this machine's own IPv4 address (not `127.0.0.1`); and, Nestwork's own rules, on open networks only (not on standby), on this machine's mesh address only, not where a program also listens on a specific IPv4 address, and not for a program Windows Firewall blocks on a Private network (the mesh is treated like one); at most 64 ports, 64 connections per port, 32 per peer, 256 in all; `nestwork services` shows such a port as `yes (bridged by Nestwork)`, or why not; `ipv4_bridge = false` under `[services]` in `config.toml` turns it off (lan-access.md §1).
 - Linux: docs/install.md §10 runs the engine as a `systemd --user` service tied to `graphical-session.target`, so it has the desktop session's `DISPLAY` for the clipboard (with `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY` for sessions that do not pass it on); an engine whose clipboard fails while `DISPLAY` and `WAYLAND_DISPLAY` are both unset or empty now says it has no graphical session (NW-64).
 
 ### Fixed

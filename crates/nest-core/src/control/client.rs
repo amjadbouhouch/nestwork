@@ -38,6 +38,7 @@ use crate::error::{NestError, Result};
 use crate::identity::private_fs;
 use crate::link::codec::decode;
 use crate::services::RemoteService;
+use crate::services::bridge::BridgeStatus;
 
 /// Connect timeout.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -69,6 +70,31 @@ impl ControlClient {
     fn unavailable(&self) -> NestError {
         NestError::EngineUnavailable {
             socket: self.socket.clone(),
+        }
+    }
+
+    /// The engine's process id as its pipe record states it (Windows), read
+    /// without connecting: `nestwork services` leaves that process's
+    /// mesh-address listeners (the IPv4 bridge's) out even when the engine
+    /// cannot be asked. Not proof that the engine still runs. `None` when
+    /// there is no readable record, and on Unix.
+    pub async fn engine_pid(&self) -> Option<u32> {
+        #[cfg(windows)]
+        {
+            use crate::control::transport::pipe::PipeRecord;
+            let run_dir = self.run_dir.clone();
+            let record = self.socket.clone();
+            tokio::task::spawn_blocking(move || {
+                private_fs::check_private_subdir(&run_dir).ok()?;
+                PipeRecord::read(&record).ok().flatten().map(|r| r.pid)
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        #[cfg(not(windows))]
+        {
+            None
         }
     }
 
@@ -347,6 +373,17 @@ impl ControlClient {
             .await?
         {
             ControlResponse::Services(s) => Ok(s.cleaned()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// What the engine's IPv4 bridge passes on now (NW-60). `None`: the
+    /// engine is older than the bridge and has none.
+    pub async fn bridge(&self) -> Result<Option<BridgeStatus>> {
+        match self.exchange(&ControlRequest::Bridge).await? {
+            ControlResponse::Bridge(s) => Ok(Some(s)),
+            ControlResponse::Error(e) if e.code == ControlErrorCode::Unsupported => Ok(None),
+            ControlResponse::Error(e) => Err(e.into_nest()),
             _ => Err(unexpected()),
         }
     }

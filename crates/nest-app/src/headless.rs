@@ -68,7 +68,12 @@ async fn serve() -> Result<()> {
         tokio::signal::windows::ctrl_break()?,
     );
     let paths = Paths::from_env()?;
-    let handle = Engine::start(EngineConfig::new(paths.clone(), RayClient::from_env())).await?;
+    // The IPv4 bridge runs on Windows only (Rayfish bridges elsewhere).
+    let config = EngineConfig {
+        ipv4_bridge: true,
+        ..EngineConfig::new(paths.clone(), RayClient::from_env())
+    };
+    let handle = Engine::start(config).await?;
     // Log lines (launchd log file; Windows: the app's engine log): ids and
     // paths only, no secrets.
     println!(

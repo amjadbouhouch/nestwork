@@ -114,6 +114,21 @@ async fn status_and_pending_round_trip_over_the_pipe() {
     assert!(c.machines().await.unwrap().is_empty());
 }
 
+/// `Bridge` (NW-60): a test engine runs no IPv4 bridge (`ipv4_bridge` is off
+/// in `EngineConfig::new`, so tests never listen on a mesh address) and says
+/// so. Twin of `engine_view.rs`'s Unix test.
+#[tokio::test]
+async fn bridge_request_on_an_engine_without_the_bridge() {
+    let e = TestEngine::start("a").await.unwrap();
+    let s = ControlClient::new(e.paths())
+        .bridge()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!s.running && !s.checked && s.ports.is_empty(), "{s:?}");
+    assert_eq!(e.engine().bridge(), s);
+}
+
 #[tokio::test]
 async fn every_start_gets_a_new_random_pipe_name() {
     let a = TestEngine::start("a").await.unwrap();
