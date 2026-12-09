@@ -191,6 +191,9 @@ What it does:
   to the current window. New terminals find `nestwork`. If another `nestwork.exe` comes first on
   `PATH`, it warns.
 - No Start menu entry, no autostart and no app yet: start the engine with `nestwork daemon`.
+  The zip of releases after v0.2.2 also holds the tray app, `nestwork-app.exe` (X-WA1); the
+  installer does not copy it yet. Started by hand, it runs the engine itself
+  (docs/manual-tests.md section 22).
 - Windows Firewall: your machines reach this computer through one rule, `Nestwork-Mesh-In`
   (inbound, from and to mesh addresses `200::/7` only, every port, no edge traversal). The
   installer never changes the firewall without administrator rights. With `-WithRayfish`, when

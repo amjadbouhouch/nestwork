@@ -956,3 +956,95 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
 | Date | Machines + modes | Section | Result | Notes / exact messages |
 |---|---|---|---|---|
 | | | | | |
+
+## 22. Windows tray app
+
+What only a person can check: the real notification-area icon and menu, sign-in, Task Manager
+and WebView2. Texts in backticks are exactly what the code shows (`…` stands for a value).
+Machine: `win` (Windows 11, the Rayfish service set up, your account its operator, on `home`
+with `mac` or `linux`). Windows 10 too if you have one.
+
+Setup on `win`, in PowerShell from this repo:
+
+1. Build: `cargo build --release -p nest-cli -p nest-app` (by package, as in section 0).
+   The app is `target\release\nestwork-app.exe`, the CLI `target\release\nestwork.exe`.
+2. Stop any terminal `nestwork daemon` (Ctrl-C), so the app's own engine is the engine.
+3. `$app = (Resolve-Path target\release\nestwork-app.exe).Path`, then `& $app`.
+
+- [ ] **22.1 Icon, one copy.**
+  Expect: an icon in the notification area (a white three-dot mesh on a teal square; it may sit
+  under the `^` overflow arrow), no window, no console window. Run `& $app` again: still one icon.
+  Hover: tooltip `Nestwork — connected` (or `Nestwork` for the first second).
+- [ ] **22.2 The app starts the engine.**
+  Expect within ~5 s: `target\release\nestwork.exe engine status` says `Engine:       running`.
+  Task Manager → Details, add the column "Command line": two `nestwork-app.exe`, one of them
+  with `--engine`. `Get-Content $env:LOCALAPPDATA\Nestwork\Logs\engine.log` ends with
+  `Nestwork engine running (fingerprint nest:…, control \\.\pipe\nestwork-…)`.
+- [ ] **22.3 Menu (take a screenshot for the plan).**
+  Do: left click the icon (then right click: the same menu).
+  Expect, top to bottom: `✓ Nestwork — Connected` (a check mark, no switch: Windows menus have
+  none); a line; `This PC: <host>.home.ray`; a line; `Devices on home` and the devices with a
+  colored dot, each `<name> — <name>.home.ray — Connected` (or `Not connected`, `Checking…`,
+  `Not checked`, as 19.4 and 19.4a); a line; `Add a device…`; a line; `Open at login`;
+  `Nestwork <version> · Rayfish 0.5.21`; `Quit Nestwork`. No `This Mac` anywhere.
+- [ ] **22.4 Connect switch row.**
+  Do: click `Nestwork — Connected`.
+  Expect: `Nestwork — Disconnecting…` (greyed), then `Nestwork — Disconnected` without the check
+  mark and `Standby: mesh traffic off; peers still see this PC`; tooltip
+  `Nestwork — standby (mesh traffic off; peers still see this PC)`. Click it again: back to
+  `✓ Nestwork — Connected`.
+- [ ] **22.5 Copy.**
+  Do: `This PC: …` → `Copy name`; paste into Notepad. Expect exactly `<host>.home.ray`.
+  `Copy IPv6 address`: exactly the address `nestwork status` shows.
+- [ ] **22.6 Idle devices are checked when the menu opens.** As 19.4a, opening the menu with a
+  click on the icon.
+- [ ] **22.7 A killed engine is started again.**
+  Do: Task Manager → Details → the `nestwork-app.exe` with `--engine` → End task. Open the menu.
+  Expect: `Nestwork engine is not running` and `Restart engine` for a few seconds at most, then
+  they go away by themselves (write down how long; it must be under 60 s, normally under 10 s).
+  `engine.log` has a new `Nestwork engine running …` line.
+- [ ] **22.8 Restart engine.**
+  Do: end the engine as in 22.7 and at once click `Restart engine`.
+  Expect: `Restarting engine…` (greyed), then the rows go away. Write down any
+  `Could not restart the engine: …` line.
+- [ ] **22.9 Quit leaves the engine running.**
+  Do: `Quit Nestwork`.
+  Expect: the icon goes; `nestwork.exe engine status` still says `running`. Start `& $app`
+  again: Task Manager still shows one `nestwork-app.exe --engine` (the app found it running).
+  Also close the PowerShell window that started the app: the engine keeps running.
+- [ ] **22.10 Open at login.**
+  Do: click `Open at login`.
+  Expect: it gets a check mark; `reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Nestwork`
+  shows `"<full path>\nestwork-app.exe" --autostart`; Task Manager → Startup apps lists it.
+  Sign out and in: the icon comes back and the engine runs. Click `Open at login` again: the
+  check mark goes and `reg query` finds no `Nestwork` value.
+- [ ] **22.11 Moved app repaired at start.**
+  Do: turn `Open at login` on, `Quit Nestwork`, copy `nestwork-app.exe` to another folder (for
+  example `$env:TEMP\nw\`) and start that copy.
+  Expect: `reg query …\Run /v Nestwork` now names the copy. Turn `Open at login` off before
+  deleting the copy.
+- [ ] **22.12 A Run value Nestwork did not write is left alone.**
+  Do: `Open at login` off; `reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Nestwork /d "C:\Windows\notepad.exe" /f`;
+  open the menu, click `Open at login`.
+  Expect: it stays unchecked and the menu shows `Could not change Open at login: the Run key has a
+  Nestwork entry that Nestwork did not write; remove it, then try again`; `reg query` still shows
+  notepad. Clean up:
+  `reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Nestwork /f`.
+- [ ] **22.13 Windows.**
+  Do: `Add a device…`. Expect the Invite window, as in section 19's invite checks. With a join
+  request waiting on a network this PC coordinates: `1 waiting for approval…` opens the Approvals
+  window. Not on any network: `Join a network…` opens the Join window.
+- [ ] **22.14 Rayfish not answering (optional, needs an Administrator PowerShell).**
+  Do as Administrator: `Stop-Service rayfish`. Open the menu.
+  Expect: `Nestwork — Disconnected` (greyed), `Rayfish does not answer (it is not installed or not running)`,
+  `To install, update or start Rayfish, run the Nestwork installer again with -WithRayfish`; tooltip
+  `Nestwork — Rayfish not answering`; no setup window rows. Then `Start-Service rayfish`: the menu
+  comes back within ~5 s.
+- [ ] **22.15 No WebView2 runtime (optional: a Windows 10 or Windows Sandbox without it).**
+  Expect: the tray works (toggle, copy, quit); `Add a device…` / `Join a network…` are greyed and
+  `WebView2 runtime needed to open Nestwork's windows` is shown under them.
+- [ ] **22.16 `--engine`, `--help`, `--version` from PowerShell.**
+  `& $app --version | Write-Output` prints `Nestwork <version>`; without the pipe nothing shows
+  (a Windows app has no console of its own). With the app quit and no engine running,
+  `& $app --engine` returns at once and an engine runs (Task Manager shows it; `nestwork.exe engine
+  status` says `running`); end it in Task Manager.
