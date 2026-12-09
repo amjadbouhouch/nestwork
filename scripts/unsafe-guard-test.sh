@@ -18,8 +18,9 @@ fresh() {
 run_guard() { "$repo/scripts/unsafe-guard.sh" "$tmp/repo" 2>&1; }
 
 fresh
-# The clean tree holds both exceptions, each allowing unsafe_code, and passes.
-for allowed in crates/nest-core/src/clip/concealed.rs crates/nest-core/src/identity/winacl.rs; do
+# The clean tree holds the three exceptions, each allowing unsafe_code, and passes.
+for allowed in crates/nest-core/src/clip/concealed.rs crates/nest-core/src/identity/winacl.rs \
+  crates/nest-app/src/menu_switch.rs; do
   if ! grep -qF '#![allow(unsafe_code)]' "$tmp/repo/$allowed"; then
     echo "unsafe guard self-test: $allowed does not allow unsafe_code; update this test" >&2
     exit 1
@@ -65,6 +66,8 @@ sibling of an exception|crates/nest-core/src/identity/acl.rs|append|#![allow(uns
 third exception file|crates/nest-core/src/identity/winacl2.rs|replace|#![allow(unsafe_code)]
 exception name in another crate|crates/nest-cli/src/identity/winacl.rs|replace|#![allow(unsafe_code)]
 exception name in another dir|crates/nest-core/src/winacl.rs|replace|#![allow(unsafe_code)]
+sibling of the app exception|crates/nest-app/src/tray.rs|append|#![allow(unsafe_code)]
+app exception name in another crate|crates/nest-ui/src/menu_switch.rs|replace|#![allow(unsafe_code)]
 EOF
 
 if [ "$failures" -ne 0 ]; then

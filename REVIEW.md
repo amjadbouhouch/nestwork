@@ -21,6 +21,7 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `crates/nest-core/src/link/**` | engine-to-engine auth; parses hostile input |
 | `crates/nest-core/src/control/**` | local control boundary |
 | `crates/nest-core/src/clip/concealed.rs` | unsafe code (macOS pasteboard); password-manager skip |
+| `crates/nest-app/src/menu_switch.rs` | unsafe code (macOS AppKit): the menu's switch row view, a notification observer and the switch's target; runs the Connected toggle |
 | `crates/nest-core/src/clip/sync.rs` | moves possibly-secret text between machines |
 | `crates/nest-cli/src/cmd/shell.rs` | raw terminal mode and escape handling |
 | `Cargo.toml` | dependency pins (supply chain: `ray-proto` git tag, Tauri, qrcode) |

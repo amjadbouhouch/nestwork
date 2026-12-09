@@ -27,6 +27,28 @@ nest-ui.workspace = true
 tokio.workspace = true         # S-M4: --engine runs Engine::start; S-M5: live.rs timers, spawn_blocking
 rustix.workspace = true        # S-M4: getuid() for launchctl's gui/<uid> domain; S-M3: privileged uid check
 arboard.workspace = true       # S-M5: copy a device name / address (plain text)
+# NW-65 (owner approval 2026-12-09): the native switch row (src/menu_switch.rs,
+# nest-app's one unsafe file). Same versions tray-icon/muda already use
+# (Cargo.lock), so the NSStatusItem tray-icon hands out is our type; only
+# the AppKit/Foundation features that file calls.
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSGeometry", "NSNotification", "NSString"] }
+objc2-app-kit = { workspace = true, features = [
+    "NSAccessibilityProtocols",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSFont",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSStatusItem",
+    "NSSwitch",
+    "NSText",
+    "NSTextField",
+    "NSView",
+    "objc2-core-foundation",
+] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 tauri-build.workspace = true

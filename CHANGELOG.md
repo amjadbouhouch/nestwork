@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- macOS menu: a switch at the top connects and disconnects this Mac (it replaces the `Connected` row); `This Mac` and each device show their `.ray` name when Rayfish answers it; devices show a colored dot and `Connected`, `Not connected` or `Checking…` (an idle device is pinged once when the menu opens, at most once a minute), the link type and round trip in their submenu, and at most three per network, with every device under `All devices (N)`.
+
 ## [0.2.1] - 2026-12-09
 
 ### Fixed

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Enforce the two unsafe_code exceptions (AGENTS.md):
+# Enforce the three unsafe_code exceptions (AGENTS.md):
 #   1. no file under crates/ mentions unsafe_code, except clip/concealed.rs
-#      (macOS pasteboard) and identity/winacl.rs (Windows DACLs), by exact path;
+#      (macOS pasteboard), identity/winacl.rs (Windows DACLs) and nest-app's
+#      menu_switch.rs (macOS menu switch row), by exact path;
 #   2. every crates/*/Cargo.toml inherits workspace lints ([lints] workspace = true);
 #   3. root Cargo.toml sets unsafe_code = "deny" and nothing else touches it;
 #   4. .cargo/ (rustflags) does not mention unsafe_code.
@@ -14,7 +15,8 @@ cd "$root"
 
 # One exact path per line (grep -F: each line is a pattern; -x: whole line).
 exceptions='crates/nest-core/src/clip/concealed.rs
-crates/nest-core/src/identity/winacl.rs'
+crates/nest-core/src/identity/winacl.rs
+crates/nest-app/src/menu_switch.rs'
 # Lint names: match `_` or `-`, any case.
 pattern='unsafe[-_]code'
 fail=0
