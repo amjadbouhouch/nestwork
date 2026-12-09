@@ -1,10 +1,11 @@
 //! Tauri codegen inputs (tauri.conf.json, Info.plist, capabilities/, icons) on
-//! macOS only. Other targets build the stub in main.rs and need nothing here.
+//! macOS and Windows (X-WA1; on Windows also the exe's icon and manifest from
+//! `icons/icon.ico`). Linux builds the stub in main.rs and needs nothing here.
 
 /// Every app command. Each gets an `allow-<name>` permission that a window's
 /// capability must grant; with the list declared, an ungranted command is
 /// refused (Tauri ACL). Keep in sync with `commands::handler`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const APP_COMMANDS: &[&str] = &[
     "setup_view",
     "setup_check",
@@ -26,9 +27,15 @@ const APP_COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+    // `cfg(tray_app)`: the targets that build the tray app (Tauri) rather
+    // than the stub, for main.rs and the tests (one name instead of
+    // `any(target_os = "macos", target_os = "windows")` everywhere).
+    println!("cargo::rustc-check-cfg=cfg(tray_app)");
     // Branch on the target, not the host (`cfg!` in a build script is the host).
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        #[cfg(target_os = "macos")]
+    let target = std::env::var("CARGO_CFG_TARGET_OS");
+    if matches!(target.as_deref(), Ok("macos" | "windows")) {
+        println!("cargo::rustc-cfg=tray_app");
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let attrs = tauri_build::Attributes::new()
                 .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS));

@@ -1,6 +1,6 @@
 [package]
 name = "nest-app"
-description = "Nestwork macOS menu bar app (Tauri v2 glue). Other OSes build a stub."
+description = "Nestwork tray app on macOS and Windows (Tauri v2 glue). Linux builds a stub."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,15 +18,21 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
-# Every Tauri crate is macOS-only: Linux builds the stub in main.rs with no
-# webkit/GTK. build.rs runs tauri_build only when the target is macOS.
-[target.'cfg(target_os = "macos")'.dependencies]
+# Tauri crates on macOS and Windows (X-WA1): Linux builds the stub in main.rs
+# with no webkit/GTK until X-LA1. build.rs runs tauri_build for those targets.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tauri.workspace = true
 nest-core.workspace = true
 nest-ui.workspace = true
 tokio.workspace = true         # S-M4: --engine runs Engine::start; S-M5: live.rs timers, spawn_blocking
-rustix.workspace = true        # S-M4: getuid() for launchctl's gui/<uid> domain; S-M3: privileged uid check
 arboard.workspace = true       # S-M5: copy a device name / address (plain text)
+
+# X-WA1: "Open at login" = the HKCU Run value (safe API; plan-xplat §5, approved §10 Q4).
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-registry.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix.workspace = true        # S-M4: getuid() for launchctl's gui/<uid> domain; S-M3: privileged uid check
 # NW-65 (owner approval 2026-12-09): the native switch row (src/menu_switch.rs,
 # nest-app's one unsafe file). Same versions tray-icon/muda already use
 # (Cargo.lock), so the NSStatusItem tray-icon hands out is our type; only
@@ -50,9 +56,9 @@ objc2-app-kit = { workspace = true, features = [
     "objc2-core-foundation",
 ] }
 
-[target.'cfg(target_os = "macos")'.build-dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.build-dependencies]
 tauri-build.workspace = true
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dev-dependencies]
 tempfile.workspace = true
 nest-testkit.workspace = true  # S-M5: fake Rayfish for the toggle tests

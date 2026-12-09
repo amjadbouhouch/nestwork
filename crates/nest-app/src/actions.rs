@@ -1,7 +1,8 @@
 //! What the menu's clicks do, apart from rendering (S-M5): the Connected
 //! toggle (`Up`/`Down` through `RayAdmin`, in-process, one at a time),
-//! "Open at login" (S-M4's app LaunchAgent) and copying a name or address
-//! to the clipboard.
+//! "Open at login" (S-M4's app LaunchAgent on macOS; the Run value on
+//! Windows, `agents_windows.rs`) and copying a name or address to the
+//! clipboard.
 
 use nest_core::NestError;
 use nest_core::ray::model::clean_message;
@@ -66,8 +67,8 @@ pub async fn read_open_at_login() -> Option<bool> {
 }
 
 /// Turn "Open at login" on or off (S-M4: writes or removes the app
-/// LaunchAgent for this executable; no `launchctl`). Errors as one clean
-/// line; on a blocking thread.
+/// LaunchAgent for this executable, no `launchctl`; Windows: the Run
+/// value). Errors as one clean line; on a blocking thread.
 pub async fn set_open_at_login(on: bool) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let exe = current_exe().map_err(|e| format!("cannot find this app: {e}"))?;

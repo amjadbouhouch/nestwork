@@ -57,6 +57,9 @@ clipboard-win = "5.5.0"
 # (identity/winacl.rs, the second unsafe exception; plan-xplat §5, Q3 = A).
 # Already in Cargo.lock via ray-proto and interprocess; only the features
 # its calls need.
+# X-WA1, Windows only: nest-app's "Open at login" (the HKCU Run value), safe API.
+# Already in Cargo.lock via iroh-dns → ipconfig (approved in plan-xplat §5/§10 Q4).
+windows-registry = "0.6.1"
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 # S8, macOS only: read the pasteboard types to skip password-manager copies
 # and its change count (clip/concealed.rs), inside an autorelease pool. Same
@@ -66,8 +69,8 @@ objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
 
-# Menu bar app (NW-18, docs: plan-menubar §5/§10). macOS only; nest-app takes them under
-# cfg(target_os = "macos"), so Linux builds no webview/GTK. 2.12.7 keeps rust-version 1.91
+# Menu bar / tray app (NW-18, docs: plan-menubar §5/§10). macOS and Windows (X-WA1); nest-app
+# takes them under cfg(any(macos, windows)), so Linux builds no webview/GTK. 2.12.7 keeps rust-version 1.91
 # (2.13 needs 1.92). Only the features the tray + windows need; no plugins.
 tauri = { version = "=2.12.7", default-features = false, features = ["wry", "tray-icon", "image-png"] }
 tauri-build = { version = "=2.7.6", default-features = false, features = ["config-json"] }

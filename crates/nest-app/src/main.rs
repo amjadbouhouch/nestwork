@@ -1,51 +1,65 @@
-//! `nestwork-app` (`Nestwork` inside Nestwork.app): the macOS menu bar app (Tauri v2 glue only; logic lives in nest-ui).
+//! `nestwork-app` (`Nestwork` inside Nestwork.app): the macOS menu bar app and
+//! the Windows tray app (Tauri v2 glue only; logic lives in nest-ui).
 //!
 //! Startup does no file writes and no network calls until the app really
 //! starts: `--help`/`--version` print and exit. `--engine` runs the engine
-//! headless for the LaunchAgent (`headless.rs`, S-M4), with no Tauri/AppKit
-//! setup at all. Otherwise the single-instance lock is taken
-//! (`run/app.lock`; a second launch exits 0 without a second tray icon), and
-//! LaunchAgents that name an old exe path are repaired in the background
-//! (`agents.rs`).
+//! headless (`headless.rs`; S-M4: the LaunchAgent on macOS; X-WA1: started
+//! by the tray app on Windows), with no Tauri setup at all. Otherwise the
+//! single-instance lock is taken (`run/app.lock`; a second launch exits 0
+//! without a second tray icon), and autostart entries that name an old exe
+//! path are repaired in the background (`agents.rs`: LaunchAgents;
+//! `agents_windows.rs`: the Run value). On Windows the app then starts the
+//! engine when it does not answer (`engine_host.rs`); `--autostart` is how
+//! the Run value starts the app at sign-in.
 //!
-//! Other OSes build a stub that says "macOS only" and exits 2, with no
-//! webview or GTK dependency.
+//! Windows: a GUI-subsystem exe (no console window at sign-in). Output of
+//! `--help`/`--version` reaches a pipe or file it is redirected to, not the
+//! console it was typed in.
+//!
+//! Linux builds a stub that says so and exits 2, with no webview or GTK
+//! dependency (its app slice is X-LA1).
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
-#[cfg(target_os = "macos")]
+#[cfg(tray_app)]
 mod actions;
 #[cfg(target_os = "macos")]
 mod agents;
-#[cfg(target_os = "macos")]
+#[cfg(windows)]
+#[path = "agents_windows.rs"]
+mod agents;
+#[cfg(tray_app)]
 mod commands;
-#[cfg(target_os = "macos")]
+#[cfg(windows)]
+mod engine_host;
+#[cfg(tray_app)]
 mod headless;
-#[cfg(target_os = "macos")]
+#[cfg(tray_app)]
 mod live;
 #[cfg(target_os = "macos")]
 mod menu_switch;
 #[cfg(target_os = "macos")]
 mod privileged;
-#[cfg(target_os = "macos")]
+#[cfg(tray_app)]
 mod tray;
-#[cfg(target_os = "macos")]
+#[cfg(tray_app)]
 mod windows;
 
 use std::process::ExitCode;
 
 /// Exit codes, same meaning as `nestwork` (AGENTS.md).
 mod exit {
-    #[cfg(target_os = "macos")]
+    #[cfg(tray_app)]
     pub const FAILURE: u8 = 1;
     pub const USAGE: u8 = 2;
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(tray_app))]
 fn main() -> ExitCode {
-    eprintln!("Nestwork: the menu bar app is macOS only; use the `nestwork` CLI");
+    eprintln!("Nestwork: the tray app runs on macOS and Windows only; use the `nestwork` CLI");
     ExitCode::from(exit::USAGE)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(tray_app)]
 fn main() -> ExitCode {
     match parse_args(std::env::args_os().skip(1)) {
         Mode::Help => {
@@ -62,6 +76,8 @@ fn main() -> ExitCode {
             ExitCode::from(exit::USAGE)
         }
         Mode::App => run_app(),
+        #[cfg(windows)]
+        Mode::Autostart => run_app(),
     }
 }
 
@@ -75,19 +91,36 @@ Starts the Nestwork menu bar app (one per user; a second start exits).
              (what the engine LaunchAgent runs; SIGTERM stops it)
 ";
 
+#[cfg(windows)]
+const USAGE: &str = "\
+Usage: nestwork-app [--help | --version | --engine | --autostart]
+
+Starts the Nestwork tray app (one per user; a second start exits). The app
+starts the Nestwork engine when it does not answer; quitting the app leaves
+the engine running.
+
+  --engine      run the Nestwork engine without the tray (what the tray app
+                starts); it runs until it is ended (Task Manager, sign-out)
+  --autostart   start the tray app (what \"Open at login\" runs at sign-in)
+";
+
 /// What the command line asks for.
-#[cfg(target_os = "macos")]
+#[cfg(tray_app)]
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
     App,
+    /// The tray app, started at sign-in by the Run value.
+    #[cfg(windows)]
+    Autostart,
     Help,
     Version,
-    /// Run the engine headless (the engine LaunchAgent).
+    /// Run the engine headless (macOS: the engine LaunchAgent; Windows:
+    /// started by the tray app).
     Engine,
     Usage(String),
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(tray_app)]
 fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Mode {
     let mut mode = Mode::App;
     for arg in args {
@@ -95,7 +128,10 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Mode {
             Some("-h" | "--help") => Mode::Help,
             Some("-V" | "--version") => Mode::Version,
             Some("--engine") => Mode::Engine,
+            #[cfg(windows)]
+            Some("--autostart") => Mode::Autostart,
             // Old macOS passed a process serial number when launched from Finder.
+            #[cfg(target_os = "macos")]
             Some(a) if a.starts_with("-psn_") => continue,
             _ => return Mode::Usage(format!("unexpected argument {arg:?}")),
         };
@@ -107,7 +143,7 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Mode {
     mode
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(tray_app)]
 fn run_app() -> ExitCode {
     let paths = match nest_core::Paths::from_env() {
         Ok(paths) => paths,
@@ -135,8 +171,12 @@ fn run_app() -> ExitCode {
         .setup(move |app| {
             // No Dock icon, also for `cargo run` (no bundle): LSUIElement in Info.plist
             // covers the built .app.
+            #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             tray::create(app.handle(), &paths)?;
+            // Windows: the app hosts the engine (X-WA1).
+            #[cfg(windows)]
+            engine_host::start(app.handle(), &paths);
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -149,7 +189,7 @@ fn run_app() -> ExitCode {
     };
     app.run(move |_app, event| {
         // Keep the lock for the life of the process (the event loop never returns
-        // on macOS; the OS drops the lock at exit).
+        // on macOS or Windows; the OS drops the lock at exit).
         let _keep = &lock;
         if let tauri::RunEvent::ExitRequested {
             code: None, api, ..
@@ -163,7 +203,7 @@ fn run_app() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, tray_app))]
 mod tests {
     use super::*;
 
@@ -174,7 +214,29 @@ mod tests {
     #[test]
     fn no_args_starts_the_app() {
         assert_eq!(parse(&[]), Mode::App);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_process_serial_number_is_ignored() {
         assert_eq!(parse(&["-psn_0_12345"]), Mode::App);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn autostart_starts_the_app_on_windows() {
+        assert_eq!(parse(&["--autostart"]), Mode::Autostart);
+        assert!(matches!(parse(&["-psn_0_12345"]), Mode::Usage(_)));
+        assert!(matches!(
+            parse(&["--autostart", "--engine"]),
+            Mode::Usage(_)
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn autostart_is_windows_only() {
+        assert!(matches!(parse(&["--autostart"]), Mode::Usage(_)));
     }
 
     #[test]

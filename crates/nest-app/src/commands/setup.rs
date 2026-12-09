@@ -16,12 +16,19 @@
 //!   them. A result for a window that was closed (or closed and opened
 //!   again) is dropped; the menu shows the new network from the engine's
 //!   Watch.
+//! - Windows (X-WA1): the same flow and commands. The host has no Rayfish
+//!   install facts and no admin step yet (X-WA2; the admin step fails with a
+//!   line naming the installer's `-WithRayfish`), and its engine step starts
+//!   the engine the app hosts (`engine_host.rs`). The menu opens these
+//!   windows only for Join (it offers no setup rows on Windows).
 
 use std::collections::HashMap;
 use std::future::Future;
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 use nest_core::ray::model::clean_message;
@@ -34,6 +41,7 @@ use nest_ui::setup::{self, ProbePaths, RayProbe, Refusal, SetupFacts};
 use nest_ui::view::OpenKind;
 use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
+#[cfg(target_os = "macos")]
 use crate::agents::{Agents, current_exe};
 
 /// The page both windows load.
@@ -43,10 +51,18 @@ const PAGE: &str = "setup.html";
 const REFUSED: &str = "This window may not use the setup commands.";
 
 /// Rayfish.app (plan §1.1); opened with `/usr/bin/open`, no other input.
+#[cfg(target_os = "macos")]
 const RAYFISH_APP: &str = "/Applications/Rayfish.app";
+#[cfg(target_os = "macos")]
 const OPEN: &str = "/usr/bin/open";
 /// `open` returns once Launch Services took the request.
+#[cfg(target_os = "macos")]
 const OPEN_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Windows: the admin step is the installer's until X-WA2.
+#[cfg(windows)]
+const NO_ADMIN_STEP: &str = "the app does not install Rayfish on Windows yet; \
+     run the Nestwork installer again with -WithRayfish";
 
 // ---------------------------------------------------------------------------
 // Commands (the webview boundary)
@@ -182,6 +198,7 @@ fn core<R: Runtime>(app: &AppHandle<R>) -> Core<SystemHost> {
 /// install and load it again for this executable (S-M4). `repair` alone
 /// rewrites only a plist that names another exe, so it cannot restart an
 /// engine whose plist is current, nor create a missing one. Blocking.
+#[cfg(target_os = "macos")]
 pub fn restart_engine() -> Result<(), String> {
     let exe = current_exe().map_err(|e| format!("cannot find this app: {e}"))?;
     let agents = Agents::for_user().map_err(|e| clean_message(&e.to_string()))?;
@@ -191,7 +208,22 @@ pub fn restart_engine() -> Result<(), String> {
         .map_err(|e| clean_message(&e.to_string()))
 }
 
+/// "Restart engine" (menu), Windows: start the engine the app hosts now
+/// when it does not answer, and wait for it (`engine_host::restart`).
+/// Blocking.
+#[cfg(windows)]
+pub fn restart_engine() -> Result<(), String> {
+    crate::engine_host::restart()
+}
+
+/// Rayfish.app is macOS only (the menu never offers it on Windows).
+#[cfg(windows)]
+fn open_rayfish_app() -> Result<(), String> {
+    Err("Rayfish has no app on Windows.".to_owned())
+}
+
 /// Open Rayfish.app with Launch Services. Blocking; bounded.
+#[cfg(target_os = "macos")]
 fn open_rayfish_app() -> Result<(), String> {
     let failed = || "Rayfish could not be opened.".to_owned();
     let mut child = Command::new(OPEN)
@@ -238,30 +270,60 @@ pub struct SystemHost {
 
 impl SystemHost {
     fn new(admin: &RayAdmin) -> Self {
+        // Windows: no uid; the probe paths are not used there (`facts`).
+        #[cfg(target_os = "macos")]
+        let uid = rustix::process::getuid().as_raw();
+        #[cfg(windows)]
+        let uid = 0;
         SystemHost {
-            paths: flow::probe_paths(
-                admin.client().socket(),
-                admin.socket_owner(),
-                rustix::process::getuid().as_raw(),
-            ),
+            paths: flow::probe_paths(admin.client().socket(), admin.socket_owner(), uid),
         }
     }
 }
 
 impl Host for SystemHost {
+    #[cfg(target_os = "macos")]
     fn facts(&self, probe: RayProbe, refusal: Option<Refusal>) -> SetupFacts {
         setup::gather(&self.paths, probe, refusal)
     }
 
+    /// Windows: only the `Status` read (no service or app facts until
+    /// X-WA2); `ray_proto::ipc::connect()` already checked the pipe's owner.
+    #[cfg(windows)]
+    fn facts(&self, probe: RayProbe, refusal: Option<Refusal>) -> SetupFacts {
+        let _ = &self.paths;
+        SetupFacts {
+            app_installed: false,
+            service: None,
+            socket: setup::SocketFact::Missing,
+            probe,
+            refusal,
+            arch: setup::Arch::current(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn privileged(&self, mode: Mode) -> Result<String, InstallError> {
         crate::privileged::run(mode, rustix::process::getuid().as_raw())
     }
 
+    #[cfg(windows)]
+    fn privileged(&self, _mode: Mode) -> Result<String, InstallError> {
+        Err(InstallError::Spawn(NO_ADMIN_STEP.to_owned()))
+    }
+
+    #[cfg(target_os = "macos")]
     fn install_engine(&self) -> Result<(), String> {
         let exe = current_exe().map_err(|e| format!("cannot find this app: {e}"))?;
         Agents::for_user()
             .and_then(|a| a.install_engine(&exe))
             .map_err(|e| clean_message(&e.to_string()))
+    }
+
+    /// Windows: the engine the app hosts answers, or is started now.
+    #[cfg(windows)]
+    fn install_engine(&self) -> Result<(), String> {
+        crate::engine_host::restart().map_err(|e| clean_message(&e))
     }
 
     fn open_rayfish_app(&self) -> Result<(), String> {
