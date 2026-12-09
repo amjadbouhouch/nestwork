@@ -119,10 +119,11 @@ try {
     # Tmp: this run's download folder; Stopped: pids this run stopped;
     # Engines: how many of them were engines (`nestwork daemon`,
     # `nestwork-app.exe --engine`); Apps: how many were the tray app;
-    # AppInUse: the old nestwork-app.exe was still running after the swap;
+    # AppRunning: a tray app of this install is still running (it could not
+    # be stopped), so the new one would exit at once;
     # RuleDone: the elevated run took care of the firewall rule (added it,
     # or said why not).
-    $State = @{ Tmp = ''; Stopped = @(); Engines = 0; Apps = 0; AppInUse = $false; RuleDone = $false }
+    $State = @{ Tmp = ''; Stopped = @(); Engines = 0; Apps = 0; AppRunning = $false; RuleDone = $false }
 
     function Show-Line([string]$Text) {
         Write-Host "nestwork-install: $Text"
@@ -248,15 +249,21 @@ try {
     function Get-RunKey {
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     }
-    # Starts the tray app on its own, in its folder, and does not wait for
-    # it. $false (nothing started) when this session has no desktop to show
-    # it on (a service, a scheduled task without a signed-in user).
+    # Starts the tray app on its own, in its folder, and looks at it 2 s
+    # later: 'running', or 'exited <code>' (0: another Nestwork app holds
+    # this account's single-instance lock), or 'no-desktop' (nothing
+    # started: a service, a scheduled task without a signed-in user).
     function Start-NestworkApp([string]$AppExe) {
         if (-not [Environment]::UserInteractive) {
-            return $false
+            return 'no-desktop'
         }
-        $null = Start-Process -FilePath $AppExe -WorkingDirectory (Split-Path -Parent $AppExe)
-        $true
+        $p = Start-Process -FilePath $AppExe -WorkingDirectory (Split-Path -Parent $AppExe) -PassThru
+        # Keeps the handle, so ExitCode can be read after the exit.
+        $null = $p.Handle
+        if ($p.WaitForExit(2000)) {
+            return "exited $($p.ExitCode)"
+        }
+        'running'
     }
     # <<< system calls
 
@@ -427,10 +434,14 @@ try {
     # Stops this user's processes started from InstallDir (the engine, a
     # shell, the tray app), by pid, and counts the engines (`nestwork daemon`,
     # `nestwork-app.exe --engine`) and tray apps (nestwork-app.exe without
-    # --engine) among them. A process of another account is left alone.
+    # --engine) among them. Tray apps are stopped first, so none starts its
+    # engine again in between. A process of another account is left alone.
+    # A tray app of this install that is still running afterwards (it could
+    # not be stopped, or had not ended after 10 s) sets $State.AppRunning.
     function Stop-InstalledProgram([string]$InstallDir) {
         $prefix = $InstallDir + '\'
         $sid = Get-UserSid
+        $found = @()
         foreach ($p in @(Get-Process)) {
             $path = $null
             try {
@@ -453,22 +464,40 @@ try {
             if ($owner -cne $sid) {
                 continue
             }
-            Show-Line "stopping $path (pid $($p.Id))"
+            $isApp = [string]::Equals([IO.Path]::GetFileName($path), $AppExeName, [StringComparison]::OrdinalIgnoreCase)
+            $kind = 'other'
+            if ($words -ccontains 'daemon' -or ($isApp -and $words -ccontains '--engine')) {
+                $kind = 'engine'
+            } elseif ($isApp) {
+                $kind = 'app'
+            }
+            $found += [pscustomobject]@{ Id = $p.Id; Path = $path; Kind = $kind }
+        }
+        $trays = @()
+        foreach ($f in @($found | Where-Object { $_.Kind -ceq 'app' }) + @($found | Where-Object { $_.Kind -cne 'app' })) {
+            if ($f.Kind -ceq 'app') {
+                $trays += $f.Id
+            }
+            Show-Line "stopping $($f.Path) (pid $($f.Id))"
             try {
-                Stop-Process -Id $p.Id -Force
-                $State.Stopped += $p.Id
-                $isApp = [string]::Equals([IO.Path]::GetFileName($path), $AppExeName, [StringComparison]::OrdinalIgnoreCase)
-                if ($words -ccontains 'daemon' -or ($isApp -and $words -ccontains '--engine')) {
+                Stop-Process -Id $f.Id -Force
+                $State.Stopped += $f.Id
+                if ($f.Kind -ceq 'engine') {
                     $State.Engines++
-                } elseif ($isApp) {
+                } elseif ($f.Kind -ceq 'app') {
                     $State.Apps++
                 }
             } catch {
-                Show-Warning "could not stop pid $($p.Id): $($_.Exception.Message)"
+                Show-Warning "could not stop pid $($f.Id): $($_.Exception.Message)"
             }
         }
         if ($State.Stopped.Count -gt 0) {
             Wait-Process -Id $State.Stopped -Timeout 10 -ErrorAction SilentlyContinue
+        }
+        foreach ($id in $trays) {
+            if ($null -ne (Get-Process -Id $id -ErrorAction SilentlyContinue)) {
+                $State.AppRunning = $true
+            }
         }
     }
 
@@ -528,10 +557,7 @@ try {
             }
         }
         foreach ($f in $Programs) {
-            $inUse = Install-Program -Source (Join-Path -Path $unpacked -ChildPath $f) -Dest (Join-Path -Path $InstallDir -ChildPath $f)
-            if ($inUse -and $f -eq $AppExeName) {
-                $State.AppInUse = $true
-            }
+            Install-Program -Source (Join-Path -Path $unpacked -ChildPath $f) -Dest (Join-Path -Path $InstallDir -ChildPath $f)
         }
         Show-Line "installed $Exe and $AppExe"
         if ((Get-CliVersion $Exe) -cne $NestworkVersion) {
@@ -544,7 +570,8 @@ try {
 
     # Puts Source at Dest. Windows lets a running program's file be renamed,
     # not replaced: the old one moves aside, the new one takes its name.
-    # True when the old copy is still in use (it stays as *.old).
+    # An old copy that cannot be deleted (a program still runs it, or
+    # another program holds the file) stays as *.old until the next run.
     function Install-Program([string]$Source, [string]$Dest) {
         $new = "$Dest.new"
         Copy-Item -LiteralPath $Source -Destination $new -Force
@@ -569,10 +596,8 @@ try {
                 Remove-Item -LiteralPath $old -Force
             } catch {
                 Show-Warning "the old $([IO.Path]::GetFileName($Dest)) is still in use; it stays as $old until the next time the installer runs"
-                return $true
             }
         }
-        $false
     }
 
     # --- The tray app: Start-menu shortcut and Open at login ---------------
@@ -592,9 +617,24 @@ try {
         }
     }
 
+    # Where the Start-menu shortcut goes: in %APPDATA%, which may be on a
+    # drive or (redirected roaming profile) a share. '' when APPDATA is not
+    # set to such a folder: the run goes on without the shortcut.
+    function Get-ShortcutPath {
+        $v = [Environment]::GetEnvironmentVariable('APPDATA')
+        if ([string]::IsNullOrEmpty($v) -or -not ((Test-DrivePath $v) -or $v -cmatch '\A\\\\[^\\?.][^\\]*\\[^\\]+') -or -not (Test-Path -LiteralPath $v -PathType Container)) {
+            return ''
+        }
+        Join-Path -Path $v.TrimEnd('\') -ChildPath 'Microsoft\Windows\Start Menu\Programs\Nestwork.lnk'
+    }
+
     # Adds the Start-menu shortcut Lnk to AppExe when there is none. One that
     # starts something else is left alone.
     function Install-Shortcut([string]$Lnk, [string]$AppExe) {
+        if (-not $Lnk) {
+            Show-Warning 'APPDATA is not set to a folder, so no Start menu shortcut was added; start the app from its folder'
+            return
+        }
         if (Test-Path -LiteralPath $Lnk) {
             $target = Get-ShortcutTarget $Lnk
             if (-not $target -or -not (Test-SamePath $target $AppExe)) {
@@ -617,6 +657,10 @@ try {
 
     # Removes the shortcut Lnk when it starts AppExe.
     function Remove-Shortcut([string]$Lnk, [string]$AppExe) {
+        if (-not $Lnk) {
+            Show-Warning 'APPDATA is not set to a folder, so the Start menu shortcut (if any) was not looked for'
+            return $false
+        }
         if (-not (Test-Path -LiteralPath $Lnk)) {
             return $false
         }
@@ -1026,20 +1070,28 @@ try {
     # engine when it does not answer), and say what this run stopped.
     function Start-AppAtEnd([string]$AppExe, [bool]$DoNoStart) {
         $started = $false
-        if ($State.AppInUse) {
-            Show-Line 'the Nestwork app that was running could not be stopped and still runs the old version; restart the Nestwork app to use the new version (Quit Nestwork in its menu, then start Nestwork from the Start menu)'
+        if ($State.AppRunning) {
+            Show-Line 'a Nestwork app from this folder could not be stopped and still runs the old version; restart the Nestwork app to use the new version (Quit Nestwork in its menu, then start Nestwork from the Start menu)'
         } elseif ($DoNoStart) {
             Show-Line 'the Nestwork app was not started (-NoStart); start Nestwork from the Start menu'
         } else {
+            $how = ''
             try {
-                if (Start-NestworkApp $AppExe) {
-                    $started = $true
-                    Show-Line "started the Nestwork app ($AppExe); look for its icon in the taskbar's notification area"
-                } else {
-                    Show-Line 'the Nestwork app was not started: this session has no desktop; start Nestwork from the Start menu after you sign in'
-                }
+                $how = [string](Start-NestworkApp $AppExe)
             } catch {
                 Show-Warning "could not start $AppExe ($($_.Exception.Message)); start Nestwork from the Start menu"
+            }
+            if ($how -ceq 'running') {
+                $started = $true
+                Show-Line "started the Nestwork app ($AppExe); look for its icon in the taskbar's notification area"
+            } elseif ($how -ceq 'exited 0') {
+                $started = $true
+                Show-Line 'the Nestwork app just started exited at once (exit 0), as it does when a Nestwork app already runs for your account'
+            } elseif ($how -ceq 'no-desktop') {
+                Show-Line 'the Nestwork app was not started: this session has no desktop; start Nestwork from the Start menu after you sign in'
+            } elseif ($how) {
+                $log = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'Nestwork\Logs\app.log'
+                Show-Warning "the Nestwork app stopped within 2 s ($how); its log is $log"
             }
         }
         if ($State.Engines -gt 0) {
@@ -1049,7 +1101,7 @@ try {
                 Show-Line 'the Nestwork engine was stopped; start it again with the Nestwork app (Start menu) or: nestwork daemon'
             }
         }
-        if ($State.Apps -gt 0 -and -not $started -and -not $State.AppInUse) {
+        if ($State.Apps -gt 0 -and -not $started -and -not $State.AppRunning) {
             Show-Line 'the Nestwork app was stopped; start it again from the Start menu'
         }
         $others = $State.Stopped.Count - $State.Engines - $State.Apps
@@ -1087,7 +1139,7 @@ try {
         $installDir = Join-Path -Path (Read-Folder 'LOCALAPPDATA') -ChildPath 'Programs\Nestwork'
         $exe = Join-Path -Path $installDir -ChildPath 'nestwork.exe'
         $appExe = Join-Path -Path $installDir -ChildPath $AppExeName
-        $lnk = Join-Path -Path (Read-Folder 'APPDATA') -ChildPath 'Microsoft\Windows\Start Menu\Programs\Nestwork.lnk'
+        $lnk = Get-ShortcutPath
 
         if ($DoUninstall) {
             Invoke-Uninstall -InstallDir $installDir -AppExe $appExe -Lnk $lnk -DoPurge $DoPurge -DoYes $DoYes

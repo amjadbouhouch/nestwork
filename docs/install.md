@@ -193,16 +193,23 @@ What it does:
   `PATH`, it warns.
 - Adds a Start menu shortcut, `Nestwork`, for your account
   (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Nestwork.lnk`), which starts the tray app.
-  A `Nestwork.lnk` already there that starts something else is left alone (it warns).
+  A `Nestwork.lnk` already there that starts something else is left alone (it warns). When
+  `APPDATA` is not set to a folder (on a drive or a share), there is no shortcut and one warning;
+  the rest of the install (and `-Uninstall`) goes on.
 - Turns on **Open at login** the first time it installs the app into that folder: the same value
   the app's `Open at login` row writes, `Nestwork` under your Run key
   (`HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`), with the data
   `"<folder>\nestwork-app.exe" --autostart`. A `Nestwork` value that Nestwork did not write is
   never changed (it warns, and Open at login stays off); one that starts another copy of
   `nestwork-app.exe` is pointed at this one, as the app itself does when it starts. Later runs
-  (upgrades) leave Open at login as you set it in the app's menu. `-NoAutostart` skips it.
+  (upgrades) leave Open at login as you set it in the app's menu. `-NoAutostart` skips it (the
+app, once started, still points a value that starts another copy of the app at itself, as it
+does at every start).
 - Starts the tray app at the end (`-NoStart` skips it; so does a session with no desktop, such
-  as a service); the app starts the engine when the engine does not answer
+  as a service) and looks at it 2 seconds later: still running, exited at once with code 0 (which
+  the app does when a Nestwork app already runs for your account), or exited with another code
+  (it warns and names `%LOCALAPPDATA%\Nestwork\Logs\app.log`). The app starts the engine when
+  the engine does not answer
   (docs/manual-tests.md section 22). `nestwork daemon` still runs the engine without the app.
 - Windows Firewall: your machines reach this computer through one rule, `Nestwork-Mesh-In`
   (inbound, from and to mesh addresses `200::/7` only, every port, no edge traversal). The
@@ -218,14 +225,17 @@ so and replaces nothing; it only deletes old copies left by an earlier upgrade (
 `PATH` entry and the Start menu shortcut back if they are missing, and starts the app (a second
 copy of the app exits at once when one already runs). Upgrade: it stops your own programs that
 run from `%LOCALAPPDATA%\Programs\Nestwork` (the tray app, the engine it started, a
-`nestwork daemon`, a `nestwork shell`), by process id, and replaces `nestwork.exe` and
+`nestwork daemon`, a `nestwork shell`), by process id (the tray app first, so it cannot start its
+engine again in between), and replaces `nestwork.exe` and
 `nestwork-app.exe`. Then it starts the app again, which starts the engine; with `-NoStart` it
 tells you how to start them. For other programs it says how many it stopped. If such a program
 cannot be stopped, the running file is renamed `<name>.old` (or `<name without .exe>-<random>.old`
 when that name is taken), the new one takes its place, and the old file is deleted the next time
-the installer runs. When that happens to the tray app, the old app keeps running: the installer
-does not start the new one and tells you to restart the app (`Quit Nestwork` in its menu, then
-Nestwork from the Start menu). Downgrade works and warns, as in section 3.
+the installer runs. When a tray app from that folder (not only its engine) is still running
+afterwards, the old app keeps running: the installer does not start the new one and tells you to
+restart the app (`Quit Nestwork` in its menu, then Nestwork from the Start menu). When only the
+old file is still in use (by the engine, or by another program), it says so and starts the new
+app. Downgrade works and warns, as in section 3.
 
 Options are switches, or environment variables set before the one-liner (`iex` passes no
 arguments). A variable must be `1` or unset; anything else stops the installer (exit 2):

@@ -338,7 +338,14 @@ $TestBlock = @'
         if (Test-Path -LiteralPath (Join-Path -Path $env:NWT_STATE -ChildPath 'start-fails')) {
             throw 'test: the app did not start'
         }
-        -not (Test-Path -LiteralPath (Join-Path -Path $env:NWT_STATE -ChildPath 'no-desktop'))
+        if (Test-Path -LiteralPath (Join-Path -Path $env:NWT_STATE -ChildPath 'no-desktop')) {
+            return 'no-desktop'
+        }
+        $f = Join-Path -Path $env:NWT_STATE -ChildPath 'app-exit'
+        if (Test-Path -LiteralPath $f) {
+            return 'exited ' + [IO.File]::ReadAllText($f).Trim()
+        }
+        'running'
     }
     # <<< system calls
 '@
@@ -998,6 +1005,7 @@ try {
     Invoke-Installer
     Assert-Rc 0 'upgrade with the app running'
     Assert ((Get-Called "Stop-Process [$tray]") -and (Get-Called "Stop-Process [$appEngine]")) "app not stopped by pid: $(Get-CallLog)"
+    Assert ((Get-CallLog).IndexOf("Stop-Process [$tray]") -lt (Get-CallLog).IndexOf("Stop-Process [$appEngine]")) "the engine was stopped before the tray app: $(Get-CallLog)"
     Start-Sleep -Milliseconds 300
     Assert (-not (Test-Alive $tray) -and -not (Test-Alive $appEngine)) 'app still running'
     Assert ((Get-AppVersionText) -ceq "Nestwork $V" -and (Get-InstalledVersion) -ceq "nestwork $V") 'not upgraded'
@@ -1007,6 +1015,7 @@ try {
     Assert ($null -eq (Get-RunData)) "an upgrade turned Open at login back on: [$(Get-RunData)]"
     Assert (Get-Called "Start-NestworkApp [$AppExe]") 'app not started after the upgrade'
     Pass 'running_app_and_its_engine_stopped_by_pid_and_replaced'
+    Pass 'tray_app_stopped_before_its_engine'
     Pass 'upgrade_keeps_open_at_login_as_chosen'
     # -NoStart after stopping the app: says how to start it again.
     $tray = Start-Program $AppExe ''
@@ -1048,7 +1057,7 @@ try {
     Assert ((Get-AppVersionText) -ceq "Nestwork $V") 'running app not replaced'
     Assert (Test-Path -LiteralPath "$AppExe.old") 'running app not renamed to .old'
     Assert-Out 'the old nestwork-app.exe is still in use' 'in-use warning'
-    Assert-Out 'restart the Nestwork app to use the new version' 'restart hint'
+    Assert-Out 'a Nestwork app from this folder could not be stopped and still runs the old version; restart the Nestwork app to use the new version' 'restart hint'
     Assert (-not (Get-Called 'Start-NestworkApp')) "app started while the old one runs: $(Get-CallLog)"
     Microsoft.PowerShell.Management\Stop-Process -Id $tray -Force
     Wait-Process -Id $tray -Timeout 10 -ErrorAction SilentlyContinue
@@ -1057,6 +1066,69 @@ try {
     Assert-Rc 0 'next run'
     Assert (-not (Test-Path -LiteralPath "$AppExe.old")) 'nestwork-app.exe.old not removed on the next run'
     Pass 'running_app_renamed_replaced_and_restart_hint'
+
+    # Only the app's engine survived: the old file stays, but no tray app
+    # runs, so the new app is started (no restart hint).
+    New-Case 'app-engine-survives'
+    Invoke-Installer (Join-Path -Path $Tmp -ChildPath "install-$Old.ps1")
+    $appEngine = Start-Program $AppExe '--engine'
+    Set-State 'stop-fails' '1'
+    Clear-CallLog
+    Invoke-Installer
+    Assert-Rc 0 'upgrade with an engine that does not stop'
+    Assert (Test-Path -LiteralPath "$AppExe.old") 'the engine''s exe not renamed to .old'
+    Assert-Out 'the old nestwork-app.exe is still in use; it stays as .* until the next time the installer runs' 'old file in use'
+    Assert (-not ($script:Out -match 'could not be stopped and still runs')) "restart hint without a tray app: $($script:Out)"
+    Assert (Get-Called "Start-NestworkApp [$AppExe]") "app not started when only its engine survived: $(Get-CallLog)"
+    Microsoft.PowerShell.Management\Stop-Process -Id $appEngine -Force
+    Pass 'engine_only_survivor_still_starts_the_new_app'
+
+    # The old file is held by a process that is not this install's (here a
+    # program of "another account"): nothing to stop, the new app starts.
+    New-Case 'app-old-locked'
+    Invoke-Installer (Join-Path -Path $Tmp -ChildPath "install-$Old.ps1")
+    $holder = Start-Program $AppExe ''
+    Set-State 'sid' 'S-1-5-21-9-9-9-1001'
+    Clear-CallLog
+    Invoke-Installer
+    Assert-Rc 0 'upgrade with the old app file locked'
+    Assert (-not (Get-Called 'Stop-Process')) "stopped another account's program: $(Get-CallLog)"
+    Assert ((Get-AppVersionText) -ceq "Nestwork $V" -and (Test-Path -LiteralPath "$AppExe.old")) 'locked app not replaced'
+    Assert-Out 'the old nestwork-app.exe is still in use' 'locked .old warning'
+    Assert (-not ($script:Out -match 'could not be stopped and still runs')) "restart hint with no tray app of ours: $($script:Out)"
+    Assert (Get-Called "Start-NestworkApp [$AppExe]") 'app not started with a locked .old'
+    Microsoft.PowerShell.Management\Stop-Process -Id $holder -Force
+    Pass 'locked_old_file_without_our_process_still_starts_the_new_app'
+
+    # APPDATA unusable (unset, relative, missing): no shortcut, one warning,
+    # the install and the uninstall go on.
+    foreach ($ad in @($null, 'roaming', 'C:\no\such\folder\nwt')) {
+        New-Case 'appdata-unusable'
+        Invoke-Installer $null @() @{ APPDATA = $ad }
+        Assert-Rc 0 "install with APPDATA [$ad]"
+        Assert-Out 'APPDATA is not set to a folder, so no Start menu shortcut was added' "APPDATA [$ad] warning"
+        Assert ((Get-InstalledVersion) -ceq "nestwork $V" -and (Get-RunData) -ceq "`"$AppExe`" --autostart") "APPDATA [$ad] stopped the install"
+        Assert (@(Get-ChildItem -LiteralPath $AppDataDir -Force).Count -eq 0) "APPDATA [$ad]: something written to the case's APPDATA"
+        Invoke-Installer $null @('-Uninstall') @{ APPDATA = $ad }
+        Assert-Rc 0 "uninstall with APPDATA [$ad]"
+        Assert-Out 'the Start menu shortcut \(if any\) was not looked for' "APPDATA [$ad] uninstall warning"
+        Assert (-not (Test-Path -LiteralPath $InstallDir) -and $null -eq (Get-RunData)) "APPDATA [$ad] stopped the uninstall"
+    }
+    Pass 'unusable_appdata_skips_the_shortcut_only'
+
+    # What the start showed: exit 0 at once is another app holding the lock;
+    # another code is a failure with the log named.
+    New-Case 'app-exits'
+    Set-State 'app-exit' '0'
+    Invoke-Installer
+    Assert-Rc 0 'app already running'
+    Assert-Out 'the Nestwork app just started exited at once \(exit 0\), as it does when a Nestwork app already runs for your account' 'exit 0 message'
+    Assert (-not ($script:Out -match 'started the Nestwork app')) 'exit 0 reported as started'
+    Set-State 'app-exit' '1'
+    Invoke-Installer
+    Assert-Rc 0 'app exits 1'
+    Assert-Out 'the Nestwork app stopped within 2 s \(exited 1\); its log is .*Nestwork\\Logs\\app\.log' 'exit 1 warning'
+    Pass 'app_start_says_only_what_it_saw'
 
     # -NoAutostart / -NoStart, as switches and variables.
     foreach ($how in @(@{ A = @('-NoAutostart', '-NoStart'); E = $null }, @{ A = @(); E = @{ NESTWORK_NO_AUTOSTART = '1'; NESTWORK_NO_START = '1' } })) {
