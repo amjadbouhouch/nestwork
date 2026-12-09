@@ -25,7 +25,7 @@ pub mod windows;
 /// What "Open at login" passes the app, on macOS (the app agent, M-R3) and
 /// Windows (the Run value): a start that opens no window
 /// ([`crate::view::presence::LaunchKind`]).
-pub const AUTOSTART_ARG: &str = "--autostart";
+pub const AUTOSTART_ARG: &str = windows::AUTOSTART_ARG;
 
 /// Bundle id (plan-menubar §10); the labels below derive from it.
 pub const BUNDLE_ID: &str = "app.nestwork.Nestwork";
