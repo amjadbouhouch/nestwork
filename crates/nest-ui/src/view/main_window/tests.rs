@@ -9,7 +9,9 @@ use nest_core::engine::EngineView;
 use nest_core::ray::model::{Conn, Machine, MachineNetwork, NetworkInfo, Online, Overview};
 
 use super::*;
-use crate::view::{FilesReading, IdleCheck, LocalFacts, MenuModel, Platform, Row, Setup};
+use crate::view::{
+    FilesReading, IdleCheck, LocalFacts, MenuModel, Platform, Row, SWITCH_ROW_ID, Setup,
+};
 
 // -- fixtures ---------------------------------------------------------------
 
@@ -338,8 +340,10 @@ fn starting_shows_nothing_but_the_status() {
     assert!(view.notices.is_empty());
     assert_eq!(view.this_device, None);
     assert!(view.groups.is_empty());
-    assert!(!view.add.enabled);
+    assert_eq!(view.add_mode(), AddMode::Wait);
     assert_eq!(view.add.text, "Reading Rayfish's status…");
+    assert!(!view.switch_enabled);
+    assert!(!view.switch_allows(true) && !view.switch_allows(false));
 }
 
 #[test]
@@ -367,8 +371,8 @@ fn no_reading_says_no_devices_are_listed() {
         ]
     );
     assert_eq!(view.status, "Disconnected");
-    assert!(!view.add.enabled);
-    assert_eq!(view.add_target(), None);
+    assert_eq!(view.add_mode(), AddMode::Wait);
+    assert!(!view.switch_enabled, "greyed as in the menu");
 }
 
 #[test]
@@ -403,21 +407,82 @@ fn standby_and_pending_joins_and_truncation_are_noticed() {
 }
 
 #[test]
-fn add_page_opens_invite_or_join() {
+fn add_page_shows_invite_or_join() {
     let view = build(&reachable(home()));
-    assert_eq!(view.add_target(), Some(AddTarget::Invite));
-    assert_eq!(view.add.button, "Add a device…");
-    assert!(view.add.enabled);
+    assert_eq!(view.add_mode(), AddMode::Invite);
     assert_eq!(
         view.add.text,
-        "Invite another device to one of this Mac's networks. In the invite window you can create a single-use invite code that expires in 24 hours. It is shown as text, and as a QR code if you ask for one. Only a coordinator of a network can create invites for it."
+        "Create a single-use invite code here; it expires in 24 hours. On the new device, choose Join a network… in Nestwork's menu and paste the code (or run `nestwork join` there and paste it when asked)."
     );
 
     let view = build(&reachable(overview(Vec::new(), Vec::new())));
-    assert_eq!(view.add_target(), Some(AddTarget::Join));
-    assert_eq!(view.add.button, "Join a network…");
+    assert_eq!(view.add_mode(), AddMode::Join);
+    assert_eq!(
+        view.add.text,
+        "This Mac is not on a network yet. Paste an invite code from a device that coordinates a network to join it, or create a new network that this Mac coordinates."
+    );
     assert_eq!(view.notices, ["This Mac is not on a network yet"]);
     assert_eq!(view.this_device.as_ref().unwrap().addresses, Vec::new());
+}
+
+// -- the switch (M-R4) ------------------------------------------------------
+
+/// The window's switch is the menu's: same line, on/off, greyed state and
+/// error line, from the same input.
+#[test]
+fn switch_matches_the_menu() {
+    let menu_switch = |i: &MenuInput| {
+        let m = MenuModel::build(i);
+        let row = m.find(SWITCH_ROW_ID).expect("switch row").clone();
+        let error = m.find("toggle-error").map(|r| r.label.clone());
+        (row, error)
+    };
+
+    let i = reachable(home());
+    let view = build(&i);
+    let (row, error) = menu_switch(&i);
+    assert_eq!(view.status, "Connected");
+    assert!(view.connected && view.switch_enabled);
+    assert_eq!(row.enabled, view.switch_enabled);
+    assert_eq!(error, None);
+    assert_eq!(view.toggle_error, None);
+    assert!(view.switch_allows(false), "on: may turn off");
+    assert!(!view.switch_allows(true), "already on");
+
+    // A click runs: greyed in both, nothing more may start.
+    let mut busy = reachable(home());
+    busy.toggle_busy = true;
+    let view = build(&busy);
+    assert!(!view.switch_enabled);
+    assert!(!menu_switch(&busy).0.enabled);
+    assert!(!view.switch_allows(false));
+
+    // Accepted, not read yet.
+    let mut pending = reachable(home());
+    pending.pending_connected = Some(false);
+    let view = build(&pending);
+    assert_eq!(view.status, "Disconnecting…");
+    assert!(!view.switch_enabled);
+
+    // A failed click: the menu's own line under the switch.
+    let mut failed = reachable(home());
+    failed.toggle_error = Some("Rayfish said no\nsecond line".into());
+    let view = build(&failed);
+    let (_, error) = menu_switch(&failed);
+    assert!(error.is_some());
+    assert_eq!(view.toggle_error, error);
+    assert!(!view.toggle_error.unwrap().contains('\n'));
+
+    // Off: may turn on.
+    let mut o = home();
+    o.active = false;
+    let mut off = reachable(o);
+    off.setup = Setup::Standby;
+    let view = build(&off);
+    assert_eq!(view.status, "Disconnected");
+    assert_eq!(menu_switch(&off).0.enabled, view.switch_enabled);
+    assert_eq!(view.switch_allows(true), view.switch_enabled);
+    assert!(!view.switch_allows(false));
 }
 
 // -- per platform (X-WA4) ---------------------------------------------------
@@ -487,14 +552,14 @@ fn windows_texts_say_this_pc() {
     assert_eq!(me.dot, "self");
     assert_eq!(
         view.add.text,
-        "Invite another device to one of this PC's networks. In the invite window you can create a single-use invite code that expires in 24 hours. It is shown as text, and as a QR code if you ask for one. Only a coordinator of a network can create invites for it."
+        "Create a single-use invite code here; it expires in 24 hours. On the new device, choose Join a network… in Nestwork's menu and paste the code (or run `nestwork join` there and paste it when asked)."
     );
 
     let view = w(reachable(overview(Vec::new(), Vec::new())));
     assert_eq!(view.notices, ["This PC is not on a network yet"]);
     assert_eq!(
         view.add.text,
-        "This PC is not on a network yet. Join one with an invite code from a coordinator of that network."
+        "This PC is not on a network yet. Paste an invite code from a device that coordinates a network to join it, or create a new network that this PC coordinates."
     );
 
     let mut o = home();
@@ -812,8 +877,8 @@ fn the_view_carries_each_devices_ping() {
 // -- wire shape -------------------------------------------------------------
 
 /// What main.js reads, decoded from the named-map encoding serde produces
-/// for it; `deny_unknown_fields` on the Add page proves the target is not
-/// sent.
+/// for it; `deny_unknown_fields` on the Add page proves it carries its text
+/// and mode only.
 #[derive(serde::Deserialize)]
 struct Push {
     kind: String,
@@ -823,6 +888,7 @@ struct Push {
 
 #[derive(serde::Deserialize)]
 struct ViewShape {
+    switch_enabled: bool,
     this_device: Option<DeviceShape>,
     groups: Vec<GroupShape>,
     add: AddShape,
@@ -844,8 +910,7 @@ struct DeviceShape {
 #[allow(dead_code)]
 struct AddShape {
     text: String,
-    button: String,
-    enabled: bool,
+    mode: String,
 }
 
 fn decode(p: &MainPush) -> Push {
@@ -853,7 +918,7 @@ fn decode(p: &MainPush) -> Push {
 }
 
 #[test]
-fn pushes_are_tagged_and_skip_the_add_target() {
+fn pushes_are_tagged_and_the_add_page_has_text_and_mode() {
     let show = decode(&MainPush::Show {
         page: Page::AddDevice,
     });
@@ -868,7 +933,20 @@ fn pushes_are_tagged_and_skip_the_add_target() {
     let v = view.view.unwrap();
     assert_eq!(v.this_device.unwrap().state, "This Mac");
     assert_eq!(v.groups[0].devices[0].dot, "green");
-    assert!(v.add.enabled);
+    assert_eq!(v.add.mode, "invite");
+    assert!(v.switch_enabled);
+}
+
+/// The page names its page with the same words Rust sends (M-R4).
+#[test]
+fn page_names_from_the_page() {
+    let page = |s: &str| rmp_serde::from_slice::<Page>(&rmp_serde::to_vec(s).unwrap());
+    assert_eq!(page("devices").unwrap(), Page::Devices);
+    assert_eq!(page("add_device").unwrap(), Page::AddDevice);
+    assert_eq!(page("files").unwrap(), Page::Files);
+    for bad in ["AddDevice", "add", "", "invite", "Devices"] {
+        assert!(page(bad).is_err(), "{bad:?}");
+    }
 }
 
 #[test]

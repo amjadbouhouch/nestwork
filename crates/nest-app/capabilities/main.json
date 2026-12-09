@@ -1,18 +1,34 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "Main window (M-R2, F-1): its own nine commands only (live view through a channel, ping, copy a shown name or address, open the invite or join window; send the files dropped on the window to a device by drop number and device key, clear a drop, accept or reject a waiting file by id, open the Downloads folder). No core, event, shell, fs, http, dialog or other plugin permissions.",
+  "description": "Main window (M-R2, F-1, M-R4): its own ten commands (live view through a channel, ping, copy a shown name or address, say which page it shows, the Connected switch (on/off only); send the files dropped on the window to a device by drop number and device key, clear a drop, accept or reject a waiting file by id, open the Downloads folder), and for its Add a device page the invite commands (networks, list, create, QR, copy, revoke the shown or a listed invite) and the setup flow's commands for joining or creating a network when this computer is on none (view, check, the admin step on a click, create, join, engine retry, open Rayfish; never setup_close). No core, event, shell, fs, http, dialog or other plugin permissions.",
   "local": true,
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "allow-main-subscribe",
     "allow-main-ping",
     "allow-main-copy",
-    "allow-main-add-device",
+    "allow-main-page",
+    "allow-main-connect",
     "allow-main-send-files",
     "allow-main-clear-drop",
     "allow-main-accept-file",
     "allow-main-reject-file",
-    "allow-main-show-folder"
+    "allow-main-show-folder",
+    "allow-invite-networks",
+    "allow-invite-list",
+    "allow-invite-create",
+    "allow-invite-qr",
+    "allow-invite-copy",
+    "allow-invite-revoke",
+    "allow-setup-view",
+    "allow-setup-check",
+    "allow-setup-rayfish",
+    "allow-setup-create",
+    "allow-setup-join",
+    "allow-setup-engine",
+    "allow-setup-open-rayfish"
   ]
 }

@@ -1937,8 +1937,18 @@ fn window_texts_name_this_computer() {
         name: "lab".into(),
         coordinator: false,
         coordinators: Vec::new(),
+        note: None,
     };
     for (platform, this) in [(Platform::Mac, "Mac"), (Platform::Windows, "PC")] {
+        // The Add page's note on a network this computer only belongs to.
+        let choices = super::invite::network_choices(&home(), platform);
+        assert!(choices.iter().any(|c| !c.coordinator), "{choices:?}");
+        for c in &choices {
+            assert_eq!(c.note.is_some(), !c.coordinator, "{c:?}");
+            if let Some(note) = &c.note {
+                assert!(note.starts_with(&format!("This {this} is not")), "{note}");
+            }
+        }
         assert_eq!(
             not_coordinator_message(&lab, platform),
             format!("This {this} is not a coordinator of “lab”; ask a coordinator for an invite.")

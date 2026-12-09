@@ -1,12 +1,13 @@
-//! Invite window ("Add a device…", S-M7): the window itself and its
-//! commands. Invite codes are never logged or put in errors.
+//! Invite commands of the main window's Add a device page (S-M7's invite
+//! window until M-R4). Invite codes are never logged or put in errors.
 //!
 //! The logic is `nest_ui::view::invite::InviteService`; each command here
 //! passes the calling window's label (every call from another window is
-//! refused there, on top of `capabilities/invite.json` granting these
-//! commands to the `invite` window only) and the page's arguments, and
+//! refused there, on top of `capabilities/main.json` granting these
+//! commands to the `main` window only) and the page's arguments, and
 //! returns the result. The code lives in the service's session while the
-//! window is open; the window's `Destroyed` event drops it.
+//! page is shown: `main_window` tells it when the page is shown and left
+//! (`main_page`), and when the window is destroyed.
 //!
 //! String arguments are capped and checked in nest-ui (`check_arg`); QR and
 //! Copy take no argument, so the code never travels from the page back to
@@ -16,59 +17,28 @@ use std::sync::Arc;
 
 use nest_core::clip::ArboardClipboard;
 use nest_core::ray::mutate::RayAdmin;
-use nest_ui::view::invite::{
-    CreatedView, InviteRow, InviteService, NetworkChoice, RevokeView, WINDOW_LABEL,
-};
-use tauri::{
-    AppHandle, Manager, Runtime, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
-};
+use nest_ui::view::invite::{CreatedView, InviteRow, InviteService, NetworkChoice, RevokeView};
+use tauri::{Runtime, State, WebviewWindow};
 
-/// Tauri state of the invite window.
+/// Tauri state of the invite flow (managed from the start, by
+/// `tray::create`).
 pub struct Invite(Arc<InviteService>);
 
 impl Invite {
-    fn new() -> Self {
+    pub fn new(admin: RayAdmin) -> Self {
         Self(Arc::new(InviteService::new(
-            RayAdmin::from_env(),
+            admin,
             Arc::new(ArboardClipboard::new()),
         )))
     }
-}
 
-/// Open the invite window, or bring it to the front if it is open.
-pub fn open_window<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(w) = app.get_webview_window(WINDOW_LABEL) {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-        return;
-    }
-    if app.try_state::<Invite>().is_none() {
-        app.manage(Invite::new());
-    }
-    let svc = app.state::<Invite>().0.clone();
-    svc.window_opened();
-    let built = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::App("invite.html".into()))
-        .title("Add a device")
-        .inner_size(440.0, 600.0)
-        .resizable(true)
-        .minimizable(false)
-        .maximizable(false)
-        .center()
-        .focused(true)
-        .build();
-    match built {
-        Ok(window) => {
-            window.on_window_event(move |event| {
-                if matches!(event, WindowEvent::Destroyed) {
-                    svc.window_closed();
-                }
-            });
-        }
-        Err(e) => {
-            svc.window_closed();
-            crate::logs::error(format_args!("cannot open the Add a device window: {e}"));
+    /// The Add a device page is shown (`true`) or left, or its window
+    /// destroyed (`false`: the code is dropped).
+    pub fn page(&self, shown: bool) {
+        if shown {
+            self.0.page_opened();
+        } else {
+            self.0.page_closed();
         }
     }
 }

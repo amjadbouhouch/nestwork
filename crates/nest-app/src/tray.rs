@@ -67,6 +67,7 @@ use tauri::tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::actions::{self, ToggleOutcome};
+use crate::commands::invite::Invite;
 use crate::commands::main_window::{self, MainWindow};
 use crate::live::{self, Snapshot, Sources};
 #[cfg(target_os = "macos")]
@@ -202,6 +203,7 @@ pub fn create<R: Runtime>(app: &AppHandle<R>, paths: &Paths) -> tauri::Result<()
     let admin = RayAdmin::from_env();
     let owner = admin.socket_owner();
     app.manage(MainWindow::new());
+    app.manage(Invite::new(admin.clone()));
     let files_wake = Arc::new(tokio::sync::Notify::new());
     app.manage(Shared {
         state: Mutex::new(state),
@@ -646,6 +648,15 @@ fn on_click<R: Runtime>(app: &AppHandle<R>, id: &str) {
         // LaunchAgent on macOS, its own process on Windows (engine_host.rs).
         Some(Action::Quit) => app.exit(0),
         None => {}
+    }
+}
+
+/// The main window's switch (M-R4): the menu's own toggle, with the same
+/// one-at-a-time slot, so the two always agree and a click on either while
+/// one runs does nothing. Main thread.
+pub fn set_connected<R: Runtime>(app: &AppHandle<R>, up: bool) {
+    if let Some(shared) = app.try_state::<Shared<R>>() {
+        toggle(app, &shared, up);
     }
 }
 

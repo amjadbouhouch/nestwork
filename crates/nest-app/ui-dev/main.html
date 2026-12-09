@@ -1,5 +1,6 @@
 <!doctype html>
 <html lang="en">
+<!-- DEV ONLY: browser preview of ui/main.html with a mock window.__TAURI__ (ui-dev/mock-main.js). Outside frontendDist (ui/), so never bundled. Keep in sync with ../ui/main.html. -->
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'">
@@ -8,13 +9,17 @@
   <link rel="stylesheet" href="../ui/main.css">
 </head>
 <body>
-  <div class="app">
+  <div id="app" class="app">
     <nav class="sidebar" aria-label="Sections">
       <button id="nav-devices" class="nav" type="button" aria-current="page">Devices</button>
+      <button id="nav-files" class="nav" type="button">Files <span id="files-count" class="count" hidden></span></button>
       <button id="nav-add" class="nav" type="button">Add a device</button>
-      <div class="side-status" role="status" aria-live="polite">
-        <span id="status-dot" class="dot off" aria-hidden="true"></span>
-        <span id="status">Loading…</span>
+      <div class="side-status">
+        <button id="switch" class="switch" type="button" role="switch" aria-checked="false" disabled>
+          <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+          <span id="status" aria-live="polite">Loading…</span>
+        </button>
+        <p id="switch-error" class="switch-error" role="alert" hidden></p>
       </div>
     </nav>
 
@@ -28,14 +33,136 @@
       <div id="detail" class="detail" aria-live="polite"></div>
     </section>
 
+    <section id="page-files" class="page files" aria-label="Files" hidden>
+      <h1>Files</h1>
+      <p id="files-folder" class="lead"></p>
+      <div id="files-notice"></div>
+      <div id="files-body"></div>
+    </section>
+
     <section id="page-add" class="page add" aria-label="Add a device" hidden>
       <h1>Add a device</h1>
       <p id="add-text" class="lead"></p>
-      <button id="add-button" class="primary" type="button" disabled>Add a device…</button>
-      <p id="add-error" class="error" role="alert" hidden></p>
+
+      <!-- On a network: the invite flow (add.js). -->
+      <div id="inv" hidden>
+        <p id="inv-loading" class="hint">Loading networks…</p>
+        <div id="inv-form" hidden>
+          <label class="field">
+            <span class="label">Network</span>
+            <select id="inv-network"></select>
+          </label>
+          <label class="field">
+            <span class="label">Name for the new device <span class="optional">(optional)</span></span>
+            <input id="inv-hostname" type="text" maxlength="63" placeholder="e.g. laptop" autocomplete="off"
+                   autocapitalize="off" autocorrect="off" spellcheck="false">
+          </label>
+          <p class="hint">Lowercase letters, digits and “-”. Single use · expires in 24 hours.</p>
+          <button id="inv-create" class="primary" type="button">Create invite</button>
+        </div>
+        <div id="inv-notes"></div>
+
+        <section id="inv-code-box" class="code-box" hidden>
+          <p class="hint">Invite code: shown only while this page is open. Share it only with the person setting up the new device.</p>
+          <output id="inv-code" class="code"></output>
+          <p id="inv-code-meta" class="hint"></p>
+          <div class="buttons">
+            <button id="inv-show-qr" class="btn" type="button">Show QR code</button>
+            <button id="inv-copy" class="btn" type="button">Copy</button>
+            <button id="inv-revoke" class="btn danger" type="button">Revoke</button>
+          </div>
+          <div id="inv-qr" class="qr" hidden></div>
+        </section>
+
+        <p id="inv-status" class="status" role="status"></p>
+        <p id="inv-error" class="error" role="alert" hidden></p>
+
+        <section id="inv-list-box" hidden>
+          <h2>Invites on this network</h2>
+          <p id="inv-list-empty" class="hint" hidden>No single-use invites yet.</p>
+          <ul id="inv-list" class="invites"></ul>
+        </section>
+      </div>
+
+      <!-- On no network: the setup flow's join step (add.js, nest_ui::setup::flow). -->
+      <div id="join" hidden>
+        <p id="join-warning" class="notice" hidden></p>
+
+        <section id="join-checking">
+          <p>Checking Rayfish…</p>
+        </section>
+
+        <section id="join-rayfish" hidden>
+          <h2 id="join-rayfish-title"></h2>
+          <p id="join-rayfish-text"></p>
+          <div class="buttons">
+            <button id="join-rayfish-go" class="primary" type="button"></button>
+            <button class="btn join-check" type="button">Check again</button>
+          </div>
+        </section>
+
+        <section id="join-app" hidden>
+          <h2>Rayfish app</h2>
+          <p id="join-app-text"></p>
+          <div class="buttons">
+            <button id="join-open-app" class="primary" type="button">Open Rayfish</button>
+            <button class="btn join-check" type="button">Check again</button>
+          </div>
+        </section>
+
+        <section id="join-blocked" hidden>
+          <h2>Rayfish needs attention</h2>
+          <p id="join-blocked-text"></p>
+          <div class="buttons">
+            <button class="primary join-check" type="button">Check again</button>
+          </div>
+        </section>
+
+        <section id="join-network" hidden>
+          <div class="tabs" role="tablist">
+            <button id="join-tab-join" class="tab" role="tab" type="button">Join with a code</button>
+            <button id="join-tab-create" class="tab" role="tab" type="button">Create a network</button>
+          </div>
+          <form id="join-join-form" autocomplete="off">
+            <label class="field">
+              <span class="label">Invite code</span>
+              <textarea id="join-code" rows="3" maxlength="1024" spellcheck="false" autocapitalize="off"></textarea>
+            </label>
+            <button class="primary" type="submit">Join</button>
+          </form>
+          <form id="join-create-form" autocomplete="off" hidden>
+            <label class="field">
+              <span class="label">Network name</span>
+              <input id="join-name" type="text" maxlength="63" spellcheck="false" autocapitalize="off">
+            </label>
+            <p class="hint">Lowercase letters, digits and “-”.</p>
+            <button class="primary" type="submit">Create network</button>
+          </form>
+        </section>
+
+        <section id="join-engine" hidden>
+          <h2>Nestwork engine</h2>
+          <p id="join-engine-text"></p>
+          <div class="buttons">
+            <button id="join-engine-retry" class="primary" type="button" hidden>Try again</button>
+          </div>
+        </section>
+
+        <section id="join-done" hidden>
+          <h2>All set</h2>
+          <p id="join-done-text"></p>
+          <div class="buttons">
+            <button id="join-continue" class="primary" type="button">Continue</button>
+          </div>
+        </section>
+
+        <p id="join-busy" class="busy" hidden><span class="spinner" aria-hidden="true"></span><span id="join-busy-text"></span></p>
+        <p id="join-message" class="status" role="status" hidden></p>
+      </div>
     </section>
   </div>
   <script src="mock-main.js"></script>
+  <script src="../ui/add.js"></script>
   <script src="../ui/main.js"></script>
 </body>
 </html>

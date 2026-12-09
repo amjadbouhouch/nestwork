@@ -1,7 +1,7 @@
 // DEV ONLY (M-R2 page proof): a fake window.__TAURI__ for previewing
 // ui/main.html in a browser (ui-dev/main.html, outside frontendDist, so never
 // bundled). Never referenced by ui/main.html. Data mirrors what
-// nest_ui::view::main_window sends. Scenario: ?s=normal | add | down.
+// nest_ui::view::main_window sends. Scenario: ?s=normal | add | join | down.
 'use strict';
 
 (function () {
@@ -36,7 +36,7 @@
     status: scenario === 'down' ? 'Status unknown' : 'Connected',
     connected: scenario !== 'down',
     notices: scenario === 'down' ? ['Nestwork engine is not running', "No reading of Rayfish's status, so no devices are listed"] : [],
-    this_mac: scenario === 'down' ? null : me,
+    this_device: scenario === 'down' ? null : me,
     groups: scenario === 'down' ? [] : [
       { title: 'Devices on home', empty: null, more: null, devices: [
         dev('2', 'desktop', 'desktop.home.ray', 'fd5e:1a2b:3c4d::2', 'Connected', 'green', 'Direct link, 4 ms round trip', pinged),
@@ -47,10 +47,38 @@
         dev('5', 'build-<b>server</b>', 'build-server.work.ray', 'fd7a:9b8c:7d6e::5', 'Checking…', 'ring', 'No live link')
       ] }
     ],
-    add: {
-      text: "Invite another device to one of this Mac's networks. In the invite window you can create a single-use invite code that expires in 24 hours. It is shown as text, and as a QR code if you ask for one. Only a coordinator of a network can create invites for it.",
-      button: 'Add a device…', enabled: scenario !== 'down'
-    }
+    switch_enabled: scenario !== 'down',
+    toggle_error: null,
+    add: scenario === 'join' ? {
+      text: 'This Mac is not on a network yet. Paste an invite code from a device that coordinates a network to join it, or create a new network that this Mac coordinates.',
+      mode: 'join'
+    } : {
+      text: "Create a single-use invite code here; it expires in 24 hours. On the new device, choose Join a network… in Nestwork's menu and paste the code (or run `nestwork join` there and paste it when asked).",
+      mode: scenario === 'down' ? 'wait' : 'invite'
+    },
+    files: { folder: 'Accepted files go to Downloads.', notice: null, waiting: [], results: [], transfers: [], queued: [], empty: 'No files yet.', can_accept: true },
+    files_waiting: 0,
+    drop: null,
+    sends: []
+  };
+  const flowView = {
+    title: 'Join a network',
+    screen: { step: 'network', pick: 'join', default_name: 'home' },
+    busy: null, message: null, warning: null
+  };
+  const replies = {
+    invite_networks: [
+      { name: 'home', coordinator: true, coordinators: [], note: null },
+      { name: 'work', coordinator: false, coordinators: ['0303030303'], note: 'This Mac is not a coordinator of “work”; ask a coordinator (0303030303) for an invite.' }
+    ],
+    invite_list: [{ id: 'a1b2c3d4', status: 'Not used yet', detail: 'expires in 23 hours', hostname: 'laptop', revocable: true, current: false }],
+    invite_create: { network: 'home', id: 'e5f6a7b8', code: 'MOCKCODE-NOT-A-REAL-INVITE', expires: '24 hours', hostname: null },
+    invite_qr: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#000"/></svg>',
+    invite_revoke: { id: 'a1b2c3d4', message: 'Invite revoked; its code no longer works.' },
+    setup_check: flowView,
+    setup_view: flowView,
+    setup_join: flowView,
+    setup_create: flowView
   };
   function Channel() { this.onmessage = function () {}; }
   window.__TAURI__ = { core: {
@@ -58,11 +86,15 @@
     invoke: function (cmd, args) {
       if (cmd === 'main_subscribe') {
         setTimeout(function () {
-          args.channel.onmessage({ kind: 'show', page: scenario === 'add' ? 'add_device' : 'devices' });
+          args.channel.onmessage({ kind: 'show', page: scenario === 'add' || scenario === 'join' ? 'add_device' : 'devices' });
           args.channel.onmessage({ kind: 'view', view: view });
         }, 10);
       }
-      return Promise.resolve();
+      if (cmd === 'main_connect') {
+        view.connected = args.up;
+        view.status = args.up ? 'Connected' : 'Disconnected';
+      }
+      return Promise.resolve(replies[cmd]);
     }
   } };
 })();

@@ -1,11 +1,13 @@
-//! Setup and Join window commands (S-M6, High review: invite code input,
-//! the admin prompt, webview → Rust boundary).
+//! Setup flow commands (S-M6, High review: invite code input, the admin
+//! prompt, webview → Rust boundary): the Setup window's, and since M-R4 the
+//! main window's Add a device page's when this computer is on no network
+//! (it replaced the Join window).
 //!
 //! - The flow is `nest_ui::setup::flow` (pure, tested there); this file runs
 //!   the steps it asks for: detection (S-M3), the admin prompt
 //!   (`privileged::run`), `create_network` / `join` (`RayAdmin`), and the
 //!   engine LaunchAgent (S-M4 `install_engine`).
-//! - Every command checks the calling window's label (`setup` or `join`) on
+//! - Every command checks the calling window's label (`setup` or `main`) on
 //!   top of the capability, and refuses any other window. String arguments
 //!   are capped before use; the invite code is decoded in Rust, never
 //!   echoed, never logged (`flow::join`). Replies are a [`View`] whose texts
@@ -15,12 +17,13 @@
 //! - Create and Join run in their own task: closing the window does not stop
 //!   them. A result for a window that was closed (or closed and opened
 //!   again) is dropped; the menu shows the new network from the engine's
-//!   Watch.
+//!   Watch. The page's flow lives while the page is shown ([`add_page`]):
+//!   leaving the page or closing the main window counts as closing.
 //! - Windows (X-WA1): the same flow and commands. The host has no Rayfish
 //!   install facts and no admin step yet (X-WA2; the admin step fails with a
 //!   line naming the installer's `-WithRayfish`), and its engine step starts
-//!   the engine the app hosts (`engine_host.rs`). The menu opens these
-//!   windows only for Join (it offers no setup rows on Windows).
+//!   the engine the app hosts (`engine_host.rs`). The menu offers no setup
+//!   rows on Windows; the Add a device page runs the flow there.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -44,7 +47,7 @@ use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindo
 #[cfg(target_os = "macos")]
 use crate::agents::{Agents, current_exe};
 
-/// The page both windows load.
+/// The Setup window's page.
 const PAGE: &str = "setup.html";
 
 /// Reply to a call from any other window.
@@ -117,10 +120,13 @@ pub async fn setup_open_rayfish<R: Runtime>(window: WebviewWindow<R>) -> Reply {
     core_for(&window)?.open_rayfish(window.label()).await
 }
 
-/// "Close" on the last screen.
+/// "Close" on the last screen of the Setup window (never the main window,
+/// whose page has no Close).
 #[tauri::command]
 pub async fn setup_close<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
-    core_for(&window)?;
+    if entry_of(window.label())? != Entry::Setup {
+        return Err(REFUSED.to_owned());
+    }
     window
         .close()
         .map_err(|_| "The window could not be closed.".to_owned())
@@ -142,6 +148,18 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, kind: OpenKind) {
         }
         MenuTarget::RestartEngine => crate::tray::restart_engine(app),
         MenuTarget::Other => {}
+    }
+}
+
+/// The main window's Add a device page was shown (`true`: a fresh flow) or
+/// left, or the window destroyed (`false`: the flow is dropped; a step still
+/// running finishes, its result is not shown).
+pub fn add_page<R: Runtime>(app: &AppHandle<R>, shown: bool) {
+    let core = core(app);
+    if shown {
+        core.opened(Entry::AddDevice);
+    } else {
+        core.closed(Entry::AddDevice);
     }
 }
 

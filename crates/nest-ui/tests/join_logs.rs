@@ -87,7 +87,7 @@ async fn invite_code_never_in_logs_errors_or_view() {
     let code = invite_code(7, 8, 9);
     let pasted = format!("  {code}\n");
 
-    let mut flow = Flow::new(Entry::Join);
+    let mut flow = Flow::new(Entry::AddDevice);
     flow.detected(
         SetupState::Ready {
             active: true,

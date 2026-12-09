@@ -1,4 +1,5 @@
-//! Invite window commands against the fake Rayfish daemon (S-M7).
+//! Invite commands of the main window's Add a device page against the fake
+//! Rayfish daemon (S-M7, M-R4).
 
 use std::time::Duration;
 
@@ -49,7 +50,7 @@ fn service(ray: &FakeRay) -> (Arc<InviteService>, MemoryClipboard) {
         RayAdmin::new(RayClient::new(ray.socket())).with_socket_owner(SocketOwner::CurrentUser);
     let clip = MemoryClipboard::new();
     let svc = Arc::new(InviteService::new(admin, Arc::new(clip.clone())));
-    svc.window_opened();
+    svc.page_opened();
     (svc, clip)
 }
 
@@ -68,15 +69,7 @@ async fn other_windows_are_refused_and_nothing_is_sent() {
     let created = svc.create(LABEL, "home", None).await.unwrap();
     ray.take_requests();
 
-    for label in [
-        "setup",
-        "join",
-        "approvals",
-        "main",
-        "",
-        "invite ",
-        "Invite",
-    ] {
+    for label in ["setup", "join", "approvals", "invite", "", "main ", "Main"] {
         assert_eq!(svc.networks(label).await.unwrap_err(), WRONG_WINDOW);
         assert_eq!(svc.list(label, "home").await.unwrap_err(), WRONG_WINDOW);
         let err = svc.create(label, "home", None).await.unwrap_err();
@@ -218,7 +211,7 @@ async fn rayfish_errors_pass_through_cleaned_and_without_the_code() {
     let gone = RayAdmin::new(RayClient::new("/nonexistent/rayfish.sock"))
         .with_socket_owner(SocketOwner::CurrentUser);
     let svc = InviteService::new(gone, Arc::new(MemoryClipboard::new()));
-    svc.window_opened();
+    svc.page_opened();
     assert!(!svc.networks(LABEL).await.unwrap_err().is_empty());
 }
 
@@ -260,9 +253,9 @@ async fn reopen_forgets_the_code_and_lists_the_old_invite_with_revoke() {
     let (svc, clip) = service(&ray);
     let created = svc.create(LABEL, "home", None).await.unwrap();
 
-    svc.window_closed();
+    svc.page_closed();
     assert!(svc.qr(LABEL).is_err());
-    svc.window_opened();
+    svc.page_opened();
     assert!(svc.qr(LABEL).is_err(), "old code not shown again");
     assert!(svc.copy(LABEL).is_err());
     assert!(clip.writes().is_empty());
@@ -276,8 +269,25 @@ async fn reopen_forgets_the_code_and_lists_the_old_invite_with_revoke() {
     assert_eq!(ray.invites("home")[0].status, "revoked");
 }
 
+/// The menu asking for the page already shown keeps its code; leaving the
+/// page drops it (M-R4).
 #[tokio::test]
-async fn window_closed_while_creating_keeps_nothing() {
+async fn showing_the_shown_page_again_keeps_the_code_leaving_drops_it() {
+    let ray = fake();
+    let (svc, clip) = service(&ray);
+    svc.create(LABEL, "home", None).await.unwrap();
+    svc.page_opened();
+    svc.copy(LABEL).unwrap();
+    assert!(svc.qr(LABEL).is_ok());
+    assert_eq!(clip.writes().len(), 1);
+    svc.page_closed();
+    assert!(svc.copy(LABEL).is_err());
+    assert!(svc.qr(LABEL).is_err());
+    assert_eq!(clip.writes().len(), 1);
+}
+
+#[tokio::test]
+async fn page_left_while_creating_keeps_nothing() {
     let ray = fake();
     ray.once(
         invite_create_kind(),
@@ -294,15 +304,15 @@ async fn window_closed_while_creating_keeps_nothing() {
         async move { svc.create(LABEL, "home", None).await }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    svc.window_closed();
+    svc.page_closed();
     let err = running.await.unwrap().unwrap_err();
     assert!(err.contains("closed"), "{err}");
     assert!(!err.contains(&invite_code(200, 1, 5)));
-    svc.window_opened();
+    svc.page_opened();
     assert!(svc.qr(LABEL).is_err());
 
-    // With no window at all, Create is refused before anything is sent.
-    svc.window_closed();
+    // With the page not shown, Create is refused before anything is sent.
+    svc.page_closed();
     ray.take_requests();
     assert!(svc.create(LABEL, "home", None).await.is_err());
     assert!(ray.request_kinds().is_empty());

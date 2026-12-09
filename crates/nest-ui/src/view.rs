@@ -49,7 +49,7 @@ use crate::setup::{Arch, RayProbe, Refusal, ServiceFacts, SetupFacts, SetupState
 
 /// Approvals window logic (S-M8).
 pub mod approvals;
-/// Invite window logic (S-M7).
+/// Invite logic of the main window's Add a device page (S-M7, M-R4).
 pub mod invite;
 /// Main window logic (M-R2): device list, details, ping.
 pub mod main_window;
@@ -166,7 +166,7 @@ impl Platform {
     /// The Nestwork main window ("Open Nestwork…", M-R2) is offered: on
     /// macOS and, since X-WA4, on Windows (its texts name this computer,
     /// [`main_window::MainView::build`] takes the platform). "Add a device…"
-    /// opens it on its Add page.
+    /// and "Join a network…" open it on its Add page (M-R4).
     pub fn has_main_window(self) -> bool {
         match self {
             Platform::Mac | Platform::Windows => true,
@@ -765,6 +765,15 @@ fn switch_row(input: &MenuInput, overview: Option<&Overview>) -> SwitchRow {
     }
 }
 
+/// The line under the switch after a failed click, in the menu and the
+/// main window alike.
+fn toggle_error_line(input: &MenuInput) -> Option<String> {
+    input
+        .toggle_error
+        .as_ref()
+        .map(|e| format!("Could not change: {}", clean_capped(e, MAX_ERROR_CHARS)))
+}
+
 fn status_section(input: &MenuInput, overview: Option<&Overview>) -> (Vec<Row>, SwitchRow) {
     let mut rows = Vec::new();
     let switch = switch_row(input, overview);
@@ -777,11 +786,8 @@ fn status_section(input: &MenuInput, overview: Option<&Overview>) -> (Vec<Row>, 
         children: Vec::new(),
         icon: None,
     });
-    if let Some(e) = &input.toggle_error {
-        rows.push(Row::info(
-            "toggle-error",
-            format!("Could not change: {}", clean_capped(e, MAX_ERROR_CHARS)),
-        ));
+    if let Some(line) = toggle_error_line(input) {
+        rows.push(Row::info("toggle-error", line));
     }
 
     if input.engine == EngineState::Unknown {
