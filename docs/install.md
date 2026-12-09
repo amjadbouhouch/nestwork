@@ -169,7 +169,8 @@ the installer says so); other processors are refused before anything is written.
 Windows PowerShell 5.1 (built in) and PowerShell 7. Use a **normal** PowerShell window: in a
 window opened with "Run as administrator" it stops and changes nothing, because Nestwork
 installs for your own account. It never asks for administrator rights, except with
-`-WithRayfish`, which asks once (below).
+`-WithRayfish`, which asks once (below). It installs the command line `nestwork` and the tray
+app, Nestwork (`nestwork-app.exe`).
 
 ```powershell
 irm https://github.com/amjadbouhouch/nestwork/releases/latest/download/install.ps1 | iex
@@ -185,15 +186,31 @@ What it does:
 
 - Downloads `nestwork-vX.Y.Z-windows-x86_64.zip` into a new folder in `%TEMP%`, checks its
   SHA-256 (a mismatch installs nothing), unpacks it and deletes the temp folder.
-- Puts `nestwork.exe`, `LICENSE-MIT`, `LICENSE-APACHE` and `THIRD-PARTY-LICENSES.html` into
-  `%LOCALAPPDATA%\Programs\Nestwork\`.
+- Puts `nestwork.exe`, `nestwork-app.exe`, `LICENSE-MIT`, `LICENSE-APACHE` and
+  `THIRD-PARTY-LICENSES.html` into `%LOCALAPPDATA%\Programs\Nestwork\`.
 - Adds that folder to your **user** `PATH` once (an entry already there is not added again), and
   to the current window. New terminals find `nestwork`. If another `nestwork.exe` comes first on
   `PATH`, it warns.
-- No Start menu entry, no autostart and no app yet: start the engine with `nestwork daemon`.
-  The zip of releases after v0.2.2 also holds the tray app, `nestwork-app.exe` (X-WA1); the
-  installer does not copy it yet. Started by hand, it runs the engine itself
-  (docs/manual-tests.md section 22).
+- Adds a Start menu shortcut, `Nestwork`, for your account
+  (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Nestwork.lnk`), which starts the tray app.
+  A `Nestwork.lnk` already there that starts something else is left alone (it warns). When
+  `APPDATA` is not set to a folder (on a drive or a share), there is no shortcut and one warning;
+  the rest of the install (and `-Uninstall`) goes on.
+- Turns on **Open at login** the first time it installs the app into that folder: the same value
+  the app's `Open at login` row writes, `Nestwork` under your Run key
+  (`HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`), with the data
+  `"<folder>\nestwork-app.exe" --autostart`. A `Nestwork` value that Nestwork did not write is
+  never changed (it warns, and Open at login stays off); one that starts another copy of
+  `nestwork-app.exe` is pointed at this one, as the app itself does when it starts. Later runs
+  (upgrades) leave Open at login as you set it in the app's menu. `-NoAutostart` skips it (the
+app, once started, still points a value that starts another copy of the app at itself, as it
+does at every start).
+- Starts the tray app at the end (`-NoStart` skips it; so does a session with no desktop, such
+  as a service) and looks at it 2 seconds later: still running, exited at once with code 0 (which
+  the app does when a Nestwork app already runs for your account), or exited with another code
+  (it warns and names `%LOCALAPPDATA%\Nestwork\Logs\app.log`). The app starts the engine when
+  the engine does not answer
+  (docs/manual-tests.md section 22). `nestwork daemon` still runs the engine without the app.
 - Windows Firewall: your machines reach this computer through one rule, `Nestwork-Mesh-In`
   (inbound, from and to mesh addresses `200::/7` only, every port, no edge traversal). The
   installer never changes the firewall without administrator rights. With `-WithRayfish`, when
@@ -203,15 +220,22 @@ What it does:
   fixed script to run once in PowerShell opened as Administrator. `nestwork status` and
   `nestwork open` print the same script when the firewall may block your machines.
 
-Same version already installed: it says so and does not replace `nestwork.exe`; it only deletes
-old copies left by an earlier upgrade (below) and puts the `PATH` entry back if it is missing.
-Upgrade: it stops your own programs that run from `%LOCALAPPDATA%\Programs\Nestwork` (the
-engine, a `nestwork shell`), by process id, and replaces `nestwork.exe`. If it stopped the
-engine, it tells you to start it again with `nestwork daemon`; for other programs it says how
-many it stopped. If such a program cannot be stopped, the running file is renamed
-`nestwork.exe.old` (or `nestwork-<random>.old` when that name is taken), the new one takes its
-place, and the old file is deleted the next time the installer runs. Downgrade works and warns,
-as in section 3.
+Same version already installed (both `nestwork.exe` and `nestwork-app.exe` report it): it says
+so and replaces nothing; it only deletes old copies left by an earlier upgrade (below), puts the
+`PATH` entry and the Start menu shortcut back if they are missing, and starts the app (a second
+copy of the app exits at once when one already runs). Upgrade: it stops your own programs that
+run from `%LOCALAPPDATA%\Programs\Nestwork` (the tray app, the engine it started, a
+`nestwork daemon`, a `nestwork shell`), by process id (the tray app first, so it cannot start its
+engine again in between), and replaces `nestwork.exe` and
+`nestwork-app.exe`. Then it starts the app again, which starts the engine; with `-NoStart` it
+tells you how to start them. For other programs it says how many it stopped. If such a program
+cannot be stopped, the running file is renamed `<name>.old` (or `<name without .exe>-<random>.old`
+when that name is taken), the new one takes its place, and the old file is deleted the next time
+the installer runs. When a tray app from that folder (not only its engine) is still running
+afterwards, the old app keeps running: the installer does not start the new one and tells you to
+restart the app (`Quit Nestwork` in its menu, then Nestwork from the Start menu). When only the
+old file is still in use (by the engine, or by another program), it says so and starts the new
+app. Downgrade works and warns, as in section 3.
 
 Options are switches, or environment variables set before the one-liner (`iex` passes no
 arguments). A variable must be `1` or unset; anything else stops the installer (exit 2):
@@ -219,6 +243,8 @@ arguments). A variable must be `1` or unset; anything else stops the installer (
 | Switch | Variable | Does |
 |---|---|---|
 | `-WithRayfish` | `$env:NESTWORK_WITH_RAYFISH = '1'` | also installs Rayfish and the firewall rule (below) |
+| `-NoAutostart` | `$env:NESTWORK_NO_AUTOSTART = '1'` | does not turn on Open at login |
+| `-NoStart` | `$env:NESTWORK_NO_START = '1'` | does not start the app at the end |
 | `-Uninstall` | `$env:NESTWORK_UNINSTALL = '1'` | removes Nestwork |
 | `-Purge` | `$env:NESTWORK_PURGE = '1'` | with `-Uninstall`: also deletes `%USERPROFILE%\.nestwork`, after asking |
 | `-Yes` | `$env:NESTWORK_YES = '1'` | with `-Purge`: deletes without asking |
@@ -231,8 +257,11 @@ A variable stays set in that window; `Remove-Item Env:NESTWORK_UNINSTALL` clears
 one-liner never closes the window: its exit code (0 done, 1 error, 2 usage) is in
 `$LASTEXITCODE`. Saved as a file and run with `-File`, it exits with that code.
 
-**Uninstall** (`-Uninstall`): stops your programs that run from the install folder, by process
-id, removes `%LOCALAPPDATA%\Programs\Nestwork` and its `PATH` entry. `%USERPROFILE%\.nestwork`
+**Uninstall** (`-Uninstall`; `-NoAutostart` and `-NoStart` do not go with it): stops your
+programs that run from the install folder (the tray app and its engine too), by process id,
+removes `%LOCALAPPDATA%\Programs\Nestwork` and its `PATH` entry, the Start menu shortcut when it
+starts that folder's `nestwork-app.exe`, and the Open at login value when it starts that same
+file (a value that starts another copy of the app, or that Nestwork did not write, stays). `%USERPROFILE%\.nestwork`
 stays (engine key, approvals). With `-Purge` it asks first (`[y/N]`; only `y`, `Y`, `yes` or `YES` deletes)
 and removes nothing unless you say yes; where it cannot ask (no console, as in a scheduled
 task), it stops unless you add `-Yes` (or `NESTWORK_YES=1`). A link inside that folder is removed

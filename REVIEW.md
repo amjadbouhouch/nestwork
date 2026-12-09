@@ -39,7 +39,7 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `scripts/release-steps.sh` | release.yml's verify checks (version, main, CHANGELOG, Rayfish pins vs sidecars, CI) and the draft-release replacement (runs with write token) |
 | `scripts/package-release.sh` | what goes into each release archive |
 | `scripts/install.sh.in` | install script users run on macOS/Linux (optional sudo); pinned hashes |
-| `scripts/install.ps1.in` | install script users run on Windows; pinned hashes; launches the elevated script |
+| `scripts/install.ps1.in` | install script users run on Windows; pinned hashes; launches the elevated script; writes and removes the user's Run value (must never change one Nestwork did not write) and the Start menu shortcut |
 | `crates/nest-ui/src/install/rayfish_windows.ps1` | the script an Administrator runs on Windows (`install.ps1 -WithRayfish`); pinned MSI hash |
 
 ## What broken means here
