@@ -625,22 +625,27 @@ the engine. Open `/Applications/Nestwork.app`.
   grey dot and `<name> — <name>.home.ray — Not connected`, submenu `No live link`.
   Stop `linux`'s Rayfish (`sudo ray stop` there): the row turns grey `… — Not connected` without
   reopening the app (write down how long it took); `sudo ray start` brings it back.
-  Two devices with the same name show `<name> (<short id>)`. With more than 25 devices:
-  `<n> more devices — run `nestwork peers``.
+  Two devices with the same name show `<name> (<short id>)`.
 - [ ] **19.4a Idle devices are checked when the menu opens.**
   Prepare: a device Rayfish lists as idle (`ray status` on `mac` shows it without a link; wait a
   few minutes after the last traffic to it). Close the menu.
   Do: open the menu.
-  Expect: its row shows a grey ring and `<name> — <name>.home.ray — Checking…`, then within 8 s a
+  Expect: its row shows a grey ring and `<name> — <name>.home.ray — Checking…` (write down if it
+  shows `Not checked` for a moment first: the check then started from the tray click, which Tauri
+  delivers after the menu opened, not from the start of menu tracking), then within 8 s a
   green dot and `Connected` (submenu `Answered a ping`) if the device is up, or a grey dot and
   `Not connected` (submenu `No answer to a ping`) if it is off. The menu never freezes while it
   checks. Close and open the menu again within a minute: no new `Checking…` (one check per
   device per minute). Keep the menu open for more than a minute after the answer: the row turns
   to a grey ring and `Not checked` (unless Rayfish now reports a link).
+  With more than 4 idle devices: all show `Checking…`, and every one gets its answer (at most 4
+  are pinged at the same time, the others wait their turn; the limit is unit-tested in nest-ui).
 - [ ] **19.4b Top three and All devices.**
   With more than 3 devices on `home`: 3 device rows under `Devices on home`, `Connected` ones
-  first, then by name; then `All devices (<n>)` with every device of `home`, each with its own
-  submenu. With 3 or fewer, no `All devices` row.
+  first, then by name; then `All devices (<n>)` with every device listed under `home` (a device
+  on several networks is listed under the first one only), each with its own submenu; `<n>` is
+  exactly the number of rows in it. With 3 or fewer, no `All devices` row. With more than 100
+  devices on one network: `All devices (100)` and under it `<n> more devices — run `nestwork peers``.
 - [ ] **19.5 Copy name / Copy IPv6 address.**
   Do: `linux` row → **Copy name**, then in Terminal: `pbpaste; echo '|'`.
   Expect: exactly `linux.home.ray|` (no space, no newline before `|`), and

@@ -747,37 +747,51 @@ fn an_answered_ping_counts_as_connected_and_moves_the_device_up() {
     );
 }
 
-#[test]
-fn idle_devices_are_the_listed_idle_ones() {
-    let h = [(1, "home")];
-    let mut machines: Vec<Machine> = (0..30u8)
-        .map(|i| machine(i + 2, Some(&format!("d{i:02}")), &h, Online::Online))
-        .collect();
-    machines[1].state = Online::Unknown;
-    machines[2].state = Online::Offline;
-    machines[27].state = Online::Unknown; // not listed (past 25)
-    let o = overview(vec![net(1, "home", "member")], machines);
-    assert_eq!(idle_devices(&o), vec![id(3)]);
-    assert_eq!(idle_devices(&home()), vec![id(3)]);
-}
-
-#[test]
-fn two_hundred_devices_show_25_listed_and_a_more_row() {
-    let h = [(1, "home")];
-    let machines: Vec<Machine> = (0..200u16)
+/// `n` devices `<prefix>000…` on network (`net`, `name`), ids from `base`.
+fn many(n: u16, base: u16, prefix: &str, net: u16, name: &str) -> Vec<Machine> {
+    (0..n)
         .map(|i| {
             let mut m = machine(
                 (i % 250) as u8,
-                Some(&format!("dev{i:03}")),
-                &h,
+                Some(&format!("{prefix}{i:03}")),
+                &[(net, name)],
                 Online::Online,
             );
-            m.endpoint_id = format!("{i:064x}");
+            m.endpoint_id = format!("{:064x}", base + i);
             m.short_id = m.endpoint_id[..10].to_string();
             m
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn idle_devices_are_the_listed_idle_ones() {
+    let mut machines = many(105, 0, "d", 1, "home");
+    machines[1].state = Online::Unknown;
+    machines[2].state = Online::Offline;
+    machines[27].state = Online::Unknown;
+    machines[102].state = Online::Unknown; // past the 100 listed
+    let ids = |o: &Overview| -> Vec<String> {
+        idle_devices(o)
+            .iter()
+            .map(|m| m.endpoint_id.clone())
+            .collect()
+    };
     let o = overview(vec![net(1, "home", "member")], machines);
+    assert_eq!(ids(&o), vec![format!("{:064x}", 1), format!("{:064x}", 27)]);
+    assert_eq!(ids(&home()), vec![id(3)]);
+    // Not on a network: nothing listed, nothing pinged.
+    let mut alone = home();
+    alone.networks.clear();
+    assert!(idle_devices(&alone).is_empty());
+}
+
+#[test]
+fn a_network_lists_up_to_100_devices_and_says_how_many_more() {
+    let o = overview(
+        vec![net(1, "home", "member")],
+        many(200, 0, "dev", 1, "home"),
+    );
     let m = MenuModel::build(&reachable(o));
     let top = m
         .rows
@@ -786,16 +800,53 @@ fn two_hundred_devices_show_25_listed_and_a_more_row() {
         .count();
     assert_eq!(top, TOP_DEVICE_ROWS);
     let all = m.find("net/0/all").unwrap();
-    assert_eq!(all.label, format!("All devices ({MAX_DEVICE_ROWS})"));
-    assert_eq!(all.children.len(), MAX_DEVICE_ROWS);
-    let more = m.find("more").expect("more row");
-    assert_eq!(more.label, "175 more devices — run `nestwork peers`");
+    assert_eq!(all.label, format!("All devices ({MAX_GROUP_DEVICES})"));
+    assert_eq!(all.children.len(), MAX_GROUP_DEVICES);
+    let more = m.find("net/0/more").expect("more row");
+    assert_eq!(more.label, "100 more devices — run `nestwork peers`");
     assert!(!more.enabled);
-    // First 25 by name.
+    assert!(m.find("more").is_none(), "the engine sent the whole list");
+    // The first 100 by name.
     let l = labels(&m);
     assert!(l.contains(&"dev000 — dev000.home.ray — Connected".to_string()));
-    assert!(l.contains(&"dev024 — dev024.home.ray — Connected".to_string()));
-    assert!(!l.iter().any(|x| x.starts_with("dev025")));
+    assert!(l.contains(&"dev099 — dev099.home.ray — Connected".to_string()));
+    assert!(!l.iter().any(|x| x.starts_with("dev100")));
+}
+
+#[test]
+fn all_devices_counts_exactly_what_its_network_lists() {
+    // 30 on home, 40 on work (one of them also on home: listed under its
+    // first network only).
+    let mut machines = many(30, 0, "h", 1, "home");
+    machines.extend(many(40, 100, "w", 2, "work"));
+    machines[69].networks.push(MachineNetwork {
+        name: "home".into(),
+        ipv6: ip(1, 99),
+        is_coordinator: false,
+        hostname: Some("w039".into()),
+    });
+    let o = overview(
+        vec![net(1, "home", "member"), net(2, "work", "member")],
+        machines,
+    );
+    let m = MenuModel::build(&reachable(o));
+    for (n, want) in [(0, 30), (1, 40)] {
+        let all = m.find(&format!("net/{n}/all")).unwrap();
+        assert_eq!(all.label, format!("All devices ({want})"));
+        assert_eq!(all.children.len(), want);
+        assert!(m.find(&format!("net/{n}/more")).is_none());
+    }
+    let work: Vec<&str> = m
+        .find("net/1/all")
+        .unwrap()
+        .children
+        .iter()
+        .map(|r| r.label.as_str())
+        .collect();
+    assert!(
+        work.contains(&"w039 — w039.work.ray — Connected"),
+        "{work:?}"
+    );
 }
 
 #[test]
@@ -1065,21 +1116,21 @@ fn idle_checks_ping_each_device_at_most_once_a_minute() {
     let t0 = Instant::now();
     let ids = vec![id(2), id(3), id(2)];
     let mut c = IdleChecks::new();
-    assert_eq!(c.due(&ids, t0), vec![id(2), id(3)], "once each");
+    assert_eq!(c.due_ids(&ids, t0), vec![id(2), id(3)], "once each");
     assert_eq!(
         c.view(t0),
         HashMap::from([(id(2), IdleCheck::Running), (id(3), IdleCheck::Running)])
     );
     // The menu opens again: nothing new to ping.
-    assert!(c.due(&ids, t0 + Duration::from_secs(10)).is_empty());
+    assert!(c.due_ids(&ids, t0 + Duration::from_secs(10)).is_empty());
     assert!(
-        c.due(&ids, t0 + IDLE_CHECK_EVERY - Duration::from_millis(1))
+        c.due_ids(&ids, t0 + IDLE_CHECK_EVERY - Duration::from_millis(1))
             .is_empty()
     );
 
-    c.record(&id(2), true, t0 + Duration::from_secs(1));
-    c.record(&id(3), false, t0 + Duration::from_secs(8));
-    c.record(&id(9), true, t0); // never started: ignored
+    c.record_id(&id(2), true, t0 + Duration::from_secs(1));
+    c.record_id(&id(3), false, t0 + Duration::from_secs(8));
+    c.record_id(&id(9), true, t0); // never started: ignored
     let now = t0 + Duration::from_secs(9);
     assert_eq!(
         c.view(now),
@@ -1088,7 +1139,7 @@ fn idle_checks_ping_each_device_at_most_once_a_minute() {
 
     // After a minute: pinged again; the old answer counts until it expires.
     let again = t0 + IDLE_CHECK_EVERY;
-    assert_eq!(c.due(&ids, again), vec![id(2), id(3)]);
+    assert_eq!(c.due_ids(&ids, again), vec![id(2), id(3)]);
     assert_eq!(c.view(again).get(&id(2)), Some(&IdleCheck::Answered));
     // id(2)'s answer (at t0+1s) expired; its new ping runs.
     let later = t0 + Duration::from_secs(1) + IDLE_CHECK_VALID_FOR;
@@ -1100,10 +1151,10 @@ fn idle_checks_ping_each_device_at_most_once_a_minute() {
 fn idle_check_results_expire_and_a_lost_ping_stops_running() {
     let t0 = Instant::now();
     let mut c = IdleChecks::new();
-    c.due(&[id(2), id(3)], t0);
-    c.record(&id(2), true, t0 + Duration::from_secs(2));
+    c.due_ids(&[id(2), id(3)], t0);
+    c.record_id(&id(2), true, t0 + Duration::from_secs(2));
     // id(3)'s ping never reports.
-    let limit = t0 + IDLE_CHECK_TIMEOUT + Duration::from_secs(2);
+    let limit = t0 + IDLE_CHECK_TIMEOUT + IDLE_CHECK_GRACE;
     assert_eq!(
         c.view(limit - Duration::from_millis(1)).get(&id(3)),
         Some(&IdleCheck::Running)
@@ -1115,6 +1166,102 @@ fn idle_check_results_expire_and_a_lost_ping_stops_running() {
         Some(&IdleCheck::Answered)
     );
     assert_eq!(c.view(expiry), HashMap::new(), "Not checked again");
+}
+
+#[test]
+fn at_most_four_pings_run_at_once_and_the_rest_wait_their_turn() {
+    let t0 = Instant::now();
+    let ids: Vec<String> = (2..9u8).map(id).collect(); // 7 devices
+    let mut c = IdleChecks::new();
+    let first = c.due_ids(&ids, t0);
+    assert_eq!(first, ids[..MAX_RUNNING_CHECKS].to_vec());
+    // Waiting ones show "Checking…" too.
+    let v = c.view(t0);
+    assert_eq!(v.len(), 7);
+    assert!(v.values().all(|s| *s == IdleCheck::Running));
+    // Opening the menu again starts nothing more: the slots are taken.
+    assert!(c.due_ids(&ids, t0 + Duration::from_secs(1)).is_empty());
+
+    // Each ended ping hands its slot to the next in line, oldest first.
+    let t1 = t0 + Duration::from_secs(2);
+    assert_eq!(c.record_id(&ids[0], true, t1), vec![ids[4].clone()]);
+    assert_eq!(c.record_id(&ids[1], false, t1), vec![ids[5].clone()]);
+    assert_eq!(c.record_id(&ids[2], false, t1), vec![ids[6].clone()]);
+    assert!(c.record_id(&ids[3], true, t1).is_empty(), "line is empty");
+    // A second report for the same ping changes nothing.
+    assert!(c.record_id(&ids[3], false, t1).is_empty());
+    assert_eq!(c.view(t1).get(&ids[3]), Some(&IdleCheck::Answered));
+}
+
+#[test]
+fn a_lost_ping_frees_its_slot_after_the_time_limit_and_grace() {
+    let t0 = Instant::now();
+    let ids: Vec<String> = (2..8u8).map(id).collect(); // 6 devices
+    let mut c = IdleChecks::new();
+    assert_eq!(c.due_ids(&ids, t0).len(), MAX_RUNNING_CHECKS);
+    // None of the four ever reports.
+    let before = t0 + IDLE_CHECK_TIMEOUT + IDLE_CHECK_GRACE - Duration::from_millis(1);
+    assert!(c.record_id(&id(99), true, before).is_empty());
+    let after = t0 + IDLE_CHECK_TIMEOUT + IDLE_CHECK_GRACE;
+    assert_eq!(
+        c.record_id(&id(99), true, after),
+        vec![ids[4].clone(), ids[5].clone()]
+    );
+}
+
+#[test]
+fn due_and_record_return_the_machines_to_ping() {
+    let t0 = Instant::now();
+    let mut machines = many(6, 0, "d", 1, "home");
+    for m in &mut machines {
+        m.state = Online::Unknown;
+    }
+    let o = overview(vec![net(1, "home", "member")], machines);
+    let names = |ms: &[Machine]| -> Vec<String> { ms.iter().map(|m| m.display_name()).collect() };
+    let mut c = IdleChecks::new();
+    assert_eq!(names(&c.due(&o, t0)), ["d000", "d001", "d002", "d003"]);
+    // The newest reading: d004 left the list, d005 is still idle.
+    let mut newer = o.clone();
+    newer.machines.retain(|m| m.display_name() != "d004");
+    let next = c.record(&o.machines[0].endpoint_id, true, Some(&newer), t0);
+    assert_eq!(
+        names(&next),
+        ["d005"],
+        "d004 is dropped, its turn passes on"
+    );
+    assert_eq!(c.view(t0).get(&o.machines[4].endpoint_id), None);
+    // Rayfish now reports d005 online: not pinged either.
+    let mut c = IdleChecks::new();
+    c.due(&o, t0);
+    let mut online = o.clone();
+    online.machines[4].state = Online::Online;
+    online.machines[5].state = Online::Online;
+    assert!(
+        c.record(&o.machines[0].endpoint_id, true, Some(&online), t0)
+            .is_empty()
+    );
+    // No reading at all: nothing to ping.
+    let mut c = IdleChecks::new();
+    c.due(&o, t0);
+    assert!(
+        c.record(&o.machines[0].endpoint_id, true, None, t0)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_ping_counts_as_answered_only_with_a_reply() {
+    let report = |probes: Vec<Option<f64>>| PingReport {
+        peer_name: "desktop".into(),
+        network: "home".into(),
+        conn: Conn::Direct,
+        probes,
+    };
+    assert!(!idle_check_replied(None), "error or time limit");
+    assert!(!idle_check_replied(Some(&report(vec![]))));
+    assert!(!idle_check_replied(Some(&report(vec![None]))));
+    assert!(idle_check_replied(Some(&report(vec![Some(3.0)]))));
+    assert!(idle_check_replied(Some(&report(vec![None, Some(3.0)]))));
 }
 
 // -- switch -----------------------------------------------------------------
@@ -1130,8 +1277,10 @@ fn switch_row_says_what_rayfish_reports_and_matches_the_fallback_row() {
                 line: line.into(),
                 on,
                 enabled,
+                accessibility_label: "Nestwork connection".into(),
             }
         );
+        assert_eq!(m.switch.item_title(), format!("Nestwork — {line}"));
         // The fallback check row carries the same facts.
         let r = m.find(SWITCH_ROW_ID).unwrap();
         assert_eq!(r.label, format!("Nestwork — {line}"));

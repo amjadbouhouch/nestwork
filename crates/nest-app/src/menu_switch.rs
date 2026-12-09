@@ -3,11 +3,12 @@
 //! over the menu's first item (the Connected check row).
 //!
 //! This file is nest-app's one unsafe exception (AGENTS.md): AppKit calls
-//! only. Every decision (texts, on/off, enabled) is made in safe code,
-//! `nest_ui::view::switch_row`, and arrives here as a [`SwitchRow`]; a
-//! click on the switch runs the tray's own click path for that row (the
-//! in-flight guard, the pending toggle and the error row stay in
-//! `tray.rs`). Everything here runs on the main thread: [`install`] and
+//! only. Every decision (texts, accessibility label, on/off, enabled) is
+//! made in safe code, `nest_ui::view::switch_row`, and arrives here as a
+//! [`SwitchRow`]; a click on the switch runs the tray's own click path for
+//! that row (the in-flight guard, the pending toggle and the error row stay
+//! in `tray.rs`), and the start of menu tracking runs the tray's "menu
+//! opened" path. Everything here runs on the main thread: [`install`] and
 //! [`show`] take a [`MainThreadMarker`], and AppKit calls the two methods
 //! of [`SwitchTarget`] on the main thread.
 //!
@@ -54,6 +55,7 @@ const INSET: f64 = 14.0;
 
 define_class!(
     /// Receives the switch's action and the menu-tracking notification.
+    /// The one instance is never freed ([`install`]).
     #[unsafe(super(NSObject))]
     #[name = "NestworkMenuSwitchTarget"]
     #[thread_kind = MainThreadOnly]
@@ -62,20 +64,21 @@ define_class!(
     unsafe impl NSObjectProtocol for SwitchTarget {}
 
     impl SwitchTarget {
+        // AppKit calls these two; a panic must not unwind into it. Every
+        // `STATE` access goes through `with_state` / `with_state_mut`,
+        // which give up quietly when the state is not there or is borrowed.
+
         #[unsafe(method(switchClicked:))]
         fn switch_clicked(&self, _sender: Option<&AnyObject>) {
             // Take the callback out first: it re-enters `show` (the tray
             // refreshes on the main thread at once).
-            let on_click = STATE.with_borrow(|s| s.as_ref().map(|s| s.on_click.clone()));
-            if let Some(on_click) = on_click {
+            if let Some(on_click) = with_state(|s| s.on_click.clone()) {
                 on_click();
             }
             // The switch shows Rayfish's state, which changes only when
             // Rayfish says so: undo the flip the click made.
-            STATE.with_borrow(|s| {
-                if let Some(s) = s
-                    && let Some(v) = &s.view
-                {
+            with_state(|s| {
+                if let Some(v) = &s.view {
                     v.apply(&s.latest);
                 }
             });
@@ -84,11 +87,12 @@ define_class!(
         #[unsafe(method(menuDidBeginTracking:))]
         fn menu_did_begin_tracking(&self, _note: &NSNotification) {
             let mtm = MainThreadMarker::from(self);
-            STATE.with_borrow_mut(|s| {
-                if let Some(s) = s {
-                    s.attach(mtm);
-                }
-            });
+            // Attach first; then tell the tray, outside the borrow (it
+            // re-enters `show`).
+            let on_open = with_state_mut(|s| s.attach(mtm).then(|| s.on_open.clone())).flatten();
+            if let Some(on_open) = on_open {
+                on_open();
+            }
         }
     }
 );
@@ -128,11 +132,12 @@ impl SwitchView {
             size.height,
         ));
         switch.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-        switch.setAccessibilityLabel(Some(&NSString::from_str("Nestwork connection")));
         let target: &AnyObject = target;
-        // SAFETY: `target` is a live `SwitchTarget` (kept in `STATE` for the
-        // life of the app; a control holds its target weakly) and it
-        // implements `switchClicked:`, which takes the sender.
+        // SAFETY: a control does not retain its target; this target is the
+        // one `SwitchTarget`, which is never freed (`install` keeps one
+        // retain of it that is never released), so the switch never sends
+        // to a freed object. It implements `switchClicked:`, which takes
+        // the sender.
         unsafe {
             switch.setTarget(Some(target));
             switch.setAction(Some(sel!(switchClicked:)));
@@ -165,6 +170,8 @@ impl SwitchView {
     fn apply(&self, row: &SwitchRow) {
         self.title.setStringValue(&NSString::from_str(&row.title));
         self.line.setStringValue(&NSString::from_str(&row.line));
+        self.switch
+            .setAccessibilityLabel(Some(&NSString::from_str(&row.accessibility_label)));
         self.switch.setState(if row.on {
             NSControlStateValueOn
         } else {
@@ -179,27 +186,27 @@ struct Installed {
     status_item: Retained<NSStatusItem>,
     target: Retained<SwitchTarget>,
     on_click: Rc<dyn Fn()>,
-    /// The newest model: what the view shows.
+    on_open: Rc<dyn Fn()>,
+    /// The newest model: what the view shows. Its `item_title()` is the
+    /// title the switch row's menu item has now.
     latest: SwitchRow,
-    /// The title the switch row's menu item has now (its label).
-    item_title: String,
     /// The view on screen, if one was attached.
     view: Option<SwitchView>,
 }
 
 impl Installed {
-    /// Menu tracking began: put the view on the status item's first menu
-    /// item when that is the switch row (module docs).
-    fn attach(&mut self, mtm: MainThreadMarker) {
-        // Set only while tray-icon shows our menu.
+    /// Menu tracking began. True when it is our menu (the status item has
+    /// a menu only while tray-icon shows ours); then the view goes on its
+    /// first item when that is the switch row (module docs).
+    fn attach(&mut self, mtm: MainThreadMarker) -> bool {
         let Some(menu) = self.status_item.menu(mtm) else {
-            return;
+            return false;
         };
         let Some(item) = menu.itemAtIndex(0) else {
-            return;
+            return true;
         };
-        if item.title().to_string() != self.item_title {
-            return;
+        if item.title().to_string() != self.latest.item_title() {
+            return true;
         }
         let current = self
             .view
@@ -212,27 +219,59 @@ impl Installed {
         if let Some(v) = &self.view {
             v.apply(&self.latest);
         }
+        true
     }
 }
 
 thread_local! {
+    /// Set once by [`install`]; never replaced or cleared.
     static STATE: RefCell<Option<Installed>> = const { RefCell::new(None) };
 }
 
-/// Start drawing the switch row on `status_item`'s menu; `on_click` runs
-/// when the switch is clicked (on the main thread). Called once.
+/// `f` on the installed state; `None` (and `f` not run) when there is none,
+/// it is borrowed mutably, or the thread is shutting down. Never panics.
+fn with_state<T>(f: impl FnOnce(&Installed) -> T) -> Option<T> {
+    STATE
+        .try_with(|cell| cell.try_borrow().ok()?.as_ref().map(f))
+        .ok()
+        .flatten()
+}
+
+/// As [`with_state`], mutably; `None` when the state is borrowed at all.
+fn with_state_mut<T>(f: impl FnOnce(&mut Installed) -> T) -> Option<T> {
+    STATE
+        .try_with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+        .ok()
+        .flatten()
+}
+
+/// Start drawing the switch row on `status_item`'s menu. `on_click` runs
+/// when the switch is clicked, `on_open` when our menu begins tracking
+/// (before it is drawn); both on the main thread, never inside a borrow of
+/// the state. Only the first call does anything: later calls return at
+/// once, so the target AppKit holds is never replaced.
 pub fn install(
     mtm: MainThreadMarker,
     status_item: &NSStatusItem,
     row: SwitchRow,
-    item_title: String,
     on_click: impl Fn() + 'static,
+    on_open: impl Fn() + 'static,
 ) {
+    // Not installed yet, and the state is free (else: do nothing).
+    let fresh = STATE
+        .try_with(|cell| cell.try_borrow().is_ok_and(|s| s.is_none()))
+        .unwrap_or(false);
+    if !fresh {
+        return;
+    }
     let target = SwitchTarget::new(mtm);
-    // SAFETY: `target` implements `menuDidBeginTracking:` taking the
-    // notification; it stays alive in `STATE` for the life of the app, so the
-    // center (which does not retain observers) never calls a freed object.
-    // The name is AppKit's constant.
+    // Keep the target alive for the rest of the process: neither the
+    // switch (a control's target) nor the notification center (an
+    // observer) retains it. One small object, made once.
+    std::mem::forget(target.clone());
+    // SAFETY: the observer is that never-freed target, so the center never
+    // calls a freed object; it implements `menuDidBeginTracking:`, which
+    // takes the notification. The name is AppKit's constant.
     unsafe {
         NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
             &target,
@@ -241,26 +280,25 @@ pub fn install(
             None,
         );
     }
-    STATE.with_borrow_mut(|s| {
-        *s = Some(Installed {
-            status_item: status_item.retain(),
-            target,
-            on_click: Rc::new(on_click),
-            latest: row,
-            item_title,
-            view: None,
-        });
+    let _ = STATE.try_with(|cell| {
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            *s = Some(Installed {
+                status_item: status_item.retain(),
+                target,
+                on_click: Rc::new(on_click),
+                on_open: Rc::new(on_open),
+                latest: row,
+                view: None,
+            });
+        }
     });
 }
 
 /// The model changed: remember it, and update the view if one is attached
-/// (the menu may be open). `item_title` is the switch row's label as its
-/// menu item now has it.
-pub fn show(_mtm: MainThreadMarker, row: &SwitchRow, item_title: &str) {
-    STATE.with_borrow_mut(|s| {
-        let Some(s) = s else { return };
+/// (the menu may be open).
+pub fn show(_mtm: MainThreadMarker, row: &SwitchRow) {
+    with_state_mut(|s| {
         s.latest = row.clone();
-        item_title.clone_into(&mut s.item_title);
         if let Some(v) = &s.view {
             v.apply(row);
         }
