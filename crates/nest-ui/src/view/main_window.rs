@@ -1,0 +1,731 @@
+//! Main window logic (M-R2, "Open Nestwork…"): what the device list shows,
+//! each device's detail, the window's Ping and the Add-a-device page.
+//! nest-app's `commands/main_window.rs` only wires these to Tauri.
+//!
+//! The window shows the same reading as the menu: [`MainView::build`] takes
+//! the menu's own [`MenuInput`], so a device has the same state word, dot,
+//! `.ray` name and link line in both. Peer- and daemon-supplied text passes
+//! through `clean_name` / `clean_message` as in the menu; the page inserts
+//! every string with `textContent`.
+//!
+//! The page never sends text that ends up on the clipboard or in a Rayfish
+//! request: it sends a device key (a full endpoint id, checked here) and
+//! picks a copy target by kind and index; the text comes from the view Rust
+//! built ([`MainView::copy_text`]), and the machine to ping from the
+//! reading ([`ping_target`]).
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use nest_core::ray::client::{DEFAULT_TIMEOUT, ping_timeout};
+use nest_core::ray::model::{Machine, Overview, PingReport, clean_message, clean_name};
+use serde::{Deserialize, Serialize};
+
+use super::invite::INVITE_EXPIRY;
+use super::{
+    DnsNames, Dot, ENGINE_DOWN, EngineState, MAX_PENDING_JOIN_ROWS, MAX_RUNNING_CHECKS, MenuInput,
+    clean_capped, conn_label, copy_ipv6, device_groups, device_name, device_state, link_line,
+    name_counts, rtt_text, setup_step, switch_row,
+};
+
+/// The main window's label; its commands refuse every other window.
+pub const WINDOW_LABEL: &str = "main";
+
+/// The main window's title.
+pub const WINDOW_TITLE: &str = "Nestwork";
+
+/// Probes in one Ping from the window (one Rayfish `Ping` request).
+pub const PING_PROBES: u32 = 5;
+
+/// Gap between two probes of one Ping.
+pub const PING_INTERVAL: Duration = Duration::from_millis(500);
+
+/// A started Ping that never reports (its task was lost) stops counting as
+/// running this long after [`ping_limit`], so the button works again.
+pub const PING_GRACE: Duration = Duration::from_secs(2);
+
+/// Longest error line shown in the window (characters).
+pub const MAX_ERROR_CHARS: usize = 200;
+
+/// Time limit of a whole Ping from the window: the one `RayClient::ping`
+/// itself applies to the exchange (connect, dial, every probe) with the
+/// client's default timeout. nest-app waits at most this long on top.
+pub fn ping_limit() -> Duration {
+    ping_timeout(DEFAULT_TIMEOUT, PING_PROBES, PING_INTERVAL)
+}
+
+/// What the Ping section says before a device was pinged.
+pub fn ping_hint() -> String {
+    format!(
+        "Asks Rayfish to send {PING_PROBES} probes to this device, {} s apart, and shows the round trip of each reply.",
+        secs_text(PING_INTERVAL)
+    )
+}
+
+/// `0.5`, `2`: seconds without trailing zeros.
+fn secs_text(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms.is_multiple_of(1000) {
+        (ms / 1000).to_string()
+    } else {
+        format!("{}", ms as f64 / 1000.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the page gets
+// ---------------------------------------------------------------------------
+
+/// Which page of the window to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Page {
+    Devices,
+    AddDevice,
+}
+
+/// One message from Rust to the page (through the window's channel).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MainPush {
+    /// The whole view, as it is now.
+    View { view: Box<MainView> },
+    /// Switch to this page (the menu asked for it).
+    Show { page: Page },
+}
+
+/// Everything the window shows.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MainView {
+    /// The switch row's line: "Connected", "Disconnected", …
+    pub status: String,
+    /// The switch is on (Rayfish's data plane is up, or going up).
+    pub connected: bool,
+    /// Lines about the state of Rayfish and the engine, as in the menu.
+    pub notices: Vec<String>,
+    /// This Mac, at the top of the list (when Rayfish was read).
+    pub this_mac: Option<DeviceView>,
+    /// The other devices, grouped by network like the menu.
+    pub groups: Vec<GroupView>,
+    /// The Add-a-device page.
+    pub add: AddView,
+}
+
+/// One network's devices (or "Other devices").
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GroupView {
+    /// "Devices on home" / "Other devices".
+    pub title: String,
+    /// "No other devices", when the network lists none.
+    pub empty: Option<String>,
+    /// In the reading's order (by name).
+    pub devices: Vec<DeviceView>,
+    /// "N more devices — run `nestwork peers`" past the list's limit.
+    pub more: Option<String>,
+}
+
+/// One device: its row in the list and its detail.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DeviceView {
+    /// Its full Rayfish endpoint id: what the page sends back.
+    pub key: String,
+    /// This is this Mac.
+    pub this_mac: bool,
+    /// Its shown name (with the short id when another device shows the
+    /// same name).
+    pub name: String,
+    /// Its `.ray` name on the network it is listed under, when the menu's
+    /// rule shows one.
+    pub ray_name: Option<String>,
+    /// "Connected", "Not connected", "Checking…", "Not checked" (as in the
+    /// menu), or "This Mac".
+    pub state: String,
+    /// "green", "grey", "ring" (as in the menu), or "self".
+    pub dot: &'static str,
+    /// What Rayfish says about the link, or what the menu's ping found (as
+    /// in the device's submenu). None for this Mac.
+    pub link: Option<String>,
+    /// Its `.ray` name and mesh IPv6 address on each network.
+    pub addresses: Vec<AddressView>,
+    /// The networks it is on, each with "(coordinator)" when it holds that
+    /// network's key.
+    pub networks: Vec<String>,
+    /// Rayfish's short id.
+    pub short_id: String,
+    /// Lowercase text the search box matches: names, addresses, short id.
+    pub search: String,
+    /// The Ping section (None for this Mac).
+    pub ping: Option<PingView>,
+}
+
+/// One network's name and address of a device.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AddressView {
+    pub network: String,
+    pub ray_name: Option<String>,
+    pub ipv6: String,
+}
+
+/// The Ping section of a device.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PingView {
+    /// A Ping runs: the button is disabled.
+    pub running: bool,
+    /// The button's label.
+    pub button: String,
+    /// What the section says above the results.
+    pub summary: String,
+    /// The link Rayfish says the probes used, and the network.
+    pub via: Option<String>,
+    /// One line per probe.
+    pub lines: Vec<String>,
+    /// Round trip of each probe in ms, `None` for no reply (the chart).
+    pub bars: Vec<Option<f64>>,
+}
+
+/// The Add-a-device page.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AddView {
+    pub text: String,
+    /// The button's label.
+    pub button: String,
+    /// The button can be clicked.
+    pub enabled: bool,
+    /// What the button opens.
+    #[serde(skip)]
+    pub target: Option<AddTarget>,
+}
+
+/// Which text a Copy button copies (from the page: `"name"` or `"ipv6"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CopyKind {
+    /// The `.ray` name.
+    Name,
+    /// The IPv6 address.
+    Ipv6,
+}
+
+/// What the Add-a-device button opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddTarget {
+    /// The invite window (this Mac is on a network).
+    Invite,
+    /// The join window (this Mac is on no network yet).
+    Join,
+}
+
+// ---------------------------------------------------------------------------
+// Building the view
+// ---------------------------------------------------------------------------
+
+impl MainView {
+    /// The view for the menu's `input` and the window's `pings` at `now`.
+    pub fn build(input: &MenuInput, pings: &Pings, now: Instant) -> MainView {
+        let overview = input.engine.overview();
+        let switch = switch_row(input, overview);
+        let mut view = MainView {
+            status: switch.line,
+            connected: switch.on,
+            notices: notices(input, overview),
+            this_mac: None,
+            groups: Vec::new(),
+            add: add_view(input, overview),
+        };
+        let Some(o) = overview else {
+            return view;
+        };
+        let names = DnsNames::of(o);
+        view.this_mac = Some(this_mac(o, &names));
+        let seen = name_counts(o);
+        for group in device_groups(o) {
+            let (title, empty) = match group.network {
+                Some(n) => (
+                    format!("Devices on {}", clean_name(&o.networks[n].name)),
+                    group
+                        .listed
+                        .is_empty()
+                        .then(|| "No other devices".to_owned()),
+                ),
+                None => ("Other devices".to_owned(), None),
+            };
+            let devices = group
+                .listed
+                .iter()
+                .map(|m| device(m, &seen, &names, input, pings, now))
+                .collect();
+            view.groups.push(GroupView {
+                title,
+                empty,
+                devices,
+                more: (group.hidden > 0).then(|| more_devices(group.hidden)),
+            });
+        }
+        view
+    }
+
+    /// The device with `key` (this Mac included).
+    pub fn device(&self, key: &str) -> Option<&DeviceView> {
+        self.this_mac
+            .iter()
+            .chain(self.groups.iter().flat_map(|g| &g.devices))
+            .find(|d| d.key == key)
+    }
+
+    /// The text the Copy button `what` ([`CopyKind`]) of address
+    /// `index` of device `key` copies: exactly a `.ray` name or an address
+    /// this view shows. Errors are fixed texts (never the arguments).
+    pub fn copy_text(&self, key: &str, what: CopyKind, index: usize) -> Result<String, String> {
+        let key = check_device_key(key)?;
+        let device = self
+            .device(key)
+            .ok_or_else(|| "That device is not in the list (any more).".to_owned())?;
+        let address = device
+            .addresses
+            .get(index)
+            .ok_or_else(|| "That address is not in the list (any more).".to_owned())?;
+        match what {
+            CopyKind::Name => address
+                .ray_name
+                .clone()
+                .ok_or_else(|| "That device has no .ray name on that network.".to_owned()),
+            CopyKind::Ipv6 => Ok(address.ipv6.clone()),
+        }
+    }
+
+    /// What the Add-a-device button opens, if anything.
+    pub fn add_target(&self) -> Option<AddTarget> {
+        self.add.target
+    }
+}
+
+/// The lines about Rayfish and the engine: what the menu says, in the same
+/// words.
+fn notices(input: &MenuInput, overview: Option<&Overview>) -> Vec<String> {
+    let mut out = Vec::new();
+    if input.engine == EngineState::Unknown {
+        return out;
+    }
+    let (line, _) = setup_step(&input.setup);
+    if !line.is_empty() {
+        out.push(line);
+    }
+    if let EngineState::Unreachable { .. } = input.engine {
+        out.push(ENGINE_DOWN.to_owned());
+    }
+    let Some(o) = overview else {
+        out.push("No reading of Rayfish's status, so no devices are listed".to_owned());
+        return out;
+    };
+    for net in o.pending_networks.iter().take(MAX_PENDING_JOIN_ROWS) {
+        out.push(format!("Waiting to be admitted to {}…", clean_name(net)));
+    }
+    if o.pending_networks.len() > MAX_PENDING_JOIN_ROWS {
+        out.push(format!(
+            "…and {} more networks",
+            o.pending_networks.len() - MAX_PENDING_JOIN_ROWS
+        ));
+    }
+    if o.networks.is_empty() {
+        out.push("This Mac is not on a network yet".to_owned());
+    }
+    if let EngineState::Reachable(v) = &input.engine
+        && v.truncated
+        && v.total_machines > o.machines.len()
+    {
+        out.push(more_devices(v.total_machines - o.machines.len()));
+    }
+    out
+}
+
+fn more_devices(n: usize) -> String {
+    format!("{n} more devices — run `nestwork peers`")
+}
+
+fn add_view(input: &MenuInput, overview: Option<&Overview>) -> AddView {
+    match overview {
+        Some(o) if !o.networks.is_empty() => AddView {
+            text: format!(
+                "Invite another device to one of this Mac's networks. In the invite window you can create a single-use invite code that expires in {} hours. It is shown as text, and as a QR code if you ask for one. Only a coordinator of a network can create invites for it.",
+                INVITE_EXPIRY.as_secs() / 3_600
+            ),
+            button: "Add a device…".to_owned(),
+            enabled: true,
+            target: Some(AddTarget::Invite),
+        },
+        Some(_) => AddView {
+            text: "This Mac is not on a network yet. Join one with an invite code from a coordinator of that network.".to_owned(),
+            button: "Join a network…".to_owned(),
+            enabled: true,
+            target: Some(AddTarget::Join),
+        },
+        None => AddView {
+            text: if input.engine == EngineState::Unknown {
+                "Reading Rayfish's status…".to_owned()
+            } else {
+                "Nestwork cannot read Rayfish's status now, so it cannot tell which networks this Mac is on.".to_owned()
+            },
+            button: "Add a device…".to_owned(),
+            enabled: false,
+            target: None,
+        },
+    }
+}
+
+fn dot_name(dot: Dot) -> &'static str {
+    match dot {
+        Dot::Green => "green",
+        Dot::Grey => "grey",
+        Dot::Ring => "ring",
+    }
+}
+
+fn search_text(name: &str, short_id: &str, addresses: &[AddressView]) -> String {
+    let mut parts = vec![name.to_owned(), short_id.to_owned()];
+    for a in addresses {
+        parts.extend(a.ray_name.clone());
+        parts.push(a.ipv6.clone());
+    }
+    parts.join(" ").to_lowercase()
+}
+
+fn this_mac(o: &Overview, names: &DnsNames) -> DeviceView {
+    let name = o
+        .my_hostname()
+        .map_or_else(|| clean_name(&o.short_id), clean_name);
+    let addresses: Vec<AddressView> = o
+        .networks
+        .iter()
+        .map(|n| AddressView {
+            network: clean_name(&n.name),
+            ray_name: names.name(n.my_hostname.as_deref(), &n.name),
+            ipv6: copy_ipv6(n.my_ipv6),
+        })
+        .collect();
+    let short_id = clean_name(&o.short_id);
+    DeviceView {
+        key: o.endpoint_id.clone(),
+        this_mac: true,
+        search: search_text(&name, &short_id, &addresses),
+        ray_name: addresses.first().and_then(|a| a.ray_name.clone()),
+        name,
+        state: "This Mac".to_owned(),
+        dot: "self",
+        link: None,
+        networks: o
+            .networks
+            .iter()
+            .map(|n| network_label(&n.name, n.is_coordinator()))
+            .collect(),
+        addresses,
+        short_id,
+        ping: None,
+    }
+}
+
+fn network_label(name: &str, coordinator: bool) -> String {
+    if coordinator {
+        format!("{} (coordinator)", clean_name(name))
+    } else {
+        clean_name(name)
+    }
+}
+
+fn device(
+    m: &Machine,
+    seen: &HashMap<String, usize>,
+    names: &DnsNames,
+    input: &MenuInput,
+    pings: &Pings,
+    now: Instant,
+) -> DeviceView {
+    let name = device_name(m, seen);
+    let state = device_state(m, &input.idle_checks);
+    let addresses: Vec<AddressView> = m
+        .networks
+        .iter()
+        .map(|n| AddressView {
+            network: clean_name(&n.name),
+            ray_name: names.name(n.hostname.as_deref(), &n.name),
+            ipv6: copy_ipv6(n.ipv6),
+        })
+        .collect();
+    let short_id = clean_name(&m.short_id);
+    DeviceView {
+        key: m.endpoint_id.clone(),
+        this_mac: false,
+        search: search_text(&name, &short_id, &addresses),
+        // The network it is listed under: its first (as in the menu).
+        ray_name: addresses.first().and_then(|a| a.ray_name.clone()),
+        name,
+        state: state.label().to_owned(),
+        dot: dot_name(state.dot()),
+        link: Some(link_line(m, state)),
+        networks: m
+            .networks
+            .iter()
+            .map(|n| network_label(&n.name, n.is_coordinator))
+            .collect(),
+        addresses,
+        short_id,
+        ping: Some(pings.view(&m.endpoint_id, now)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arguments from the page
+// ---------------------------------------------------------------------------
+
+/// A device key from the page: a full Rayfish endpoint id (64 lowercase hex
+/// characters, how [`Overview`] writes it). The value is never echoed.
+pub fn check_device_key(key: &str) -> Result<&str, String> {
+    if key.len() == 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(key)
+    } else {
+        Err("That is not a device id.".to_owned())
+    }
+}
+
+/// The machine with endpoint id `key` in the reading `o`: what the window
+/// pings (never this Mac).
+pub fn ping_target<'a>(o: Option<&'a Overview>, key: &str) -> Result<&'a Machine, String> {
+    let key = check_device_key(key)?;
+    let o = o.ok_or_else(|| "No reading of Rayfish's status; nothing to ping.".to_owned())?;
+    o.machines
+        .iter()
+        .find(|m| m.endpoint_id == key)
+        .ok_or_else(|| "That device is not in the list (any more).".to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Pings
+// ---------------------------------------------------------------------------
+
+/// The window's pings, by full endpoint id: at most one runs per device,
+/// and at most [`MAX_RUNNING_PINGS`] in all (one Rayfish connection each).
+/// nest-app calls [`Pings::start`] on a click and [`Pings::finish`] when
+/// the Rayfish request ends; a second click on a device whose ping runs is
+/// ignored, and a click while the limit is reached is refused (not queued)
+/// and says so on that device.
+#[derive(Debug, Default)]
+pub struct Pings {
+    entries: HashMap<String, PingEntry>,
+    next_ticket: u64,
+}
+
+/// Pings from the window running at the same time at most (the same
+/// limit as the menu's idle checks, [`MAX_RUNNING_CHECKS`]).
+pub const MAX_RUNNING_PINGS: usize = MAX_RUNNING_CHECKS;
+
+/// What a refused click shows on its device.
+pub fn too_many_pings() -> String {
+    format!(
+        "{MAX_RUNNING_PINGS} pings are already running in this window. Try again when one ends."
+    )
+}
+
+#[derive(Debug, Clone)]
+enum PingEntry {
+    /// Started then with this ticket, not reported yet.
+    Running { ticket: u64, started: Instant },
+    /// Rayfish's report, or why there is none (cleaned).
+    Done(Result<PingReport, String>),
+    /// The last click was refused: [`MAX_RUNNING_PINGS`] were running.
+    Refused,
+}
+
+impl PingEntry {
+    /// Holds a slot: started, not reported, and not past [`ping_limit`]
+    /// plus [`PING_GRACE`] (a lost ping frees its slot then).
+    fn running(&self, now: Instant) -> bool {
+        match self {
+            PingEntry::Running { started, .. } => {
+                now.saturating_duration_since(*started) < ping_limit() + PING_GRACE
+            }
+            PingEntry::Done(_) | PingEntry::Refused => false,
+        }
+    }
+}
+
+/// The ticket of a started Ping; [`Pings::finish`] takes it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingTicket(u64);
+
+/// Why [`Pings::start`] started nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PingRefused {
+    /// This device's ping runs (a double click): nothing changes.
+    AlreadyRunning,
+    /// [`MAX_RUNNING_PINGS`] run: the device shows [`too_many_pings`].
+    TooMany,
+}
+
+impl Pings {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start a Ping of `id` at `now`. The device's earlier result is
+    /// dropped; a refusal for the limit replaces it with
+    /// [`too_many_pings`].
+    pub fn start(&mut self, id: &str, now: Instant) -> Result<PingTicket, PingRefused> {
+        if self.entries.get(id).is_some_and(|e| e.running(now)) {
+            return Err(PingRefused::AlreadyRunning);
+        }
+        if self.running(now) >= MAX_RUNNING_PINGS {
+            self.entries.insert(id.to_owned(), PingEntry::Refused);
+            return Err(PingRefused::TooMany);
+        }
+        self.next_ticket += 1;
+        let ticket = self.next_ticket;
+        self.entries.insert(
+            id.to_owned(),
+            PingEntry::Running {
+                ticket,
+                started: now,
+            },
+        );
+        Ok(PingTicket(ticket))
+    }
+
+    /// Pings running at `now`.
+    pub fn running(&self, now: Instant) -> usize {
+        self.entries.values().filter(|e| e.running(now)).count()
+    }
+
+    /// The Ping `ticket` of `id` ended with `result` (an error text is
+    /// cleaned here). A report for a Ping that is no longer the device's
+    /// latest (or was forgotten) is dropped.
+    pub fn finish(&mut self, id: &str, ticket: PingTicket, result: Result<PingReport, String>) {
+        if let Some(e) = self.entries.get_mut(id)
+            && matches!(e, PingEntry::Running { ticket: t, .. } if *t == ticket.0)
+        {
+            *e = PingEntry::Done(result.map_err(|m| clean_capped(&m, MAX_ERROR_CHARS)));
+        }
+    }
+
+    /// Keep only what the window can still show: entries of devices in
+    /// the reading `o` (none without a reading), and running pings, which
+    /// still hold their slot until they end.
+    pub fn prune(&mut self, o: Option<&Overview>, now: Instant) {
+        self.entries.retain(|id, e| {
+            e.running(now) || o.is_some_and(|o| o.machines.iter().any(|m| &m.endpoint_id == id))
+        });
+    }
+
+    /// The window closed: forget every result. Running pings stay (at most
+    /// [`MAX_RUNNING_PINGS`]): they hold their slot until they end, so a
+    /// reopened window cannot start more than the limit.
+    pub fn window_closed(&mut self, now: Instant) {
+        self.entries.retain(|_, e| e.running(now));
+    }
+
+    /// The Ping section of `id` at `now`.
+    pub fn view(&self, id: &str, now: Instant) -> PingView {
+        let idle = |summary: String| PingView {
+            running: false,
+            button: "Ping".to_owned(),
+            summary,
+            via: None,
+            lines: Vec::new(),
+            bars: Vec::new(),
+        };
+        match self.entries.get(id) {
+            None => idle(ping_hint()),
+            Some(e @ PingEntry::Running { .. }) if e.running(now) => PingView {
+                running: true,
+                button: "Pinging…".to_owned(),
+                summary: format!("Waiting for Rayfish's answer (at most {} s)…", limit_secs()),
+                via: None,
+                lines: Vec::new(),
+                bars: Vec::new(),
+            },
+            Some(PingEntry::Running { .. }) => {
+                idle("The last ping did not report back.".to_owned())
+            }
+            Some(PingEntry::Refused) => idle(too_many_pings()),
+            Some(PingEntry::Done(Err(msg))) => idle(format!("The ping did not finish: {msg}")),
+            Some(PingEntry::Done(Ok(report))) => report_view(report),
+        }
+    }
+}
+
+/// What the window shows for Rayfish's report: each probe, the summary and
+/// the link Rayfish says the probes used.
+fn report_view(r: &PingReport) -> PingView {
+    let time = |ms: f64| rtt_text(ms).unwrap_or_else(|| "time not readable".to_owned());
+    let lines = r
+        .probes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| match p {
+            Some(ms) => format!("Probe {}: {}", i + 1, time(*ms)),
+            None => format!("Probe {}: no reply", i + 1),
+        })
+        .collect();
+    let bars = r
+        .probes
+        .iter()
+        .map(|p| p.filter(|ms| rtt_text(*ms).is_some()))
+        .collect();
+    let sent = r.sent();
+    let received = r.received();
+    let summary = if sent == 0 {
+        "Rayfish sent no probes.".to_owned()
+    } else if received == 0 {
+        format!("No reply to any of the {sent} probes.")
+    } else {
+        let stats = r
+            .rtt_stats()
+            .map(|(min, avg, max)| {
+                format!(
+                    "; round trip min {}, avg {}, max {}",
+                    time(min),
+                    time(avg),
+                    time(max)
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "{received} of {sent} probes answered ({}% lost){stats}.",
+            r.loss_percent()
+        )
+    };
+    let network = clean_name(&r.network);
+    let via = if network.is_empty() {
+        conn_label(Some(r.conn)).to_owned()
+    } else {
+        format!("{} on {network}", conn_label(Some(r.conn)))
+    };
+    PingView {
+        running: false,
+        button: "Ping".to_owned(),
+        summary,
+        via: (sent > 0).then_some(via),
+        lines,
+        bars,
+    }
+}
+
+/// The text shown when the Rayfish request did not end within
+/// [`ping_limit`] (nest-app's own deadline on top of the client's).
+pub fn ping_timed_out() -> String {
+    format!("Rayfish did not answer within {} s", limit_secs())
+}
+
+/// [`ping_limit`] in whole seconds, rounded up.
+fn limit_secs() -> u128 {
+    ping_limit().as_millis().div_ceil(1000)
+}
+
+/// A Rayfish error as one clean line (for [`Pings::finish`]).
+pub fn ping_error(e: &nest_core::NestError) -> String {
+    clean_message(&e.to_string())
+}
+
+#[cfg(test)]
+mod tests;

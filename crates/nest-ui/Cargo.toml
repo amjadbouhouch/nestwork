@@ -20,3 +20,4 @@ tempfile.workspace = true      # S-M3: install script tests (fake root dirs)
 nest-testkit.workspace = true  # S-M3: fake Rayfish for the Status probe
 tokio.workspace = true         # S-M3: runtime for the probe test
 tracing.workspace = true       # S-M6/S-M7: tests/join_logs.rs and tests/invite_logs.rs capture tracing output
+rmp-serde.workspace = true     # M-R2: the main window's push shape (field names, tags) in view/main_window/tests.rs

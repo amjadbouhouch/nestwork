@@ -114,7 +114,7 @@ pub fn menu_target(kind: OpenKind) -> MenuTarget {
         OpenKind::JoinNetwork => MenuTarget::Window(Entry::Join),
         OpenKind::OpenRayfishApp => MenuTarget::OpenRayfishApp,
         OpenKind::RestartEngine => MenuTarget::RestartEngine,
-        OpenKind::Approvals | OpenKind::AddDevice => MenuTarget::Other,
+        OpenKind::Main | OpenKind::Approvals | OpenKind::AddDevice => MenuTarget::Other,
     }
 }
 

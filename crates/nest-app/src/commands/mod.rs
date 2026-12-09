@@ -8,6 +8,7 @@
 
 pub mod approvals;
 pub mod invite;
+pub mod main_window;
 pub mod setup;
 
 /// The invoke handler with every app command.
@@ -31,5 +32,9 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         approvals::approvals_load,
         approvals::approvals_decide_request,
         approvals::approvals_decide_engine,
+        main_window::main_subscribe,
+        main_window::main_ping,
+        main_window::main_copy,
+        main_window::main_add_device,
     ]
 }
