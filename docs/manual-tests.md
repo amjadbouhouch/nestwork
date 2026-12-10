@@ -734,7 +734,7 @@ Install the app there by app-install.md (copy the bundle: section 6 of that file
   **Create invite** for `home`; **Copy**.
   Do on `fresh`: **Join a network…**.
   Expect: the Nestwork window on its `Add a device` page (no other window) with
-  `This Mac is not on a network yet. Paste an invite code from a device that coordinates a network to join it, or create a new network that this Mac coordinates.`,
+  `This Mac is not on a network yet.` (no (i) button),
   `Checking Rayfish…`, then the tabs `Join with a code` (selected) and `Create a network`.
   Do: paste the code with a space in the middle and a line break at the end, **Join**.
   Expect: the field empties at once; `Joining… (this can take up to 30 seconds)`; then `All set`,
@@ -767,11 +767,23 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
 - [ ] **19.19 Create.**
   Do: **Add a device…**; the `Network` picker lists only networks this Mac coordinates; network
   `home`, name empty, **Create invite**.
-  Expect: the code, `Invite code: shown only while this page is open. …` above it, and
-  `Network “home” · single use · expires in 24 hours`. No QR yet. Under `Invites on this network`
-  the invite with `shown above`. With a name `box`: the line ends in `· joins as “box”`.
+  Expect: the code with `Expires in 24 hours` under it (no hint line above it). No QR yet. Under
+  `Unused invites` the invite with `shown above` and **Revoke**. With a name `box`: the line ends
+  in `· joins as “box”`, and the row says `for “box”`.
   Do: **Create invite** again. Expect: a new code replaces the first; the first invite is still
   listed, without `shown above`, with **Revoke**.
+  Do: click the (i) next to `Create an invite, then enter its code on the new device.`, then press
+  Esc. Expect: `On the new device, choose Join a network… in Nestwork's menu and paste the code, or run “nestwork join” there. A code works once and expires in 24 hours. Share it only with the person setting up that device; it shows only while this page is open.`
+  appears under the line, and goes away on Esc or a second click (Tab reaches the (i) with a
+  visible focus ring).
+- [ ] **19.19a Only unused invites (M-R7).**
+  Setup: on `home`, besides an unused invite, one used (19.16), one revoked (19.23) and one
+  expired (`ray invite create --expires 1m`, wait 2 minutes); `nestwork invite list home` lists
+  all of them.
+  Do: open `Add a device`.
+  Expect: under `Unused invites` only the unused ones, newest first, each with **Revoke**; no
+  `Used`, `Revoked` or `Expired` row. With no unused invite (revoke them all): no `Unused
+  invites` heading at all.
 - [ ] **19.20 QR.**
   Do: **Show QR code**; scan it with a phone camera.
   Expect: button `Hide QR code`; the phone shows exactly the code text from the window.
@@ -779,7 +791,7 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   Setup: a clipboard history app (Maccy, Raycast clipboard history, Paste, …) running;
   `nestwork clip auto on`; note `nestwork clip status` `Sent:`.
   Do: **Copy**.
-  Expect: `Copied. Clipboard history apps are asked to skip it, and Nestwork does not share it.`
+  Expect: `Copied.`
   `pbpaste` gives the code. The history app does not list it. After 2 s, `nestwork clip status`
   `Sent:` is unchanged and `linux`'s clipboard did not change. `nestwork clip auto off` afterwards.
 - [ ] **19.22 Leaving the page or closing the window drops the code.**
@@ -787,8 +799,8 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   then open Nestwork.app again from Finder. Expect: each time the window comes to the front,
   still on `Add a device`, and the code stays (the page was already shown).
   Do: click `Devices` in the sidebar, then `Add a device`.
-  Expect: no code and no QR on screen; under `Invites on this network` the invite with
-  `Not used yet`, `expires in …` and a **Revoke** button (no `shown above` tag).
+  Expect: no code and no QR on screen; under `Unused invites` the invite with
+  `expires in …` and a **Revoke** button (no `shown above` tag).
   Do: create a code, close the window, then **Add a device…** again. Expect: the same.
   Do: create a code, then reload the page (right-click in the window → **Reload**, where the
   webview offers it). Expect: no code and no QR; the invite listed without `shown above`. Rust
@@ -798,7 +810,7 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   `grep -r <first 6 characters of the code> ~/Library/Logs/Nestwork` finds nothing.
 - [ ] **19.23 Revoke.**
   Do: **Revoke** on that row.
-  Expect: `Invite revoked; its code no longer works.`; the row shows `Revoked`, no button. Joining
+  Expect: `Invite revoked.`; the row leaves the list (the heading too when it was the last). Joining
   with that code (19.16 steps) fails. Revoke on the current invite (**Revoke** next to the code) works the same.
 - [ ] **19.24 Not a coordinator.**
   Do on `fresh` (after 19.16 it is a member of `mac`'s `home`, not a coordinator): **Add a device…**.
@@ -873,26 +885,31 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   `Not checked` once Rayfish marks it idle). `ray up` on `linux` brings `Connected` back.
   An idle device shows `Checking…` when the window opens or comes back to the front (click another
   app, then the window), as when the menu opens: at most once a minute per device.
-  A device can show `Not checked` next to a finished ping result in its `PING` section: the
+  A device can show `Not checked` next to a finished ping result beside its **Ping** button: the
   window's Ping does not change the state word (same word as the menu).
 - [ ] **19.34 Detail, Copy, Ping.**
-  Do: click `linux`. Expect: `ADDRESSES` with `Name` (`linux.home.ray`, only when the menu shows it)
-  and `IPv6`, each with **Copy**; `LINK` with the menu's link line; `PING` with
-  `Asks Rayfish to send 5 probes to this device, 0.5 s apart, and shows the round trip of each reply.`;
-  `NETWORKS` with `home` and `Rayfish id` (10 hex).
-  Do: each **Copy**, then `pbpaste`. Expect: `Copied` for a moment; `pbpaste` prints exactly that
-  name / address. Do: **Ping**, then click it again at once. Expect: the button reads `Pinging…` and
-  stays disabled; `Waiting for Rayfish's answer (at most 28 s)…`; then a bar per probe,
-  `Probe 1: … ms` … `Probe 5: …`, `5 of 5 probes answered (0% lost); round trip min …, avg …, max ….`
-  and `Direct link on home` (or `Relayed link on home`); `nestwork ping linux -c 5` gives similar
-  times; the double click gave one result, not two. With `linux` down: `No reply to any of the
-  5 probes.` or `The ping did not finish: …`. Select `This Mac`: no `LINK`, no `PING`.
+  Do: click `linux`. Expect (M-R7): its name, dot and state word; the buttons **Ping** and
+  **Copy name** (each with an icon; **Copy name** only when the menu shows a `.ray` name) and no
+  hint text; a closed `Details`. Do: open `Details`. Expect: `ADDRESSES` with `Name`
+  (`linux.home.ray`) and `IPv6`, each with **Copy**; `LINK` with the menu's link line; `NETWORKS`
+  with `home` and `Rayfish id` (10 hex). Select another device: `Details` stays open; it stays so
+  until the window closes.
+  Do: **Copy name**, then each **Copy**, then `pbpaste` after each. Expect: `Copied` for a moment;
+  `pbpaste` prints exactly that name / address. Do: **Ping**, then click it again at once.
+  Expect: the button reads `Pinging…` and stays disabled; then one result beside it, the average
+  round trip (`9 ms`; with lost probes `9 ms · 1 of 5 lost`) and a closed `Ping details`. Open it:
+  a bar per probe, `Probe 1: … ms` … `Probe 5: …`,
+  `5 of 5 probes answered (0% lost); round trip min …, avg …, max ….` and `Direct link on home`
+  (or `Relayed link on home`); `nestwork ping linux -c 5` gives similar times; the double click
+  gave one result, not two. With `linux` down: `No reply` in red (its `Ping details` say
+  `No reply to any of the 5 probes.`) or `The ping did not finish: …` in red. Select `This Mac`:
+  **Copy name** only, no **Ping**; its `Details` have no `LINK`.
   With five or more devices: click **Ping** on five of them within 2 s (a ping of 5 probes 0.5 s
   apart lasts about 2.5 s). Expect: four show `Pinging…`; the fifth says
   `4 pings are already running in this window. Try again when one ends.` and its button works again.
 - [ ] **19.35 Add a device.**
   Do: menu **Add a device…**. Expect: the Nestwork window on `Add a device` with the text
-  `Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked.`
+  `Create an invite, then enter its code on the new device.` and an (i) button
   and the invite part (19.19); no other window opens. On `fresh` with no network, the menu's
   **Join a network…** opens the same page with the join part (19.16).
 - [ ] **19.35a Connected switch in the window (M-R4).**
@@ -1338,7 +1355,7 @@ above.
   Expect: one window titled `Nestwork`, as 19.32: sidebar `Devices` / `Files` / `Add a device`, a
   switch, on, and `Connected`; first this PC's row with `This PC`; then `DEVICES ON HOME` with each device's
   dot and the same state word as its menu row. No `This Mac` and no `Mac` anywhere in the window.
-  Select the `This PC` row: `ADDRESSES` and `NETWORKS`, no `LINK`, no `PING`.
+  Select the `This PC` row: **Copy name**, no **Ping**; under `Details` `ADDRESSES` and `NETWORKS`, no `LINK`.
 - [ ] **22.18 Refocus, one window.**
   Do: cover the window with Notepad, then choose **Open Nestwork…** again (and, in a network with
   more than three devices, the `Open Nestwork…` at the end of `All devices (N)`).
@@ -1348,27 +1365,27 @@ above.
   the menu opens: at most once a minute per device. Close it with the X: the tray icon stays and
   the app keeps running (Task Manager: `nestwork-app.exe` still there).
 - [ ] **22.19 Copy.**
-  Do: select another device; each **Copy** in `ADDRESSES`; after each, paste into Notepad.
+  Do: select another device; **Copy name**, then open `Details` and each **Copy** in `ADDRESSES`;
+  after each, paste into Notepad.
   Expect: `Copied` for a moment; Notepad gets exactly that `.ray` name / IPv6 address, the text
   the window shows. (These are plain copies, like the menu's `Copy name`: with clipboard history
   on, Win+V lists them.)
 - [ ] **22.20 Ping.**
   Do: **Ping** on a connected device, then click it again at once.
-  Expect, as 19.34: `Pinging…`, disabled; `Waiting for Rayfish's answer (at most 28 s)…`; then a
-  bar per probe, `Probe 1: … ms` … `Probe 5: …`,
+  Expect, as 19.34: `Pinging…`, disabled; then one result beside the button (`9 ms`); under
+  `Ping details` a bar per probe, `Probe 1: … ms` … `Probe 5: …`,
   `5 of 5 probes answered (0% lost); round trip min …, avg …, max ….` and `Direct link on home`
   (or `Relayed link on home`); one result for the double click. `nestwork.exe ping <name> -c 5`
-  gives similar times. With that device's Rayfish down: `No reply to any of the 5 probes.` or
-  `The ping did not finish: …`.
+  gives similar times. With that device's Rayfish down: `No reply` or
+  `The ping did not finish: …`, in red.
 - [ ] **22.21 Add page.**
   Do: menu **Add a device…** (window closed, then again with it open on `Devices`).
   Expect: the window opens (or comes to the front) on its `Add a device` page with
-  `Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked.`
+  `Create an invite, then enter its code on the new device.` and an (i) button
   and the invite part: create, **Show QR code**, **Copy** (Notepad gets the code; Win+V does not
   list it), **Revoke**, as 19.19-19.23; `Devices` then `Add a device` again drops the code (19.22).
   On a PC on no network:
-  `This PC is not on a network yet. Paste an invite code from a device that coordinates a network
-  to join it, or create a new network that this PC coordinates.` with `Join with a code` and
+  `This PC is not on a network yet.` with `Join with a code` and
   `Create a network`; joining with a code from `mac` works as 19.16.
 - [ ] **22.21a Connected switch in the window (M-R4).**
   Do: click the switch at the bottom of the window's sidebar; then the menu's
