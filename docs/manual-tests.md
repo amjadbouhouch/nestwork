@@ -1074,7 +1074,7 @@ Require approval off on `mac` (`nestwork files approval off`; the default). The 
   and `~/picked/…`) within ~3 s of `nestwork files` listing the transfer `done`; the second
   accept prints `Rayfish took file <id> and is still receiving it into /Users/<you>/picked; …`.
   With the engine stopped, the same accept adds `It is not marked as downloaded when it arrives:
-  the Nestwork engine is not running.` Set approval off again; delete the files after.
+  the Nestwork engine does not answer.` Set approval off again; delete the files after.
 
 ### Dock (`mac`; M-R3)
 

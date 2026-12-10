@@ -80,7 +80,9 @@ stops waiting (30 s), whether the engine, the app or `nestwork files accept` acc
 by the engine within 3 s of Rayfish listing it done, in the folder that accept named (not while no
 engine runs; then the app and the CLI say so). Files Rayfish saves on its own
 (`ray files auto-accept`) or that `ray files accept` saves are not marked. A file that could not be
-marked shows `Not marked as downloaded`. Received files are never opened or run by Nestwork.
+marked shows `Not marked as downloaded`; a receive the engine loses sight of (Rayfish restarted
+it, or the engine restarted while it ran) is only counted in the engine's log, so check such a
+file by hand. Received files are never opened or run by Nestwork.
 Sending needs Rayfish operator rights, like `ray send`; on Windows Rayfish takes files up to
 4 GiB.
 

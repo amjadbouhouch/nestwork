@@ -246,7 +246,7 @@ pub fn render_accepted(id: u64, into: &str, accepted: &Accepted, followed: Optio
     }
     if followed == Some(false) && cfg!(any(target_os = "macos", windows)) {
         out.push_str(
-            "It is not marked as downloaded when it arrives: the Nestwork engine is not running.\n",
+            "It is not marked as downloaded when it arrives: the Nestwork engine does not answer.\n",
         );
     }
     out
