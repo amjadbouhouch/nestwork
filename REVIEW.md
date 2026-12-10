@@ -39,7 +39,7 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `crates/nest-app/capabilities/**` | what each window may call |
 | `android/rust/Cargo.toml`, `android/rust/Cargo.lock` | Android supply chain: `ray-mobile` git tag (must equal `ray-proto`'s), UniFFI; the Rayfish core runs inside the app |
 | `android/app/build.gradle.kts` | Android dependencies (exact versions), signing, minify, what goes into the APK |
-| `android/app/src/main/AndroidManifest.xml` | permissions and exported components (only launcher, VpnService, tile; each behind its system permission) |
+| `android/app/src/main/AndroidManifest.xml` | permissions and exported components (only the launcher and the tile, behind BIND_QUICK_SETTINGS_TILE; the VpnService not exported, behind BIND_VPN_SERVICE) |
 | `android/app/src/main/java/dev/nestwork/android/vpn/**` | the VPN tunnel: routes, DNS, which apps go through it; foreground service lifecycle |
 | `.github/workflows/**` | CI and release jobs: token permissions, what gets built and published |
 | `scripts/release.sh` | makes release tags; checks version and CHANGELOG before a release |

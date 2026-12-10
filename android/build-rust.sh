@@ -13,7 +13,7 @@ abis="${NEST_ANDROID_ABIS:-arm64-v8a}"
 profile="${NEST_ANDROID_PROFILE:-android-dev}"
 sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
 if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
-  ndk="$(ls -d "$sdk"/ndk/27.* 2>/dev/null | sort -V | tail -1 || true)"
+  ndk="$(find "$sdk/ndk" -mindepth 1 -maxdepth 1 -name '27.*' 2>/dev/null | sort -V | tail -1 || true)"
   [[ -n "$ndk" ]] || { echo "build-rust.sh: no NDK 27 under $sdk/ndk; set ANDROID_NDK_HOME" >&2; exit 1; }
   export ANDROID_NDK_HOME="$ndk"
 fi

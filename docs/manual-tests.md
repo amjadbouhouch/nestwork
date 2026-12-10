@@ -1421,12 +1421,36 @@ assembleDebug`; install: `adb install -r android/app/build/outputs/apk/debug/app
 (or the `nestwork-android-debug` artifact of the `android` CI job). The debug app is
 `Nestwork` with id `dev.nestwork.android.dev`; it installs beside the Tailscale and Rayfish apps.
 
-- **23.1 First start (A0).** Do: open Nestwork. Expect: `Starting…` for a moment, then
-  `Not on a network`, `This phone has not joined a network yet.` and this phone's mesh address
-  (it starts with `2` or `3`, in `200::/7`). No crash; the screen stays responsive while it starts.
-- **23.2 Same identity (A0).** Do: rotate the phone, then swipe Nestwork away and open it again.
+- **23.1 First connect (A1).** Do: open Nestwork. Expect: `Not connected`, `Connect to reach
+  your other devices.` and **Connect**. Tap **Connect**. Expect (Android 13+, first time only):
+  the notification question; either answer goes on. Expect: Android's `Connection request` for
+  a VPN; tap **OK**. Expect: the switch on, `Connected`, a key icon in the status bar, and
+  `Join a network` with this phone's mesh address (it starts with `2` or `3`, in `200::/7`).
+  With Tailscale connected before: Tailscale shows disconnected (one VPN at a time).
+- **23.2 VPN refused (A1).** Do: disconnect, then in Settings > Network > VPN remove Nestwork's
+  permission if listed, open Nestwork, **Connect**, then **Cancel** in `Connection request`.
+  Expect: `Not connected` and `Nestwork needs your OK to set up a VPN before it can connect.`
+- **23.3 Internet still works (A1).** Connected, on Wi-Fi and then on mobile data: open a web
+  page and a video app. Expect: both work as before.
+- **23.4 Join (A1).** Do: on `mac`, Nestwork window > `Add a device`, make an invite code, copy it
+  to the phone (e.g. a note), paste it under `Invite code`, **Join**. Expect: the network's name,
+  `Connected`, `<phone name> (this device)` and the other devices with a green dot when online.
+  A used or wrong code: a red reason under the button, nothing else changes.
+- **23.5 Reach a device (A1).** Connected and joined: in a browser on the phone open
+  `http://<mac name>.ray:<port>` of a service on `mac` (e.g. `python3 -m http.server 8000`).
+  Expect: the page. Also by the mesh address `http://[<mac IPv6>]:8000`.
+- **23.6 Notification (A1).** Expect while connected: one silent `Connected` notification with
+  **Disconnect**. Tap **Disconnect**. Expect: the VPN key icon goes, the notification becomes
+  `Not connected` with **Connect** (swipe it away to hide it); tap **Connect**: `Connected` again
+  without opening the app.
+- **23.7 Quick settings tile (A1).** Do: edit quick settings, add `Nestwork`. Tap it. Expect: it
+  turns the connection off and on; its subtitle says `Connected` / `Not connected`. With the VPN
+  permission removed (23.2), a tap opens Nestwork, which asks for it.
+- **23.8 Same identity (A0).** Do: rotate the phone, then swipe Nestwork away and open it again.
   Expect: the same address both times.
-- **23.3 No network at all (A0).** Do: airplane mode on, swipe Nestwork away, open it. Expect:
-  `Not on a network` with the address (Rayfish starts without a network), or `Could not start`
-  with a reason and **Retry**; never a hang on `Starting…` longer than 50 s. Airplane mode off,
-  **Retry** (if shown). Expect: the address.
+- **23.9 Network change (A1).** Connected: switch Wi-Fi off and on, then airplane mode on and off.
+  Expect: within about 30 s the devices answer again (23.5 works), with no reconnect by hand.
+- **23.10 App killed (A1).** Connected: in Settings > Apps > Nestwork, **Force stop**. Expect:
+  the VPN key icon goes; opening Nestwork shows `Not connected`. Android does not restart it on
+  its own; for that, turn on Settings > Network > VPN > Nestwork > **Always-on VPN**, and repeat:
+  Android reconnects Nestwork by itself.

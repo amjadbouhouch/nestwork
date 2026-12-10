@@ -92,13 +92,18 @@ Must work: first start with an empty files dir; a second `start()` (rotate the s
 check fails when the tags differ.
 
 ### A1 — Connect
-VpnService (tunnel `/128`, route `200::/7`, magic DNS `200::53`, search `ray`, app itself
+VpnService, not exported (tunnel `/128`, route `200::/7`, magic DNS `200::53`, search `ray`, app itself
 excluded), VPN consent, foreground notification with Connect/Disconnect action, quick
 settings tile, Join a network by code, Not connected screen, network change →
 `network_changed()`.
 Must work: consent denied; another VPN holds the slot (establish() null); revoke by the
 system or another VPN; connect twice; disconnect while connecting; app killed while
 connected; no network at all; bad or used invite code; airplane mode toggle.
+Found while building: Android does not restart a VPN service whose process was killed
+(START_STICKY is not honoured for it on Android 15, emulator); the system's Always-on VPN
+setting is the supported way to keep it up, and it starts the service with the
+`android.net.VpnService` action, which connects. Disconnect uses `Node.stop()` (the phone
+goes offline, like Tailscale's), not `down()` (standby).
 
 ### A2 — Devices
 Device list (pinned first, then by name; online dot; `name.ray` and mesh IPv6), search,

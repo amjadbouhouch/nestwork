@@ -62,7 +62,8 @@ private fun Device.toRow() = DeviceRow(key = nodeId, name = displayName(this), i
 
 /**
  * Start Rayfish, then show a fresh status every [pollMs] while collected. A failed start or
- * status shows [HomeState.Failed] and waits for [retry]. Exceptions are turned into messages
+ * status (or a native library that does not load) shows [HomeState.Failed] and waits for
+ * [retry]. Errors are turned into messages
  * by [describe]; cancellation is never caught.
  */
 fun homeFlow(
@@ -85,6 +86,9 @@ fun homeFlow(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            e
+        } catch (e: LinkageError) {
+            // UnsatisfiedLinkError: the native library is missing or broken. Show it, don't crash.
             e
         }
         emit(HomeState.Failed(describe(error)))

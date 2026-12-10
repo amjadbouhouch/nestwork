@@ -125,4 +125,21 @@ class HomeStateTest {
         assertEquals(HomeState.NoNetwork("200::3"), seen.last())
         job.cancel()
     }
+
+    @Test
+    fun missingNativeLibraryShowsFailedNotCrash() = runTest {
+        val seen = mutableListOf<HomeState>()
+        val job = launch {
+            homeFlow(
+                start = { throw UnsatisfiedLinkError("dlopen failed") },
+                status = { Snapshot("", emptyList()) },
+                retry = MutableSharedFlow(),
+                describe = { if (it is UnsatisfiedLinkError) "no lib" else "?" },
+                pollMs = 1_000,
+            ).toList(seen)
+        }
+        runCurrent()
+        assertEquals(listOf<HomeState>(HomeState.Failed("no lib")), seen)
+        job.cancel()
+    }
 }

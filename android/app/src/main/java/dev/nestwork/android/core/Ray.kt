@@ -58,4 +58,10 @@ object Ray {
 
     /** Longer than ray-mobile's own start limit, so its error (not ours) reaches the screen. */
     const val START_TIMEOUT_MS = 50_000L
+
+    /** Longer than ray-mobile's own shutdown limit for `stop()`. */
+    const val STOP_TIMEOUT_MS = 20_000L
+
+    /** `join` waits on the network: the coordinator's answer. */
+    const val JOIN_TIMEOUT_MS = 60_000L
 }
