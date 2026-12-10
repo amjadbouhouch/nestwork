@@ -8,7 +8,7 @@
 //!
 //! `FirewallAdd { in, allow, tcp, port 47318, peer: any, network: <name> }`,
 //! shown by `FirewallShow` as `in allow tcp 47318 any <name>`, added locally
-//! ([`is_rule`]).
+//! ([`is_rule_shape`]).
 //!
 //! One rule per network rather than one on every network
 //! (`network: None`): a deny rule the user made for one network
@@ -76,16 +76,12 @@ pub const ERROR_PAUSE: Duration = Duration::from_secs(5 * 60);
 /// run.
 pub const MAX_READDS: u32 = 1;
 
-/// `rule` is the OS answer's rule for `network`, exactly as
-/// [`RayAdmin::allow_device_os_port`] sends it: inbound, allow, TCP, port
-/// [`PORT`] alone, any peer, scoped to `network`, added locally. Never true
-/// for network `any`.
-pub fn is_rule(rule: &FirewallRule, network: &str) -> bool {
-    network != RESERVED_NETWORK_NAME && rule.network == network && is_rule_shape(rule)
-}
-
-/// `rule` is the OS answer's rule for whichever network it names
-/// ([`is_rule`] with its own network). Listings of user shares leave it out.
+/// `rule` is the OS answer's rule, exactly as
+/// [`RayAdmin::allow_device_os_port`] sends it, for whichever network it
+/// names: inbound, allow, TCP, port [`PORT`] alone, any peer, scoped to one
+/// named network (never `any`), added locally. It lets in TCP [`PORT`] only
+/// (Nestwork's system answer); `close` names it apart from what still lets
+/// machines in.
 pub fn is_rule_shape(rule: &FirewallRule) -> bool {
     rule.network != RESERVED_NETWORK_NAME
         && rule.suggested_by.is_none()
@@ -106,9 +102,11 @@ fn same_selector(rule: &FirewallRule, network: &str) -> bool {
         && rule.network == network
 }
 
-/// The port is let in on `network` by the rule's own selector: this rule
-/// ([`is_rule`]), or the same allow rule suggested by the network (which
-/// `FirewallAdd` would delete, rf:src/daemon/mesh/firewall.rs:97-98).
+/// An allow rule with the rule's own selector for `network` (inbound, TCP,
+/// port [`PORT`] alone, any peer, scoped to `network`), of any origin: this
+/// rule ([`is_rule_shape`]), or the same rule added by hand or suggested by a
+/// network. `FirewallAdd` would replace it
+/// (rf:src/daemon/mesh/firewall.rs:97-98), so none is added.
 pub fn present(list: &FirewallList, network: &str) -> bool {
     list.rules
         .iter()
@@ -134,17 +132,17 @@ pub fn denied(list: &FirewallList, network: &str, machines: &[Machine]) -> bool 
 
 /// The networks that should have the rule: every joined network while
 /// Rayfish is up, but not `any` nor a name Rayfish would refuse. Empty on
-/// standby or without a reading.
-pub fn wanted(overview: Option<&Overview>) -> Vec<String> {
-    match overview {
-        Some(o) if o.active => o
-            .networks
-            .iter()
-            .map(|n| n.name.clone())
-            .filter(|n| n != RESERVED_NETWORK_NAME && check_ray_label("network name", n).is_ok())
-            .collect(),
-        _ => Vec::new(),
+/// standby.
+pub fn wanted(overview: &Overview) -> Vec<String> {
+    if !overview.active {
+        return Vec::new();
     }
+    overview
+        .networks
+        .iter()
+        .map(|n| n.name.clone())
+        .filter(|n| n != RESERVED_NETWORK_NAME && check_ray_label("network name", n).is_ok())
+        .collect()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -216,17 +214,17 @@ impl RuleKeeper {
         }
         if denied_any && !self.logged_denied {
             self.logged_denied = true;
-            log_line(
-                "a deny rule may stop port 47318 on a network, so no allow rule is added there \
-                 (not logged again until the engine restarts)",
-            );
+            log_line(&format!(
+                "a deny rule may stop TCP port {PORT} for machines on a network, so no allow \
+                 rule is added there (not logged again until the engine restarts)"
+            ));
         }
         if gave_up_now && !self.logged_gave_up {
             self.logged_gave_up = true;
-            log_line(
-                "the firewall rule for port 47318 was removed again on a network; it is left \
-                 out there until the engine restarts",
-            );
+            log_line(&format!(
+                "the firewall rule for TCP port {PORT} was removed again on a network; it is \
+                 left out there until the engine restarts"
+            ));
         }
         out
     }
@@ -248,21 +246,15 @@ impl RuleKeeper {
 
     /// Adding the rule to `network` failed with `error`.
     pub fn failed(&mut self, network: &str, error: &NestError, now: Instant) {
-        let refused = matches!(
-            error,
-            NestError::RayPermission { .. }
-                | NestError::RaySocketUntrusted { .. }
-                | NestError::RayManagedByApp
-        );
-        if refused {
+        if let Some(why) = refusal(error) {
             self.refused_until = Some(now + REFUSED_PAUSE);
             if !self.logged_refused {
                 self.logged_refused = true;
-                log_line(
-                    "Rayfish refused the firewall rule for port 47318 (operator rights are \
-                     needed: sudo ray set-operator <user>); tried again every 30 minutes, not \
-                     logged again until the engine restarts",
-                );
+                log_line(&format!(
+                    "the firewall rule for TCP port {PORT} was not added: {why}. Tried again \
+                     every {} minutes; not logged again until the engine restarts",
+                    minutes(REFUSED_PAUSE)
+                ));
             } else {
                 tracing::debug!("device OS: firewall rule refused again");
             }
@@ -272,9 +264,10 @@ impl RuleKeeper {
         if !self.logged_error {
             self.logged_error = true;
             log_line(&format!(
-                "adding the firewall rule for port 47318 failed ({}); tried again in 5 \
+                "adding the firewall rule for TCP port {PORT} failed ({}); tried again in {} \
                  minutes (not logged again until the engine restarts)",
-                error_kind(error)
+                error_kind(error),
+                minutes(ERROR_PAUSE)
             ));
         } else {
             tracing::debug!(
@@ -293,6 +286,28 @@ impl RuleKeeper {
 fn log_line(text: &str) {
     tracing::info!("device OS: {text}");
     eprintln!("nestwork engine: device OS: {text}");
+}
+
+/// Why no change can be sent for a while, for the errors that stop every
+/// change, not one network's: Rayfish refused it (its permission text has
+/// Nestwork's fix for this daemon mode: operator rights, or the macOS
+/// Rayfish app's user), or the daemon socket failed Nestwork's owner check
+/// (nothing was sent). `None` for any other error.
+fn refusal(e: &NestError) -> Option<String> {
+    match e {
+        NestError::RayPermission { hint } => {
+            Some(format!("Rayfish refused it (permission denied). {hint}"))
+        }
+        NestError::RaySocketUntrusted { reason, .. } => Some(format!(
+            "the Rayfish socket failed Nestwork's owner check ({reason}), so nothing was sent"
+        )),
+        _ => None,
+    }
+}
+
+/// Whole minutes of `d`, for log lines.
+fn minutes(d: Duration) -> u64 {
+    d.as_secs() / 60
 }
 
 /// A short name of the error's kind for logs (no text from Rayfish).
@@ -319,7 +334,7 @@ pub async fn check(
     let Some(overview) = overview else {
         return Vec::new();
     };
-    let wanted = wanted(Some(overview));
+    let wanted = wanted(overview);
     if wanted.is_empty() {
         return Vec::new();
     }
@@ -348,8 +363,8 @@ pub async fn check(
     }
     if !done.is_empty() {
         log_line(&format!(
-            "firewall rule for port 47318 added on {} network(s), so your other devices can \
-             see this one's system",
+            "firewall rule for TCP port {PORT} added on {} network(s), so your other devices \
+             can see this one's system",
             done.len()
         ));
     }

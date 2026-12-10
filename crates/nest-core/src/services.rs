@@ -32,8 +32,8 @@
 //!   firewalld), read only, and the fixed Windows rule scripts (slice L5).
 //! - [`bridge`]: the Windows engine's IPv4 bridge (NW-60).
 //! - [`device_os`]: the engine's OS answer on the mesh (M-R5); scans leave
-//!   its listener out ([`ScanSkip::skips`]), and [`rules_still_allowing`]
-//!   its firewall rule ([`device_os::rule`], M-R6).
+//!   its listener out ([`ScanSkip::skips`]); its firewall rule
+//!   ([`device_os::rule`], M-R6) lets in TCP 47318 only.
 
 pub mod bridge;
 pub mod device_os;
@@ -1170,9 +1170,10 @@ pub fn blocking_denies(
 ///
 /// Left out, like `unshare` leaves out what is not TCP to its port: rules for
 /// ICMP only (the seeded `allow in icmp`, rf:src/firewall.rs:294-317), which
-/// let pings in but no service, and the OS answer's rule
-/// ([`device_os::rule::is_rule_shape`], M-R6), which lets in Nestwork's
-/// one-word answer only. Rules are first-match: a deny-all
+/// let pings in but no service. The OS answer's rule
+/// ([`device_os::rule::is_rule_shape`], M-R6) is listed: it lets in TCP
+/// 47318 (Nestwork's system answer), also after the engine stopped; `close`
+/// names it apart. Rules are first-match: a deny-all
 /// ([`Access::Closed`] shape, every protocol and port, any peer) on
 /// `network` or `any` ends the search, unless it is on `any` and this
 /// machine has a network named `any` (then it may cover only that one).
@@ -1199,11 +1200,7 @@ pub fn rules_still_allowing(
             }
             continue;
         }
-        // The OS answer's own rule (M-R6) opens no service: Nestwork's.
-        if rule.action == "allow"
-            && rule.protocol != "icmp"
-            && !device_os::rule::is_rule_shape(rule)
-        {
+        if rule.action == "allow" && rule.protocol != "icmp" {
             out.push(rule.clone());
         }
     }

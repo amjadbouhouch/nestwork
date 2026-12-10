@@ -236,7 +236,7 @@ async fn a_rule_the_user_deletes_is_readded_once_then_left_alone() {
         let r = list
             .rules
             .iter()
-            .find(|r| rule::is_rule(r, "home"))
+            .find(|r| rule::is_rule_shape(r) && r.network == "home")
             .unwrap();
         a.firewall_remove(r).await.unwrap();
     };
@@ -276,7 +276,7 @@ async fn a_deny_rule_for_the_port_is_never_overridden() {
 }
 
 #[tokio::test]
-async fn close_neither_removes_nor_lists_the_rule() {
+async fn close_leaves_the_rule_and_lists_it_as_letting_in_47318() {
     let ray = fake(true);
     ray.add_rule(our_rule("home"));
     let a = admin(&ray);
@@ -288,7 +288,14 @@ async fn close_neither_removes_nor_lists_the_rule() {
     assert_eq!(closed.removed.len(), 1);
     assert!(services::is_open_rule(&closed.removed[0], "home"));
     let after = closed.after.unwrap();
-    assert!(after.allowed.is_empty(), "{:?}", after.allowed);
+    // It still lets machines in (TCP 47318 only), so it is listed; the CLI
+    // names it apart (cmd/close.rs) rather than failing.
+    assert_eq!(after.allowed.len(), 1, "{:?}", after.allowed);
+    assert!(
+        rule::is_rule_shape(&after.allowed[0]),
+        "{:?}",
+        after.allowed
+    );
     assert_eq!(tcp_rules(&ray), [shown("home")]);
 }
 

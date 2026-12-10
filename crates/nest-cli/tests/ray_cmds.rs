@@ -156,7 +156,7 @@ fn status_shows_which_networks_are_open() {
     assert!(text.contains("Left-over open rule for \"gone\""), "{text}");
     assert!(
         text.contains(
-            "System info port (TCP 47318): open to \"work\"; no rule for \"home\", \"lab\" yet."
+            "System info port (TCP 47318): open to \"work\"; no rule for \"home\", \"lab\"."
         ),
         "{text}"
     );

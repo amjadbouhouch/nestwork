@@ -81,11 +81,8 @@ fn not_operator() -> NestError {
 #[test]
 fn the_rule_shape_is_exact() {
     assert_eq!(PORT, 47318);
-    assert!(is_rule(&ours("home"), "home"));
-    assert!(!is_rule(&ours("home"), "work"));
     assert!(is_rule_shape(&ours("home")));
     // Network `any`: cannot be told from every network.
-    assert!(!is_rule(&ours("any"), "any"));
     assert!(!is_rule_shape(&ours("any")));
     let mut suggested = ours("home");
     suggested.suggested_by = Some("home".into());
@@ -109,15 +106,14 @@ fn the_rule_shape_is_exact() {
 #[test]
 fn wanted_is_every_joined_network_while_up() {
     assert_eq!(
-        wanted(Some(&overview(true, &["home", "work"]))),
+        wanted(&overview(true, &["home", "work"])),
         names(&["home", "work"])
     );
-    // Standby, no reading: nothing.
-    assert!(wanted(Some(&overview(false, &["home"]))).is_empty());
-    assert!(wanted(None).is_empty());
+    // Standby: nothing.
+    assert!(wanted(&overview(false, &["home"])).is_empty());
     // `any` and a name Rayfish would refuse are left out.
     assert_eq!(
-        wanted(Some(&overview(true, &["any", "Bad Name", "home"]))),
+        wanted(&overview(true, &["any", "Bad Name", "home"])),
         names(&["home"])
     );
 }
@@ -344,6 +340,44 @@ fn not_operator_pauses_every_change_without_a_loop() {
         now,
     );
     assert!(k.refused(now));
+}
+
+/// Each refusal says its own reason: Rayfish's permission refusal carries
+/// Nestwork's fix for that daemon mode; an untrusted socket names the owner
+/// check (and no operator fix). Other errors are not refusals.
+#[test]
+fn each_refusal_names_its_own_reason() {
+    let perm = refusal(&not_operator()).unwrap();
+    assert!(perm.contains("permission denied"), "{perm}");
+    assert!(perm.contains("sudo ray set-operator <user>"), "{perm}");
+    let app = refusal(&NestError::RayPermission {
+        hint: crate::ray::client::APP_MODE_FIX.into(),
+    })
+    .unwrap();
+    assert!(app.contains("Rayfish app"), "{app}");
+    assert!(!app.contains("set-operator"), "{app}");
+    let socket = refusal(&NestError::RaySocketUntrusted {
+        socket: PathBuf::from("/x"),
+        reason: "is owned by uid 501, not root".into(),
+    })
+    .unwrap();
+    assert!(socket.contains("owner check"), "{socket}");
+    assert!(socket.contains("nothing was sent"), "{socket}");
+    assert!(!socket.contains("operator"), "{socket}");
+    for other in [
+        NestError::RayManagedByApp,
+        NestError::Timeout {
+            op: "firewall add".into(),
+            after: Duration::from_secs(5),
+        },
+        NestError::Ray {
+            message: "x".into(),
+        },
+    ] {
+        assert_eq!(refusal(&other), None, "{other:?}");
+    }
+    assert_eq!(minutes(REFUSED_PAUSE), 30);
+    assert_eq!(minutes(ERROR_PAUSE), 5);
 }
 
 #[test]

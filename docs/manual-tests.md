@@ -1072,8 +1072,13 @@ the `Nestwork-Mesh-In` rule. `home` is closed on both (`nestwork close home`).
   Do: on `mac`, `nestwork share 47318`, `nestwork unshare 47318`, `nestwork unshare 47318 --network
   home`. Expect: each says `port 47318 is Nestwork's own: …`, exit 2, and `ray firewall show` is
   unchanged. Do: `nestwork open home`, then `nestwork close home`. Expect: `close` removes only the
-  open rule, does not list the 47318 rule as still letting machines in, and the 47318 rule is still
-  in `ray firewall show`.
+  open rule, says `Machines on "home" can now reach only Nestwork's system answer (TCP 47318) here
+  (and pings, if allowed).` (with mesh SSH on: `… only mesh SSH and Nestwork's system answer
+  (TCP 47318) …`) and a line `Rule <n> lets in TCP 47318 (Nestwork's system answer: …)`, exits 0,
+  and the 47318 rule is still in `ray firewall show`. Do: on `mac`,
+  `ray firewall add in deny --protocol tcp --port 47318 --network home` after removing the 47318
+  rule. Expect: `nestwork status` says `System info port (TCP 47318): a deny rule closes it on
+  "home".`; remove the deny afterwards.
 - [ ] **19.54 A network joined while the engine runs.**
   Do: on `mac`, join a second network `lab` (invite from another of its machines). Expect: within a
   minute `ray firewall show` lists `in allow tcp 47318 any lab`, and `nestwork status` names both
@@ -1209,7 +1214,9 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
   Do on `win`: `nestwork close home; $LASTEXITCODE`
   Expect: `Closed "home": removed the open rule (it was rule <n>).`, then
   `Machines on "home" can no longer reach any service here (pings may still get through).` (or,
-  with mesh SSH on, `… can now reach only mesh SSH here …` and a mesh SSH line); exit 0.
+  with mesh SSH on, `… can now reach only mesh SSH here …` and a mesh SSH line; with the Nestwork
+  engine's 47318 rule, `… Nestwork's system answer (TCP 47318) …` and a line for that rule);
+  exit 0.
   `nestwork status`: ACCESS `closed`, and the `Closed: "home".` note. `nestwork services`: port
   8000 shows MESH `not shared`. On `mac`, the `curl` of 20.5 gets no answer.
   Do: `nestwork close home` again.

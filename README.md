@@ -64,9 +64,12 @@ list and in its details (an apple for macOS, four panes for Windows, a penguin f
 this one question on its own mesh addresses, TCP port 47318, and asks each device when Rayfish
 shows it connected (at most once a minute per device). Each engine adds a Rayfish firewall rule
 per network that lets that network's machines reach port 47318 and nothing else; this needs
-Rayfish operator rights, which the installer sets up ([docs/lan-access.md](docs/lan-access.md) §4,
-"The system info port rule"). A device shows the plain computer icon and no `System:` line when it
-runs no Nestwork engine or an older one, when its engine could not add the rule (no operator
+Rayfish operator rights. Only the installs that set up Rayfish as administrator give them
+(`install.sh --with-rayfish`, `install.ps1 -WithRayfish`, or the Mac app's Rayfish setup, which asks
+for your password); otherwise run `sudo ray set-operator $USER`, or on Windows
+`ray set-operator <user>` in an Administrator PowerShell ([docs/lan-access.md](docs/lan-access.md)
+§4, "The system info port rule"). A device shows the plain computer icon and no `System:` line
+when it runs no Nestwork engine or an older one, when its engine could not add the rule (no operator
 rights, or a deny rule for the port), when either machine is on standby, when a firewall on that
 device blocks the port, or after any error; Nestwork never guesses it from a name. A device whose
 engine reports another OS shows the plain computer too, with `System: Other`. While a device stays
