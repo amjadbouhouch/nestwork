@@ -354,8 +354,8 @@
       area.append(buttons);
     } else {
       area.append(el('p', 'text', 'Drop files on this window to send them to ' + d.name + '.'));
-      area.append(el('p', 'text', 'They wait on ' + d.name + ' until someone accepts them there, ' +
-        'unless ' + d.name + ' accepts files from this device on its own (ray files auto-accept).'));
+      area.append(el('p', 'text', 'They wait on ' + d.name + ' until someone there opens Nestwork, ' +
+        'goes to Files and clicks Accept (unless ' + d.name + ' accepts files from this device on its own).'));
     }
     box.append(area);
     if (filesError) box.append(el('p', 'error', filesError));

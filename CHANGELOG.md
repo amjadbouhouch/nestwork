@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The Nestwork window's `SEND FILES` texts say how the other device gets the file (open Nestwork there, go to Files, click Accept) instead of naming a Rayfish command, and long lines there break between words.
+
 ## [0.2.4] - 2026-12-10
 
 ### Added

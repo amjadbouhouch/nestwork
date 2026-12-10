@@ -205,7 +205,7 @@ button:disabled { opacity: .5; }
 .drop-names { margin: 8px 0; padding: 0; list-style: none; color: var(--text); word-break: break-all; }
 .drop-buttons { display: flex; gap: 8px; justify-content: center; margin-top: 8px; }
 .send-lines { margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; }
-.send-lines li { padding: 2px 0; word-break: break-all; }
+.send-lines li { padding: 2px 0; overflow-wrap: anywhere; }
 .send-lines .failed { color: var(--danger); }
 
 /* Add a device (M-R4): invite and join flows */
