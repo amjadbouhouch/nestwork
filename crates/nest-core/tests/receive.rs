@@ -165,8 +165,10 @@ async fn two_offers_at_once_and_a_third_waits_for_a_slot() {
     let started = Instant::now();
     let e = start(&ray, TempHome::new().unwrap(), &folder).await;
     until("two accepts", || ray.file_accepts().len() == 2).await;
-    let first: Vec<u64> = ray.file_accepts().iter().map(|x| x.id).collect();
-    assert_eq!(first, [a, b], "oldest first, two at once");
+    // The two accepts run at once, so they reach Rayfish in either order.
+    let mut first: Vec<u64> = ray.file_accepts().iter().map(|x| x.id).collect();
+    first.sort_unstable();
+    assert_eq!(first, [a, b], "the two oldest, at once");
     // While both receive, the third waits.
     tokio::time::sleep(Duration::from_millis(400)).await;
     if started.elapsed() < Duration::from_millis(900) {
