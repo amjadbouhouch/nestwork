@@ -951,8 +951,9 @@ about. On `win2` the same checks are 22.22-22.25.
   Expect: while dragging over the window, a shown `Send files` area is highlighted; on drop
   the window switches to `Devices`. Select `win2`: `SEND FILES` shows `2 files ready to send`, both
   names, **Send to win2** and **Clear**. Click **Send to win2**. Expect: `Sending f1.txt…`, then
-  `f1.txt (9 B) offered to win2; it waits there until someone accepts it, unless win2 accepts
-  files from this device on its own (…)` and
+  `f1.txt (9 B) offered to win2. It waits there: on win2, open Nestwork, go to Files and click
+  Accept. (If win2 accepts files from this device on its own, it is already saved there.)`, with
+  lines broken only between words (a long file name may break inside), and
   `<folder> was not sent: … is not a regular file (folders and devices are not sent)` in red; the
   drop area goes back to `Drop files on this window to send them to win2.` Drop 60 files: the area
   says `10 more files were dropped; Nestwork sends at most 50 at once.` **Clear** drops them

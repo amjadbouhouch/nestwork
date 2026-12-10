@@ -304,11 +304,12 @@ impl FileActions {
                     SendState::Offered { size } => (
                         "sent",
                         format!(
-                            "{} ({}) offered to {}; it waits there until someone accepts it, \
-                             unless {} accepts files from this device on its own \
-                             (`ray files auto-accept`).",
+                            "{} ({}) offered to {}. It waits there: on {}, open Nestwork, \
+                             go to Files and click Accept. (If {} accepts files from this \
+                             device on its own, it is already saved there.)",
                             e.name,
                             format_size(*size),
+                            e.device_name,
                             e.device_name,
                             e.device_name
                         ),
@@ -637,8 +638,9 @@ mod tests {
         let lines = a.send_lines();
         assert_eq!(
             lines[2].text,
-            "a.txt (5 B) offered to desktop; it waits there until someone accepts it, \
-             unless desktop accepts files from this device on its own (`ray files auto-accept`)."
+            "a.txt (5 B) offered to desktop. It waits there: on desktop, open Nestwork, \
+             go to Files and click Accept. (If desktop accepts files from this device on its \
+             own, it is already saved there.)"
         );
         assert_eq!(lines[2].state, "sent");
         assert!(
