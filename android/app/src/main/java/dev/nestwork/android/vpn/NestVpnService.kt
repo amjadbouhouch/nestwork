@@ -17,54 +17,73 @@ import dev.nestwork.android.core.Ray
 import dev.nestwork.android.core.RayFailure
 import java.net.Inet4Address
 import java.net.Inet6Address
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * The VPN: brings Rayfish up on a tunnel and takes it offline again.
  *
  * Not exported: only the system (it holds BIND_VPN_SERVICE) and this app start or bind it.
- * Every Rayfish call goes through [Ray] (one thread, in order), so a Disconnect sent while a
- * Connect runs takes effect right after it. Logs carry no codes, keys or peer names.
+ * Connect, Disconnect and a tunnel rebuild are operations run one at a time under [ops], so a
+ * Disconnect sent while a Connect runs takes effect once that Connect has finished. The service
+ * stops itself only for the latest start command ([stopSelf] with its id), so a Connect queued
+ * behind a Disconnect is never dropped. Logs carry no codes, keys or peer names.
  */
 class NestVpnService : VpnService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val ops = Mutex()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    /** What the live interface was built with; a change of it (DNS found, IPv6 gained) rebuilds it. */
+    private var plan: TunnelPlan? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_DISCONNECT -> disconnect()
+            ACTION_DISCONNECT -> disconnect(startId)
             // ACTION_CONNECT, the system's always-on start (SERVICE_INTERFACE), or a sticky
             // restart after the process died (null intent): connect if the user wants it.
-            else -> if (intent != null || Prefs.wantConnected(this)) connect() else stopSelf(startId)
+            else -> if (intent != null || Prefs.wantConnected(this)) connect(startId) else stopSelf(startId)
         }
         return START_STICKY
     }
 
-    private fun connect() {
-        val phase = Tunnel.status.value.phase
-        // A foreground start must call startForeground() even when nothing else happens.
-        goForeground(if (phase == Phase.Connected) Phase.Connected else Phase.Connecting)
-        if (phase == Phase.Connected || phase == Phase.Connecting) return
+    private fun connect(startId: Int) {
+        // A foreground start must call startForeground() at once, whatever happens next.
+        goForeground(if (Tunnel.status.value.phase.isOn) Tunnel.status.value.phase else Phase.Connecting)
         Prefs.setWantConnected(this, true)
-        Tunnel.set(TunnelStatus(Phase.Connecting))
+        if (Tunnel.status.value.phase == Phase.Disconnected) Tunnel.set(TunnelStatus(Phase.Connecting))
         scope.launch {
-            try {
-                bringUp()
-                Tunnel.set(TunnelStatus(Phase.Connected))
-                goForeground(Phase.Connected)
-                watchNetworks()
-            } catch (e: Exception) {
-                val reason = (e as? RayFailure)?.message ?: "Could not connect (${e.javaClass.simpleName})."
-                Log.w(TAG, "connect failed: ${e.javaClass.simpleName}")
-                runCatching { Ray.call(this@NestVpnService, Ray.STOP_TIMEOUT_MS) { it.stop() } }
-                Prefs.setWantConnected(this@NestVpnService, false)
-                Tunnel.set(TunnelStatus(Phase.Disconnected, reason))
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+            ops.withLock {
+                if (plan != null) {
+                    // Already up (connect twice): nothing to do.
+                    Tunnel.set(TunnelStatus(Phase.Connected))
+                    goForeground(Phase.Connected)
+                    return@withLock
+                }
+                Tunnel.set(TunnelStatus(Phase.Connecting))
+                goForeground(Phase.Connecting)
+                try {
+                    bringUp()
+                    Tunnel.set(TunnelStatus(Phase.Connected))
+                    goForeground(Phase.Connected)
+                    watchNetworks()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "connect failed: ${e.javaClass.simpleName}")
+                    val reason = (e as? RayFailure)?.message ?: "Could not connect (${e.javaClass.simpleName})."
+                    takeDown()
+                    Prefs.setWantConnected(this@NestVpnService, false)
+                    Tunnel.set(TunnelStatus(Phase.Disconnected, reason))
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
+                }
             }
         }
     }
@@ -74,12 +93,17 @@ class NestVpnService : VpnService() {
         val meshIpv6 = Ray.call(this) { it.status().ipv6 }
         val upstreams = dnsUpstreams(underlayDnsServers())
         if (upstreams.isNotEmpty()) Ray.call(this) { it.setDnsUpstreams(upstreams) }
-        val plan = tunnelPlan(meshIpv6, upstreams, underlayHasGlobalIpv6())
-        val pfd = buildInterface(plan)
+        attach(tunnelPlan(meshIpv6, upstreams, underlayHasGlobalIpv6()))
+    }
+
+    /** Builds the interface for [p] and hands it to Rayfish; [plan] is set once Rayfish owns it. */
+    private suspend fun attach(p: TunnelPlan) {
+        val pfd = buildInterface(p)
             ?: throw RayFailure("Android did not give Nestwork the VPN. Open Nestwork and connect from there.")
         // From here the Rust side owns the fd and closes it on every path (ray-mobile `up`).
         val fd = pfd.detachFd()
         Ray.call(this) { it.up(fd) }
+        plan = p
     }
 
     private fun buildInterface(plan: TunnelPlan) = try {
@@ -108,24 +132,38 @@ class NestVpnService : VpnService() {
         null
     }
 
-    private fun disconnect() {
+    /** Rayfish offline (Node.stop also closes the tunnel fd). Bounded; never throws. */
+    private suspend fun takeDown() {
+        unwatchNetworks()
+        plan = null
+        try {
+            Ray.call(this, Ray.STOP_TIMEOUT_MS) { it.stop() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "stop failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /** [startId] null: not from a start command (revoke); stop whatever the latest start was. */
+    private fun disconnect(startId: Int?) {
         Prefs.setWantConnected(this, false)
-        val wasUp = Tunnel.status.value.phase != Phase.Disconnected
-        if (wasUp) Tunnel.set(TunnelStatus(Phase.Disconnecting))
+        if (Tunnel.status.value.phase != Phase.Disconnected) Tunnel.set(TunnelStatus(Phase.Disconnecting))
         goForeground(Phase.Disconnecting)
         scope.launch {
-            unwatchNetworks()
-            runCatching { Ray.call(this@NestVpnService, Ray.STOP_TIMEOUT_MS) { it.stop() } }
-            Tunnel.set(TunnelStatus(Phase.Disconnected))
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            Notifications.showDisconnected(this@NestVpnService)
-            stopSelf()
+            ops.withLock {
+                takeDown()
+                Tunnel.set(TunnelStatus(Phase.Disconnected))
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                Notifications.showDisconnected(this@NestVpnService)
+                if (startId == null) stopSelf() else stopSelf(startId)
+            }
         }
     }
 
     /** The user turned the VPN off in Settings, or another VPN took the slot. */
     override fun onRevoke() {
-        disconnect()
+        disconnect(null)
     }
 
     override fun onDestroy() {
@@ -162,14 +200,38 @@ class NestVpnService : VpnService() {
         runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(cb) }
     }
 
-    /** Called on a ConnectivityManager thread; the work goes to the Rayfish thread, in order. */
+    /**
+     * Called on a ConnectivityManager thread. Tells Rayfish, updates the DNS upstreams, and
+     * rebuilds the interface when its plan changed (e.g. connected with no network, so no Magic
+     * DNS, and now there is one): a new interface replaces the old one, and Rayfish moves to it.
+     */
     private fun changed() {
         scope.launch {
-            if (Tunnel.status.value.phase != Phase.Connected) return@launch
-            val upstreams = dnsUpstreams(underlayDnsServers())
-            runCatching {
-                if (upstreams.isNotEmpty()) Ray.call(this@NestVpnService) { it.setDnsUpstreams(upstreams) }
-                Ray.call(this@NestVpnService) { it.networkChanged() }
+            ops.withLock {
+                val current = plan ?: return@withLock
+                try {
+                    val upstreams = dnsUpstreams(underlayDnsServers())
+                    if (upstreams.isNotEmpty()) Ray.call(this@NestVpnService) { it.setDnsUpstreams(upstreams) }
+                    Ray.call(this@NestVpnService) { it.networkChanged() }
+                    val next = tunnelPlan(current.address, upstreams, underlayHasGlobalIpv6())
+                    if (next != current) {
+                        Ray.call(this@NestVpnService) { it.down() }
+                        plan = null
+                        attach(next)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "network change not applied: ${e.javaClass.simpleName}")
+                    if (plan == null) {
+                        // The old interface is gone and no new one came up: say so.
+                        takeDown()
+                        Prefs.setWantConnected(this@NestVpnService, false)
+                        Tunnel.set(TunnelStatus(Phase.Disconnected, "Lost the VPN after a network change. Connect again."))
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        Notifications.showDisconnected(this@NestVpnService)
+                    }
+                }
             }
         }
     }

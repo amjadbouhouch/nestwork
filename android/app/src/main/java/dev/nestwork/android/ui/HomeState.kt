@@ -32,7 +32,9 @@ data class NetworkRow(
 data class DeviceRow(
     val key: String,
     val nodeId: String,
+    /** Rayfish's network name, as is: for lookups only. Show [networkLabel]. */
     val network: String,
+    val networkLabel: String,
     val name: String,
     val ipv6: String,
     val online: Boolean,
@@ -60,7 +62,7 @@ fun homeState(snapshot: Snapshot, pinned: Set<String> = emptySet(), query: Strin
     val q = query.trim()
     val pinnedRows = LinkedHashMap<String, DeviceRow>()
     val networks = snapshot.networks.map { n ->
-        val rows = sortDevices(n.devices).map { it.toRow(n.name, it.nodeId in pinned) }.filter { matches(it, q) }
+        val rows = n.devices.map { it.toRow(n.name, it.nodeId in pinned) }.filter { matches(it, q) }.sortedWith(rowOrder)
         rows.filter { it.pinned }.forEach { pinnedRows.putIfAbsent(it.nodeId, it.copy(key = "pin:" + it.nodeId)) }
         NetworkRow(
             name = cleanName(n.name),
@@ -75,13 +77,6 @@ fun homeState(snapshot: Snapshot, pinned: Set<String> = emptySet(), query: Strin
 }
 
 /** Online first, then by name (case-insensitive), then by id so the order never flickers. */
-fun sortDevices(devices: List<Device>): List<Device> =
-    devices.sortedWith(
-        compareByDescending<Device> { it.online }
-            .thenBy(String.CASE_INSENSITIVE_ORDER) { displayName(it) }
-            .thenBy { it.nodeId },
-    )
-
 private val rowOrder = compareByDescending<DeviceRow> { it.online }
     .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
     .thenBy { it.nodeId }
@@ -112,6 +107,7 @@ private fun Device.toRow(network: String, pinned: Boolean) = DeviceRow(
     key = "dev:$network:$nodeId",
     nodeId = nodeId,
     network = network,
+    networkLabel = cleanName(network),
     name = displayName(this),
     ipv6 = ipv6,
     online = online,

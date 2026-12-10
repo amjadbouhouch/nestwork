@@ -18,28 +18,47 @@ import xyz.rayfish.android.RustlsInit
 class RayFailure(message: String) : Exception(message)
 
 /**
+ * Which thread a call runs on. [Lifecycle] holds the calls the tunnel depends on (start, status,
+ * up, stop, DNS); each is bounded inside ray-mobile too, so the queue always drains.
+ * [Network] holds calls that wait on another device with no limit of their own in ray-mobile
+ * (join, wake_peer): one of them stuck never delays a Disconnect.
+ */
+enum class Lane { Lifecycle, Network }
+
+/**
  * The process's one Rayfish node, and the only way to call it (AGENTS.md: every `Node` call
- * off the main thread, on one executor, with a timeout).
+ * off the main thread, on the Rayfish executor, with a timeout).
  *
- * UniFFI calls block. They run one at a time on the "rayfish" thread; a caller that stops
- * waiting (timeout, screen gone) does not stop the call, which finishes on that thread.
+ * UniFFI calls block. Calls on one [Lane] run one at a time, in order, on that lane's thread
+ * (ray-mobile's `Node` is safe to call from several threads). A caller that stops waiting
+ * (timeout, screen gone) does not stop the call, which finishes on its thread.
  */
 object Ray {
-    private val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "rayfish").apply { isDaemon = true } }
-    private val scope = CoroutineScope(SupervisorJob() + executor.asCoroutineDispatcher())
+    private fun lane(name: String) = CoroutineScope(
+        SupervisorJob() + Executors.newSingleThreadExecutor { r -> Thread(r, name).apply { isDaemon = true } }
+            .asCoroutineDispatcher(),
+    )
+    private val lifecycle = lane("rayfish")
+    private val network = lane("rayfish-net")
 
-    // Touched only on the rayfish thread.
     private var node: Node? = null
 
+    @Synchronized
     private fun node(context: Context): Node = node ?: run {
         RustlsInit.ensureInitialized(context)
         val dir = File(context.applicationContext.filesDir, "rayfish").apply { mkdirs() }
         Node(dir.absolutePath).also { node = it }
     }
 
-    /** Runs [block] on the rayfish thread; throws [RayFailure] on a Rayfish error or after [timeoutMs]. */
-    suspend fun <T> call(context: Context, timeoutMs: Long = DEFAULT_TIMEOUT_MS, block: (Node) -> T): T {
+    /** Runs [block] on [lane]'s thread; throws [RayFailure] on a Rayfish error or after [timeoutMs]. */
+    suspend fun <T> call(
+        context: Context,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        lane: Lane = Lane.Lifecycle,
+        block: (Node) -> T,
+    ): T {
         val app = context.applicationContext
+        val scope = if (lane == Lane.Lifecycle) lifecycle else network
         val work = scope.async {
             try {
                 block(node(app))

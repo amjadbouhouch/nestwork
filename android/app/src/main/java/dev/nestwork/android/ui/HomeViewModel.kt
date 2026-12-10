@@ -3,6 +3,7 @@ package dev.nestwork.android.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.nestwork.android.core.Lane
 import dev.nestwork.android.core.Pins
 import dev.nestwork.android.core.Ray
 import dev.nestwork.android.core.RayFailure
@@ -10,6 +11,7 @@ import dev.nestwork.android.core.toSnapshot
 import dev.nestwork.android.vpn.Phase
 import dev.nestwork.android.vpn.Tunnel
 import dev.nestwork.android.vpn.TunnelStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,9 +91,13 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val started = System.nanoTime()
             val result = try {
-                val ok = Ray.call(app, Ray.WAKE_TIMEOUT_MS) { it.wakePeer(nodeId) }
+                val ok = Ray.call(app, Ray.WAKE_TIMEOUT_MS, Lane.Network) { it.wakePeer(nodeId) }
                 if (ok) CheckUi.Answered((System.nanoTime() - started) / 1_000_000) else CheckUi.NoAnswer
-            } catch (e: RayFailure) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                CheckUi.NoAnswer
+            } catch (e: LinkageError) {
                 CheckUi.NoAnswer
             }
             _check.update { it + (nodeId to result) }
@@ -112,10 +118,14 @@ class HomeViewModel(private val app: Application) : AndroidViewModel(app) {
         _join.value = JoinUi.Joining
         viewModelScope.launch {
             _join.value = try {
-                val info = Ray.call(app, Ray.JOIN_TIMEOUT_MS) { it.join(c) }
-                if (info.pending) JoinUi.Pending(info.name) else JoinUi.Idle
-            } catch (e: RayFailure) {
-                JoinUi.Error(e.message ?: "Could not join.")
+                val info = Ray.call(app, Ray.JOIN_TIMEOUT_MS, Lane.Network) { it.join(c) }
+                if (info.pending) JoinUi.Pending(cleanName(info.name)) else JoinUi.Idle
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                JoinUi.Error(describe(e))
+            } catch (e: LinkageError) {
+                JoinUi.Error(describe(e))
             }
         }
     }

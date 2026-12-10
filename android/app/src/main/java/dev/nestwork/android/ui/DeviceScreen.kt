@@ -52,9 +52,14 @@ fun DeviceScreen(device: DeviceRow?, check: CheckUi?, onBack: () -> Unit, onPin:
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val copy: (String) -> Unit = { text ->
-        clipboard.setText(AnnotatedString(text))
+        // A work profile or device policy can refuse the clipboard: say so, never crash.
+        val copied = runCatching { clipboard.setText(AnnotatedString(text)) }.isSuccess
         // Android 13+ confirms a copy itself.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) scope.launch { snack.showSnackbar("Copied") }
+        if (!copied) {
+            scope.launch { snack.showSnackbar("Could not copy: the clipboard is not available.") }
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            scope.launch { snack.showSnackbar("Copied") }
+        }
     }
     Scaffold(
         snackbarHost = { SnackbarHost(snack) },
@@ -105,7 +110,7 @@ fun DeviceScreen(device: DeviceRow?, check: CheckUi?, onBack: () -> Unit, onPin:
             Field(device.ipv6, "IPv6") { copy(device.ipv6) }
             Spacer(Modifier.height(12.dp))
             SectionLabel("Details")
-            cleanName(device.network).let { net -> Field(net, "Network", mono = false) { copy(net) } }
+            Field(device.networkLabel, "Network", mono = false) { copy(device.networkLabel) }
             Field(device.nodeId, "Endpoint ID") { copy(device.nodeId) }
             Spacer(Modifier.height(20.dp))
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {

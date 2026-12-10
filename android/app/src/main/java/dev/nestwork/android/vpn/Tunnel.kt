@@ -4,7 +4,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-enum class Phase { Disconnected, Connecting, Connected, Disconnecting }
+enum class Phase {
+    Disconnected, Connecting, Connected, Disconnecting;
+
+    /** The switch and the tile show "on". */
+    val isOn: Boolean get() = this == Connecting || this == Connected
+}
 
 /** [error] is the reason the last connect failed, shown until the next connect. */
 data class TunnelStatus(val phase: Phase, val error: String? = null)

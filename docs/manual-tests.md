@@ -1445,7 +1445,8 @@ assembleDebug`; install: `adb install -r android/app/build/outputs/apk/debug/app
   without opening the app.
 - **23.7 Quick settings tile (A1).** Do: edit quick settings, add `Nestwork`. Tap it. Expect: it
   turns the connection off and on; its subtitle says `Connected` / `Not connected`. With the VPN
-  permission removed (23.2), a tap opens Nestwork, which asks for it.
+  permission removed (23.2), a tap opens Nestwork, which asks for it. Right after installing a
+  new build the tile may show its old state until it is tapped once.
 - **23.8 Same identity (A0).** Do: rotate the phone, then swipe Nestwork away and open it again.
   Expect: the same address both times.
 - **23.9 Network change (A1).** Connected: switch Wi-Fi off and on, then airplane mode on and off.

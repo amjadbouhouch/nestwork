@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.core.content.ContextCompat
+import dev.nestwork.android.core.Prefs
 import dev.nestwork.android.vpn.NestVpnService
 import dev.nestwork.android.vpn.Phase
 import dev.nestwork.android.vpn.TunnelStatus
@@ -94,7 +95,10 @@ fun HomeRoute(connectRequest: MutableStateFlow<Boolean>, vm: HomeViewModel = vie
     // The open device page, by endpoint id and network; survives rotation.
     var openId by rememberSaveable { mutableStateOf<String?>(null) }
     var openNet by rememberSaveable { mutableStateOf<String?>(null) }
-    val ready = state as? HomeState.Ready
+    // The device page keeps the last list while a poll fails, so it does not close under the user.
+    var lastReady by remember { mutableStateOf<HomeState.Ready?>(null) }
+    (state as? HomeState.Ready)?.let { lastReady = it }
+    val ready = lastReady
     val id = openId
     val net = openNet
     if (id != null && net != null && tunnel.phase == Phase.Connected && ready != null) {
@@ -153,11 +157,9 @@ private fun rememberConnect(onDenied: () -> Unit): () -> Unit {
     }
 }
 
-private fun askedNotifications(ctx: Context) =
-    ctx.getSharedPreferences("nestwork", Context.MODE_PRIVATE).getBoolean("asked_notifications", false)
+private fun askedNotifications(ctx: Context) = Prefs.of(ctx).getBoolean("asked_notifications", false)
 
-private fun markAskedNotifications(ctx: Context) =
-    ctx.getSharedPreferences("nestwork", Context.MODE_PRIVATE).edit().putBoolean("asked_notifications", true).apply()
+private fun markAskedNotifications(ctx: Context) = Prefs.of(ctx).edit().putBoolean("asked_notifications", true).apply()
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -188,7 +190,7 @@ fun HomeScreen(
                 },
                 actions = {
                     Switch(
-                        checked = tunnel.phase == Phase.Connected || tunnel.phase == Phase.Connecting,
+                        checked = tunnel.phase.isOn,
                         enabled = tunnel.phase != Phase.Disconnecting,
                         onCheckedChange = { on -> if (on) onConnect() else onDisconnect() },
                         modifier = Modifier.padding(end = 12.dp).semantics { contentDescription = "Connected" },
@@ -310,8 +312,8 @@ private fun Networks(state: HomeState.Ready, query: String, onQuery: (String) ->
                 HorizontalDivider()
             }
         }
-        for (n in state.networks) {
-            item(key = "net:" + n.name) {
+        state.networks.forEachIndexed { i, n ->
+            item(key = "net:$i") {
                 SectionHeader(
                     n.name,
                     when (n.state) {
@@ -322,7 +324,7 @@ private fun Networks(state: HomeState.Ready, query: String, onQuery: (String) ->
                 )
             }
             if (query.isBlank()) {
-                item(key = "me:" + n.name) {
+                item(key = "me:$i") {
                     DeviceLine(n.myName + " (this device)", n.myIpv6, online = n.state == NetworkState.Connected)
                     HorizontalDivider()
                 }

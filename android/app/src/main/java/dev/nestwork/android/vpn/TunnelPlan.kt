@@ -29,7 +29,10 @@ val IPV6_PROBE_ROUTES = listOf(
     Route("2000::", 128), // bionic/DnsResolver have_ipv6() probe target
 )
 
-/** Apps known to break behind a VPN (local casting/discovery); kept out of it, as Rayfish does. */
+/**
+ * Apps known to break behind any VPN (local casting and device discovery): kept out of it.
+ * A list of package names (facts, the same ones Rayfish's app found), not code.
+ */
 val BYPASS_APPS = listOf(
     "com.google.android.projection.gearhead", // Android Auto
     "com.google.android.apps.chromecast.app", // Google Home / Chromecast

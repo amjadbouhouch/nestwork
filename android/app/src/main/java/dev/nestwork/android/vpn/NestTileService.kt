@@ -34,10 +34,11 @@ class NestTileService : TileService() {
     }
 
     override fun onClick() {
-        when (Tunnel.status.value.phase) {
-            Phase.Connected, Phase.Connecting -> NestVpnService.disconnect(this)
-            Phase.Disconnecting -> Unit
-            Phase.Disconnected ->
+        val phase = Tunnel.status.value.phase
+        when {
+            phase.isOn -> NestVpnService.disconnect(this)
+            phase == Phase.Disconnecting -> Unit
+            else ->
                 if (VpnService.prepare(this) == null) {
                     NestVpnService.connect(this)
                 } else {
@@ -59,10 +60,7 @@ class NestTileService : TileService() {
 
     private fun render(phase: Phase) {
         val tile = qsTile ?: return
-        tile.state = when (phase) {
-            Phase.Connected, Phase.Connecting -> Tile.STATE_ACTIVE
-            else -> Tile.STATE_INACTIVE
-        }
+        tile.state = if (phase.isOn) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = "Nestwork"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) tile.subtitle = phaseLabel(phase)
         tile.updateTile()

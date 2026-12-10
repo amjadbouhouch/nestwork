@@ -191,4 +191,13 @@ class HomeStateTest {
         assertEquals(listOf<Feed>(Feed.Failed("no lib")), seen)
         job.cancel()
     }
+
+    @Test
+    fun networksThatCleanToTheSameNameKeepDistinctDeviceKeys() {
+        val s = ready(Snapshot("200::1", listOf(net(dev("a", "a"), name = "home"), net(dev("a", "a"), name = "home\u200B"))))
+        assertEquals(listOf("home", "home"), s.networks.map { it.name })
+        val keys = s.networks.flatMap { n -> n.devices.map { it.key } }
+        assertEquals(keys.size, keys.toSet().size)
+        assertEquals("home", s.networks[1].devices.single().networkLabel)
+    }
 }

@@ -52,8 +52,11 @@ android/
 - Its own Cargo workspace keeps the desktop build, lockfile and `scripts/check.sh` exactly as
   they are; the Rayfish core's dependency tree never enters the root `Cargo.lock`.
 - UI: Kotlin + Jetpack Compose + Material 3. No webview, no Tauri mobile, no Flutter/RN.
-  UniFFI calls block: the app makes every `Node` call on one background executor and pushes
-  results to the UI as `StateFlow`; nothing touches `Node` on the main thread.
+  UniFFI calls block: the app makes every `Node` call on a background executor and pushes
+  results to the UI as `StateFlow`; nothing touches `Node` on the main thread. Two lanes, one
+  thread each: lifecycle calls (start, status, up, down, stop, DNS; each bounded inside
+  ray-mobile) and network waits (join, wake_peer; no limit of their own), so a slow join never
+  holds back a status poll or a Disconnect.
 - Generated bindings are not committed: `build-rust.sh` writes them under `app/build/`.
 
 ## 3. Decisions (orchestrator, 2026-12-10; binding)
@@ -76,7 +79,7 @@ android/
 7. Tests never need a phone, an emulator or network: Kotlin logic is plain JVM unit tests
    (`./gradlew testDebugUnitTest`); Rust logic is `cargo test` on the host. Things only a
    phone shows go to `docs/manual-tests.md`.
-8. CI: one `android` job on `ubuntu-latest` (pin check, Rust build for `aarch64-linux-android`,
+8. CI: one `android` job on `ubuntu-24.04` (pin check, Rust build for `aarch64-linux-android`,
    bindings, `assembleDebug`, unit tests). It does not run `scripts/check.sh`.
 
 ## 4. Slices
@@ -93,7 +96,10 @@ check fails when the tags differ.
 
 ### A1 — Connect
 VpnService, not exported (tunnel `/128`, route `200::/7`, magic DNS `200::53`, search `ray`, app itself
-excluded), VPN consent, foreground notification with Connect/Disconnect action, quick
+excluded; with Rayfish's known needs: IPv4 explicitly allowed, Magic DNS only when there is an
+upstream DNS server to forward to, two IPv6 probe /128 routes on IPv4-only networks so `.ray`
+AAAA lookups happen, casting/discovery apps that break behind a VPN kept out; the interface is
+rebuilt when a network change alters any of these), VPN consent, foreground notification with Connect/Disconnect action, quick
 settings tile, Join a network by code, Not connected screen, network change →
 `network_changed()`.
 Must work: consent denied; another VPN holds the slot (establish() null); revoke by the
@@ -106,9 +112,12 @@ setting is the supported way to keep it up, and it starts the service with the
 goes offline, like Tailscale's), not `down()` (standby).
 
 ### A2 — Devices
-Device list (pinned first, then by name; online dot; `name.ray` and mesh IPv6), search,
-device detail (copy addresses, OS when known, ping with direct/relay), pin/unpin (kept in
-app storage), pull to refresh, live updates while the screen shows.
+Device list (pinned first, then online first, then by name; online dot; mesh IPv6 in the row,
+`<host>.<network>.ray` on the device page), search, device detail (copy addresses, reachability
+check), pin/unpin (kept in app storage), live updates while the screen shows (every 3 s, so no
+pull to refresh). Not in ray-mobile v0.5.21, so moved to A4: the device's OS (desktop gets it from
+its Nestwork engine), ping round-trip time and direct/relayed path (`PeerInfo` has neither;
+`wake_peer` only says whether the device answered).
 Must work: zero devices; one; 200 devices (no jank: stable keys); a peer name with odd
 characters; a peer that goes offline while its detail shows; copy with the clipboard locked.
 
