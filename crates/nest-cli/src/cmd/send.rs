@@ -17,11 +17,11 @@ use nest_core::ray::transfer::{SentFile, find_machine_for_send, format_size};
 
 /// Send files to one of your machines
 ///
-/// Rayfish offers each file to the machine, where it waits until someone
-/// accepts it (`nestwork files accept <id>` on that machine, or its Nestwork
-/// window), unless that machine accepts files from this one on its own
-/// (`ray files auto-accept`). A machine that is offline gets the offer when
-/// it comes online. Sending needs operator rights on Rayfish.
+/// Rayfish offers each file to the machine. A machine running Nestwork
+/// saves it in its Downloads folder as it arrives, unless "Require
+/// approval" is on there (then it waits for `nestwork files accept <id>` or
+/// the Files page of its Nestwork window). A machine that is offline gets
+/// the offer when it comes online. Sending needs operator rights on Rayfish.
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Machine to send to: hostname, `<host>.<network>.ray` name, short id,
@@ -74,8 +74,9 @@ pub fn render_sent(machine: &Machine, sent: &SentFile) -> String {
     } else {
         let _ = writeln!(
             out,
-            "Offered {} ({size}) to {name}: it waits there until someone accepts it, \
-             unless {name} accepts files from this machine on its own (`ray files auto-accept`).",
+            "Offered {} ({size}) to {name}: Nestwork there saves it in Downloads, or it waits \
+             for someone to accept it if {name} requires approval (`nestwork files` shows \
+             progress).",
             sent.name
         );
     }

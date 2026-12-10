@@ -1,9 +1,10 @@
 //! The fake's file sharing (slice F-1): `ListFiles`, the per-OS sends
 //! (`SendFileFd` on Unix, `SendFileBegin` + `SendFileChunk`s on Windows),
-//! `AcceptFile` and `RejectFile`, checked and answered like Rayfish v0.5.21.
+//! `AcceptFile`, `RejectFile` and (F-2) `CancelTransfer`, checked and
+//! answered like Rayfish v0.5.21.
 //! Every rule cites its Rayfish source line; texts are Rayfish's.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ray_proto::ipc::{
     IpcMessage, OutboxFileInfo, PendingFileInfo, TransferFileInfo, TransferFileState,
@@ -69,18 +70,49 @@ pub(super) struct FakeTransfer {
     transferred: u64,
     state: TransferFileState,
     destination: Option<String>,
+    /// A receive answered after a delay: listed `Done` (all bytes, its
+    /// destination) from then on, `Transferring` before.
+    done_at: Option<(Instant, String)>,
+}
+
+impl FakeTransfer {
+    /// The row as listed at `now`.
+    fn at(&self, now: Instant) -> (TransferFileState, u64, Option<String>) {
+        if let Some((when, dest)) = &self.done_at
+            && now >= *when
+        {
+            return (TransferFileState::Done, self.size, Some(dest.clone()));
+        }
+        // ray-proto's state is neither Clone nor Copy: rebuild it.
+        #[allow(clippy::needless_match)]
+        let state = match self.state {
+            TransferFileState::Offered => TransferFileState::Offered,
+            TransferFileState::Transferring => TransferFileState::Transferring,
+            TransferFileState::Done => TransferFileState::Done,
+            TransferFileState::Failed => TransferFileState::Failed,
+        };
+        (state, self.transferred, self.destination.clone())
+    }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct FakeFiles {
     pub(super) pending: Vec<FakeIncoming>,
-    pub(super) outbox: Vec<(u64, String, String, u64)>,
+    /// Queued sends: id, peer, name, size, and the id of their transfer row
+    /// (Rayfish registers it when it queues, rf:src/daemon/file_service.rs:1311-1313).
+    pub(super) outbox: Vec<(u64, String, String, u64, u64)>,
     pub(super) transfers: Vec<FakeTransfer>,
     pub(super) sent: Vec<FakeSent>,
     pub(super) accepts: Vec<FakeAccept>,
     pub(super) next_id: u64,
     /// Answer accepts after this long (the receive runs meanwhile).
     pub(super) accept_delay: Duration,
+    /// Write each accepted file (zeros, its size up to 1 MiB) where the
+    /// reply says it was saved, creating the folder, as Rayfish does
+    /// (rf:src/daemon/file_service/receive_dest.rs:136-142).
+    pub(super) accept_writes: bool,
+    /// Every `CancelTransfer` id the fake answered.
+    pub(super) cancels: Vec<u64>,
 }
 
 /// `format_size` (rf:src/cli/files.rs:521-523, humansize BINARY) for the
@@ -117,7 +149,7 @@ impl FakeFiles {
             outbox: self
                 .outbox
                 .iter()
-                .map(|(id, peer, filename, size)| OutboxFileInfo {
+                .map(|(id, peer, filename, size, _)| OutboxFileInfo {
                     id: *id,
                     peer: peer.clone(),
                     filename: filename.clone(),
@@ -127,21 +159,19 @@ impl FakeFiles {
             transfers: self
                 .transfers
                 .iter()
-                .map(|t| TransferFileInfo {
-                    error: None,
-                    id: t.id,
-                    outgoing: t.outgoing,
-                    peer: t.peer.clone(),
-                    filename: t.filename.clone(),
-                    size: t.size,
-                    transferred: t.transferred,
-                    state: match t.state {
-                        TransferFileState::Offered => TransferFileState::Offered,
-                        TransferFileState::Transferring => TransferFileState::Transferring,
-                        TransferFileState::Done => TransferFileState::Done,
-                        TransferFileState::Failed => TransferFileState::Failed,
-                    },
-                    destination: t.destination.as_ref().map(Into::into),
+                .map(|t| {
+                    let (state, transferred, destination) = t.at(Instant::now());
+                    TransferFileInfo {
+                        error: None,
+                        id: t.id,
+                        outgoing: t.outgoing,
+                        peer: t.peer.clone(),
+                        filename: t.filename.clone(),
+                        size: t.size,
+                        transferred,
+                        state,
+                        destination: destination.map(Into::into),
+                    }
                 })
                 .collect(),
         }
@@ -175,20 +205,24 @@ impl FakeFiles {
         });
         let id = self.next();
         let short = resolved[..10].to_owned();
+        // Registered as offered either way (rf:src/daemon/file_service.rs:1311-1313).
+        self.transfers.push(FakeTransfer {
+            id,
+            outgoing: true,
+            peer: short.clone(),
+            filename: filename.clone(),
+            size,
+            transferred: 0,
+            state: TransferFileState::Offered,
+            destination: None,
+            done_at: None,
+        });
         let message = if active {
-            self.transfers.push(FakeTransfer {
-                id,
-                outgoing: true,
-                peer: short,
-                filename: filename.clone(),
-                size,
-                transferred: 0,
-                state: TransferFileState::Offered,
-                destination: None,
-            });
             format!("sending {filename} ({}) to {peer}", size_text(size))
         } else {
-            self.outbox.push((id, short, filename.clone(), size));
+            let outbox_id = self.next();
+            self.outbox
+                .push((outbox_id, short, filename.clone(), size, id));
             format!(
                 "queued {filename} ({}) for {peer}; it delivers when the peer comes online (see `ray files`)",
                 size_text(size)
@@ -245,11 +279,24 @@ impl FakeFiles {
                     .join(&file.filename)
                     .to_string_lossy()
                     .into_owned();
+                if self.accept_writes {
+                    let size = usize::try_from(file.size.min(1024 * 1024)).unwrap_or(0);
+                    let written = std::fs::create_dir_all(&dir)
+                        .and_then(|()| std::fs::write(&dest, vec![0u8; size]));
+                    if let Err(e) = written {
+                        return err(format!("cannot save the file: {e}"));
+                    }
+                }
                 let tid = self.next();
-                let (state, transferred, destination) = if self.accept_delay.is_zero() {
-                    (TransferFileState::Done, file.size, Some(dest.clone()))
+                let (state, transferred, destination, done_at) = if self.accept_delay.is_zero() {
+                    (TransferFileState::Done, file.size, Some(dest.clone()), None)
                 } else {
-                    (TransferFileState::Transferring, 0, None)
+                    (
+                        TransferFileState::Transferring,
+                        0,
+                        None,
+                        Some((Instant::now() + self.accept_delay, dest.clone())),
+                    )
                 };
                 self.transfers.push(FakeTransfer {
                     id: tid,
@@ -260,6 +307,7 @@ impl FakeFiles {
                     transferred,
                     state,
                     destination,
+                    done_at,
                 });
                 Some(Reply::ok(format!("saved to {dest}")).delay(self.accept_delay))
             }
@@ -274,6 +322,26 @@ impl FakeFiles {
                     file.filename,
                     short_hex(file.from_seed)
                 )))
+            }
+            // rf:src/daemon/file_service.rs:1706-1736: a receive by that id
+            // first (the fake runs none past their reply), then an outgoing
+            // transfer that is offered or moving (transfers.rs:279-294),
+            // whose queued send leaves the outbox too.
+            IpcMessage::CancelTransfer { id } => {
+                self.cancels.push(*id);
+                let Some(t) = self.transfers.iter_mut().find(|t| {
+                    t.id == *id
+                        && t.outgoing
+                        && matches!(
+                            t.state,
+                            TransferFileState::Offered | TransferFileState::Transferring
+                        )
+                }) else {
+                    return err(format!("no active transfer with id {id}"));
+                };
+                t.state = TransferFileState::Failed;
+                self.outbox.retain(|entry| entry.4 != *id);
+                Some(Reply::ok(format!("canceled file transfer {id}")))
             }
             // Windows: rf:src/daemon/ipc_dispatch.rs:696-711.
             #[cfg(windows)]
@@ -292,5 +360,37 @@ impl FakeFiles {
             }
             _ => None,
         }
+    }
+}
+
+impl FakeFiles {
+    /// A transfer row for a send from this node (tests seed progress).
+    pub(super) fn add_outgoing(
+        &mut self,
+        peer: String,
+        filename: &str,
+        size: u64,
+        transferred: u64,
+        state: &str,
+    ) -> u64 {
+        let id = self.next();
+        let state = match state {
+            "offered" => TransferFileState::Offered,
+            "transferring" => TransferFileState::Transferring,
+            "done" => TransferFileState::Done,
+            _ => TransferFileState::Failed,
+        };
+        self.transfers.push(FakeTransfer {
+            id,
+            outgoing: true,
+            peer,
+            filename: filename.to_owned(),
+            size,
+            transferred: transferred.min(size),
+            state,
+            destination: None,
+            done_at: None,
+        });
+        id
     }
 }

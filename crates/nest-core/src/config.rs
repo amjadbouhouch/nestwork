@@ -104,6 +104,13 @@ impl Paths {
         self.home.join("clip.toml")
     }
 
+    /// File settings the engine reads at every check (`nestwork files
+    /// approval on|off`, the Files page's "Require approval" switch; F-2).
+    /// 0600.
+    pub fn files_settings(&self) -> PathBuf {
+        self.home.join("files.toml")
+    }
+
     /// Runtime directory for sockets and the lock file. 0700.
     pub fn run_dir(&self) -> PathBuf {
         self.home.join("run")
@@ -154,6 +161,7 @@ impl Paths {
             self.approvals_lock(),
             self.known_peers(),
             self.clip_settings(),
+            self.files_settings(),
             self.run_dir(),
             self.control_socket(),
             self.link_socket(),

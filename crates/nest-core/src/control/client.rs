@@ -37,6 +37,7 @@ use crate::engine::{EngineEntry, EngineStatus, EngineView};
 use crate::error::{NestError, Result};
 use crate::identity::private_fs;
 use crate::link::codec::decode;
+use crate::ray::receive::ReceiveView;
 use crate::services::RemoteService;
 use crate::services::bridge::BridgeStatus;
 
@@ -382,6 +383,18 @@ impl ControlClient {
     pub async fn bridge(&self) -> Result<Option<BridgeStatus>> {
         match self.exchange(&ControlRequest::Bridge).await? {
             ControlResponse::Bridge(s) => Ok(Some(s)),
+            ControlResponse::Error(e) if e.code == ControlErrorCode::Unsupported => Ok(None),
+            ControlResponse::Error(e) => Err(e.into_nest()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Save "Require approval" for received files through the engine (F-2),
+    /// which checks again at once. `Ok(None)`: the engine is older and does
+    /// not know the request (the caller saves the file itself).
+    pub async fn files_approval(&self, on: bool) -> Result<Option<ReceiveView>> {
+        match self.exchange(&ControlRequest::FilesApproval { on }).await? {
+            ControlResponse::Receive(v) => Ok(Some(v.cleaned())),
             ControlResponse::Error(e) if e.code == ControlErrorCode::Unsupported => Ok(None),
             ControlResponse::Error(e) => Err(e.into_nest()),
             _ => Err(unexpected()),

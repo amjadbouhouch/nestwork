@@ -22,6 +22,8 @@ use std::process::ExitCode;
 use nest_core::engine::{Engine, EngineConfig};
 use nest_core::error::NestError;
 use nest_core::ray::RayClient;
+use nest_core::ray::mutate::RayAdmin;
+use nest_core::ray::receive::ReceiveOptions;
 use nest_core::{Paths, Result};
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
@@ -70,10 +72,13 @@ async fn serve() -> Result<()> {
     let paths = Paths::from_env()?;
     // The IPv4 bridge runs on Windows only (Rayfish bridges elsewhere).
     // The OS answer (M-R5) runs everywhere; it reads Rayfish's status every
-    // 15 s even while nothing uses the engine.
+    // 15 s even while nothing uses the engine. Auto-accept of files (F-2)
+    // reads Rayfish's file lists every 3 s and saves offers into Downloads
+    // unless "Require approval" is on.
     let config = EngineConfig {
         ipv4_bridge: true,
         device_os: true,
+        receive: Some(ReceiveOptions::new(RayAdmin::from_env())),
         ..EngineConfig::new(paths.clone(), RayClient::from_env())
     };
     let handle = Engine::start(config).await?;

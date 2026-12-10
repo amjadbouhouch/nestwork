@@ -12,12 +12,19 @@
 //! OS question on this machine's mesh addresses, so it reads Rayfish's
 //! status every 15 s even while nothing uses it (otherwise only while a
 //! client or link session is open).
+//!
+//! It also accepts files on their own (F-2, `nest_core::ray::receive`):
+//! every 3 s it reads Rayfish's file lists and saves the files offered to
+//! this machine into the user's Downloads, unless "Require approval" is on
+//! (`nestwork files approval on`).
 
 use std::process::ExitCode;
 
 use nest_core::Paths;
 use nest_core::engine::{Engine, EngineConfig};
 use nest_core::ray::RayClient;
+use nest_core::ray::mutate::RayAdmin;
+use nest_core::ray::receive::ReceiveOptions;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -39,10 +46,13 @@ pub async fn run(_args: Args) -> anyhow::Result<ExitCode> {
     let paths = Paths::from_env()?;
     // The IPv4 bridge runs on Windows only (Rayfish bridges elsewhere).
     // The OS answer (M-R5) runs everywhere; it reads Rayfish's status every
-    // 15 s even while nothing uses the engine.
+    // 15 s even while nothing uses the engine. Auto-accept of files (F-2)
+    // reads Rayfish's file lists every 3 s and saves offers into Downloads
+    // unless "Require approval" is on.
     let config = EngineConfig {
         ipv4_bridge: true,
         device_os: true,
+        receive: Some(ReceiveOptions::new(RayAdmin::from_env())),
         ..EngineConfig::new(paths.clone(), RayClient::from_env())
     };
     let handle = Engine::start(config).await?;

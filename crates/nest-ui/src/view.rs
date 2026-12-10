@@ -1425,6 +1425,13 @@ fn action_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
             Some(Action::Open(OpenKind::Files)),
         ));
     }
+    if let Some(label) = received_label(input) {
+        rows.push(Row::item(
+            "received",
+            label,
+            Some(Action::Open(OpenKind::Files)),
+        ));
+    }
     if o.networks.is_empty() {
         rows.push(Row::item(
             "add",
@@ -1449,6 +1456,25 @@ pub fn files_waiting_label(n: usize) -> String {
     } else {
         format!("{n} files waiting…")
     }
+}
+
+/// Characters of a received file's name the menu shows at most.
+pub const MAX_RECEIVED_NAME_CHARS: usize = 40;
+
+/// "Received report.pdf": the newest file the engine saved into Downloads
+/// in the last hour (F-2), on a platform with the main window.
+fn received_label(input: &MenuInput) -> Option<String> {
+    if !input.platform.has_main_window() {
+        return None;
+    }
+    let EngineState::Reachable(v) = &input.engine else {
+        return None;
+    };
+    let newest = v.receive.as_ref()?.recent.first().filter(|f| f.fresh)?;
+    Some(format!(
+        "Received {}",
+        clean_capped(&newest.name, MAX_RECEIVED_NAME_CHARS)
+    ))
 }
 
 fn footer_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {

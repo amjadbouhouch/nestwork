@@ -39,6 +39,11 @@
 //!   the offer has left the waiting list ([`Accepted::Receiving`]).
 //! - **Reject** (`RejectFile`, operator rights) drops the offer here; the
 //!   sender is not told (rf:ray-proto/src/ipc.rs:327-332).
+//! - **Cancel** (`CancelTransfer`, operator rights, F-2) stops a send from
+//!   here that is queued, offered or moving
+//!   ([`RayAdmin::cancel_transfer`]).
+//! - **Receiving on its own** and marking received files as downloaded:
+//!   [`super::receive`] (F-2).
 //!
 //! Every file name, peer and message from Rayfish is peer or daemon text:
 //! cleaned and capped here ([`clean_text_max`], [`clean_message`]) before
@@ -240,6 +245,21 @@ pub struct Transfer {
     pub error: Option<String>,
     /// Where Rayfish saved a received file (cleaned).
     pub saved_to: Option<String>,
+    /// The same, exactly as Rayfish said it (F-2: marking and "Show in
+    /// folder", which check it first). Never shown, never serialized.
+    #[serde(skip)]
+    pub destination: Option<PathBuf>,
+}
+
+impl Transfer {
+    /// A send from here that Rayfish can still cancel (offered or moving).
+    pub fn can_cancel(&self) -> bool {
+        self.outgoing
+            && matches!(
+                self.state,
+                TransferState::Offered | TransferState::Transferring
+            )
+    }
 }
 
 /// One `ListFiles` reading.
@@ -307,6 +327,7 @@ impl FileQueues {
                         .destination
                         .as_deref()
                         .map(|p| shown_path(&p.to_string_lossy())),
+                    destination: t.destination,
                 })
                 .collect(),
             truncated,
@@ -408,10 +429,25 @@ pub enum Accepted {
     Saved {
         path: Option<String>,
         message: String,
+        /// The saved file exactly (F-2), when the reply names one inside
+        /// the folder Nestwork asked for; it was then marked as downloaded
+        /// ([`super::receive::mark_downloaded`]).
+        file: Option<PathBuf>,
     },
     /// No answer within the wait, and a new listing no longer shows the
     /// offer as waiting: Rayfish took it and is still receiving it.
     Receiving,
+}
+
+/// The file in Rayfish's `saved to <path>` reply, exactly, when it is
+/// directly inside `folder` (the folder the accept named).
+pub fn saved_file_in(message: &str, folder: &Path) -> Option<PathBuf> {
+    let file = PathBuf::from(
+        message
+            .strip_prefix("saved to ")
+            .filter(|p| !p.is_empty())?,
+    );
+    (file.parent() == Some(folder)).then_some(file)
 }
 
 /// The path in Rayfish's `saved to <path>` reply (cleaned).
@@ -694,7 +730,9 @@ impl RayAdmin {
 
     /// Accept the waiting file `id` into `into` (absolute; Rayfish creates
     /// it if missing). The id must be listed as waiting by a fresh
-    /// `ListFiles`. Waits [`ACCEPT_WAIT`] for Rayfish to say it is saved.
+    /// `ListFiles`. Waits [`ACCEPT_WAIT`] for Rayfish to say it is saved;
+    /// a saved file inside `into` is then marked as downloaded from the
+    /// network (F-2, [`super::receive::mark_downloaded`]).
     pub async fn accept_file(&self, id: u64, into: &Path) -> Result<Accepted> {
         self.accept_file_waiting(id, into, ACCEPT_WAIT).await
     }
@@ -729,10 +767,22 @@ impl RayAdmin {
             output: Some(output),
         };
         match self.mutate("accept file", msg, wait).await {
-            Ok(IpcMessage::Ok { message }) => Ok(Accepted::Saved {
-                path: saved_path(&message),
-                message: clean_message(&message),
-            }),
+            Ok(IpcMessage::Ok { message }) => {
+                // F-2: mark it as downloaded from the network at once (the
+                // file was visible, unmarked, since Rayfish saved it).
+                let file = saved_file_in(&message, into);
+                if let Some(f) = file.clone() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        super::receive::mark_and_log(&f);
+                    })
+                    .await;
+                }
+                Ok(Accepted::Saved {
+                    path: saved_path(&message),
+                    message: clean_message(&message),
+                    file,
+                })
+            }
             Ok(_) => Err(unexpected("accept file")),
             Err(timeout @ NestError::Timeout { .. }) => {
                 // Still waiting means Rayfish did not take it.
@@ -757,6 +807,31 @@ impl RayAdmin {
         {
             IpcMessage::Ok { message } => Ok(clean_message(&message)),
             _ => Err(unexpected("reject file")),
+        }
+    }
+
+    /// Cancel the outgoing transfer `id` (F-2): `CancelTransfer`, which
+    /// Rayfish takes for a send that is queued, offered or moving
+    /// (rf:src/daemon/file_service.rs:1700-1736, transfers.rs:279-294). The
+    /// id must be an outgoing transfer a fresh `ListFiles` lists as offered
+    /// or transferring (Rayfish's own check would also cancel a *receive*
+    /// with that id, rf:src/daemon/file_service.rs:1707-1712). Returns
+    /// Rayfish's answer (cleaned).
+    pub async fn cancel_transfer(&self, id: u64) -> Result<String> {
+        let list = self.client().list_files(None).await?;
+        if !list.transfers.iter().any(|t| t.id == id && t.can_cancel()) {
+            return Err(NestError::NoMatch(format!(
+                "no send with id {id} is queued or moving; `nestwork files` lists them"
+            )));
+        }
+        tracing::debug!(id, "canceling a send through rayfish");
+        let timeout = self.client().timeout();
+        match self
+            .mutate("cancel send", IpcMessage::CancelTransfer { id }, timeout)
+            .await?
+        {
+            IpcMessage::Ok { message } => Ok(clean_message(&message)),
+            _ => Err(unexpected("cancel send")),
         }
     }
 

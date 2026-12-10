@@ -111,6 +111,11 @@ pub enum MainPush {
     Show { page: Page },
     /// Files are dragged over the window (true) or no longer (false).
     Drag { over: bool },
+    /// Files were dropped at (`x`, `y`) in the page's CSS pixels
+    /// ([`files::drop_point`]) and staged as drop `drop` (F-2): the page
+    /// sends it to the device row under the point, else to the device
+    /// shown, else keeps it with a "Send to" choice.
+    Dropped { drop: u64, x: i32, y: i32 },
 }
 
 /// Everything the window shows.
@@ -338,7 +343,7 @@ impl MainView {
             this_device: None,
             groups: Vec::new(),
             add: add_view(input, overview),
-            files: files.page(&input.files, folder),
+            files: files.page(&input.files, folder, &input.engine, now),
             files_waiting: input.files.waiting(),
             drop: files.drop_view(),
             sends: files.send_lines(),
@@ -652,6 +657,9 @@ pub fn ping_target<'a>(o: Option<&'a Overview>, key: &str) -> Result<&'a Machine
 pub fn send_target<'a>(o: Option<&'a Overview>, key: &str) -> Result<&'a Machine, String> {
     let key = check_device_key(key)?;
     let o = o.ok_or_else(|| "No reading of Rayfish's status; nothing was sent.".to_owned())?;
+    if key == o.endpoint_id {
+        return Err("Those files are already on this computer; nothing was sent.".to_owned());
+    }
     o.machines
         .iter()
         .find(|m| m.endpoint_id == key)

@@ -21,6 +21,12 @@
 //!   its own Rayfish `Status` read, also while nobody uses the engine), and
 //!   asking connected peers theirs ([`EngineView::peer_os`]).
 //!
+//! - auto-accept of files ([`crate::ray::receive`], F-2) when
+//!   [`EngineConfig::receive`] is set: every 3 s it reads Rayfish's file
+//!   lists and, unless "Require approval" is on, saves the files offered to
+//!   this machine into the user's Downloads (also while nobody uses the
+//!   engine); [`EngineView::receive`] shows it.
+//!
 //! - a state version for menus ([`Engine::view`], [`Engine::watch`]): bumped
 //!   only when what a menu shows changed (the polled overview, the Rayfish
 //!   error, engine approvals), published on a `tokio::sync::watch` channel so
@@ -64,6 +70,7 @@ use crate::error::{NestError, Result};
 use crate::identity::{Identity, PublicKey, private_fs};
 use crate::link::rpc::{ClipboardContent, ClipboardPush, RpcError};
 use crate::link::{LinkConfig, LinkHandler, LinkPeer, LinkServer, LocalInfo};
+use crate::ray::receive::{self, ReceiveOptions, ReceiveView, Receiver};
 use crate::ray::{Machine, Overview, RayClient};
 use crate::services::bridge::BridgeStatus;
 use crate::services::bridge::run::BridgeHandle;
@@ -177,6 +184,11 @@ pub struct EngineView {
     /// does not ask (older, or [`EngineConfig::device_os`] off).
     #[serde(default)]
     pub peer_os: BTreeMap<String, DeviceOs>,
+    /// F-2: the engine's receiving (Require approval, why offers wait,
+    /// received files). `None` from an engine that does not accept files on
+    /// its own (older, or [`EngineConfig::receive`] off).
+    #[serde(default)]
+    pub receive: Option<Box<ReceiveView>>,
 }
 
 impl EngineView {
@@ -232,6 +244,7 @@ impl EngineView {
             }
         }
         self.keep_listed_os();
+        self.receive = self.receive.map(|r| Box::new(r.cleaned()));
         self
     }
 
@@ -535,6 +548,11 @@ pub struct EngineConfig {
     /// poll Rayfish while idle; `nestwork daemon` and the app's engine turn
     /// it on.
     pub device_os: bool,
+    /// Accept files on their own into Downloads unless "Require approval"
+    /// is on ([`crate::ray::receive`], F-2). `None` in [`EngineConfig::new`]
+    /// so tests never poll Rayfish unasked; `nestwork daemon` and the app's
+    /// engine set it.
+    pub receive: Option<ReceiveOptions>,
 }
 
 impl EngineConfig {
@@ -552,6 +570,7 @@ impl EngineConfig {
             clip: ClipOptions::default(),
             ipv4_bridge: false,
             device_os: false,
+            receive: None,
         }
     }
 }
@@ -654,6 +673,8 @@ struct Inner {
     device_os: Mutex<ProbeBook>,
     /// The OS answer's server, when it runs.
     device_os_server: std::sync::OnceLock<ServerHandle>,
+    /// Auto-accept of files, when [`EngineConfig::receive`] is set.
+    receiver: Option<Arc<Receiver>>,
 }
 
 /// Handle on a running engine. Cheap to clone. Its methods are the control
@@ -798,6 +819,10 @@ impl Engine {
                 device_os_on: config.device_os,
                 device_os: Mutex::new(ProbeBook::default()),
                 device_os_server: std::sync::OnceLock::new(),
+                receiver: config
+                    .receive
+                    .clone()
+                    .map(|opts| Arc::new(Receiver::new(paths.clone(), opts))),
             }),
         };
 
@@ -907,6 +932,13 @@ impl Engine {
             );
             tasks.push(task);
             let _ = engine.inner.device_os_server.set(handle);
+        }
+        if let Some(receiver) = engine.inner.receiver.clone() {
+            tasks.push(tokio::spawn(receive::run(
+                receiver,
+                engine.clone(),
+                cancel.child_token(),
+            )));
         }
         tasks.push(tokio::spawn(clip::watcher::run(
             engine.inner.clip.clone(),
@@ -1199,6 +1231,9 @@ impl Engine {
                 self.watch(since, Duration::from_millis(wait_ms)).await,
             )),
             ControlRequest::Bridge => Ok(ControlResponse::Bridge(self.bridge())),
+            ControlRequest::FilesApproval { on } => {
+                self.files_approval(on).await.map(ControlResponse::Receive)
+            }
             ControlRequest::Unknown => {
                 return ControlResponse::Error(ControlError::new(
                     ControlErrorCode::Unsupported,
@@ -1318,9 +1353,62 @@ impl Engine {
             truncated: false,
             total_machines: 0,
             peer_os,
+            receive: self.inner.receiver.as_ref().map(|r| Box::new(r.view())),
         };
         view.keep_listed_os();
         view
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Receiving files (F-2)
+
+impl Engine {
+    /// `nestwork files approval on|off`, the Files page's switch: save
+    /// "Require approval" in `files.toml` and check again at once. An engine
+    /// without auto-accept saves the file only (it applies when one runs).
+    pub async fn files_approval(&self, on: bool) -> Result<ReceiveView> {
+        let view = match &self.inner.receiver {
+            Some(r) => r.set_require_approval(on).await?,
+            None => {
+                let paths = self.inner.paths.clone();
+                tokio::task::spawn_blocking(move || {
+                    receive::FilesSettings {
+                        require_approval: on,
+                    }
+                    .save(&paths)
+                })
+                .await
+                .map_err(|e| NestError::Io(std::io::Error::other(e)))??;
+                ReceiveView {
+                    require_approval: on,
+                    ..ReceiveView::default()
+                }
+            }
+        };
+        tracing::info!(on, "require approval for files set");
+        self.update_view().await;
+        Ok(view)
+    }
+}
+
+/// Auto-accept reads Rayfish's status through the engine's cache.
+impl receive::ReceiveHost for Engine {
+    async fn rayfish(&self) -> receive::Rayfish {
+        self.refresh_peers(receive::RECEIVE_EVERY).await;
+        match self.peers() {
+            Some(o) if o.active => receive::Rayfish::Active,
+            Some(_) => receive::Rayfish::Standby,
+            None => receive::Rayfish::Unknown,
+        }
+    }
+
+    fn overview(&self) -> Option<Arc<Overview>> {
+        self.peers()
+    }
+
+    async fn changed(&self) {
+        self.update_view().await;
     }
 }
 
@@ -1745,6 +1833,25 @@ mod tests {
             peer_os: [(format!("{:064x}", 1), DeviceOs::Macos)]
                 .into_iter()
                 .collect(),
+            receive: Some(Box::new(ReceiveView {
+                require_approval: true,
+                settings_error: None,
+                paused: Some("Rayfish is on standby".into()),
+                folder: "/Users/me/Downloads".into(),
+                notes: vec![receive::OfferNote {
+                    id: 4,
+                    reason: receive::NOT_ENOUGH_SPACE.into(),
+                }],
+                recent: vec![receive::ReceivedFile {
+                    seq: 1,
+                    name: "a.txt".into(),
+                    from: "desk".into(),
+                    shown_path: "/Users/me/Downloads/a.txt".into(),
+                    path: "/Users/me/Downloads/a.txt".into(),
+                    at: 1_700_000_000,
+                    fresh: true,
+                }],
+            })),
         };
         let body = encode(&ControlResponse::View(view.clone())).unwrap();
         assert!(body.windows(15).any(|w| w == b"pending_engines"));

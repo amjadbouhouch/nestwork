@@ -204,9 +204,15 @@ async fn accept_names_our_downloads_folder_and_reports_the_path() {
         .to_string_lossy()
         .into_owned();
     match got {
-        Accepted::Saved { path, message } => {
+        Accepted::Saved {
+            path,
+            message,
+            file,
+        } => {
             assert_eq!(path.as_deref(), Some(want.as_str()));
             assert_eq!(message, format!("saved to {want}"));
+            // F-2: the exact file, inside the folder asked for.
+            assert_eq!(file, Some(into.path().join("report.pdf")));
         }
         other => panic!("{other:?}"),
     }
@@ -328,4 +334,73 @@ async fn a_symlinked_socket_gets_no_file() {
         other => panic!("{other:?}"),
     }
     assert!(ray.files_sent().is_empty());
+}
+
+/// F-2: Cancel sends `CancelTransfer` only for a send from here that a
+/// fresh listing shows as offered or moving (Rayfish's own check would also
+/// cancel a receive with that id).
+#[tokio::test]
+async fn cancel_stops_only_listed_sends_that_are_still_moving() {
+    let ray = fake_with(roster());
+    let moving = ray.add_outgoing_transfer(2, "big.iso", 100, 40, "transferring");
+    let done = ray.add_outgoing_transfer(2, "old.txt", 5, 5, "done");
+    let incoming = ray.add_incoming_file(2, "in.txt", 3);
+    let a = admin(&ray);
+    let message = a.cancel_transfer(moving).await.unwrap();
+    assert_eq!(message, format!("canceled file transfer {moving}"));
+    assert_eq!(ray.file_cancels(), [moving]);
+    // Already ended, unknown, or an incoming offer's id: nothing is sent.
+    for id in [moving, done, incoming, 9999] {
+        assert!(
+            matches!(a.cancel_transfer(id).await, Err(NestError::NoMatch(_))),
+            "{id}"
+        );
+    }
+    assert_eq!(ray.file_cancels(), [moving]);
+}
+
+/// F-2: a queued send is listed as an offered transfer too (as Rayfish
+/// registers it when it queues), so Cancel reaches it, and it leaves the
+/// queue.
+#[tokio::test]
+async fn cancel_reaches_a_queued_send() {
+    let ray = fake_with(roster());
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(dir.path(), "notes.txt", b"hi");
+    let sent = admin(&ray)
+        .send_file(&endpoint_hex(3), &path)
+        .await
+        .unwrap();
+    assert!(sent.message.starts_with("queued "), "{}", sent.message);
+    let list = admin(&ray).client().list_files(None).await.unwrap();
+    assert_eq!(list.queued.len(), 1);
+    let t = list
+        .transfers
+        .iter()
+        .find(|t| t.outgoing && t.can_cancel())
+        .expect("an offered transfer row");
+    admin(&ray).cancel_transfer(t.id).await.unwrap();
+    let list = admin(&ray).client().list_files(None).await.unwrap();
+    assert!(list.queued.is_empty());
+}
+
+/// F-2: an accepted file saved in the folder asked for is marked as
+/// downloaded from the network.
+#[tokio::test]
+async fn an_accepted_file_is_marked_as_downloaded() {
+    let ray = fake_with(roster());
+    ray.set_accept_writes(true);
+    let id = ray.add_incoming_file(2, "report.pdf", 5);
+    let into = tempfile::tempdir().unwrap();
+    let got = admin(&ray).accept_file(id, into.path()).await.unwrap();
+    let file = into.path().join("report.pdf");
+    assert!(matches!(&got, Accepted::Saved { file: Some(f), .. } if *f == file));
+    let marked = nest_core::ray::receive::mark_downloaded(&file).unwrap();
+    if cfg!(any(target_os = "macos", windows)) {
+        assert_eq!(
+            marked,
+            nest_core::ray::receive::Marked::AlreadyMarked,
+            "the accept marked it"
+        );
+    }
 }

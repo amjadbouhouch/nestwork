@@ -13,6 +13,12 @@
 // on/off ('main_connect'); Rust runs the menu's own toggle and the result
 // comes back with the view. The Add a device page lives in add.js; this
 // file tells Rust which page shows ('main_page') before add.js starts it.
+//
+// Files (F-2): Rust stages every drop, then says where it landed ('dropped',
+// in CSS pixels). On the Devices page a drop on a device row goes to that
+// device, elsewhere to the device shown; This Mac / This PC, the Files and
+// Add pages keep it, with a "Send to" choice. The "Require approval" switch
+// sends on/off only; Cancel a transfer id; "Show in folder" a number.
 'use strict';
 
 (function () {
@@ -33,8 +39,6 @@
   const asked = new Set();
   // A refused Ping click's error, by device key (until its next click).
   const pingErrors = new Map();
-  // The drop last shown (a new one brings the Devices page forward).
-  let lastDrop = null;
   // A refused files click's error (until the next click).
   let filesError = null;
 
@@ -115,6 +119,8 @@
   function listItem(d) {
     const b = el('button', 'item');
     b.type = 'button';
+    // What a drop on this row is sent to (F-2).
+    b.setAttribute('data-key', d.key);
     b.setAttribute('aria-selected', d.key === selected ? 'true' : 'false');
     b.append(el('span', 'dot ' + d.dot));
     const text = el('span', 'item-text');
@@ -312,6 +318,8 @@
     }
     if (!d.this_device) {
       box.append(el('h2', null, 'Send files'), sendSection(d));
+    } else if (view.drop) {
+      box.append(el('h2', null, 'Send files'), sendToSection(view.drop));
     }
     const nets = el('div', 'card');
     d.networks.forEach(function (n) { nets.append(row('Network', n, true)); });
@@ -330,42 +338,120 @@
       .finally(render);
   }
 
-  // A device's "Send files" area: the dropped files (names from Rust) and
-  // what this window sent to this device.
+  // The upload icon of the drop zone (an arrow into a tray).
+  function uploadIcon() {
+    const icon = svg('svg', {
+      viewBox: '0 0 24 24', width: 28, height: 28, 'class': 'drop-icon', 'aria-hidden': 'true',
+    });
+    icon.append(svg('path', {
+      d: 'M12 15V4M7 9l5-5 5 5M5 14v5h14v-5',
+      fill: 'none', 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+    }));
+    return icon;
+  }
+
+  // The dropped files (names from Rust), with their buttons.
+  function dropList(drop, buttons) {
+    const area = el('div', 'drop-area staged');
+    area.append(el('p', 'text', drop.title));
+    const ul = el('ul', 'drop-names');
+    drop.names.forEach(function (n) { ul.append(el('li', null, n)); });
+    area.append(ul);
+    if (drop.left_out) area.append(el('p', 'text muted', drop.left_out));
+    const bar = el('div', 'drop-buttons');
+    buttons.forEach(function (b) { bar.append(b); });
+    bar.append(button('Clear', 'btn', function () {
+      filesCall('main_clear_drop', { drop: drop.id });
+    }));
+    area.append(bar);
+    return area;
+  }
+
+  // One send: its name and one short status line; progress and Cancel while
+  // Rayfish still has it.
+  function sendLine(l) {
+    const li = el('li', 'send-line ' + l.state);
+    const text = el('div', 'file-text');
+    text.append(el('span', 'file-name', l.name), el('span', 'send-status', l.status));
+    if (l.percent !== null) text.append(progressBar(l.percent));
+    li.append(text);
+    if (l.cancel !== null) {
+      const c = button(l.canceling ? 'Canceling…' : 'Cancel', 'btn', function () {
+        c.disabled = true;
+        filesCall('main_cancel_transfer', { id: l.cancel });
+      });
+      c.disabled = l.canceling;
+      li.append(c);
+    }
+    return li;
+  }
+
+  // A device's "Send files" area: a drop zone, or the dropped files with
+  // "Send to <device>", and what this window sent to this device.
   function sendSection(d) {
     const box = el('div');
-    const area = el('div', 'drop-area');
     const drop = view && view.drop;
     if (drop) {
-      area.append(el('p', 'text', drop.title));
-      const ul = el('ul', 'drop-names');
-      drop.names.forEach(function (n) { ul.append(el('li', null, n)); });
-      area.append(ul);
-      if (drop.left_out) area.append(el('p', 'text muted', drop.left_out));
-      const buttons = el('div', 'drop-buttons');
-      buttons.append(
+      box.append(dropList(drop, [
         button('Send to ' + d.name, 'primary', function () {
           filesCall('main_send_files', { device: d.key, drop: drop.id });
         }),
-        button('Clear', 'btn', function () {
-          filesCall('main_clear_drop', { drop: drop.id });
-        })
-      );
-      area.append(buttons);
+      ]));
     } else {
-      area.append(el('p', 'text', 'Drop files on this window to send them to ' + d.name + '.'));
-      area.append(el('p', 'text', 'They wait on ' + d.name + ' until someone there opens Nestwork, ' +
-        'goes to Files and clicks Accept (unless ' + d.name + ' accepts files from this device on its own).'));
+      const area = el('div', 'drop-area');
+      area.append(uploadIcon(), el('p', 'drop-title', 'Drop files here'));
+      box.append(area);
     }
-    box.append(area);
     if (filesError) box.append(el('p', 'error', filesError));
     const lines = view ? view.sends.filter(function (l) { return l.device === d.key; }) : [];
     if (lines.length) {
       const ul = el('ul', 'send-lines');
-      lines.forEach(function (l) { ul.append(el('li', l.state, l.text)); });
+      lines.forEach(function (l) { ul.append(sendLine(l)); });
       box.append(ul);
     }
     return box;
+  }
+
+  // This Mac / This PC with dropped files: choose the device to send to.
+  function sendToSection(drop) {
+    const box = el('div');
+    const others = allDevices().filter(function (d) { return !d.this_device; });
+    const buttons = [];
+    if (others.length) {
+      const pick = el('select', 'send-to');
+      pick.setAttribute('aria-label', 'Send to');
+      others.forEach(function (d) {
+        const o = el('option', null, d.name);
+        o.value = d.key;
+        pick.append(o);
+      });
+      buttons.push(pick, button('Send', 'primary', function () {
+        filesCall('main_send_files', { device: pick.value, drop: drop.id });
+      }));
+    }
+    box.append(dropList(drop, buttons));
+    if (!others.length) box.append(el('p', 'text muted', 'No other device to send to.'));
+    if (filesError) box.append(el('p', 'error', filesError));
+    return box;
+  }
+
+  // Files were dropped at (x, y) and staged as drop `id` (F-2).
+  function dropped(id, x, y) {
+    filesError = null;
+    let key = null;
+    if (page === 'devices') {
+      const hit = document.elementFromPoint(x, y);
+      const row = hit ? hit.closest('[data-key]') : null;
+      if (row) selected = row.getAttribute('data-key');
+      key = selected;
+    }
+    showPage('devices');
+    const d = allDevices().find(function (e) { return e.key === key; });
+    if (d && !d.this_device && view && view.drop && view.drop.id === id) {
+      filesCall('main_send_files', { device: d.key, drop: id });
+    } else {
+      render();
+    }
   }
 
   function fileRow(name, sub, actions) {
@@ -385,6 +471,28 @@
     return bar;
   }
 
+  // The "Require approval" switch (F-2): sends on/off only.
+  function renderApproval(a) {
+    const box = byId('files-approval');
+    box.replaceChildren();
+    const sw = el('button', 'switch approval');
+    sw.type = 'button';
+    sw.setAttribute('role', 'switch');
+    sw.setAttribute('aria-checked', a.on ? 'true' : 'false');
+    const track = el('span', 'switch-track');
+    track.setAttribute('aria-hidden', 'true');
+    track.append(el('span', 'switch-knob'));
+    sw.append(track, el('span', null, 'Require approval'));
+    sw.addEventListener('click', function () {
+      filesError = null;
+      invoke('main_files_approval', { on: !a.on })
+        .catch(function (e) { filesError = errorText(e); })
+        .finally(render);
+    });
+    box.append(sw, el('p', 'hint', a.note));
+    if (a.error) box.append(el('p', 'error', a.error));
+  }
+
   function renderFiles() {
     const count = byId('files-count');
     count.hidden = !view || view.files_waiting === 0;
@@ -396,6 +504,8 @@
     if (!view) return;
     const f = view.files;
     byId('files-folder').textContent = f.folder;
+    renderApproval(f.approval);
+    if (f.receiving) notice.append(el('p', 'notice', f.receiving));
     if (f.notice) notice.append(el('p', 'notice', f.notice));
     if (filesError) notice.append(el('p', 'error', filesError));
 
@@ -416,7 +526,24 @@
         reject.disabled = !!w.busy;
         actions.append(accept, reject);
         const sub = 'From ' + w.from + ' · ' + w.size + (w.busy ? ' · ' + w.busy : '');
-        card.append(fileRow(w.name, sub, actions).row);
+        const r = fileRow(w.name, sub, actions);
+        if (w.note) r.text.append(el('span', 'file-sub file-error', w.note));
+        card.append(r.row);
+      });
+      body.append(card);
+    }
+    if (f.received.length) {
+      body.append(el('h2', null, 'Received'));
+      const card = el('div', 'card');
+      f.received.forEach(function (r) {
+        let actions = null;
+        if (r.can_show) {
+          actions = el('div', 'file-actions');
+          actions.append(button('Show in folder', 'btn', function () {
+            filesCall('main_show_file', { seq: r.seq });
+          }));
+        }
+        card.append(fileRow(r.name, r.line, actions).row);
       });
       body.append(card);
     }
@@ -433,9 +560,19 @@
       body.append(el('h2', null, 'Transfers'));
       const card = el('div', 'card');
       f.transfers.forEach(function (t) {
-        const r = fileRow(t.name, t.line);
+        let actions = null;
+        if (t.cancel !== null) {
+          actions = el('div', 'file-actions');
+          const c = button(t.canceling ? 'Canceling…' : 'Cancel', 'btn', function () {
+            c.disabled = true;
+            filesCall('main_cancel_transfer', { id: t.cancel });
+          });
+          c.disabled = t.canceling;
+          actions.append(c);
+        }
+        const r = fileRow(t.name, t.line, actions);
         if (t.percent !== null && t.state === 'transferring') r.text.append(progressBar(t.percent));
-        if (t.error) r.text.append(el('span', 'file-sub', t.error));
+        if (t.error) r.text.append(el('span', 'file-sub file-error', t.error));
         if (t.saved_to) r.text.append(el('span', 'file-sub', t.saved_to));
         card.append(r.row);
       });
@@ -482,18 +619,13 @@
   channel.onmessage = function (msg) {
     if (msg.kind === 'view') {
       view = msg.view;
-      const drop = view.drop ? view.drop.id : null;
-      if (drop !== null && drop !== lastDrop) {
-        // New files were dropped: show where they can be sent.
-        filesError = null;
-        showPage('devices');
-      }
-      lastDrop = drop;
       render();
     } else if (msg.kind === 'show') {
       showPage(msg.page);
     } else if (msg.kind === 'drag') {
       byId('app').classList.toggle('dragging', !!msg.over);
+    } else if (msg.kind === 'dropped') {
+      dropped(msg.drop, msg.x, msg.y);
     }
   };
   invoke('main_subscribe', { channel: channel }).catch(function (e) {

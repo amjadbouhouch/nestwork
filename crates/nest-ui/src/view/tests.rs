@@ -2350,6 +2350,40 @@ fn files_waiting_row_opens_the_files_page() {
     assert_eq!(m.action("files"), None);
 }
 
+/// F-2: the newest file saved into Downloads in the last hour gets a row
+/// that opens the Files page; none when it is older or nothing arrived.
+#[test]
+fn received_row_shows_the_newest_fresh_file() {
+    use nest_core::ray::receive::{ReceiveView, ReceivedFile};
+    let mut i = reachable(home());
+    assert!(MenuModel::build(&i).find("received").is_none());
+    let file = |name: &str, fresh: bool| ReceivedFile {
+        name: name.into(),
+        fresh,
+        ..ReceivedFile::default()
+    };
+    let with = |recent: Vec<ReceivedFile>| {
+        let EngineState::Reachable(mut v) = reachable(home()).engine else {
+            unreachable!()
+        };
+        v.receive = Some(Box::new(ReceiveView {
+            recent,
+            ..ReceiveView::default()
+        }));
+        EngineState::Reachable(v)
+    };
+    i.engine = with(vec![file("old.pdf", false)]);
+    assert!(MenuModel::build(&i).find("received").is_none());
+    i.engine = with(vec![
+        file(&format!("{}.pdf", "x".repeat(60)), true),
+        file("a.pdf", true),
+    ]);
+    let m = MenuModel::build(&i);
+    let row = m.find("received").unwrap();
+    assert_eq!(row.label, format!("Received {}…", "x".repeat(40)));
+    assert_eq!(m.action("received"), Some(&Action::Open(OpenKind::Files)));
+}
+
 #[test]
 fn file_lists_are_read_only_with_a_rayfish_status_reading() {
     assert_eq!(

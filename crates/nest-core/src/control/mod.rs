@@ -29,6 +29,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::clip::{ClipReport, ClipStatus};
 use crate::engine::{EngineEntry, EngineStatus, EngineView};
 use crate::error::{NestError, Result};
+use crate::ray::receive::ReceiveView;
 use crate::services::PeerServices;
 use crate::services::bridge::BridgeStatus;
 
@@ -101,6 +102,12 @@ pub enum ControlRequest {
     /// [`Engine::bridge`](crate::engine::Engine::bridge) (NW-60): what the
     /// IPv4 bridge passes on now (`nestwork services` on Windows).
     Bridge,
+    /// [`Engine::files_approval`](crate::engine::Engine::files_approval)
+    /// (F-2): `nestwork files approval on|off`, the Files page's switch.
+    FilesApproval {
+        #[serde(default)]
+        on: bool,
+    },
     /// A request type this build does not know.
     #[serde(other)]
     Unknown,
@@ -125,6 +132,7 @@ impl ControlRequest {
             ControlRequest::Overview => "Overview",
             ControlRequest::Watch { .. } => "Watch",
             ControlRequest::Bridge => "Bridge",
+            ControlRequest::FilesApproval { .. } => "FilesApproval",
             ControlRequest::Unknown => "Unknown",
         }
     }
@@ -152,6 +160,8 @@ pub enum ControlResponse {
     View(EngineView),
     /// The IPv4 bridge (`Bridge`).
     Bridge(BridgeStatus),
+    /// The engine's receiving after `FilesApproval` (F-2).
+    Receive(ReceiveView),
     Error(ControlError),
     #[serde(other)]
     Unknown,
