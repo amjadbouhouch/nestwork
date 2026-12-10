@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- macOS and Windows: the Nestwork window has less text (orchestrator decision M-R7). A device's page shows its name, dot and state word, then **Ping** and **Copy name** buttons with icons; Ping shows one result beside the button (the average round trip, e.g. `9 ms`, with `· N of 5 lost` when probes were lost, `No reply`, or the error) and its probes, chart and summary behind `Ping details`; addresses, link, networks and Rayfish id are in a collapsed `Details` (open or closed for the whole window until it closes). The Ping hint, the waiting line and the hint lines on the `Add a device` page are gone; how an invite is used on the other device moved to an (i) button next to the page's one-line text. The page's invite list (`Unused invites`) shows only invites whose code still works, each with **Revoke**, and is hidden when there are none; used, revoked and expired invites are no longer listed there (`nestwork invite list` still shows them all).
 - The Nestwork window's `SEND FILES` texts say how the other device gets the file (open Nestwork there, go to Files, click Accept) instead of naming a Rayfish command, and long lines there break between words.
 
 ## [0.2.4] - 2026-12-10

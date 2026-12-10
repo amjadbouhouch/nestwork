@@ -33,6 +33,10 @@
   const asked = new Set();
   // A refused Ping click's error, by device key (until its next click).
   const pingErrors = new Map();
+  // M-R7: the device's "Details" disclosure is open (one for every device,
+  // for this window's life), and the devices whose Ping details are open.
+  let infoOpen = false;
+  const pingOpen = new Set();
   // The drop last shown (a new one brings the Devices page forward).
   let lastDrop = null;
   // A refused files click's error (until the next click).
@@ -62,6 +66,36 @@
     b.type = 'button';
     b.addEventListener('click', onClick);
     return b;
+  }
+
+  // M-R7: monochrome line icons (24×24, drawn with the text colour).
+  const ICONS = {
+    ping: [['polyline', { points: '22 12 18 12 15 21 9 3 6 12 2 12' }]],
+    copy: [
+      ['rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }],
+      ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }]
+    ]
+  };
+
+  function icon(name) {
+    const s = svg('svg', {
+      class: 'icon', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+      'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      'aria-hidden': 'true', focusable: 'false'
+    });
+    ICONS[name].forEach(function (part) { s.append(svg(part[0], part[1])); });
+    return s;
+  }
+
+  // A button with an icon and a visible label (its accessible name); the
+  // label is the returned span, for texts that change after a click.
+  function iconButton(name, label, onClick) {
+    const b = el('button', 'btn icon-btn');
+    b.type = 'button';
+    const text = el('span', null, label);
+    b.append(icon(name), text);
+    b.addEventListener('click', onClick);
+    return { button: b, label: text };
   }
 
   function errorText(e) {
@@ -192,25 +226,38 @@
 
   // -- detail ---------------------------------------------------------------
 
-  function copyButton(d, what, index) {
-    const b = button('Copy', 'btn', function () {
+  // A Copy button: plain ("Copy") in the address rows, with an icon and
+  // its own label ("Copy name") among the device's actions.
+  function copyButton(d, what, index, label) {
+    let b = null;
+    let text = null;
+    const name = label || 'Copy';
+    const click = function () {
       b.disabled = true;
       invoke('main_copy', { device: d.key, what: what, index: index })
         .then(function () {
-          b.textContent = 'Copied';
+          text.textContent = 'Copied';
         })
         .catch(function (e) {
-          b.textContent = 'Not copied';
+          text.textContent = 'Not copied';
           b.title = errorText(e);
         })
         .finally(function () {
           setTimeout(function () {
-            b.textContent = 'Copy';
+            text.textContent = name;
             b.title = '';
             b.disabled = false;
           }, 1500);
         });
-    });
+    };
+    if (label) {
+      const ib = iconButton('copy', label, click);
+      b = ib.button;
+      text = ib.label;
+    } else {
+      b = button(name, 'btn', click);
+      text = b;
+    }
     return b;
   }
 
@@ -256,11 +303,10 @@
     return s;
   }
 
-  function pingSection(d) {
+  // The Ping button and its one result (M-R7), for the actions bar.
+  function pingAction(d) {
     const p = d.ping;
-    const box = el('div');
-    const bar = el('div', 'ping-bar');
-    const b = button(p.button, 'btn', function () {
+    const ib = iconButton('ping', p.button, function () {
       if (asked.has(d.key)) return;
       asked.add(d.key);
       pingErrors.delete(d.key);
@@ -274,9 +320,22 @@
           render();
         });
     });
+    const b = ib.button;
     b.disabled = p.running || asked.has(d.key);
-    bar.append(b);
-    box.append(bar, el('p', 'text', p.summary));
+    const out = [b];
+    if (p.result) out.push(el('span', p.failed ? 'ping-result failed' : 'ping-result', p.result));
+    return out;
+  }
+
+  // The probes of the last Ping, behind a "Ping details" disclosure (M-R7).
+  function pingDetails(d) {
+    const p = d.ping.details;
+    const box = el('details', 'disclosure');
+    box.open = pingOpen.has(d.key);
+    box.addEventListener('toggle', function () {
+      if (box.open) pingOpen.add(d.key); else pingOpen.delete(d.key);
+    });
+    box.append(el('summary', null, 'Ping details'), el('p', 'text', p.summary));
     if (p.via) box.append(el('p', 'text muted', p.via));
     if (p.bars.length) box.append(chart(p.bars));
     if (p.lines.length) {
@@ -284,7 +343,6 @@
       p.lines.forEach(function (l) { ul.append(el('li', null, l)); });
       box.append(ul);
     }
-    if (pingErrors.has(d.key)) box.append(el('p', 'error', pingErrors.get(d.key)));
     return box;
   }
 
@@ -301,22 +359,35 @@
     box.append(h, el('p', 'state', d.state));
     if (d.system) box.append(el('p', 'state', d.system));
 
-    if (d.addresses.length) {
-      box.append(el('h2', null, 'Addresses'), addresses(d));
-    }
-    if (d.link) {
-      box.append(el('h2', null, 'Link'), el('p', 'text', d.link));
-    }
-    if (d.ping) {
-      box.append(el('h2', null, 'Ping'), pingSection(d));
-    }
+    // Actions: Ping (peers) and Copy name (its .ray name on its first
+    // network, when it has one).
+    const actions = el('div', 'actions');
+    if (d.ping) actions.append.apply(actions, pingAction(d));
+    if (d.ray_name) actions.append(copyButton(d, 'name', 0, 'Copy name'));
+    if (actions.childNodes.length) box.append(actions);
+    if (pingErrors.has(d.key)) box.append(el('p', 'error', pingErrors.get(d.key)));
+    if (d.ping && d.ping.details) box.append(pingDetails(d));
+
     if (!d.this_device) {
       box.append(el('h2', null, 'Send files'), sendSection(d));
+    }
+
+    // Everything else, collapsed (M-R7).
+    const info = el('details', 'disclosure info');
+    info.open = infoOpen;
+    info.addEventListener('toggle', function () { infoOpen = info.open; });
+    info.append(el('summary', null, 'Details'));
+    if (d.addresses.length) {
+      info.append(el('h2', null, 'Addresses'), addresses(d));
+    }
+    if (d.link) {
+      info.append(el('h2', null, 'Link'), el('p', 'text', d.link));
     }
     const nets = el('div', 'card');
     d.networks.forEach(function (n) { nets.append(row('Network', n, true)); });
     nets.append(row('Rayfish id', d.short_id));
-    box.append(el('h2', null, 'Networks'), nets);
+    info.append(el('h2', null, 'Networks'), nets);
+    box.append(info);
   }
 
   // -- files ----------------------------------------------------------------

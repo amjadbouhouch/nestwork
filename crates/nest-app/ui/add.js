@@ -98,12 +98,12 @@ window.NestAdd = (function () {
     for (const el of invControls()) el.disabled = false;
   }
 
+  // Rust lists only invites whose code still works (M-R7); none: no
+  // section at all.
   function renderList(rows) {
     const list = $('inv-list');
     list.replaceChildren();
-    $('inv-list-box').hidden = !selected();
-    $('inv-list-empty').hidden = rows.length > 0;
-    list.hidden = rows.length === 0;
+    $('inv-list-box').hidden = !selected() || rows.length === 0;
     for (const row of rows) {
       const li = document.createElement('li');
       const info = document.createElement('div');
@@ -113,7 +113,8 @@ window.NestAdd = (function () {
       const id = document.createElement('span');
       id.className = 'id';
       id.textContent = row.id;
-      top.append(id, ' · ' + row.status);
+      top.append(id);
+      if (row.status) top.append(' · ' + row.status);
       if (row.current) {
         const tag = document.createElement('span');
         tag.className = 'tag';
@@ -133,16 +134,14 @@ window.NestAdd = (function () {
       }
       li.append(info);
 
-      if (row.revocable) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'btn danger';
-        btn.textContent = 'Revoke';
-        btn.disabled = invBusy;
-        const network = $('inv-network').value;
-        btn.addEventListener('click', () => invRun((mine) => revoke(mine, network, row.id)));
-        li.append(btn);
-      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn danger';
+      btn.textContent = 'Revoke';
+      btn.disabled = invBusy;
+      const network = $('inv-network').value;
+      btn.addEventListener('click', () => invRun((mine) => revoke(mine, network, row.id)));
+      li.append(btn);
       list.append(li);
     }
   }
@@ -169,7 +168,7 @@ window.NestAdd = (function () {
     clearCode();
     shownInvite = { network: res.network, id: res.id };
     $('inv-code').textContent = res.code;
-    let meta = 'Network “' + res.network + '” · single use · expires in ' + res.expires;
+    let meta = 'Expires in ' + res.expires;
     if (res.hostname) meta += ' · joins as “' + res.hostname + '”';
     $('inv-code-meta').textContent = meta;
     $('inv-code-box').hidden = false;
@@ -202,7 +201,7 @@ window.NestAdd = (function () {
   async function copy(mine) {
     await invoke('invite_copy');
     if (mine === visit) {
-      invMessages(null, 'Copied. Clipboard history apps are asked to skip it, and Nestwork does not share it.');
+      invMessages(null, 'Copied.');
     }
   }
 
@@ -453,6 +452,23 @@ window.NestAdd = (function () {
     call('setup_join', { code }, 'Joining… (this can take up to 30 seconds)');
   });
 
+  // -- (i) help -------------------------------------------------------------
+
+  function setHelp(open) {
+    $('add-help').hidden = !open;
+    $('add-help-btn').setAttribute('aria-expanded', String(open));
+  }
+
+  $('add-help-btn').addEventListener('click', () => setHelp($('add-help').hidden));
+  // Esc closes the help wherever focus is: WKWebView does not focus a button
+  // on a mouse click, so a listener on the button alone would miss it.
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || $('add-help').hidden) return;
+    const inside = $('add-help').contains(document.activeElement);
+    setHelp(false);
+    if (inside) $('add-help-btn').focus();
+  });
+
   // -- which flow -----------------------------------------------------------
 
   // Put the flow the view asks for on screen (a held join flow stays).
@@ -485,6 +501,10 @@ window.NestAdd = (function () {
     // The view's Add page: its text and which flow it asks for.
     view: function (add) {
       $('add-text').textContent = add.text;
+      // The (i) help (M-R7): shown only when the view has one.
+      $('add-help').textContent = add.help || '';
+      $('add-help-btn').hidden = !add.help;
+      if (!add.help) setHelp(false);
       mode = add.mode;
       sync();
     },
