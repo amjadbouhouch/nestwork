@@ -19,7 +19,9 @@
 //!   [`EngineConfig::device_os`] is set: this machine's OS for peers that
 //!   ask, on its mesh addresses (checked every `device_os::RESCAN` with
 //!   its own Rayfish `Status` read, also while nobody uses the engine), and
-//!   asking connected peers theirs ([`EngineView::peer_os`]).
+//!   asking connected peers theirs ([`EngineView::peer_os`]); with
+//!   [`EngineConfig::device_os_rule`], the Rayfish firewall rule that lets
+//!   the machines on each network reach it ([`device_os::rule`], M-R6).
 //!
 //! - auto-accept of files ([`crate::ray::receive`], F-2) when
 //!   [`EngineConfig::receive`] is set: every 3 s it reads Rayfish's file
@@ -548,6 +550,12 @@ pub struct EngineConfig {
     /// poll Rayfish while idle; `nestwork daemon` and the app's engine turn
     /// it on.
     pub device_os: bool,
+    /// Keep the OS answer's firewall rule on every network this machine is
+    /// on ([`device_os::rule`], orchestrator decision M-R6): checked at start
+    /// and every [`device_os::rule::CHECK_INTERVAL`], with operator rights.
+    /// `None` (no rule kept) in [`EngineConfig::new`]; `nestwork daemon` and
+    /// the app's engine set it along with [`EngineConfig::device_os`].
+    pub device_os_rule: Option<device_os::rule::RuleConfig>,
     /// Accept files on their own into Downloads unless "Require approval"
     /// is on ([`crate::ray::receive`], F-2). `None` in [`EngineConfig::new`]
     /// so tests never poll Rayfish unasked; `nestwork daemon` and the app's
@@ -570,6 +578,7 @@ impl EngineConfig {
             clip: ClipOptions::default(),
             ipv4_bridge: false,
             device_os: false,
+            device_os_rule: None,
             receive: None,
         }
     }
@@ -937,6 +946,22 @@ impl Engine {
             tasks.push(tokio::spawn(receive::run(
                 receiver,
                 engine.clone(),
+                cancel.child_token(),
+            )));
+        }
+        if let Some(rule) = config.device_os_rule.clone() {
+            let e = engine.clone();
+            tasks.push(tokio::spawn(device_os::rule::run(
+                move || {
+                    let e = e.clone();
+                    async move {
+                        // A cached reading younger than the OS answer's
+                        // rescan will do (it shows a joined network as soon).
+                        e.refresh_peers(device_os::RESCAN).await;
+                        e.peers()
+                    }
+                },
+                rule,
                 cancel.child_token(),
             )));
         }

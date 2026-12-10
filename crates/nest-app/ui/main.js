@@ -39,6 +39,10 @@
   const asked = new Set();
   // A refused Ping click's error, by device key (until its next click).
   const pingErrors = new Map();
+  // M-R7: the device's "Details" disclosure is open (one for every device,
+  // for this window's life), and the devices whose Ping details are open.
+  let infoOpen = false;
+  const pingOpen = new Set();
   // A refused files click's error (until the next click).
   let filesError = null;
 
@@ -61,11 +65,82 @@
     return e;
   }
 
+  // The OS icons (M-R6): simple monochrome shapes drawn here, in the text
+  // colour, on a 16-unit grid. Rust picks the kind and the accessible name
+  // (nest_ui::view::main_window::os_icon); an unknown kind draws the plain
+  // computer.
+  const OS_SHAPES = {
+    // An apple: body and leaf.
+    macos: [
+      ['path', { d: 'M8 5.2C6.6 4 3.5 4.3 3.5 7.6c0 2.9 2 5.9 3.2 5.9.6 0 .8-.3 1.3-.3s.7.3 1.3.3c1.2 0 3.2-3 3.2-5.9C12.5 4.3 9.4 4 8 5.2z' }],
+      ['path', { d: 'M8.2 4.4c0-1.4.9-2.6 2.3-2.9 0 1.4-.9 2.6-2.3 2.9z' }]
+    ],
+    // A window of four panes.
+    windows: [
+      ['rect', { x: 2, y: 2, width: 5.5, height: 5.5, rx: 0.5 }],
+      ['rect', { x: 8.5, y: 2, width: 5.5, height: 5.5, rx: 0.5 }],
+      ['rect', { x: 2, y: 8.5, width: 5.5, height: 5.5, rx: 0.5 }],
+      ['rect', { x: 8.5, y: 8.5, width: 5.5, height: 5.5, rx: 0.5 }]
+    ],
+    // A penguin: head with eyes, body with a light belly, feet.
+    linux: [
+      ['path', { 'fill-rule': 'evenodd', d: 'M5.5 4.3a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0zM6.6 4a.55.55 0 1 0 1.1 0a.55.55 0 1 0-1.1 0zM8.3 4a.55.55 0 1 0 1.1 0a.55.55 0 1 0-1.1 0z' }],
+      ['path', { 'fill-rule': 'evenodd', d: 'M4 9.8a4 4.4 0 1 0 8 0a4 4.4 0 1 0-8 0zM5.7 10.3a2.3 3 0 1 0 4.6 0a2.3 3 0 1 0-4.6 0z' }],
+      ['ellipse', { cx: 5.8, cy: 14.4, rx: 1.7, ry: 0.8 }],
+      ['ellipse', { cx: 10.2, cy: 14.4, rx: 1.7, ry: 0.8 }]
+    ],
+    // A plain computer: screen, stand and base (outlined).
+    computer: [
+      ['rect', { x: 1.75, y: 2.25, width: 12.5, height: 8.5, rx: 1, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5 }],
+      ['path', { d: 'M8 10.75v2.5M5 13.75h6', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round' }]
+    ]
+  };
+
+  function osIcon(icon) {
+    const kind = Object.prototype.hasOwnProperty.call(OS_SHAPES, icon.kind) ? icon.kind : 'computer';
+    const s = svg('svg', { class: 'os-icon', width: 16, height: 16, viewBox: '0 0 16 16', fill: 'currentColor', role: 'img', 'aria-label': icon.label });
+    const title = svg('title', {});
+    title.textContent = icon.label;
+    s.append(title);
+    OS_SHAPES[kind].forEach(function (shape) { s.append(svg(shape[0], shape[1])); });
+    return s;
+  }
+
   function button(label, cls, onClick) {
     const b = el('button', cls, label);
     b.type = 'button';
     b.addEventListener('click', onClick);
     return b;
+  }
+
+  // M-R7: monochrome line icons (24×24, drawn with the text colour).
+  const ICONS = {
+    ping: [['polyline', { points: '22 12 18 12 15 21 9 3 6 12 2 12' }]],
+    copy: [
+      ['rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }],
+      ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }]
+    ]
+  };
+
+  function icon(name) {
+    const s = svg('svg', {
+      class: 'icon', viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+      'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      'aria-hidden': 'true', focusable: 'false'
+    });
+    ICONS[name].forEach(function (part) { s.append(svg(part[0], part[1])); });
+    return s;
+  }
+
+  // A button with an icon and a visible label (its accessible name); the
+  // label is the returned span, for texts that change after a click.
+  function iconButton(name, label, onClick) {
+    const b = el('button', 'btn icon-btn');
+    b.type = 'button';
+    const text = el('span', null, label);
+    b.append(icon(name), text);
+    b.addEventListener('click', onClick);
+    return { button: b, label: text };
   }
 
   function errorText(e) {
@@ -123,14 +198,13 @@
     b.setAttribute('data-key', d.key);
     b.setAttribute('aria-selected', d.key === selected ? 'true' : 'false');
     b.append(el('span', 'dot ' + d.dot));
+    // The OS its Nestwork reported (M-R5), as an icon (M-R6); the plain
+    // computer when it did not answer.
+    b.append(osIcon(d.os_icon));
     const text = el('span', 'item-text');
     text.append(el('span', 'item-name', d.name));
     const sub = d.ray_name || (d.addresses.length ? d.addresses[0].ipv6 : d.short_id);
-    const subLine = el('span', 'item-sub');
-    // The OS its Nestwork reported (M-R5); nothing when it did not answer.
-    if (d.os) subLine.append(el('span', 'item-os', d.os), document.createTextNode(' · '));
-    subLine.append(document.createTextNode(sub));
-    text.append(subLine);
+    text.append(el('span', 'item-sub', sub));
     b.append(text, el('span', 'item-state', d.state));
     b.addEventListener('click', function () {
       selected = d.key;
@@ -198,25 +272,38 @@
 
   // -- detail ---------------------------------------------------------------
 
-  function copyButton(d, what, index) {
-    const b = button('Copy', 'btn', function () {
+  // A Copy button: plain ("Copy") in the address rows, with an icon and
+  // its own label ("Copy name") among the device's actions.
+  function copyButton(d, what, index, label) {
+    let b = null;
+    let text = null;
+    const name = label || 'Copy';
+    const click = function () {
       b.disabled = true;
       invoke('main_copy', { device: d.key, what: what, index: index })
         .then(function () {
-          b.textContent = 'Copied';
+          text.textContent = 'Copied';
         })
         .catch(function (e) {
-          b.textContent = 'Not copied';
+          text.textContent = 'Not copied';
           b.title = errorText(e);
         })
         .finally(function () {
           setTimeout(function () {
-            b.textContent = 'Copy';
+            text.textContent = name;
             b.title = '';
             b.disabled = false;
           }, 1500);
         });
-    });
+    };
+    if (label) {
+      const ib = iconButton('copy', label, click);
+      b = ib.button;
+      text = ib.label;
+    } else {
+      b = button(name, 'btn', click);
+      text = b;
+    }
     return b;
   }
 
@@ -262,11 +349,10 @@
     return s;
   }
 
-  function pingSection(d) {
+  // The Ping button and its one result (M-R7), for the actions bar.
+  function pingAction(d) {
     const p = d.ping;
-    const box = el('div');
-    const bar = el('div', 'ping-bar');
-    const b = button(p.button, 'btn', function () {
+    const ib = iconButton('ping', p.button, function () {
       if (asked.has(d.key)) return;
       asked.add(d.key);
       pingErrors.delete(d.key);
@@ -280,9 +366,22 @@
           render();
         });
     });
+    const b = ib.button;
     b.disabled = p.running || asked.has(d.key);
-    bar.append(b);
-    box.append(bar, el('p', 'text', p.summary));
+    const out = [b];
+    if (p.result) out.push(el('span', p.failed ? 'ping-result failed' : 'ping-result', p.result));
+    return out;
+  }
+
+  // The probes of the last Ping, behind a "Ping details" disclosure (M-R7).
+  function pingDetails(d) {
+    const p = d.ping.details;
+    const box = el('details', 'disclosure');
+    box.open = pingOpen.has(d.key);
+    box.addEventListener('toggle', function () {
+      if (box.open) pingOpen.add(d.key); else pingOpen.delete(d.key);
+    });
+    box.append(el('summary', null, 'Ping details'), el('p', 'text', p.summary));
     if (p.via) box.append(el('p', 'text muted', p.via));
     if (p.bars.length) box.append(chart(p.bars));
     if (p.lines.length) {
@@ -290,7 +389,6 @@
       p.lines.forEach(function (l) { ul.append(el('li', null, l)); });
       box.append(ul);
     }
-    if (pingErrors.has(d.key)) box.append(el('p', 'error', pingErrors.get(d.key)));
     return box;
   }
 
@@ -303,28 +401,41 @@
       return;
     }
     const h = el('h1');
-    h.append(el('span', 'dot ' + d.dot), el('span', null, d.name));
+    h.append(el('span', 'dot ' + d.dot), osIcon(d.os_icon), el('span', null, d.name));
     box.append(h, el('p', 'state', d.state));
     if (d.system) box.append(el('p', 'state', d.system));
 
-    if (d.addresses.length) {
-      box.append(el('h2', null, 'Addresses'), addresses(d));
-    }
-    if (d.link) {
-      box.append(el('h2', null, 'Link'), el('p', 'text', d.link));
-    }
-    if (d.ping) {
-      box.append(el('h2', null, 'Ping'), pingSection(d));
-    }
+    // Actions: Ping (peers) and Copy name (its .ray name on its first
+    // network, when it has one).
+    const actions = el('div', 'actions');
+    if (d.ping) actions.append.apply(actions, pingAction(d));
+    if (d.ray_name) actions.append(copyButton(d, 'name', 0, 'Copy name'));
+    if (actions.childNodes.length) box.append(actions);
+    if (pingErrors.has(d.key)) box.append(el('p', 'error', pingErrors.get(d.key)));
+    if (d.ping && d.ping.details) box.append(pingDetails(d));
+
     if (!d.this_device) {
       box.append(el('h2', null, 'Send files'), sendSection(d));
     } else if (view.drop) {
       box.append(el('h2', null, 'Send files'), sendToSection(view.drop));
     }
+
+    // Everything else, collapsed (M-R7).
+    const info = el('details', 'disclosure info');
+    info.open = infoOpen;
+    info.addEventListener('toggle', function () { infoOpen = info.open; });
+    info.append(el('summary', null, 'Details'));
+    if (d.addresses.length) {
+      info.append(el('h2', null, 'Addresses'), addresses(d));
+    }
+    if (d.link) {
+      info.append(el('h2', null, 'Link'), el('p', 'text', d.link));
+    }
     const nets = el('div', 'card');
     d.networks.forEach(function (n) { nets.append(row('Network', n, true)); });
     nets.append(row('Rayfish id', d.short_id));
-    box.append(el('h2', null, 'Networks'), nets);
+    info.append(el('h2', null, 'Networks'), nets);
+    box.append(info);
   }
 
   // -- files ----------------------------------------------------------------
