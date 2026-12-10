@@ -7,8 +7,11 @@
 //! machines on the network in, from a fresh firewall read: the firewall
 //! being off, an inbound default of allow, and every allow rule
 //! (`AfterClose::allowed`: port shares, suggested rules, rules for every
-//! network or for another network those machines share). Exit 0 only when
-//! nothing but the mesh SSH rule is left; a half-done close exits 1.
+//! network or for another network those machines share). Two rules are
+//! named apart, in a note, and never removed: the mesh SSH rule and the
+//! system answer rule the Nestwork engine keeps (TCP 47318 only, M-R6,
+//! `device_os::rule::is_rule_shape`). Exit 0 only when nothing but those
+//! two is left; a half-done close exits 1.
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -16,7 +19,7 @@ use std::process::ExitCode;
 use nest_core::ray::Overview;
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{CloseOutcome, FirewallRule, RayAdmin};
-use nest_core::services::{self, Access};
+use nest_core::services::{self, Access, device_os};
 
 use super::open::describe;
 use super::share::pick_network;
@@ -26,9 +29,10 @@ use super::share::pick_network;
 /// Removes the rule `nestwork open` added for NETWORK, and no other rule.
 /// Works for a network this machine has left too. Then lists everything
 /// else that still lets the network's machines in (port shares, other
-/// rules, the firewall's defaults) and exits 1 if anything but pings and
-/// mesh SSH does. Changing the firewall needs operator rights on the
-/// Rayfish daemon.
+/// rules, the firewall's defaults) and exits 1 if anything but pings, mesh
+/// SSH and Nestwork's system answer (TCP 47318, whose rule the Nestwork
+/// engine keeps and close leaves) does. Changing the firewall needs
+/// operator rights on the Rayfish daemon.
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Network to close (as `nestwork status` names it, or a network this
@@ -120,12 +124,18 @@ pub fn render_close(network: &str, outcome: &CloseOutcome) -> (String, Option<St
         }
     }
     let mut ssh: Option<&FirewallRule> = None;
+    let mut system: Option<&FirewallRule> = None;
     let mut suggested = false;
     let mut by_hand = false;
     for r in &after.allowed {
         // By its exact shape: a network named "ssh" shows the same origin.
         if services::is_mesh_ssh_rule(r) {
             ssh.get_or_insert(r);
+            continue;
+        }
+        // The engine's own rule (M-R6): by its exact shape, local only.
+        if device_os::rule::is_rule_shape(r) {
+            system.get_or_insert(r);
             continue;
         }
         match r.suggested_by {
@@ -141,15 +151,35 @@ pub fn render_close(network: &str, outcome: &CloseOutcome) -> (String, Option<St
             r.index
         )
     });
+    let system_note = system.map(|r| {
+        format!(
+            "Rule {} lets in TCP {} (Nestwork's system answer: your other devices ask it \
+             which system this one runs). `close` leaves it; the Nestwork engine keeps it.\n",
+            r.index,
+            device_os::PORT
+        )
+    });
+    let notes = format!(
+        "{}{}",
+        ssh_note.as_deref().unwrap_or_default(),
+        system_note.as_deref().unwrap_or_default()
+    );
 
     if reasons.is_empty() {
         if removed.is_empty() {
             let _ = writeln!(out, "{net:?} was not open; nothing was removed.");
-        } else if ssh.is_some() {
+        } else if ssh.is_some() || system.is_some() {
+            let only = match (ssh.is_some(), system.is_some()) {
+                (true, false) => "mesh SSH".to_owned(),
+                (false, _) => format!("Nestwork's system answer (TCP {})", device_os::PORT),
+                (true, true) => format!(
+                    "mesh SSH and Nestwork's system answer (TCP {})",
+                    device_os::PORT
+                ),
+            };
             let _ = writeln!(
                 out,
-                "Machines on {net:?} can now reach only mesh SSH here (and pings, if \
-                 allowed)."
+                "Machines on {net:?} can now reach only {only} here (and pings, if allowed)."
             );
         } else {
             let _ = writeln!(
@@ -158,7 +188,7 @@ pub fn render_close(network: &str, outcome: &CloseOutcome) -> (String, Option<St
                  get through)."
             );
         }
-        out.push_str(ssh_note.as_deref().unwrap_or_default());
+        out.push_str(&notes);
         return (out, None);
     }
 
@@ -185,7 +215,7 @@ pub fn render_close(network: &str, outcome: &CloseOutcome) -> (String, Option<St
              `ray firewall remove <rule>` for each.\n",
         );
     }
-    err.push_str(ssh_note.as_deref().unwrap_or_default());
+    err.push_str(&notes);
     (out, Some(err.trim_end().to_owned()))
 }
 
@@ -269,6 +299,63 @@ mod tests {
              Mesh SSH (rule 0) stays reachable while mesh SSH is on; `nestwork shell`, \
              `exec`, `ls`, `cat` and `forward` use it.\n"
         );
+    }
+
+    /// M-R6: the engine's system answer rule lets in TCP 47318 only; close
+    /// names it in a note and leaves it, and it is no reason to exit 1.
+    #[test]
+    fn the_system_answer_rule_is_named_not_a_failure() {
+        let system = rule(0, "tcp", "47318", "home");
+        let (out, err) = render_close(
+            "home",
+            &outcome(
+                vec![rule(1, "any", "*", "home")],
+                closed(vec![system.clone()]),
+            ),
+        );
+        assert_eq!(err, None, "{out}");
+        assert_eq!(
+            out,
+            "Closed \"home\": removed the open rule (it was rule 1).\n\
+             Machines on \"home\" can now reach only Nestwork's system answer (TCP 47318) \
+             here (and pings, if allowed).\n\
+             Rule 0 lets in TCP 47318 (Nestwork's system answer: your other devices ask it \
+             which system this one runs). `close` leaves it; the Nestwork engine keeps it.\n"
+        );
+
+        let mut ssh = rule(1, "tcp", "22", "any");
+        ssh.suggested_by = Some("ssh".into());
+        let (out, err) = render_close(
+            "home",
+            &outcome(vec![rule(2, "any", "*", "home")], closed(vec![system, ssh])),
+        );
+        assert_eq!(err, None, "{out}");
+        assert!(
+            out.contains(
+                "can now reach only mesh SSH and Nestwork's system answer (TCP 47318) here"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("Mesh SSH (rule 1) stays reachable"), "{out}");
+        assert!(out.contains("Rule 0 lets in TCP 47318"), "{out}");
+    }
+
+    /// Only the engine's exact shape is set apart: the same port for every
+    /// network, from a coordinator or for one peer is a reason like any other.
+    #[test]
+    fn other_rules_for_the_system_port_still_fail() {
+        let mut suggested = rule(0, "tcp", "47318", "home");
+        suggested.suggested_by = Some("home".into());
+        let mut one_peer = rule(1, "tcp", "47318", "home");
+        one_peer.peer = "abc123".into();
+        for r in [rule(0, "tcp", "47318", "any"), suggested, one_peer] {
+            let (out, err) = render_close(
+                "home",
+                &outcome(vec![rule(5, "any", "*", "home")], closed(vec![r.clone()])),
+            );
+            let err = err.unwrap_or_else(|| panic!("{r:?}: exit 0:\n{out}"));
+            assert!(!err.contains("`close` leaves it"), "{err}");
+        }
     }
 
     /// I1: a network named "ssh" shows the same origin text as mesh SSH

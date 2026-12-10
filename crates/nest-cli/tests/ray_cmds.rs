@@ -14,8 +14,8 @@ use std::process::{Command, Output, Stdio};
 
 use nest_core::config::{NEST_HOME_ENV, NEST_RAY_SOCKET_ENV};
 use nest_testkit::fake_ray::{
-    FakeRay, FakeRule, FakeStatus, Kind, Reply, endpoint_hex, incompatible, ipv6, network, peer,
-    short_hex, stale_socket,
+    Direction, FakeRay, FakeRule, FakeStatus, FwAction, Kind, Protocol, Reply, endpoint_hex,
+    incompatible, ipv6, network, peer, short_hex, stale_socket,
 };
 use nest_testkit::fake_ray::{
     RayMessage as IpcMessage, RayPeerState as PeerState, RayRole as NetworkRole,
@@ -126,6 +126,12 @@ fn status_shows_which_networks_are_open() {
     ray.add_rule(FakeRule::open("lab").suggested_by("lab"));
     // Left from a network this machine is not on.
     ray.add_rule(FakeRule::open("gone"));
+    // The OS answer's rule (M-R6) on `work` only.
+    ray.add_rule(
+        FakeRule::new(Direction::In, FwAction::Allow, Protocol::Tcp)
+            .ports(47318, 47318)
+            .network("work"),
+    );
     let out = nestwork(ray.socket(), &["status"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let text = stdout(&out);
@@ -148,6 +154,14 @@ fn status_shows_which_networks_are_open() {
         "{text}"
     );
     assert!(text.contains("Left-over open rule for \"gone\""), "{text}");
+    assert!(
+        text.contains(
+            "System info port (TCP 47318): open to \"work\"; no rule for \"home\", \"lab\"."
+        ),
+        "{text}"
+    );
+    // Not a share: `work` stays closed.
+    assert!(row("work").contains(" closed"), "{text}");
     assert_no_name_in_commands(&text, &["home", "work", "lab", "gone", "club", "old"]);
 }
 

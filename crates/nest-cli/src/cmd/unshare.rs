@@ -23,6 +23,10 @@
 //! only; rf:src/firewall.rs:1214), and the output says so. The rule
 //! `nestwork open` adds is listed as "every port is open", with
 //! `nestwork close <network>` to remove it (slice L2).
+//!
+//! Port 47318 (the OS answer, M-R6) is refused before anything is read: its
+//! rule has the share shape, but the engine keeps it, so `unshare` never
+//! removes it.
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -188,6 +192,7 @@ fn scope_text(f: &UnshareFilter<'_>) -> String {
 }
 
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
+    super::share::refuse_device_os_port(args.port)?;
     let admin = RayAdmin::from_env();
     let overview = admin.client().overview().await?;
     let peer = match &args.peer {

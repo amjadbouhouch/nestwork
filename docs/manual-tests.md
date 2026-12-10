@@ -734,7 +734,7 @@ Install the app there by app-install.md (copy the bundle: section 6 of that file
   **Create invite** for `home`; **Copy**.
   Do on `fresh`: **Join a network…**.
   Expect: the Nestwork window on its `Add a device` page (no other window) with
-  `This Mac is not on a network yet. Paste an invite code from a device that coordinates a network to join it, or create a new network that this Mac coordinates.`,
+  `This Mac is not on a network yet.` (no (i) button),
   `Checking Rayfish…`, then the tabs `Join with a code` (selected) and `Create a network`.
   Do: paste the code with a space in the middle and a line break at the end, **Join**.
   Expect: the field empties at once; `Joining… (this can take up to 30 seconds)`; then `All set`,
@@ -767,11 +767,23 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
 - [ ] **19.19 Create.**
   Do: **Add a device…**; the `Network` picker lists only networks this Mac coordinates; network
   `home`, name empty, **Create invite**.
-  Expect: the code, `Invite code: shown only while this page is open. …` above it, and
-  `Network “home” · single use · expires in 24 hours`. No QR yet. Under `Invites on this network`
-  the invite with `shown above`. With a name `box`: the line ends in `· joins as “box”`.
+  Expect: the code with `Expires in 24 hours` under it (no hint line above it). No QR yet. Under
+  `Unused invites` the invite with `shown above` and **Revoke**. With a name `box`: the line ends
+  in `· joins as “box”`, and the row says `for “box”`.
   Do: **Create invite** again. Expect: a new code replaces the first; the first invite is still
   listed, without `shown above`, with **Revoke**.
+  Do: click the (i) next to `Create an invite, then enter its code on the new device.`, then press
+  Esc. Expect: `On the new device, choose Join a network… in Nestwork's menu and paste the code, or run “nestwork join” there. A code works once and expires in 24 hours. Share it only with the person setting up that device; it shows only while this page is open.`
+  appears under the line, and goes away on Esc or a second click (Tab reaches the (i) with a
+  visible focus ring).
+- [ ] **19.19a Only unused invites (M-R7).**
+  Setup: on `home`, besides an unused invite, one used (19.16), one revoked (19.23) and one
+  expired (`ray invite create --expires 1m`, wait 2 minutes); `nestwork invite list home` lists
+  all of them.
+  Do: open `Add a device`.
+  Expect: under `Unused invites` only the unused ones, newest first, each with **Revoke**; no
+  `Used`, `Revoked` or `Expired` row. With no unused invite (revoke them all): no `Unused
+  invites` heading at all.
 - [ ] **19.20 QR.**
   Do: **Show QR code**; scan it with a phone camera.
   Expect: button `Hide QR code`; the phone shows exactly the code text from the window.
@@ -779,7 +791,7 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   Setup: a clipboard history app (Maccy, Raycast clipboard history, Paste, …) running;
   `nestwork clip auto on`; note `nestwork clip status` `Sent:`.
   Do: **Copy**.
-  Expect: `Copied. Clipboard history apps are asked to skip it, and Nestwork does not share it.`
+  Expect: `Copied.`
   `pbpaste` gives the code. The history app does not list it. After 2 s, `nestwork clip status`
   `Sent:` is unchanged and `linux`'s clipboard did not change. `nestwork clip auto off` afterwards.
 - [ ] **19.22 Leaving the page or closing the window drops the code.**
@@ -787,8 +799,8 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   then open Nestwork.app again from Finder. Expect: each time the window comes to the front,
   still on `Add a device`, and the code stays (the page was already shown).
   Do: click `Devices` in the sidebar, then `Add a device`.
-  Expect: no code and no QR on screen; under `Invites on this network` the invite with
-  `Not used yet`, `expires in …` and a **Revoke** button (no `shown above` tag).
+  Expect: no code and no QR on screen; under `Unused invites` the invite with
+  `expires in …` and a **Revoke** button (no `shown above` tag).
   Do: create a code, close the window, then **Add a device…** again. Expect: the same.
   Do: create a code, then reload the page (right-click in the window → **Reload**, where the
   webview offers it). Expect: no code and no QR; the invite listed without `shown above`. Rust
@@ -798,7 +810,7 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   `grep -r <first 6 characters of the code> ~/Library/Logs/Nestwork` finds nothing.
 - [ ] **19.23 Revoke.**
   Do: **Revoke** on that row.
-  Expect: `Invite revoked; its code no longer works.`; the row shows `Revoked`, no button. Joining
+  Expect: `Invite revoked.`; the row leaves the list (the heading too when it was the last). Joining
   with that code (19.16 steps) fails. Revoke on the current invite (**Revoke** next to the code) works the same.
 - [ ] **19.24 Not a coordinator.**
   Do on `fresh` (after 19.16 it is a member of `mac`'s `home`, not a coordinator): **Add a device…**.
@@ -873,26 +885,31 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   `Not checked` once Rayfish marks it idle). `ray up` on `linux` brings `Connected` back.
   An idle device shows `Checking…` when the window opens or comes back to the front (click another
   app, then the window), as when the menu opens: at most once a minute per device.
-  A device can show `Not checked` next to a finished ping result in its `PING` section: the
+  A device can show `Not checked` next to a finished ping result beside its **Ping** button: the
   window's Ping does not change the state word (same word as the menu).
 - [ ] **19.34 Detail, Copy, Ping.**
-  Do: click `linux`. Expect: `ADDRESSES` with `Name` (`linux.home.ray`, only when the menu shows it)
-  and `IPv6`, each with **Copy**; `LINK` with the menu's link line; `PING` with
-  `Asks Rayfish to send 5 probes to this device, 0.5 s apart, and shows the round trip of each reply.`;
-  `NETWORKS` with `home` and `Rayfish id` (10 hex).
-  Do: each **Copy**, then `pbpaste`. Expect: `Copied` for a moment; `pbpaste` prints exactly that
-  name / address. Do: **Ping**, then click it again at once. Expect: the button reads `Pinging…` and
-  stays disabled; `Waiting for Rayfish's answer (at most 28 s)…`; then a bar per probe,
-  `Probe 1: … ms` … `Probe 5: …`, `5 of 5 probes answered (0% lost); round trip min …, avg …, max ….`
-  and `Direct link on home` (or `Relayed link on home`); `nestwork ping linux -c 5` gives similar
-  times; the double click gave one result, not two. With `linux` down: `No reply to any of the
-  5 probes.` or `The ping did not finish: …`. Select `This Mac`: no `LINK`, no `PING`.
+  Do: click `linux`. Expect (M-R7): its name, dot and state word; the buttons **Ping** and
+  **Copy name** (each with an icon; **Copy name** only when the menu shows a `.ray` name) and no
+  hint text; a closed `Details`. Do: open `Details`. Expect: `ADDRESSES` with `Name`
+  (`linux.home.ray`) and `IPv6`, each with **Copy**; `LINK` with the menu's link line; `NETWORKS`
+  with `home` and `Rayfish id` (10 hex). Select another device: `Details` stays open; it stays so
+  until the window closes.
+  Do: **Copy name**, then each **Copy**, then `pbpaste` after each. Expect: `Copied` for a moment;
+  `pbpaste` prints exactly that name / address. Do: **Ping**, then click it again at once.
+  Expect: the button reads `Pinging…` and stays disabled; then one result beside it, the average
+  round trip (`9 ms`; with lost probes `9 ms · 1 of 5 lost`) and a closed `Ping details`. Open it:
+  a bar per probe, `Probe 1: … ms` … `Probe 5: …`,
+  `5 of 5 probes answered (0% lost); round trip min …, avg …, max ….` and `Direct link on home`
+  (or `Relayed link on home`); `nestwork ping linux -c 5` gives similar times; the double click
+  gave one result, not two. With `linux` down: `No reply` in red (its `Ping details` say
+  `No reply to any of the 5 probes.`) or `The ping did not finish: …` in red. Select `This Mac`:
+  **Copy name** only, no **Ping**; its `Details` have no `LINK`.
   With five or more devices: click **Ping** on five of them within 2 s (a ping of 5 probes 0.5 s
   apart lasts about 2.5 s). Expect: four show `Pinging…`; the fifth says
   `4 pings are already running in this window. Try again when one ends.` and its button works again.
 - [ ] **19.35 Add a device.**
   Do: menu **Add a device…**. Expect: the Nestwork window on `Add a device` with the text
-  `Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked.`
+  `Create an invite, then enter its code on the new device.` and an (i) button
   and the invite part (19.19); no other window opens. On `fresh` with no network, the menu's
   **Join a network…** opens the same page with the join part (19.16).
 - [ ] **19.35a Connected switch in the window (M-R4).**
@@ -1018,35 +1035,73 @@ Use the bundle from `scripts/bundle-app.sh` in `/Applications` (a Dock icon need
   `state = running`. Open the app again, right-click its Dock icon → **Quit**: the same.
   Closing the last window with the red button does not quit (the menu bar icon stays).
 
-### Device OS (`mac` ↔ `win2`, both on `home`; M-R5)
+### Device OS (`mac` ↔ `win2`, both on `home`; M-R5, M-R6)
 
 The OS comes from each device's Nestwork engine, on its mesh addresses, TCP port 47318
-(README "Each device's operating system"). Both run this build's engine.
+(README "Each device's operating system"). Each engine adds the Rayfish rule
+`in allow tcp 47318 any <network>` for each network it is on (docs/lan-access.md §4, "The system
+info port rule"). Both run this build's engine, both users are Rayfish operators, and `win2` has
+the `Nestwork-Mesh-In` rule. `home` is closed on both (`nestwork close home`).
 
-- [ ] **19.49 Mac sees the PC's OS.**
-  Do: open `home` both ways (`nestwork open home` on `mac` and on `win2`, docs/lan-access.md), make
-  sure `win2` shows `Connected` in `mac`'s window (Ping it once if it is `Not checked`), wait up to
-  a minute.
-  Expect: in `mac`'s window, `win2`'s list row reads `Windows · <its .ray name or address>` and its
-  details have `System: Windows` under the state; `This Mac` shows `macOS` and `System: macOS`. On
-  `win2`'s window: `mac` shows `macOS`, `This PC` shows `Windows`. `nestwork services` on either
-  machine does not list port 47318.
-- [ ] **19.50 Opened later: blank until the next try, at most 5 minutes.**
-  Do: close `home` on `win2` (`nestwork.exe close home`), restart `mac`'s engine (quit and reopen
-  the app, or `launchctl kickstart -k gui/$(id -u)/app.nestwork.Nestwork.engine`), wait until
-  `win2` is `Connected` in `mac`'s window. Expect: `win2` shows no OS. Do: `nestwork.exe open home`
-  on `win2` and leave `win2` connected. Expect: `win2` shows `Windows` within at most 5 minutes,
-  without a reconnect.
-- [ ] **19.51 Blank on standby.**
-  Do: on `mac`, `ray down`; reopen the window. Expect: no device shows an OS (only `This Mac`).
-  `ray up`: once `win2` is `Connected` again, its OS comes back within a minute or so.
-  Do: `ray down` on `win2`. Expect: once `mac` shows `win2` `Not connected`, its OS line goes
-  away; back after `ray up` there and a reconnect (within a minute or so).
-- [ ] **19.52 Blank without Nestwork, or with the port blocked.**
+- [ ] **19.49 Mac sees the PC's OS on a closed network.**
+  Do: make sure `win2` shows `Connected` in `mac`'s window (Ping it once if it is `Not checked`),
+  wait up to a minute.
+  Expect: `ray firewall show` on each machine lists `in allow tcp 47318 any home` once, and
+  `nestwork status` there has `System info port (TCP 47318): open to "home".`; the ACCESS column
+  still says `closed`. In `mac`'s window, `win2`'s list row shows the four-pane Windows icon
+  before its name (hover: `Windows`) and only `<its .ray name or address>` under the name, no
+  `Windows ·` word; its details header shows the same icon and `System: Windows` under the state.
+  `This Mac` shows the apple icon and `System: macOS`. In `win2`'s window: `mac` shows the apple,
+  `This PC` shows the Windows icon. A screen reader reads the icon as `macOS` / `Windows`.
+  `nestwork services` on either machine does not list port 47318.
+- [ ] **19.50 Rule removed by hand: back once, then left out.**
+  Do: on `win2`, `ray firewall show`, then `ray firewall remove <index>` for the
+  `in allow tcp 47318 any home` rule. Expect: within a minute, `ray firewall show` lists it again.
+  Do: remove it again. Expect: it stays gone (check after 3 minutes); `win2`'s engine log has one
+  line saying the rule was removed again and is left out until the engine restarts; `mac`'s window
+  shows `win2` with the plain computer icon and no `System:` line within 5 minutes once `mac`'s
+  engine restarted or `win2` reconnected. Restart `win2`'s app (Quit, start it). Expect: the rule
+  is back within a minute and `win2` shows the Windows icon in `mac`'s window within 5 minutes.
+- [ ] **19.51 Plain computer on standby, rule untouched.**
+  Do: on `mac`, `ray down`; reopen the window. Expect: every device shows the plain computer icon
+  (only `This Mac` keeps the apple); `ray firewall show` is unchanged. `ray up`: once `win2` is
+  `Connected` again, its Windows icon comes back within a minute or so.
+  Do: `ray down` on `win2`. Expect: once `mac` shows `win2` `Not connected`, its icon becomes the
+  plain computer; back after `ray up` there and a reconnect (within a minute or so).
+- [ ] **19.52 Plain computer without Nestwork, without operator rights, or with the port blocked.**
   Do: a device on `home` that runs Rayfish but no Nestwork engine (or an older one). Expect: it
-  never shows an OS, also when `Connected`. Expect the same for `win2` while its Windows Firewall
-  blocks the port (the `Nestwork-Mesh-In` rule removed, docs/lan-access.md §6), and within 5 minutes
-  of the rule being added back, `Windows` again.
+  shows the plain computer icon (hover: `Unknown system`) and no `System:` line, also when
+  `Connected`, also when its name contains `mac` or `windows`.
+  Do: on `mac`, remove the rule (`ray firewall remove <index>`) and the operator
+  (make another user the operator: `sudo ray set-operator <another user>`), restart the engine
+  (`launchctl kickstart -k gui/$(id -u)/app.nestwork.Nestwork.engine`). Expect: the engine log
+  (`~/Library/Logs/Nestwork/engine.log`) has one line saying Rayfish refused the rule (no network
+  name), and no more such lines over the next 5 minutes; no rule appears; `win2`'s window shows the
+  plain computer for `mac`. Give the operator back (`sudo ray set-operator $USER`); restart the
+  engine. Expect: the rule is there within a minute.
+  Do: on `mac`, `ray firewall add in deny --protocol tcp --port 47318 --network home`. Expect: the
+  engine adds no allow rule for `home` (the deny stays, check after 2 minutes; one log line); remove
+  the deny afterwards.
+  Expect the plain computer for `win2` too while its Windows Firewall blocks the port (the
+  `Nestwork-Mesh-In` rule removed, docs/lan-access.md §6), and within 5 minutes of the rule being
+  added back, the Windows icon again.
+- [ ] **19.53 The rule is not a share.**
+  Do: on `mac`, `nestwork share 47318`, `nestwork unshare 47318`, `nestwork unshare 47318 --network
+  home`. Expect: each says `port 47318 is Nestwork's own: …`, exit 2, and `ray firewall show` is
+  unchanged. Do: `nestwork open home`, then `nestwork close home`. Expect: `close` removes only the
+  open rule, says `Machines on "home" can now reach only Nestwork's system answer (TCP 47318) here
+  (and pings, if allowed).` (with mesh SSH on: `… only mesh SSH and Nestwork's system answer
+  (TCP 47318) …`) and a line `Rule <n> lets in TCP 47318 (Nestwork's system answer: …)`, exits 0,
+  and the 47318 rule is still in `ray firewall show`. Do: on `mac`,
+  `ray firewall add in deny --protocol tcp --port 47318 --network home` after removing the 47318
+  rule. Expect: `nestwork status` says `System info port (TCP 47318): a deny rule closes it on
+  "home".`; remove the deny afterwards.
+- [ ] **19.54 A network joined while the engine runs.**
+  Do: on `mac`, join a second network `lab` (invite from another of its machines). Expect: within a
+  minute `ray firewall show` lists `in allow tcp 47318 any lab`, and `nestwork status` names both
+  networks after `open to`. Leave `lab` (`ray leave lab`). Expect: the `lab` rule stays in
+  `ray firewall show` (Rayfish keeps a network's rules) and `nestwork status` no longer names `lab`.
+  Remove it with `ray firewall remove <index>`.
 
 ## 20. Open networks (LAN access)
 
@@ -1176,7 +1231,9 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
   Do on `win`: `nestwork close home; $LASTEXITCODE`
   Expect: `Closed "home": removed the open rule (it was rule <n>).`, then
   `Machines on "home" can no longer reach any service here (pings may still get through).` (or,
-  with mesh SSH on, `… can now reach only mesh SSH here …` and a mesh SSH line); exit 0.
+  with mesh SSH on, `… can now reach only mesh SSH here …` and a mesh SSH line; with the Nestwork
+  engine's 47318 rule, `… Nestwork's system answer (TCP 47318) …` and a line for that rule);
+  exit 0.
   `nestwork status`: ACCESS `closed`, and the `Closed: "home".` note. `nestwork services`: port
   8000 shows MESH `not shared`. On `mac`, the `curl` of 20.5 gets no answer.
   Do: `nestwork close home` again.
@@ -1338,7 +1395,7 @@ above.
   Expect: one window titled `Nestwork`, as 19.32: sidebar `Devices` / `Files` / `Add a device`, a
   switch, on, and `Connected`; first this PC's row with `This PC`; then `DEVICES ON HOME` with each device's
   dot and the same state word as its menu row. No `This Mac` and no `Mac` anywhere in the window.
-  Select the `This PC` row: `ADDRESSES` and `NETWORKS`, no `LINK`, no `PING`.
+  Select the `This PC` row: **Copy name**, no **Ping**; under `Details` `ADDRESSES` and `NETWORKS`, no `LINK`.
 - [ ] **22.18 Refocus, one window.**
   Do: cover the window with Notepad, then choose **Open Nestwork…** again (and, in a network with
   more than three devices, the `Open Nestwork…` at the end of `All devices (N)`).
@@ -1348,27 +1405,27 @@ above.
   the menu opens: at most once a minute per device. Close it with the X: the tray icon stays and
   the app keeps running (Task Manager: `nestwork-app.exe` still there).
 - [ ] **22.19 Copy.**
-  Do: select another device; each **Copy** in `ADDRESSES`; after each, paste into Notepad.
+  Do: select another device; **Copy name**, then open `Details` and each **Copy** in `ADDRESSES`;
+  after each, paste into Notepad.
   Expect: `Copied` for a moment; Notepad gets exactly that `.ray` name / IPv6 address, the text
   the window shows. (These are plain copies, like the menu's `Copy name`: with clipboard history
   on, Win+V lists them.)
 - [ ] **22.20 Ping.**
   Do: **Ping** on a connected device, then click it again at once.
-  Expect, as 19.34: `Pinging…`, disabled; `Waiting for Rayfish's answer (at most 28 s)…`; then a
-  bar per probe, `Probe 1: … ms` … `Probe 5: …`,
+  Expect, as 19.34: `Pinging…`, disabled; then one result beside the button (`9 ms`); under
+  `Ping details` a bar per probe, `Probe 1: … ms` … `Probe 5: …`,
   `5 of 5 probes answered (0% lost); round trip min …, avg …, max ….` and `Direct link on home`
   (or `Relayed link on home`); one result for the double click. `nestwork.exe ping <name> -c 5`
-  gives similar times. With that device's Rayfish down: `No reply to any of the 5 probes.` or
-  `The ping did not finish: …`.
+  gives similar times. With that device's Rayfish down: `No reply` or
+  `The ping did not finish: …`, in red.
 - [ ] **22.21 Add page.**
   Do: menu **Add a device…** (window closed, then again with it open on `Devices`).
   Expect: the window opens (or comes to the front) on its `Add a device` page with
-  `Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked.`
+  `Create an invite, then enter its code on the new device.` and an (i) button
   and the invite part: create, **Show QR code**, **Copy** (Notepad gets the code; Win+V does not
   list it), **Revoke**, as 19.19-19.23; `Devices` then `Add a device` again drops the code (19.22).
   On a PC on no network:
-  `This PC is not on a network yet. Paste an invite code from a device that coordinates a network
-  to join it, or create a new network that this PC coordinates.` with `Join with a code` and
+  `This PC is not on a network yet.` with `Join with a code` and
   `Create a network`; joining with a code from `mac` works as 19.16.
 - [ ] **22.21a Connected switch in the window (M-R4).**
   Do: click the switch at the bottom of the window's sidebar; then the menu's
@@ -1401,8 +1458,25 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
   $HOME\huge.bin`. Expect: `… is larger than 4 GiB, the most Rayfish takes on Windows`, exit 1, and
   nothing in `mac`'s `nestwork files`. Delete `huge.bin`.
 
-### Device OS on Windows (`win2` with `mac`, both on `home`, open both ways; M-R5)
+### Device OS on Windows (`win2` with `mac`, both on `home`; M-R5, M-R6)
 
+- [ ] **22.26 Windows Firewall prompt at the engine's first start, and the Rayfish rule.**
+  Do: on `win2`, after a fresh install with `install.ps1 -WithRayfish` (or after deleting every
+  Windows Firewall rule for `nestwork-app.exe` in `wf.msc`), sign in or start the app, with `home`
+  closed on both machines. Expect: within a minute `ray firewall show` lists
+  `in allow tcp 47318 any home`, and `nestwork.exe status` has
+  `System info port (TCP 47318): open to "home".`. Note whether Windows shows its "allow access"
+  prompt for `nestwork-app.exe` and record it in the results (section 21).
+  If it shows: choose **Cancel**. Expect: `mac`'s window shows the plain computer for `win2` (wait
+  5 minutes with `win2` `Connected`), and in `wf.msc` an inbound block rule for `nestwork-app.exe`
+  may appear. Fix it as docs/lan-access.md §6 (Windows) says for block rules (delete the block
+  rule). Expect: `win2` shows the Windows icon in `mac`'s window within 5 minutes. If no prompt
+  shows: `win2` shows the Windows icon in `mac`'s window within a minute of being `Connected`.
+  Do: remove the `Nestwork-Mesh-In` rule (the removal script in docs/lan-access.md §6). Expect:
+  within 5 minutes of the next ask (reconnect `win2`), `mac` shows the plain computer for `win2`;
+  the Rayfish rule is still there and Nestwork changed no Windows Firewall rule. Add
+  `Nestwork-Mesh-In` back (`install.ps1` or the hint's script). Expect: the Windows icon again
+  within 5 minutes.
 - [ ] **22.26 Windows Firewall prompt at the engine's first start.**
   Do: on `win2`, after a fresh install with `install.ps1` (or after deleting every Windows Firewall
   rule for `nestwork-app.exe` in `wf.msc`), sign in or start the app. Note whether Windows shows
@@ -1421,54 +1495,54 @@ assembleDebug`; install: `adb install -r android/app/build/outputs/apk/debug/app
 (or the `nestwork-android-debug` artifact of the `android` CI job). The debug app is
 `Nestwork` with id `dev.nestwork.android.dev`; it installs beside the Tailscale and Rayfish apps.
 
-- **23.1 First connect (A1).** Do: open Nestwork. Expect: `Not connected`, `Connect to reach
+- [ ] **23.1 First connect (A1).** Do: open Nestwork. Expect: `Not connected`, `Connect to reach
   your other devices.` and **Connect**. Tap **Connect**. Expect (Android 13+, first time only):
   the notification question; either answer goes on. Expect: Android's `Connection request` for
   a VPN; tap **OK**. Expect: the switch on, `Connected`, a key icon in the status bar, and
   `Join a network` with this phone's mesh address (it starts with `2` or `3`, in `200::/7`).
   With Tailscale connected before: Tailscale shows disconnected (one VPN at a time).
-- **23.2 VPN refused (A1).** Do: disconnect, then in Settings > Network > VPN remove Nestwork's
+- [ ] **23.2 VPN refused (A1).** Do: disconnect, then in Settings > Network > VPN remove Nestwork's
   permission if listed, open Nestwork, **Connect**, then **Cancel** in `Connection request`.
   Expect: `Not connected` and `Nestwork needs your OK to set up a VPN before it can connect.`
-- **23.3 Internet still works (A1).** Connected, on Wi-Fi and then on mobile data: open a web
+- [ ] **23.3 Internet still works (A1).** Connected, on Wi-Fi and then on mobile data: open a web
   page and a video app. Expect: both work as before.
-- **23.4 Join (A1).** Do: on `mac`, Nestwork window > `Add a device`, make an invite code, copy it
+- [ ] **23.4 Join (A1).** Do: on `mac`, Nestwork window > `Add a device`, make an invite code, copy it
   to the phone (e.g. a note), paste it under `Invite code`, **Join**. Expect: the network's name,
   `Connected`, `<phone name> (this device)` and the other devices with a green dot when online.
   A used or wrong code: a red reason under the button, nothing else changes.
-- **23.5 Reach a device (A1).** Connected and joined: in a browser on the phone open
+- [ ] **23.5 Reach a device (A1).** Connected and joined: in a browser on the phone open
   `http://<mac name>.ray:<port>` of a service on `mac` (e.g. `python3 -m http.server 8000`).
   Expect: the page. Also by the mesh address `http://[<mac IPv6>]:8000`.
-- **23.6 Notification (A1).** Expect while connected: one silent `Connected` notification with
+- [ ] **23.6 Notification (A1).** Expect while connected: one silent `Connected` notification with
   **Disconnect**. Tap **Disconnect**. Expect: the VPN key icon goes, the notification becomes
   `Not connected` with **Connect** (swipe it away to hide it); tap **Connect**: `Connected` again
   without opening the app.
-- **23.7 Quick settings tile (A1).** Do: edit quick settings, add `Nestwork`. Tap it. Expect: it
+- [ ] **23.7 Quick settings tile (A1).** Do: edit quick settings, add `Nestwork`. Tap it. Expect: it
   turns the connection off and on; its subtitle says `Connected` / `Not connected`. With the VPN
   permission removed (23.2), a tap opens Nestwork, which asks for it. Right after installing a
   new build the tile may show its old state until it is tapped once.
-- **23.8 Same identity (A0).** Do: rotate the phone, then swipe Nestwork away and open it again.
+- [ ] **23.8 Same identity (A0).** Do: rotate the phone, then swipe Nestwork away and open it again.
   Expect: the same address both times.
-- **23.9 Network change (A1).** Connected: switch Wi-Fi off and on, then airplane mode on and off.
+- [ ] **23.9 Network change (A1).** Connected: switch Wi-Fi off and on, then airplane mode on and off.
   Expect: within about 30 s the devices answer again (23.5 works), with no reconnect by hand.
-- **23.10 App killed (A1).** Connected: in Settings > Apps > Nestwork, **Force stop**. Expect:
+- [ ] **23.10 App killed (A1).** Connected: in Settings > Apps > Nestwork, **Force stop**. Expect:
   the VPN key icon goes; opening Nestwork shows `Not connected`. Android does not restart it on
   its own; for that, turn on Settings > Network > VPN > Nestwork > **Always-on VPN**, and repeat:
   Android reconnects Nestwork by itself.
-- **23.11 Devices (A2).** Connected and joined, with `mac` and `win` on the network. Expect: each
+- [ ] **23.11 Devices (A2).** Connected and joined, with `mac` and `win` on the network. Expect: each
   network as a heading, `<phone> (this device)`, then the devices, online ones first, a green dot
   for online and grey for offline, each with its mesh address. Type part of a name in `Search`:
   only matching devices stay; clear it: all come back.
-- **23.12 Device page (A2).** Tap `mac`. Expect: its name, `Connected`/`Online`/`Offline`, `Name
+- [ ] **23.12 Device page (A2).** Tap `mac`. Expect: its name, `Connected`/`Online`/`Offline`, `Name
   (Magic DNS)` (`<host>.<network>.ray`; absent when the name has characters outside `a-z0-9-`),
   `IPv6`, `Network`, `Endpoint ID`. Tap a row: the value is copied (Android 13+ shows its own
   confirmation; older: `Copied`). **Check connection**: `Reachable (answered in N ms)`; with `mac`
   asleep or offline: `No answer. The device may be asleep or offline.` within 20 s. Back (gesture
   or arrow) returns to the list.
-- **23.13 Pin (A2).** On `mac`'s page tap **Pin**, go back. Expect: a `Pinned` section on top with
+- [ ] **23.13 Pin (A2).** On `mac`'s page tap **Pin**, go back. Expect: a `Pinned` section on top with
   `mac`, and `mac` no longer under its network. Swipe Nestwork away and reopen: still pinned.
   **Unpin**: back under its network.
-- **23.14 Device leaves (A2).** With `win`'s page open, remove `win` from the network (or kick it on
+- [ ] **23.14 Device leaves (A2).** With `win`'s page open, remove `win` from the network (or kick it on
   a coordinator). Expect: `This device is no longer on the network.` with **Back**.
-- **23.15 Keyboard (A2).** On `Join a network`, tap `Invite code`. Expect: **Join** stays visible
+- [ ] **23.15 Keyboard (A2).** On `Join a network`, tap `Invite code`. Expect: **Join** stays visible
   above the keyboard; the keyboard's Go key joins too.

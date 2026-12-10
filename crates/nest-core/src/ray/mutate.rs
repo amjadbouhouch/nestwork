@@ -1456,6 +1456,29 @@ impl RayAdmin {
         self.ok_message("firewall add", msg).await
     }
 
+    /// The OS answer's rule (orchestrator decision M-R6,
+    /// [`crate::services::device_os::rule`]): let any machine on `network`
+    /// reach TCP [`device_os::PORT`](crate::services::device_os::PORT) here,
+    /// and nothing else. Sends `FirewallAdd { in, allow, tcp, port "47318",
+    /// peer: None, network: Some(network) }` ([`Self::firewall_allow_port`]
+    /// with no peer). The name is checked first like
+    /// [`Self::open_network`]'s (a valid Rayfish name, not `any`), and
+    /// `network` must be joined; a failed check sends nothing. Rayfish drops a
+    /// rule with the same selector before inserting this one first
+    /// (rf:src/daemon/mesh/firewall.rs:89-100): the caller checks there is
+    /// none ([`crate::services::device_os::rule::present`],
+    /// [`crate::services::device_os::rule::denied`]).
+    pub async fn allow_device_os_port(&self, network: &str) -> Result<String> {
+        check_network_name(network)?;
+        self.firewall_allow_port(
+            network,
+            crate::services::device_os::PORT,
+            PortProtocol::Tcp,
+            None,
+        )
+        .await
+    }
+
     /// Remove `rule`, as [`Self::firewall_list`] gave it. Rayfish removes by
     /// index only, so this reads `FirewallShow` again right before sending
     /// and refuses with [`NestError::Changed`] (nothing sent) when the rule at

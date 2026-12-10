@@ -17,6 +17,9 @@
 //!    `unshare` could not bring it back: refused unless `--replace-deny`.
 //! 4. Print what will be opened, then send one `FirewallAdd`.
 //!
+//! Port 47318 (the OS answer, M-R6) is refused before anything is sent:
+//! the engine keeps that rule itself.
+//!
 //! A network literally named `any` is refused: `FirewallShow` writes the
 //! any-network scope the same way, so the rule could not be found again.
 
@@ -28,7 +31,7 @@ use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{FirewallList, FirewallRule, PortProtocol, RayAdmin, machine_on};
 use nest_core::ray::{NetworkInfo, Overview};
 use nest_core::services::bridge::BridgeView;
-use nest_core::services::{self, Access, Bind, HostOs, Ipv4Only};
+use nest_core::services::{self, Access, Bind, HostOs, Ipv4Only, device_os};
 
 use super::services::{ipv4_only_fix, ipv4_only_reason};
 
@@ -139,7 +142,21 @@ fn ipv4_only_note(port: u16, why: Ipv4Only) -> String {
     )
 }
 
+/// `share` and `unshare` refuse the OS answer's port (M-R6): the engine
+/// keeps its rule, and it is no service. Nothing is sent.
+pub fn refuse_device_os_port(port: u16) -> anyhow::Result<()> {
+    if port == device_os::PORT {
+        return Err(NestError::Usage(format!(
+            "port {port} is Nestwork's own: your other devices ask it which system this one \
+             runs, and the Nestwork engine keeps its firewall rule itself. Nothing was changed."
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
+    refuse_device_os_port(args.port)?;
     let admin = RayAdmin::from_env();
     let overview = admin.client().overview().await?;
     let net = pick_network(
@@ -302,6 +319,20 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M-R6: only the OS answer's port is refused, as a usage error (exit 2).
+    #[test]
+    fn the_os_answer_port_is_refused() {
+        let err = refuse_device_os_port(47318).unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<NestError>(), Some(NestError::Usage(_))),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("Nothing was changed"), "{err}");
+        for other in [1, 22, 8080, 47317, 47319, 65535] {
+            assert!(refuse_device_os_port(other).is_ok());
+        }
+    }
 
     fn rule(index: usize, action: &str, protocol: &str, port: &str, network: &str) -> FirewallRule {
         FirewallRule {
