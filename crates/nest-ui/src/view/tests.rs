@@ -2308,6 +2308,7 @@ fn files_waiting(n: u64) -> FilesReading {
                 name: "f".into(),
                 size: 1,
                 own_device: false,
+                needs_ok: false,
             })
             .collect(),
         ..Default::default()

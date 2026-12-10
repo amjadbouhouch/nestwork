@@ -14,7 +14,9 @@ use std::process::ExitCode;
 use nest_core::control::ControlClient;
 use nest_core::ray::mutate::RayAdmin;
 use nest_core::ray::receive::{FilesSettings, ReceiveView, SettingsReading, set_require_approval};
-use nest_core::ray::transfer::{Accepted, FileQueues, downloads_dir, format_size};
+use nest_core::ray::transfer::{
+    ACCEPT_WAIT, AcceptWatch, Accepted, FileQueues, downloads_dir, format_size,
+};
 use nest_core::{NestError, Paths};
 
 /// See, accept and reject files your machines send you
@@ -22,8 +24,8 @@ use nest_core::{NestError, Paths};
 /// Without a subcommand: the files waiting for you, your sends queued for
 /// a machine that is offline, the transfers running or ended in the last
 /// minute, and whether files arrive on their own. While the Nestwork engine
-/// runs, it saves the files your devices send into your Downloads folder as
-/// they arrive, unless "Require approval" is on (`nestwork files approval
+/// runs, it saves the files devices on your networks send into your
+/// Downloads folder as they arrive, unless "Require approval" is on (`nestwork files approval
 /// on`). Listing is open to any user; accepting and rejecting need operator
 /// rights on Rayfish.
 #[derive(Debug, clap::Args)]
@@ -99,10 +101,18 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
                     )
                 })?,
             };
-            let accepted = admin.accept_file(id, &into).await?;
+            let (accepted, watch) = admin.accept_file_watched(id, &into, ACCEPT_WAIT).await?;
+            // Still arriving: the engine marks it as downloaded when Rayfish
+            // lists it saved (review F-2 r1 #1).
+            let followed = match &accepted {
+                Accepted::Receiving | Accepted::Saved { file: None, .. } => {
+                    Some(follow(watch).await)
+                }
+                Accepted::Saved { .. } => None,
+            };
             print!(
                 "{}",
-                render_accepted(id, &into.display().to_string(), &accepted)
+                render_accepted(id, &into.display().to_string(), &accepted, followed)
             );
         }
         Some(Action::Reject { id }) => {
@@ -111,6 +121,18 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Hand a receive still running to the engine; false when no engine
+/// follows it.
+async fn follow(watch: AcceptWatch) -> bool {
+    let Ok(paths) = Paths::from_env() else {
+        return false;
+    };
+    ControlClient::new(&paths)
+        .files_watch(watch)
+        .await
+        .unwrap_or(false)
 }
 
 /// Ask the engine what it does with received files; without one, read the
@@ -136,8 +158,8 @@ pub fn render_approval(on: bool, engine: bool) -> String {
         "Require approval is on: files sent to this machine wait until you accept them \
          (`nestwork files`)."
     } else {
-        "Require approval is off: the Nestwork engine saves files your devices send into your \
-         Downloads folder as they arrive."
+        "Require approval is off: the Nestwork engine saves files that devices on your networks \
+         send into your Downloads folder as they arrive."
     };
     if engine {
         format!("{what}\n")
@@ -170,8 +192,8 @@ pub fn render_receiving(r: &Receiving) -> String {
             } else {
                 let _ = writeln!(
                     out,
-                    "Require approval: off. The Nestwork engine saves files your devices send \
-                     into {} as they arrive.",
+                    "Require approval: off. The Nestwork engine saves files that devices on your \
+                     networks send into {} as they arrive.",
                     if v.folder.is_empty() {
                         "Downloads"
                     } else {
@@ -196,8 +218,10 @@ pub fn render_receiving(r: &Receiving) -> String {
     out
 }
 
-pub fn render_accepted(id: u64, into: &str, accepted: &Accepted) -> String {
-    match accepted {
+/// What an accept printed. `followed`: for a receive still running, whether
+/// the engine took it to mark when it is saved (None: not asked).
+pub fn render_accepted(id: u64, into: &str, accepted: &Accepted, followed: Option<bool>) -> String {
+    let mut out = match accepted {
         Accepted::Saved {
             path: Some(path), ..
         } => format!("Saved file {id} to {path}\n"),
@@ -210,8 +234,27 @@ pub fn render_accepted(id: u64, into: &str, accepted: &Accepted) -> String {
             "Rayfish took file {id} and is still receiving it into {into}; \
              `nestwork files` shows its progress.\n"
         ),
+    };
+    if matches!(
+        accepted,
+        Accepted::Saved {
+            marked: Some(false),
+            ..
+        }
+    ) {
+        out.push_str(NOT_MARKED_LINE);
     }
+    if followed == Some(false) && cfg!(any(target_os = "macos", windows)) {
+        out.push_str(
+            "It is not marked as downloaded when it arrives: the Nestwork engine is not running.\n",
+        );
+    }
+    out
 }
+
+/// A saved file the accept could not mark as downloaded from the network.
+pub const NOT_MARKED_LINE: &str =
+    "Not marked as downloaded: open it only if you trust the device that sent it.\n";
 
 pub fn render_list(list: &FileQueues, receiving: &Receiving) -> String {
     let receiving_text = render_receiving(receiving);

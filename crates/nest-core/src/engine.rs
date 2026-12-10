@@ -73,6 +73,7 @@ use crate::identity::{Identity, PublicKey, private_fs};
 use crate::link::rpc::{ClipboardContent, ClipboardPush, RpcError};
 use crate::link::{LinkConfig, LinkHandler, LinkPeer, LinkServer, LocalInfo};
 use crate::ray::receive::{self, ReceiveOptions, ReceiveView, Receiver};
+use crate::ray::transfer::AcceptWatch;
 use crate::ray::{Machine, Overview, RayClient};
 use crate::services::bridge::BridgeStatus;
 use crate::services::bridge::run::BridgeHandle;
@@ -1259,6 +1260,15 @@ impl Engine {
             ControlRequest::FilesApproval { on } => {
                 self.files_approval(on).await.map(ControlResponse::Receive)
             }
+            ControlRequest::FilesWatch { watch } => match self.files_watch(watch) {
+                Some(view) => Ok(ControlResponse::Receive(view)),
+                None => {
+                    return ControlResponse::Error(ControlError::new(
+                        ControlErrorCode::Unsupported,
+                        "this engine does not follow received files",
+                    ));
+                }
+            },
             ControlRequest::Unknown => {
                 return ControlResponse::Error(ControlError::new(
                     ControlErrorCode::Unsupported,
@@ -1396,15 +1406,7 @@ impl Engine {
         let view = match &self.inner.receiver {
             Some(r) => r.set_require_approval(on).await?,
             None => {
-                let paths = self.inner.paths.clone();
-                tokio::task::spawn_blocking(move || {
-                    receive::FilesSettings {
-                        require_approval: on,
-                    }
-                    .save(&paths)
-                })
-                .await
-                .map_err(|e| NestError::Io(std::io::Error::other(e)))??;
+                receive::save_setting(&self.inner.paths, on).await?;
                 ReceiveView {
                     require_approval: on,
                     ..ReceiveView::default()
@@ -1414,6 +1416,12 @@ impl Engine {
         tracing::info!(on, "require approval for files set");
         self.update_view().await;
         Ok(view)
+    }
+
+    /// Follow a receive an app or CLI accept left running and mark its file
+    /// when done (F-2). None without auto-accept.
+    pub fn files_watch(&self, watch: AcceptWatch) -> Option<ReceiveView> {
+        self.inner.receiver.as_ref().map(|r| r.watch(watch))
     }
 }
 
@@ -1875,6 +1883,7 @@ mod tests {
                     path: "/Users/me/Downloads/a.txt".into(),
                     at: 1_700_000_000,
                     fresh: true,
+                    unmarked: true,
                 }],
             })),
         };

@@ -30,6 +30,7 @@ use crate::clip::{ClipReport, ClipStatus};
 use crate::engine::{EngineEntry, EngineStatus, EngineView};
 use crate::error::{NestError, Result};
 use crate::ray::receive::ReceiveView;
+use crate::ray::transfer::AcceptWatch;
 use crate::services::PeerServices;
 use crate::services::bridge::BridgeStatus;
 
@@ -108,6 +109,13 @@ pub enum ControlRequest {
         #[serde(default)]
         on: bool,
     },
+    /// [`Engine::files_watch`](crate::engine::Engine::files_watch) (F-2):
+    /// follow a receive an app or CLI accept left running, and mark its
+    /// file as downloaded when Rayfish lists it done.
+    FilesWatch {
+        #[serde(default)]
+        watch: AcceptWatch,
+    },
     /// A request type this build does not know.
     #[serde(other)]
     Unknown,
@@ -133,6 +141,7 @@ impl ControlRequest {
             ControlRequest::Watch { .. } => "Watch",
             ControlRequest::Bridge => "Bridge",
             ControlRequest::FilesApproval { .. } => "FilesApproval",
+            ControlRequest::FilesWatch { .. } => "FilesWatch",
             ControlRequest::Unknown => "Unknown",
         }
     }
@@ -160,7 +169,7 @@ pub enum ControlResponse {
     View(EngineView),
     /// The IPv4 bridge (`Bridge`).
     Bridge(BridgeStatus),
-    /// The engine's receiving after `FilesApproval` (F-2).
+    /// The engine's receiving after `FilesApproval` or `FilesWatch` (F-2).
     Receive(ReceiveView),
     Error(ControlError),
     #[serde(other)]

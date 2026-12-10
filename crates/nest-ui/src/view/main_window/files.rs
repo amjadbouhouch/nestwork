@@ -377,19 +377,32 @@ impl FileActions {
     }
 
     /// An accept ended. `name`: the file's name as listed (cleaned);
-    /// `folder`: the folder Nestwork asked Rayfish to save it in.
+    /// `folder`: the folder Nestwork asked Rayfish to save it in;
+    /// `followed`: for a receive still running, whether the engine took it
+    /// to mark it as downloaded when it is saved (None: not asked).
     pub fn accept_finished(
         &mut self,
         id: u64,
         name: &str,
         folder: &str,
         result: Result<Accepted, String>,
+        followed: Option<bool>,
     ) {
         self.running.remove(&id);
-        let line = match result {
+        let mut line = match result {
             Ok(Accepted::Saved {
-                path: Some(path), ..
-            }) => format!("Saved {name} to {path}"),
+                path: Some(path),
+                marked,
+                ..
+            }) => {
+                let mut l = format!("Saved {name} to {path}");
+                if marked == Some(false) {
+                    l.push_str(". ");
+                    l.push_str(NOT_MARKED);
+                    l.push('.');
+                }
+                l
+            }
             Ok(Accepted::Saved {
                 path: None,
                 message,
@@ -401,6 +414,11 @@ impl FileActions {
             ),
             Err(why) => format!("Could not accept {name}: {}", clean_message(&why)),
         };
+        if followed == Some(false) {
+            line.push_str(
+                " It is not marked as downloaded when it arrives: the Nestwork engine does not answer.",
+            );
+        }
         self.push_result(line);
     }
 
@@ -546,6 +564,7 @@ impl FileActions {
                             name: f.name.clone(),
                             line: format!("From {}", f.from),
                             can_show: !f.path.is_empty(),
+                            note: f.unmarked.then(|| NOT_MARKED.to_owned()),
                         })
                         .collect()
                 })
@@ -650,7 +669,7 @@ impl FileActions {
             note: if on {
                 "Files wait until you accept them.".to_owned()
             } else {
-                "Files from your devices are saved as they arrive.".to_owned()
+                "Files from devices on your networks are saved as they arrive.".to_owned()
             },
             error: self
                 .approval_error
@@ -832,7 +851,13 @@ pub struct ReceivedView {
     pub line: String,
     /// "Show in folder" works (the exact path is known).
     pub can_show: bool,
+    /// Shown in red: [`NOT_MARKED`] when marking it failed.
+    pub note: Option<String>,
 }
+
+/// A received file Nestwork could not mark as downloaded from the network
+/// (Gatekeeper and SmartScreen do not ask before it runs).
+pub const NOT_MARKED: &str = "Not marked as downloaded";
 
 /// The Files page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

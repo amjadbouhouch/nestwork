@@ -61,7 +61,7 @@ use nest_core::Paths;
 use nest_core::ray::RayClient;
 use nest_core::ray::model::Overview;
 use nest_core::ray::receive::{ReceiveView, set_require_approval};
-use nest_core::ray::transfer::downloads_dir;
+use nest_core::ray::transfer::{Accepted, downloads_dir};
 use nest_ui::view::main_window::files::{
     Decision, FileActions, cancel_target, drop_point, reveal_target, transfer_floor, waiting_target,
 };
@@ -597,12 +597,20 @@ fn decide<R: Runtime>(
         match folder {
             Some(folder) => {
                 let result = admin
-                    .accept_file(id, &folder)
-                    .await
-                    .map_err(|e| e.to_string());
+                    .accept_file_watched(id, &folder, nest_core::ray::transfer::ACCEPT_WAIT)
+                    .await;
+                // Still arriving: the engine marks it as downloaded when
+                // Rayfish lists it saved (review F-2 r1 #1).
+                let followed = match &result {
+                    Ok((Accepted::Receiving | Accepted::Saved { file: None, .. }, watch)) => {
+                        Some(follow(watch.clone()).await)
+                    }
+                    _ => None,
+                };
+                let result = result.map(|(a, _)| a).map_err(|e| e.to_string());
                 if let Some(mw) = handle.try_state::<MainWindow>() {
                     let shown = folder.display().to_string();
-                    lock(&mw.files).accept_finished(id, &name, &shown, result);
+                    lock(&mw.files).accept_finished(id, &name, &shown, result, followed);
                 }
             }
             None => {
@@ -616,6 +624,18 @@ fn decide<R: Runtime>(
         crate::tray::files_changed(&handle);
     });
     Ok(())
+}
+
+/// Hand a receive still running to the engine (`FilesWatch`); false when
+/// no engine follows it.
+async fn follow(watch: nest_core::ray::transfer::AcceptWatch) -> bool {
+    let Ok(paths) = Paths::from_env() else {
+        return false;
+    };
+    nest_core::control::ControlClient::new(&paths)
+        .files_watch(watch)
+        .await
+        .unwrap_or(false)
 }
 
 /// Cancel the send `id` (a transfer id the last reading lists as a send from

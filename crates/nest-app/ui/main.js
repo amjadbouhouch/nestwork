@@ -654,7 +654,9 @@
             filesCall('main_show_file', { seq: r.seq });
           }));
         }
-        card.append(fileRow(r.name, r.line, actions).row);
+        const row = fileRow(r.name, r.line, actions);
+        if (r.note) row.text.append(el('span', 'file-sub file-error', r.note));
+        card.append(row.row);
       });
       body.append(card);
     }

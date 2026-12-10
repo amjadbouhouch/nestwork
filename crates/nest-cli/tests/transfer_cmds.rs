@@ -221,6 +221,7 @@ fn files_lists_waiting_queued_and_transfers() {
 #[test]
 fn accept_saves_into_downloads_and_reject_drops() {
     let ray = fake();
+    ray.set_accept_writes(true);
     let env = Env::new();
     let id = ray.add_incoming_file(2, "report.pdf", 5);
     let out = env.run(ray.socket(), &["files", "accept", &id.to_string()]);
@@ -236,12 +237,22 @@ fn accept_saves_into_downloads_and_reject_drops() {
         Some(downloads.to_str().unwrap())
     );
 
+    // Review F-2 r1 #8: a file that could not be marked says so (here
+    // Rayfish wrote nothing where it said).
+    ray.set_accept_writes(false);
     let id = ray.add_incoming_file(2, "x.txt", 1);
     let out = env.run(
         ray.socket(),
         &["files", "accept", &id.to_string(), "--into", "inbox"],
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).ends_with(
+            "\nNot marked as downloaded: open it only if you trust the device that sent it.\n"
+        ),
+        "{}",
+        stdout(&out)
+    );
     // A relative --into is made absolute here, not by the daemon (from the
     // current folder, which macOS reports through /private/var).
     let into = PathBuf::from(ray.file_accepts()[1].output.clone().unwrap());

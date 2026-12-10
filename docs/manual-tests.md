@@ -938,12 +938,12 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
 
 Use small test files you made for this (`printf 'nestwork\n' > ~/f1.txt`); never a file you care
 about. On `win2` the same checks are 22.22-22.25 and 22.27. 19.38-19.42 need **Require approval**
-on at the receiving end (`nestwork files approval on`); 19.53-19.57 test it off (the default).
+on at the receiving end (`nestwork files approval on`); 19.55-19.61 test it off (the default).
 
 - [ ] **19.38 CLI send and accept.**
   Do: on `win2`, `nestwork.exe files approval on`. On `mac`, `nestwork send win2 ~/f1.txt`.
-  Expect: ``Offered f1.txt (9 B) to win2: Nestwork there saves it in Downloads, or it waits for
-  someone to accept it if win2 requires approval (`nestwork files` shows progress).`` (one line),
+  Expect: ``Offered f1.txt (9 B) to win2: Nestwork there saves it in Downloads, or it waits there
+  until someone accepts it (`nestwork files` shows progress).`` (one line),
   exit 0.
   On `win2`, `nestwork.exe files`: `Waiting for you:` with an `ID`, `FROM` = `mac`'s name,
   `9 B`, `f1.txt`, and the accept/reject hint line. `nestwork.exe files accept <id>`:
@@ -1016,7 +1016,7 @@ on at the receiving end (`nestwork files approval on`); 19.53-19.57 test it off 
 
 Require approval off on `mac` (`nestwork files approval off`; the default). The app's engine runs.
 
-- [ ] **19.53 Saved as it arrives, marked.**
+- [ ] **19.55 Saved as it arrives, marked.**
   Do: on `win2`, send `f1.txt` to `mac` (window or CLI).
   Expect within ~5 s on `mac`, with no click: `~/Downloads/f1.txt` with the same bytes; the menu
   shows `Received f1.txt` (it opens `Files`); `Files` lists it under `RECEIVED` with `From <win2's
@@ -1024,18 +1024,22 @@ Require approval off on `mac` (`nestwork files approval off`; the default). The 
   `xattr -p com.apple.quarantine ~/Downloads/f1.txt`: `0083;<hex time>;Nestwork;<UUID>`. On
   `win2`, `Set-Content $HOME\f.command 'echo hi'` and send it; on `mac`,
   `chmod +x ~/Downloads/f.command` and double-click it: Gatekeeper asks first. `nestwork files` ends with
-  `Require approval: off. The Nestwork engine saves files your devices send into
-  /Users/<you>/Downloads as they arrive.` The engine log names the offer id, never the
+  `Require approval: off. The Nestwork engine saves files that devices on your networks send
+  into /Users/<you>/Downloads as they arrive.` The engine log names the offer id, never the
   file's text. Delete the files after.
-- [ ] **19.54 Two at once, a third waits.**
+- [ ] **19.56 Two at once, a third waits.**
   Do: on `win2`, make three 1 GiB files and send all three to `mac` in one drop.
   Expect on `mac`'s `Files`: two `From win2 · … · transferring` rows at a time; the third under
   `WAITING FOR YOU` until one is done, then saved on its own. Delete them on both after.
-- [ ] **19.55 Not enough free space.**
-  Do: on `mac`, fill the disk until under ~2.5 GiB is free, send a 1 GiB file from `win2`.
+- [ ] **19.57 Not enough free space.**
+  Do: on `mac`, fill the disk until under ~3.5 GiB is free, send a 1 GiB file from `win2` (it
+  needs twice its size plus 2 GiB: 4 GiB).
   Expect: it stays under `WAITING FOR YOU` with `Not enough free space` in red; **Accept** still
-  works by hand. Free the space: it is saved on its own within ~3 s.
-- [ ] **19.56 Require approval switch.**
+  works by hand. Free the space: it is saved on its own within ~3 s. Do: with ~25 GiB free, send
+  two 10 GiB files from `win2` in one drop. Expect: the first is saved on its own, the second
+  waits with `Not enough free space` while the first moves (it counts what the first may still
+  write).
+- [ ] **19.58 Require approval switch.**
   Do: on `Files`, turn **Require approval** on; send a file from `win2`.
   Expect: the switch moves at once; `nestwork files` says `Require approval: on. Files wait until
   you accept them.`; the file waits. Turn it off: the waiting file is saved within ~3 s. With the
@@ -1044,7 +1048,7 @@ Require approval off on `mac` (`nestwork files approval off`; the default). The 
   starts.)` and `nestwork files` says `Require approval: on. The Nestwork engine is not running, so
   files wait until you accept them.`; the window's `Files` page says `Files wait until you accept
   them: the Nestwork engine does not answer.` Restart the engine; set it off again.
-- [ ] **19.57 Settings file, standby, restart.**
+- [ ] **19.59 Settings file, standby, restart.**
   Do: `chmod 644 ~/.nestwork/files.toml`. Expect: `nestwork files` shows `Settings: …` with the
   reason and nothing is saved on its own (counts as on); `nestwork files approval off` writes a
   private file again. Do: write `not = [toml` into it (keeping 0600). Expect: `Settings: … is not
@@ -1054,6 +1058,23 @@ Require approval off on `mac` (`nestwork files approval off`; the default). The 
   engine log has no error line per check. Stop Rayfish: one `Rayfish does not answer` line, not
   one per check. Start it again; with approval on, send a file, quit the engine, set approval off
   with the file, start the engine: the waiting file is saved once.
+- [ ] **19.60 Names that need your OK, and a flood.**
+  Do: on `win2`, `Set-Content $HOME\a.url '[InternetShortcut]'` and send `a.url`, then a file whose
+  name has a right-to-left mark (`Set-Content ("$HOME\inv" + [char]0x202E + "fdp.exe") x`).
+  Expect on `mac`: both stay under `WAITING FOR YOU` with `Needs your OK` in red, nothing in
+  Downloads; **Accept** saves them by hand. Do: on `win2`, make 101 empty files
+  (`1..101 | % { New-Item "$HOME\e\$_.txt" -Force }`) and send them in one drop. Expect: 100 are
+  saved on their own; the last waits with `Too many files from <win2's name> this hour`.
+  Delete the files after.
+- [ ] **19.61 A slow receive is still marked.**
+  Do: on `win2`, make a 3 GiB file and send it to `mac` over a slow link (so it takes over 30 s);
+  separately, `nestwork files approval on`, send it again and on `mac` run
+  `nestwork files accept <id> --into ~/picked`.
+  Expect: both end with `xattr -p com.apple.quarantine` set on the saved file (`~/Downloads/…`
+  and `~/picked/…`) within ~3 s of `nestwork files` listing the transfer `done`; the second
+  accept prints `Rayfish took file <id> and is still receiving it into /Users/<you>/picked; …`.
+  With the engine stopped, the same accept adds `It is not marked as downloaded when it arrives:
+  the Nestwork engine is not running.` Set approval off again; delete the files after.
 
 ### Dock (`mac`; M-R3)
 
@@ -1497,8 +1518,8 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
 
 - [ ] **22.22 CLI send and accept.**
   Do: on `mac`, `nestwork files approval on`. On `win2`, `nestwork.exe send mac $HOME\f1.txt`.
-  Expect: `Offered f1.txt (10 B) to mac: Nestwork there saves it in Downloads, or it waits for
-  someone to accept it if mac requires approval …` On `mac`, `nestwork files accept <id>` saves it to
+  Expect: `Offered f1.txt (10 B) to mac: Nestwork there saves it in Downloads, or it waits there
+  until someone accepts it …` On `mac`, `nestwork files accept <id>` saves it to
   `/Users/<you>/Downloads/f1.txt` with the same bytes. `nestwork.exe send mac $HOME\Desktop` (a
   folder): `… is not a regular file (folders and devices are not sent)`, exit 1.
 - [ ] **22.23 Window: drop, send, receive.**
@@ -1525,7 +1546,8 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
   `Zone.Identifier` stream (`ZoneId=3`); Properties shows the "This file came from another
   computer" note; the tray menu's `Received f.ps1` opens `Files`, where **Show in folder** selects
   the file in Explorer without opening it. `%LOCALAPPDATA%\Nestwork\Logs\engine.log` names offer
-  ids, never the files' text. Then as 19.56 with the tray app's engine. Delete the files
+  ids, never the files' text. From `mac`, send `a.lnk` (`printf x > ~/a.lnk`): it waits on
+  `win2` with `Needs your OK`. Then as 19.58 with the tray app's engine. Delete the files
   after.
 
 ### Device OS on Windows (`win2` with `mac`, both on `home`; M-R5, M-R6)

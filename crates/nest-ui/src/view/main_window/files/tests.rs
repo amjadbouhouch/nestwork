@@ -43,6 +43,7 @@ fn queues() -> FileQueues {
             name: "photo.jpg".into(),
             size: 2048,
             own_device: false,
+            needs_ok: false,
         }],
         queued: vec![QueuedSend {
             id: 9,
@@ -365,10 +366,18 @@ fn decisions_are_one_per_file_and_limited() {
             path: Some("/home/u/Downloads/photo.jpg".into()),
             message: "saved to /home/u/Downloads/photo.jpg".into(),
             file: None,
+            marked: None,
         }),
+        None,
     );
     a.decision_started(99, Decision::Accept).unwrap();
-    a.accept_finished(99, "big.iso", "/home/u/Downloads", Ok(Accepted::Receiving));
+    a.accept_finished(
+        99,
+        "big.iso",
+        "/home/u/Downloads",
+        Ok(Accepted::Receiving),
+        Some(true),
+    );
     a.reject_finished(2, "spam.txt", Ok("declined".into()));
     a.reject_finished(3, "x", Err("Rayfish: no pending file with id 3".into()));
     let page = page(&a, &FilesReading::Read(queues()));
@@ -471,11 +480,13 @@ fn the_page_shows_why_an_offer_still_waits_and_what_arrived() {
                 path: "/home/u/Downloads/b.pdf".into(),
                 at: 1,
                 fresh: true,
+                unmarked: false,
             },
             ReceivedFile {
                 seq: 1,
                 name: "a.pdf".into(),
                 from: "laptop".into(),
+                unmarked: true,
                 ..ReceivedFile::default()
             },
         ],
@@ -495,10 +506,14 @@ fn the_page_shows_why_an_offer_still_waits_and_what_arrived() {
     assert_eq!(page.received[0].seq, 2);
     assert_eq!(page.received[0].line, "From desktop");
     assert!(page.received[0].can_show);
+    assert_eq!(page.received[0].note, None);
     assert!(
         !page.received[1].can_show,
         "no exact path, no Show in folder"
     );
+    // Review F-2 r1 #8: a failed mark shows on the row.
+    assert_eq!(page.received[1].note.as_deref(), Some(NOT_MARKED));
+    assert_eq!(NOT_MARKED, "Not marked as downloaded");
     // Received files alone make the page not empty.
     let page = a.page(
         &FilesReading::Read(FileQueues::default()),
@@ -521,7 +536,7 @@ fn the_approval_switch_is_off_by_default_and_follows_the_engine() {
     assert!(!off.on);
     assert_eq!(
         off.note,
-        "Files from your devices are saved as they arrive."
+        "Files from devices on your networks are saved as they arrive."
     );
     let on = a
         .page(
@@ -699,5 +714,35 @@ fn drop_points_are_css_pixels() {
     assert_eq!(
         drop_point(Platform::Mac, f64::INFINITY, -5.0, 1.0),
         (-1, -5)
+    );
+}
+
+/// A manual accept: a failed mark, and a receive no engine follows, say so.
+#[test]
+fn an_accept_says_when_the_file_is_not_marked() {
+    let mut a = FileActions::new();
+    a.decision_started(1, Decision::Accept).unwrap();
+    a.accept_finished(
+        1,
+        "a.pdf",
+        "/d",
+        Ok(Accepted::Saved {
+            path: Some("/d/a.pdf".into()),
+            message: "saved to /d/a.pdf".into(),
+            file: Some("/d/a.pdf".into()),
+            marked: Some(false),
+        }),
+        None,
+    );
+    a.decision_started(2, Decision::Accept).unwrap();
+    a.accept_finished(2, "b.iso", "/d", Ok(Accepted::Receiving), Some(false));
+    let page = page(&a, &FilesReading::Read(queues()));
+    assert_eq!(
+        page.results,
+        [
+            "Rayfish took b.iso and is still receiving it into /d; see Transfers. It is not \
+             marked as downloaded when it arrives: the Nestwork engine does not answer.",
+            "Saved a.pdf to /d/a.pdf. Not marked as downloaded.",
+        ]
     );
 }

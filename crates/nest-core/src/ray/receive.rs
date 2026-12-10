@@ -21,21 +21,34 @@
 //!   one on Windows, rf:src/daemon/mesh/files.rs:414). Limits
 //!   ([`ReceiveState::plan`]): at most [`MAX_AUTO_ACCEPTS`] receives at once
 //!   (Nestwork's own accept calls, or Rayfish's incoming transfers that are
-//!   moving, whichever is more); each offer id is tried once per engine run
-//!   (a failure leaves it waiting for a manual Accept, the reason shown);
-//!   no accept while Rayfish is on standby or its status cannot be read;
-//!   no accept when the free space of the Downloads volume minus the file's
-//!   size (as the sender says) would be below [`FREE_SPACE_MARGIN`] (the
-//!   offer waits with [`NOT_ENOUGH_SPACE`] and is checked again each time).
+//!   moving, whichever is more; a sender that stalls holds its slot until
+//!   Rayfish gives up); each offer id is tried once per engine run (a
+//!   failure leaves it waiting for a manual Accept, the reason shown); at
+//!   most [`MAX_PER_SENDER_HOUR`] files per sender per hour; no accept
+//!   while Rayfish is on standby or its status cannot be read; no accept
+//!   when the free space of the Downloads volume, less what the receives
+//!   already running may still write, less twice the file's size (as the
+//!   sender says: Rayfish fetches into its store, then copies), would be
+//!   below [`FREE_SPACE_MARGIN`] (the offer waits with [`NOT_ENOUGH_SPACE`]
+//!   and is checked again each time); never an offer whose name
+//!   [`needs_ok`] (a type Windows' shell acts on, or bidirectional
+//!   controls: it waits with [`NEEDS_OK`]; orchestrator decision F-2).
 //! - **Marking** ([`mark_downloaded`]): every file Nestwork accepted, on its
 //!   own or by a click (`RayAdmin::accept_file`), is marked as downloaded
 //!   from the network once Rayfish says it is saved: macOS
 //!   `com.apple.quarantine` (as Safari writes it, agent "Nestwork"),
 //!   Windows the `Zone.Identifier` stream with `ZoneId=3`; Linux nothing.
-//!   **Gap:** Rayfish writes the file and only then answers, so the file is
-//!   in Downloads, unmarked, for that moment (and until the next check, at
-//!   most [`RECEIVE_EVERY`] later, for a receive that outlived the accept's
-//!   wait). Nestwork never opens or runs a received file.
+//!   A receive still running when its accept stops waiting is followed
+//!   (`AcceptWatch`: the engine's own, and the app's and CLI's through
+//!   `FilesWatch`) to the transfer Rayfish lists `Done`, and its file is
+//!   marked when it is inside the folder the accept named ([`in_folder`]).
+//!   Files Rayfish saves on its own (`ray files auto-accept`) are not
+//!   followed. **Gap:** Rayfish writes the file and only then answers, so
+//!   the file is in Downloads, unmarked, for that moment (and until the
+//!   next check, at most [`RECEIVE_EVERY`] later, for a receive that
+//!   outlived the accept's wait; not at all while no engine runs). A
+//!   failed mark is logged and shown on the file's row. Nestwork never
+//!   opens or runs a received file.
 //!
 //! Logs carry ids, sizes and error kinds only: no file names, paths or
 //! contents.
@@ -49,11 +62,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::model::{Overview, clean_message, clean_text_max};
+use super::model::{Overview, clean_message, clean_name, clean_text_max};
 use super::mutate::RayAdmin;
 use super::transfer::{
-    ACCEPT_WAIT, Accepted, FileQueues, MAX_SHOWN_NAME_CHARS, MAX_SHOWN_PATH_CHARS, TransferState,
-    downloads_dir,
+    ACCEPT_WAIT, AcceptWatch, Accepted, FileQueues, MAX_SHOWN_NAME_CHARS, MAX_SHOWN_PATH_CHARS,
+    TransferState, downloads_dir,
 };
 use crate::config::Paths;
 use crate::error::{NestError, Result};
@@ -73,6 +86,53 @@ pub const FREE_SPACE_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
 
 /// The reason an offer waits for lack of space.
 pub const NOT_ENOUGH_SPACE: &str = "Not enough free space";
+
+/// The reason an offer whose name [`needs_ok`] waits.
+pub const NEEDS_OK: &str = "Needs your OK";
+
+/// Files accepted on their own from one sender per [`PER_SENDER_WINDOW`]
+/// at most (zero-byte files count); more wait for a click.
+pub const MAX_PER_SENDER_HOUR: usize = 100;
+
+/// The window of [`MAX_PER_SENDER_HOUR`].
+pub const PER_SENDER_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// How long a receive Nestwork accepted may stay unlisted before it is
+/// given up (Rayfish lists a receive as it starts).
+pub const WATCH_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// Name endings Windows' shell acts on when a folder is merely shown or a
+/// file clicked (links, shell commands, library and search descriptions,
+/// ClickOnce): never accepted on its own (orchestrator decision F-2).
+pub const NEEDS_OK_ENDINGS: [&str; 8] = [
+    ".lnk",
+    ".url",
+    ".scf",
+    ".library-ms",
+    ".searchconnector-ms",
+    ".desktop",
+    ".website",
+    ".appref-ms",
+];
+
+/// The reason an offer waits past [`MAX_PER_SENDER_HOUR`].
+pub fn too_many_from(device: &str) -> String {
+    format!("Too many files from {} this hour", clean_name(device))
+}
+
+/// Whether an offer named `name` (as the sender gave it) waits for a click
+/// whatever the setting: it ends in one of [`NEEDS_OK_ENDINGS`] (any case,
+/// also before trailing dots and spaces, which Windows drops), or holds a
+/// bidirectional control character (which can show `exe.txt` for
+/// `txt.exe`).
+pub fn needs_ok(name: &str) -> bool {
+    let bidi = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}');
+    if name.chars().any(bidi) {
+        return true;
+    }
+    let trimmed = name.trim_end_matches(['.', ' ']).to_lowercase();
+    NEEDS_OK_ENDINGS.iter().any(|e| trimmed.ends_with(e))
+}
 
 /// Received files listed at most (newest first).
 pub const MAX_RECENT: usize = 20;
@@ -98,7 +158,8 @@ const MAX_SETTINGS_LEN: u64 = 4096;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilesSettings {
     /// Files wait for Accept / Reject (F-1's behaviour). Off by default:
-    /// files from your devices are saved in Downloads as they arrive.
+    /// files from devices on your networks are saved in Downloads as they
+    /// arrive.
     #[serde(default)]
     pub require_approval: bool,
 }
@@ -198,19 +259,24 @@ pub async fn set_require_approval(paths: &Paths, on: bool) -> Result<bool> {
     match client.files_approval(on).await {
         Ok(Some(_)) => Ok(true),
         Ok(None) | Err(NestError::EngineUnavailable { .. }) => {
-            let paths = paths.clone();
-            tokio::task::spawn_blocking(move || {
-                FilesSettings {
-                    require_approval: on,
-                }
-                .save(&paths)
-            })
-            .await
-            .map_err(|_| NestError::Config("saving the files settings stopped".into()))??;
+            save_setting(paths, on).await?;
             Ok(false)
         }
         Err(e) => Err(e),
     }
+}
+
+/// Save "Require approval" into `files.toml` (in a worker thread).
+pub async fn save_setting(paths: &Paths, on: bool) -> Result<()> {
+    let paths = paths.clone();
+    tokio::task::spawn_blocking(move || {
+        FilesSettings {
+            require_approval: on,
+        }
+        .save(&paths)
+    })
+    .await
+    .map_err(|e| NestError::Io(std::io::Error::other(e)))?
 }
 
 // ---------------------------------------------------------------------------
@@ -356,12 +422,31 @@ fn mark_os(_path: &Path) -> std::io::Result<Marked> {
     Ok(Marked::NotOnThisOs)
 }
 
-/// Mark `file` (blocking) and log the outcome by kind only.
-pub(crate) fn mark_and_log(file: &Path) {
+/// Mark `file` (blocking) and log the outcome by kind only. `Some(true)`:
+/// marked (now or before); `Some(false)`: failed; `None`: no mark here.
+pub(crate) fn mark_and_log(file: &Path) -> Option<bool> {
     match mark_downloaded(file) {
-        Ok(m) => tracing::debug!(outcome = ?m, "received file marked as downloaded"),
-        Err(e) => tracing::warn!(error = ?e.kind(), "could not mark a received file as downloaded"),
+        Ok(Marked::NotOnThisOs) => None,
+        Ok(m) => {
+            tracing::debug!(outcome = ?m, "received file marked as downloaded");
+            Some(true)
+        }
+        Err(e) => {
+            tracing::warn!(error = ?e.kind(), "could not mark a received file as downloaded");
+            Some(false)
+        }
     }
+}
+
+/// The file Rayfish lists at `listed` (canonical) as a path inside
+/// `folder`, when it is directly inside it: both parents are compared
+/// canonicalized (a `\\?\` prefix on Windows, links and junctions on
+/// the way), and the result is `folder` joined with its name. Blocking.
+pub fn in_folder(listed: &Path, folder: &Path) -> Option<PathBuf> {
+    let name = listed.file_name()?;
+    let parent = std::fs::canonicalize(listed.parent()?).ok()?;
+    let folder_real = std::fs::canonicalize(folder).ok()?;
+    (parent == folder_real).then(|| folder.join(name))
 }
 
 // ---------------------------------------------------------------------------
@@ -418,6 +503,9 @@ pub struct ReceivedFile {
     /// Younger than [`FRESH_FOR`] when the view was built.
     #[serde(default)]
     pub fresh: bool,
+    /// Marking it as downloaded failed (the Files page says so).
+    #[serde(default)]
+    pub unmarked: bool,
 }
 
 /// Why an offer still waits.
@@ -501,10 +589,16 @@ pub struct AcceptJob {
     pub from: String,
 }
 
-/// One received file to mark and list.
+/// One received file to mark and list: a receive Nestwork accepted that
+/// Rayfish lists `Done`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkJob {
-    pub file: PathBuf,
+    /// Where Rayfish lists it: canonicalized by Rayfish
+    /// (rf:src/daemon/file_service/receive.rs:369-370), so `\\?\C:\…` on
+    /// Windows and through any link on the way ([`in_folder`] compares).
+    pub listed: PathBuf,
+    /// The folder the accept named.
+    pub folder: PathBuf,
     pub name: String,
     pub from: String,
 }
@@ -514,18 +608,74 @@ pub struct MarkJob {
 pub struct Plan {
     pub accept: Vec<AcceptJob>,
     pub mark: Vec<MarkJob>,
+    /// Receives Nestwork accepted that it could not follow to their end
+    /// (they left Rayfish's list unseen, or never showed): not marked. The
+    /// check logs each once.
+    pub lost: usize,
+}
+
+/// One receive Nestwork accepted, followed until Rayfish lists it done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Watch {
+    w: AcceptWatch,
+    /// The engine's own accept (offer id) while it runs.
+    offer: Option<u64>,
+    /// Its transfer, once a listing showed it.
+    transfer: Option<u64>,
+    /// Already marked and listed (the accept said where it was saved).
+    listed: bool,
+    /// Unix seconds: when it was added or its accept ended.
+    since: u64,
+}
+
+/// A set that forgets its oldest entries (in insertion order) past
+/// [`MAX_REMEMBERED`].
+#[derive(Debug)]
+struct Remembered<T> {
+    set: BTreeSet<T>,
+    order: VecDeque<T>,
+}
+
+impl<T> Default for Remembered<T> {
+    fn default() -> Self {
+        Self {
+            set: BTreeSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<T: Ord + Clone> Remembered<T> {
+    fn insert(&mut self, item: T) {
+        if self.set.insert(item.clone()) {
+            self.order.push_back(item);
+        }
+        while self.order.len() > MAX_REMEMBERED {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
+
+    fn contains(&self, item: &T) -> bool {
+        self.set.contains(item)
+    }
 }
 
 /// The receiving's state for one engine run.
 #[derive(Debug, Default)]
 pub struct ReceiveState {
     /// Offer ids an accept was started for (each once per run).
-    tried: BTreeSet<u64>,
+    tried: Remembered<u64>,
     /// Accepts running now.
     running: BTreeSet<u64>,
     notes: BTreeMap<u64, String>,
-    /// Saved files already marked and listed.
-    seen: BTreeSet<PathBuf>,
+    /// Receives followed to their end (marking).
+    watches: VecDeque<Watch>,
+    /// Transfer ids a watch took.
+    claimed: Remembered<u64>,
+    /// Auto-accepts started in the last hour, by sender (short id).
+    per_sender: BTreeMap<String, VecDeque<u64>>,
     recent: VecDeque<ReceivedFile>,
     next_seq: u64,
     settings: Option<SettingsReading>,
@@ -571,9 +721,9 @@ impl ReceiveState {
     pub fn wants_to_accept(&self, q: &FileQueues) -> bool {
         self.folder.is_some()
             && !self.require_approval()
-            && q.waiting
-                .iter()
-                .any(|f| !self.tried.contains(&f.id) && !self.running.contains(&f.id))
+            && q.waiting.iter().any(|f| {
+                !f.needs_ok && !self.tried.contains(&f.id) && !self.running.contains(&f.id)
+            })
     }
 
     /// Rayfish answered nothing: returns true the first time in a row (log
@@ -583,8 +733,27 @@ impl ReceiveState {
         !std::mem::replace(&mut self.down, true)
     }
 
-    /// Decide one check. `free`: free bytes of the Downloads volume (None:
-    /// not read, Err: unreadable); `rayfish`: its state when asked.
+    /// Follow a receive an app or CLI accept left running (`FilesWatch`).
+    pub fn watch(&mut self, w: AcceptWatch, now: u64) {
+        self.push_watch(Watch {
+            w,
+            offer: None,
+            transfer: None,
+            listed: false,
+            since: now,
+        });
+    }
+
+    fn push_watch(&mut self, w: Watch) {
+        self.watches.push_back(w);
+        while self.watches.len() > MAX_REMEMBERED {
+            self.watches.pop_front();
+        }
+    }
+
+    /// Decide one check at unix time `now`. `free`: free bytes of the
+    /// Downloads volume (None: not read, Err: unreadable); `rayfish`: its
+    /// state when asked.
     pub fn plan(
         &mut self,
         q: &FileQueues,
@@ -592,35 +761,25 @@ impl ReceiveState {
         free: Option<std::result::Result<u64, String>>,
         margin: u64,
         max_accepts: usize,
+        now: u64,
     ) -> Plan {
         self.down = false;
         let mut plan = Plan::default();
         // Notes go with their offers.
         self.notes.retain(|id, _| q.waiting_file(*id).is_some());
-        // Saved files: received here, into the folder Nestwork names.
-        if let Some(folder) = &self.folder {
-            for t in &q.transfers {
-                if t.outgoing || t.state != TransferState::Done {
-                    continue;
-                }
-                let Some(file) = &t.destination else { continue };
-                if file.parent() != Some(folder.as_path()) || self.seen.contains(file) {
-                    continue;
-                }
-                remember(&mut self.seen, file.clone());
-                plan.mark.push(MarkJob {
-                    file: file.clone(),
-                    name: t.name.clone(),
-                    from: t.peer.label().to_owned(),
-                });
-            }
-        }
+        plan.lost = self.follow(q, now, &mut plan.mark);
         self.paused = None;
-        if self.folder.is_none() {
+        let Some(folder) = self.folder.clone() else {
             self.paused = Some("Nestwork cannot find your home folder for Downloads".into());
             return plan;
+        };
+        if self.require_approval() {
+            return plan;
         }
-        if self.require_approval() || !self.wants_to_accept(q) {
+        for f in q.waiting.iter().filter(|f| f.needs_ok) {
+            self.notes.insert(f.id, NEEDS_OK.to_owned());
+        }
+        if !self.wants_to_accept(q) {
             return plan;
         }
         match rayfish {
@@ -641,10 +800,11 @@ impl ReceiveState {
             .count();
         let mut slots = max_accepts.saturating_sub(self.running.len().max(moving));
         let mut free_left = match free {
-            Some(Ok(n)) => Some(n),
+            // Space the receives already running still take.
+            Some(Ok(n)) => Some(n.saturating_sub(self.in_flight(q))),
             Some(Err(why)) => {
                 for f in &q.waiting {
-                    if !self.tried.contains(&f.id) && !self.running.contains(&f.id) {
+                    if !f.needs_ok && !self.tried.contains(&f.id) && !self.running.contains(&f.id) {
                         self.notes.insert(
                             f.id,
                             format!("Nestwork cannot read the free space in Downloads: {why}"),
@@ -655,26 +815,58 @@ impl ReceiveState {
             }
             None => None,
         };
+        let hour_ago = now.saturating_sub(PER_SENDER_WINDOW.as_secs());
+        for times in self.per_sender.values_mut() {
+            while times.front().is_some_and(|t| *t <= hour_ago) {
+                times.pop_front();
+            }
+        }
+        self.per_sender.retain(|_, times| !times.is_empty());
+        let floor = q.transfers.iter().map(|t| t.id).max().unwrap_or(0);
         let mut waiting: Vec<_> = q.waiting.iter().collect();
         waiting.sort_by_key(|f| f.id);
         for f in waiting {
-            if slots == 0 {
-                break;
+            if f.needs_ok || self.tried.contains(&f.id) || self.running.contains(&f.id) {
+                continue;
             }
-            if self.tried.contains(&f.id) || self.running.contains(&f.id) {
+            let sent = self.per_sender.get(&f.from.id).map_or(0, VecDeque::len);
+            if sent >= MAX_PER_SENDER_HOUR {
+                self.notes.insert(f.id, too_many_from(f.from.label()));
+                continue;
+            }
+            if slots == 0 {
                 continue;
             }
             if let Some(left) = free_left {
-                if left.saturating_sub(f.size) < margin {
+                // Rayfish fetches into its store, then copies into Downloads.
+                let need = f.size.saturating_mul(2);
+                if left < need.saturating_add(margin) {
                     self.notes.insert(f.id, NOT_ENOUGH_SPACE.to_owned());
                     continue;
                 }
-                free_left = Some(left - f.size);
+                free_left = Some(left - need);
             }
             self.notes.remove(&f.id);
-            remember(&mut self.tried, f.id);
+            self.tried.insert(f.id);
             self.running.insert(f.id);
             slots -= 1;
+            self.per_sender
+                .entry(f.from.id.clone())
+                .or_default()
+                .push_back(now);
+            self.push_watch(Watch {
+                w: AcceptWatch {
+                    name: f.name.clone(),
+                    size: f.size,
+                    peer: f.from.id.clone(),
+                    floor,
+                    folder: folder.clone(),
+                },
+                offer: Some(f.id),
+                transfer: None,
+                listed: false,
+                since: now,
+            });
             plan.accept.push(AcceptJob {
                 id: f.id,
                 name: f.name.clone(),
@@ -684,7 +876,94 @@ impl ReceiveState {
         plan
     }
 
-    /// An accept ended. Saved: the file is listed (the caller marked it);
+    /// Bytes the receives running now may still write: for each receive
+    /// Rayfish lists offered or moving, twice its size (store, then the copy
+    /// into Downloads) less what arrived; twice the size of each accepted
+    /// receive not listed yet.
+    fn in_flight(&self, q: &FileQueues) -> u64 {
+        let listed = q
+            .transfers
+            .iter()
+            .filter(|t| {
+                !t.outgoing
+                    && matches!(
+                        t.state,
+                        TransferState::Offered | TransferState::Transferring
+                    )
+            })
+            .map(|t| t.size.saturating_mul(2).saturating_sub(t.transferred))
+            .fold(0u64, u64::saturating_add);
+        let unlisted = self
+            .watches
+            .iter()
+            .filter(|w| w.transfer.is_none() && !w.listed)
+            .map(|w| w.w.size.saturating_mul(2))
+            .fold(0u64, u64::saturating_add);
+        listed.saturating_add(unlisted)
+    }
+
+    /// Match each watch to its transfer; a `Done` one becomes a mark job.
+    /// Returns how many were lost from sight.
+    fn follow(&mut self, q: &FileQueues, now: u64, marks: &mut Vec<MarkJob>) -> usize {
+        let mut lost = 0;
+        let mut keep = VecDeque::new();
+        for mut w in std::mem::take(&mut self.watches) {
+            if w.transfer.is_none() {
+                let found = q
+                    .transfers
+                    .iter()
+                    .filter(|t| {
+                        !t.outgoing
+                            && t.id > w.w.floor
+                            && t.peer.id == w.w.peer
+                            && t.name == w.w.name
+                            && t.size == w.w.size
+                            && !self.claimed.contains(&t.id)
+                    })
+                    .map(|t| t.id)
+                    .min();
+                if let Some(id) = found {
+                    self.claimed.insert(id);
+                    w.transfer = Some(id);
+                }
+            }
+            let listed = w
+                .transfer
+                .and_then(|id| q.transfers.iter().find(|t| t.id == id));
+            match listed {
+                Some(t) => match t.state {
+                    TransferState::Done if w.listed => {}
+                    TransferState::Done => match &t.destination {
+                        Some(d) => marks.push(MarkJob {
+                            listed: d.clone(),
+                            folder: w.w.folder.clone(),
+                            name: t.name.clone(),
+                            from: t.peer.label().to_owned(),
+                        }),
+                        None => lost += 1,
+                    },
+                    TransferState::Failed => {}
+                    TransferState::Offered | TransferState::Transferring => keep.push_back(w),
+                },
+                // It left the list before a check saw it done.
+                None if w.transfer.is_some() => lost += usize::from(!w.listed),
+                // Not listed yet: Rayfish lists a receive as it starts, so
+                // give up after a while (an accept running is kept).
+                None => {
+                    if w.offer.is_some() || now.saturating_sub(w.since) < WATCH_FOR.as_secs() {
+                        keep.push_back(w);
+                    } else {
+                        lost += usize::from(!w.listed);
+                    }
+                }
+            }
+        }
+        self.watches = keep;
+        lost
+    }
+
+    /// An accept ended at unix time `now`. Saved: the file is listed (the
+    /// accept marked it); still receiving: its watch marks it when done;
     /// an error stays as the offer's note.
     pub fn accept_finished(
         &mut self,
@@ -695,16 +974,16 @@ impl ReceiveState {
         self.running.remove(&job.id);
         match result {
             Ok(Accepted::Saved {
-                file: Some(file), ..
+                file: Some(file),
+                marked,
+                ..
             }) => {
-                if !self.seen.contains(&file) {
-                    remember(&mut self.seen, file.clone());
-                    self.received(&file, &job.name, &job.from, now);
-                }
+                self.accept_ended(job.id, true, now);
+                self.received(&file, &job.name, &job.from, now, marked == Some(false));
             }
-            // Receiving: the next checks list it once Rayfish says Done.
-            Ok(_) => {}
+            Ok(_) => self.accept_ended(job.id, false, now),
             Err(why) => {
+                self.watches.retain(|w| w.offer != Some(job.id));
                 self.notes.insert(
                     job.id,
                     format!("Nestwork could not accept it: {}", clean_message(&why)),
@@ -713,8 +992,16 @@ impl ReceiveState {
         }
     }
 
-    /// List a received file (newest first).
-    pub fn received(&mut self, file: &Path, name: &str, from: &str, now: u64) {
+    fn accept_ended(&mut self, offer: u64, listed: bool, now: u64) {
+        if let Some(w) = self.watches.iter_mut().find(|w| w.offer == Some(offer)) {
+            w.offer = None;
+            w.listed = listed;
+            w.since = now;
+        }
+    }
+
+    /// List a received file (newest first); `unmarked`: marking it failed.
+    pub fn received(&mut self, file: &Path, name: &str, from: &str, now: u64, unmarked: bool) {
         self.next_seq += 1;
         let raw = file.to_string_lossy();
         self.recent.push_front(ReceivedFile {
@@ -729,6 +1016,7 @@ impl ReceiveState {
             },
             at: now,
             fresh: false,
+            unmarked,
         });
         self.recent.truncate(MAX_RECENT);
     }
@@ -764,11 +1052,20 @@ impl ReceiveState {
     }
 }
 
-/// Insert into a capped set: past [`MAX_REMEMBERED`] the smallest goes.
-fn remember<T: Ord>(set: &mut BTreeSet<T>, item: T) {
-    set.insert(item);
-    while set.len() > MAX_REMEMBERED {
-        set.pop_first();
+/// What went wrong, for a log line: the error's kind, never its text
+/// (Rayfish's words can name the file or the Downloads path).
+fn error_kind(e: &NestError) -> &'static str {
+    match e {
+        NestError::Ray { .. } => "rayfish refused",
+        NestError::Timeout { .. } => "timed out",
+        NestError::RayUnavailable { .. } => "rayfish not running",
+        NestError::RayPermission { .. } => "no operator rights",
+        NestError::RaySocketUntrusted { .. } => "rayfish socket not trusted",
+        NestError::NoMatch(_) => "no longer waiting",
+        NestError::Usage(_) => "bad request",
+        NestError::Protocol(_) => "protocol",
+        NestError::Io(_) => "i/o",
+        _ => "other",
     }
 }
 
@@ -854,19 +1151,22 @@ impl Receiver {
         self.wake.notify_one();
     }
 
+    /// Follow a receive an app or CLI accept left running, to mark it when
+    /// done (`FilesWatch`).
+    pub fn watch(&self, w: AcceptWatch) -> ReceiveView {
+        self.state().watch(w, unix_now());
+        self.wake();
+        self.view()
+    }
+
     /// Save "Require approval" (blocking write in a worker thread), read it
     /// back into the state and check again.
     pub async fn set_require_approval(&self, on: bool) -> Result<ReceiveView> {
+        save_setting(&self.paths, on).await?;
         let paths = self.paths.clone();
-        let reading = tokio::task::spawn_blocking(move || {
-            FilesSettings {
-                require_approval: on,
-            }
-            .save(&paths)
-            .map(|()| FilesSettings::read(&paths))
-        })
-        .await
-        .map_err(|e| NestError::Io(std::io::Error::other(e)))??;
+        let reading = tokio::task::spawn_blocking(move || FilesSettings::read(&paths))
+            .await
+            .map_err(|e| NestError::Io(std::io::Error::other(e)))?;
         self.state().set_settings(reading);
         self.wake();
         Ok(self.view())
@@ -905,7 +1205,10 @@ async fn check<H: ReceiveHost>(
         Ok(q) => q,
         Err(e) => {
             if receiver.state().rayfish_down() {
-                tracing::info!(error = %e, "file lists not readable; auto-accept waits for Rayfish");
+                tracing::info!(
+                    error = error_kind(&e),
+                    "file lists not readable; auto-accept waits for Rayfish"
+                );
             }
             return opts.every_down;
         }
@@ -933,13 +1236,33 @@ async fn check<H: ReceiveHost>(
     };
     let plan = receiver
         .state()
-        .plan(&q, rayfish, free, opts.margin, opts.max_accepts);
+        .plan(&q, rayfish, free, opts.margin, opts.max_accepts, unix_now());
+    if plan.lost > 0 {
+        tracing::warn!(
+            count = plan.lost,
+            "files Nestwork accepted left Rayfish's list unseen; they are not marked as downloaded"
+        );
+    }
     for job in plan.mark {
-        let file = job.file.clone();
-        let _ = tokio::task::spawn_blocking(move || mark_and_log(&file)).await;
-        receiver
-            .state()
-            .received(&job.file, &job.name, &job.from, unix_now());
+        let (listed, folder) = (job.listed.clone(), job.folder.clone());
+        let marked = tokio::task::spawn_blocking(move || {
+            let file = in_folder(&listed, &folder)?;
+            let marked = mark_and_log(&file);
+            Some((file, marked))
+        })
+        .await;
+        match marked {
+            Ok(Some((file, marked))) => receiver.state().received(
+                &file,
+                &job.name,
+                &job.from,
+                unix_now(),
+                marked == Some(false),
+            ),
+            _ => tracing::warn!(
+                "a file Nestwork accepted is not in the folder it named; it is not marked as downloaded"
+            ),
+        }
     }
     let folder = receiver.state().folder.clone();
     if let Some(folder) = folder {
@@ -957,11 +1280,16 @@ async fn check<H: ReceiveHost>(
                     .accept_file_waiting(job.id, &folder, wait);
                 let result = tokio::select! {
                     () = cancel.cancelled() => return,
-                    r = accept => r.map_err(|e| e.to_string()),
+                    r = accept => r,
                 };
                 if let Err(e) = &result {
-                    tracing::info!(id = job.id, error = %e, "accepting a file failed; it waits");
+                    tracing::info!(
+                        id = job.id,
+                        error = error_kind(e),
+                        "accepting a file failed; it waits"
+                    );
                 }
+                let result = result.map_err(|e| e.to_string());
                 receiver.state().accept_finished(&job, result, unix_now());
                 host.changed().await;
             });

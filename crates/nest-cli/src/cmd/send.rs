@@ -75,8 +75,7 @@ pub fn render_sent(machine: &Machine, sent: &SentFile) -> String {
         let _ = writeln!(
             out,
             "Offered {} ({size}) to {name}: Nestwork there saves it in Downloads, or it waits \
-             for someone to accept it if {name} requires approval (`nestwork files` shows \
-             progress).",
+             there until someone accepts it (`nestwork files` shows progress).",
             sent.name
         );
     }

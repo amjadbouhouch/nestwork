@@ -287,15 +287,21 @@ impl FakeFiles {
                         return err(format!("cannot save the file: {e}"));
                     }
                 }
+                // Listed canonicalized, the reply keeps the path as asked
+                // (rf:src/daemon/file_service/receive.rs:375,380): `\\?\C:\…`
+                // on Windows, through any link on the way.
+                let listed = std::fs::canonicalize(&dest)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| dest.clone());
                 let tid = self.next();
                 let (state, transferred, destination, done_at) = if self.accept_delay.is_zero() {
-                    (TransferFileState::Done, file.size, Some(dest.clone()), None)
+                    (TransferFileState::Done, file.size, Some(listed), None)
                 } else {
                     (
                         TransferFileState::Transferring,
                         0,
                         None,
-                        Some((Instant::now() + self.accept_delay, dest.clone())),
+                        Some((Instant::now() + self.accept_delay, listed)),
                     )
                 };
                 self.transfers.push(FakeTransfer {

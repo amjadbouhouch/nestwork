@@ -9,8 +9,12 @@ use nest_core::control::{ControlRequest, ControlResponse};
 use nest_core::engine::EngineConfig;
 use nest_core::ray::RayClient;
 use nest_core::ray::mutate::{RayAdmin, SocketOwner};
-use nest_core::ray::receive::{FilesSettings, NOT_ENOUGH_SPACE, ReceiveOptions, ReceiveView};
-use nest_testkit::fake_ray::{FakeRay, FakeStatus, Kind, RayMessage, Reply, network, peer};
+use nest_core::ray::receive::{
+    FilesSettings, NEEDS_OK, NOT_ENOUGH_SPACE, ReceiveOptions, ReceiveView, too_many_from,
+};
+use nest_testkit::fake_ray::{
+    FakeRay, FakeStatus, Kind, RayMessage, Reply, network, peer, short_hex,
+};
 use nest_testkit::homes::TempHome;
 use nest_testkit::two_engines::TestEngine;
 use ray_proto::ipc::{NetworkRole, PeerState};
@@ -378,5 +382,194 @@ async fn an_engine_without_auto_accept_shows_none_and_still_saves_the_setting() 
     let v = e.engine().files_approval(true).await.unwrap();
     assert!(v.require_approval);
     assert!(FilesSettings::load(e.paths()).unwrap().require_approval);
+    e.stop().await;
+}
+
+/// The mark Nestwork leaves on a received file, as this OS reads it
+/// (Linux has none: true).
+fn has_mark(file: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut stream = file.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        std::fs::read_to_string(PathBuf::from(stream))
+            .ok()
+            .as_deref()
+            == Some(nest_core::ray::receive::ZONE_IDENTIFIER)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let f = std::fs::File::open(file).unwrap();
+        let mut buf = [0u8; 256];
+        rustix::fs::fgetxattr(&f, "com.apple.quarantine", &mut buf[..])
+            .is_ok_and(|n| String::from_utf8_lossy(&buf[..n]).contains(";Nestwork;"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = file;
+        true
+    }
+}
+
+/// Review F-2 r1 #1: a receive still running when the accept's wait ends
+/// is marked once Rayfish lists it done, at the canonical path Rayfish
+/// lists (`\\?\C:\…` on Windows; through the link on Unix).
+#[tokio::test]
+async fn a_slow_receive_is_marked_when_rayfish_lists_it_done() {
+    let ray = fake(true);
+    ray.set_accept_writes(true);
+    ray.set_accept_delay(Duration::from_millis(1500));
+    let id = ray.add_incoming_file(2, "movie.mkv", 40);
+    let (tmp, folder) = downloads();
+    // Unix: Downloads is a link to the real folder, so the listed path
+    // differs from the one Nestwork names (as `\\?\` does on Windows).
+    #[cfg(unix)]
+    {
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &folder).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = &tmp;
+    let e = TestEngine::start_with(TempHome::new().unwrap(), "me", |cfg| {
+        configure(ray.socket(), &folder)(cfg);
+        if let Some(r) = cfg.receive.as_mut() {
+            r.accept_wait = Duration::from_millis(200);
+        }
+    })
+    .await
+    .unwrap();
+    until("the accept", || !ray.file_accepts().is_empty()).await;
+    assert_eq!(ray.file_accepts()[0].id, id);
+    let file = folder.join("movie.mkv");
+    until("the file in the received list", || {
+        receive_view(&e)
+            .recent
+            .iter()
+            .any(|r| r.name == "movie.mkv")
+    })
+    .await;
+    let list = RayClient::new(ray.socket()).list_files(None).await.unwrap();
+    let listed = list
+        .transfers
+        .iter()
+        .find_map(|t| t.destination.clone())
+        .expect("listed done");
+    assert_ne!(listed, file, "Rayfish lists it canonical");
+    assert_eq!(listed, std::fs::canonicalize(&file).unwrap());
+    let v = receive_view(&e);
+    assert_eq!(v.recent[0].path, file.to_string_lossy());
+    assert!(!v.recent[0].unmarked);
+    assert!(has_mark(&file));
+    e.stop().await;
+}
+
+/// A receive the app or the CLI accepted and left running is followed by
+/// the engine (`FilesWatch`), into the folder that accept named.
+#[tokio::test]
+async fn a_receive_the_app_left_running_is_marked_by_the_engine() {
+    let ray = fake(true);
+    ray.set_accept_writes(true);
+    let (_tmp, folder) = downloads();
+    let home = TempHome::new().unwrap();
+    std::fs::create_dir_all(home.root()).unwrap();
+    FilesSettings {
+        require_approval: true,
+    }
+    .save(home.paths())
+    .unwrap();
+    let e = start(&ray, home, &folder).await;
+    ray.set_accept_delay(Duration::from_millis(1500));
+    let id = ray.add_incoming_file(2, "notes.pdf", 7);
+    let picked = folder.parent().unwrap().join("picked");
+    let admin =
+        RayAdmin::new(RayClient::new(ray.socket())).with_socket_owner(SocketOwner::CurrentUser);
+    let (got, watch) = admin
+        .accept_file_watched(id, &picked, Duration::from_millis(200))
+        .await
+        .unwrap();
+    assert!(
+        matches!(got, nest_core::ray::transfer::Accepted::Receiving),
+        "{got:?}"
+    );
+    assert_eq!(watch.folder, picked);
+    match e
+        .engine()
+        .handle(ControlRequest::FilesWatch { watch })
+        .await
+    {
+        ControlResponse::Receive(_) => {}
+        other => panic!("{other:?}"),
+    }
+    until("the file in the received list", || {
+        receive_view(&e)
+            .recent
+            .iter()
+            .any(|r| r.name == "notes.pdf")
+    })
+    .await;
+    let file = picked.join("notes.pdf");
+    assert_eq!(receive_view(&e).recent[0].path, file.to_string_lossy());
+    assert!(has_mark(&file));
+    e.stop().await;
+}
+
+/// Review F-2 r1 #3: names Windows' shell acts on, and names with
+/// direction controls, wait for a click whatever the setting.
+#[tokio::test]
+async fn a_risky_name_waits_for_an_ok() {
+    let ray = fake(true);
+    let lnk = ray.add_incoming_file(2, "Documents.LNK. ", 3);
+    let bidi = ray.add_incoming_file(2, "invoice\u{202e}fdp.exe", 3);
+    let fine = ray.add_incoming_file(2, "a.txt", 3);
+    let (_tmp, folder) = downloads();
+    let e = start(&ray, TempHome::new().unwrap(), &folder).await;
+    until("the accept", || !ray.file_accepts().is_empty()).await;
+    until("the reasons", || {
+        let v = receive_view(&e);
+        v.note(lnk).is_some() && v.note(bidi).is_some()
+    })
+    .await;
+    some_checks().await;
+    let v = receive_view(&e);
+    assert_eq!(v.note(lnk), Some(NEEDS_OK));
+    assert_eq!(v.note(bidi), Some(NEEDS_OK));
+    let accepted: Vec<u64> = ray.file_accepts().iter().map(|a| a.id).collect();
+    assert_eq!(accepted, [fine]);
+    assert_eq!(ray.incoming_files().len(), 2, "both still waiting");
+    e.stop().await;
+}
+
+/// Review F-2 r1 #6: at most 100 files per sender per hour; zero-byte
+/// files count.
+#[tokio::test]
+async fn a_sender_gets_a_hundred_files_an_hour() {
+    let ray = fake(true);
+    let ids: Vec<u64> = (0..101)
+        .map(|i| ray.add_incoming_file(2, &format!("f{i}.bin"), 0))
+        .collect();
+    let (_tmp, folder) = downloads();
+    let e = TestEngine::start_with(TempHome::new().unwrap(), "me", |cfg| {
+        configure(ray.socket(), &folder)(cfg);
+        if let Some(r) = cfg.receive.as_mut() {
+            r.max_accepts = 200;
+        }
+    })
+    .await
+    .unwrap();
+    let last = ids[100];
+    until("the reason", || receive_view(&e).note(last).is_some()).await;
+    some_checks().await;
+    // Named as the file list names the sender (its name once the engine
+    // read the roster, its short id before).
+    let note = receive_view(&e).note(last).unwrap().to_owned();
+    assert!(
+        [too_many_from("desktop"), too_many_from(&short_hex(2))].contains(&note),
+        "{note}"
+    );
+    until("a hundred accepts", || ray.file_accepts().len() == 100).await;
+    some_checks().await;
+    assert_eq!(ray.file_accepts().len(), 100);
+    assert_eq!(ray.incoming_files().len(), 1);
     e.stop().await;
 }

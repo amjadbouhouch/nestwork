@@ -208,11 +208,14 @@ async fn accept_names_our_downloads_folder_and_reports_the_path() {
             path,
             message,
             file,
+            marked,
         } => {
             assert_eq!(path.as_deref(), Some(want.as_str()));
             assert_eq!(message, format!("saved to {want}"));
             // F-2: the exact file, inside the folder asked for.
             assert_eq!(file, Some(into.path().join("report.pdf")));
+            // This fake wrote no file there: the mark failed, and says so.
+            assert_eq!(marked, Some(false));
         }
         other => panic!("{other:?}"),
     }
@@ -395,6 +398,8 @@ async fn an_accepted_file_is_marked_as_downloaded() {
     let got = admin(&ray).accept_file(id, into.path()).await.unwrap();
     let file = into.path().join("report.pdf");
     assert!(matches!(&got, Accepted::Saved { file: Some(f), .. } if *f == file));
+    let want = cfg!(any(target_os = "macos", windows)).then_some(true);
+    assert!(matches!(&got, Accepted::Saved { marked, .. } if *marked == want));
     let marked = nest_core::ray::receive::mark_downloaded(&file).unwrap();
     if cfg!(any(target_os = "macos", windows)) {
         assert_eq!(
