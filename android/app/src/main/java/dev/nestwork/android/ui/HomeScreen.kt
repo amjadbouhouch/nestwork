@@ -28,7 +28,13 @@ import dev.nestwork.android.vpn.Phase
 import dev.nestwork.android.vpn.TunnelStatus
 import dev.nestwork.android.vpn.phaseLabel
 import kotlinx.coroutines.flow.MutableStateFlow
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Icon
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +44,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -69,6 +78,8 @@ fun HomeRoute(connectRequest: MutableStateFlow<Boolean>, vm: HomeViewModel = vie
     val tunnel by vm.tunnel.collectAsStateWithLifecycle()
     val state by vm.state.collectAsStateWithLifecycle()
     val join by vm.join.collectAsStateWithLifecycle()
+    val query by vm.query.collectAsStateWithLifecycle()
+    val checks by vm.checks.collectAsStateWithLifecycle()
     val connect = rememberConnect(onDenied = vm::vpnConsentDenied)
     val ctx = LocalContext.current
 
@@ -80,14 +91,35 @@ fun HomeRoute(connectRequest: MutableStateFlow<Boolean>, vm: HomeViewModel = vie
         }
     }
 
+    // The open device page, by endpoint id and network; survives rotation.
+    var openId by rememberSaveable { mutableStateOf<String?>(null) }
+    var openNet by rememberSaveable { mutableStateOf<String?>(null) }
+    val ready = state as? HomeState.Ready
+    val id = openId
+    val net = openNet
+    if (id != null && net != null && tunnel.phase == Phase.Connected && ready != null) {
+        BackHandler { openId = null }
+        DeviceScreen(
+            device = ready.find(id, net),
+            check = checks[id],
+            onBack = { openId = null },
+            onPin = { vm.togglePin(id) },
+            onCheck = { vm.check(id) },
+        )
+        return
+    }
+
     HomeScreen(
         tunnel = tunnel,
         state = state,
         join = join,
+        query = query,
+        onQuery = vm::setQuery,
         onConnect = connect,
         onDisconnect = { NestVpnService.disconnect(ctx) },
         onRetry = vm::retry,
         onJoin = vm::join,
+        onOpen = { d -> openId = d.nodeId; openNet = d.network },
     )
 }
 
@@ -133,10 +165,13 @@ fun HomeScreen(
     tunnel: TunnelStatus,
     state: HomeState,
     join: JoinUi,
+    query: String,
+    onQuery: (String) -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onRetry: () -> Unit,
     onJoin: (String) -> Unit,
+    onOpen: (DeviceRow) -> Unit,
 ) {
     Scaffold(
         topBar = {
@@ -176,7 +211,7 @@ fun HomeScreen(
                         Button(onClick = onRetry) { Text("Retry") }
                     }
                     is HomeState.NoNetwork -> JoinNetwork(state.myIpv6, join, onJoin)
-                    is HomeState.Ready -> Networks(state.networks)
+                    is HomeState.Ready -> Networks(state, query, onQuery, onOpen)
                 }
             }
         }
@@ -255,29 +290,45 @@ private fun JoinNetwork(myIpv6: String, join: JoinUi, onJoin: (String) -> Unit) 
 }
 
 @Composable
-private fun Networks(networks: List<NetworkRow>) {
+private fun Networks(state: HomeState.Ready, query: String, onQuery: (String) -> Unit, onOpen: (DeviceRow) -> Unit) {
     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
-        for (n in networks) {
-            item(key = "net:" + n.name) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
-                    Text(n.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        when (n.state) {
-                            NetworkState.Connected -> "Connected"
-                            NetworkState.Connecting -> "Connecting…"
-                            NetworkState.NotConnected -> n.reason?.let { "Not connected: $it" } ?: "Not connected"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            item(key = "me:" + n.name) {
-                DeviceLine(name = n.myName + " (this device)", ipv6 = n.myIpv6, online = n.state == NetworkState.Connected)
+        item(key = "search") {
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQuery,
+                placeholder = { Text("Search") },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                singleLine = true,
+                shape = RoundedCornerShape(28.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        }
+        if (state.pinned.isNotEmpty()) {
+            item(key = "pinned") { SectionHeader("Pinned", null) }
+            items(state.pinned, key = { it.key }) { d ->
+                DeviceLine(d.name, d.ipv6, d.online, Modifier.clickable { onOpen(d) })
                 HorizontalDivider()
             }
-            items(n.devices, key = { "dev:" + n.name + ":" + it.key }) { d ->
-                DeviceLine(d.name, d.ipv6, d.online)
+        }
+        for (n in state.networks) {
+            item(key = "net:" + n.name) {
+                SectionHeader(
+                    n.name,
+                    when (n.state) {
+                        NetworkState.Connected -> null
+                        NetworkState.Connecting -> "Connecting…"
+                        NetworkState.NotConnected -> n.reason?.let { "Not connected: $it" } ?: "Not connected"
+                    },
+                )
+            }
+            if (query.isBlank()) {
+                item(key = "me:" + n.name) {
+                    DeviceLine(n.myName + " (this device)", n.myIpv6, online = n.state == NetworkState.Connected)
+                    HorizontalDivider()
+                }
+            }
+            items(n.devices, key = { it.key }) { d ->
+                DeviceLine(d.name, d.ipv6, d.online, Modifier.clickable { onOpen(d) })
                 HorizontalDivider()
             }
         }
@@ -285,8 +336,18 @@ private fun Networks(networks: List<NetworkRow>) {
 }
 
 @Composable
-private fun DeviceLine(name: String, ipv6: String, online: Boolean) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun SectionHeader(title: String, subtitle: String?) {
+    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 8.dp)) {
+        Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        subtitle?.let {
+            Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun DeviceLine(name: String, ipv6: String, online: Boolean, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
             Modifier.size(10.dp).background(
                 if (online) OnlineGreen else MaterialTheme.colorScheme.outline,
@@ -302,7 +363,7 @@ private fun DeviceLine(name: String, ipv6: String, online: Boolean) {
 }
 
 @Composable
-private fun Mono(text: String) {
+internal fun Mono(text: String) {
     Text(
         text,
         style = MaterialTheme.typography.bodyMedium,
@@ -314,9 +375,10 @@ private fun Mono(text: String) {
 }
 
 @Composable
-private fun Centered(content: @Composable () -> Unit) {
+internal fun Centered(content: @Composable () -> Unit) {
+    // Scrolls, and stays above the keyboard, so a field's button is never hidden under it.
     Column(
-        Modifier.fillMaxSize().padding(32.dp),
+        Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(32.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) { content() }

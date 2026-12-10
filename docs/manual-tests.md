@@ -1454,3 +1454,20 @@ assembleDebug`; install: `adb install -r android/app/build/outputs/apk/debug/app
   the VPN key icon goes; opening Nestwork shows `Not connected`. Android does not restart it on
   its own; for that, turn on Settings > Network > VPN > Nestwork > **Always-on VPN**, and repeat:
   Android reconnects Nestwork by itself.
+- **23.11 Devices (A2).** Connected and joined, with `mac` and `win` on the network. Expect: each
+  network as a heading, `<phone> (this device)`, then the devices, online ones first, a green dot
+  for online and grey for offline, each with its mesh address. Type part of a name in `Search`:
+  only matching devices stay; clear it: all come back.
+- **23.12 Device page (A2).** Tap `mac`. Expect: its name, `Connected`/`Online`/`Offline`, `Name
+  (Magic DNS)` (`<host>.<network>.ray`; absent when the name has characters outside `a-z0-9-`),
+  `IPv6`, `Network`, `Endpoint ID`. Tap a row: the value is copied (Android 13+ shows its own
+  confirmation; older: `Copied`). **Check connection**: `Reachable (answered in N ms)`; with `mac`
+  asleep or offline: `No answer. The device may be asleep or offline.` within 20 s. Back (gesture
+  or arrow) returns to the list.
+- **23.13 Pin (A2).** On `mac`'s page tap **Pin**, go back. Expect: a `Pinned` section on top with
+  `mac`, and `mac` no longer under its network. Swipe Nestwork away and reopen: still pinned.
+  **Unpin**: back under its network.
+- **23.14 Device leaves (A2).** With `win`'s page open, remove `win` from the network (or kick it on
+  a coordinator). Expect: `This device is no longer on the network.` with **Back**.
+- **23.15 Keyboard (A2).** On `Join a network`, tap `Invite code`. Expect: **Join** stays visible
+  above the keyboard; the keyboard's Go key joins too.

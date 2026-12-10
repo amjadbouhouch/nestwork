@@ -18,8 +18,11 @@ data class Network(
 
 enum class NetworkState { Connected, Connecting, NotConnected }
 
-/** One peer. [online] is false only when Rayfish saw a reach attempt fail (`Offline`): an idle peer is reachable. */
-data class Device(val nodeId: String, val name: String, val ipv6: String, val online: Boolean)
+/**
+ * One peer. [online] is false only when Rayfish saw a reach attempt fail (`Offline`): an idle
+ * peer is reachable. [active] = a live link right now.
+ */
+data class Device(val nodeId: String, val name: String, val ipv6: String, val online: Boolean, val active: Boolean = false)
 
 fun Status.toSnapshot(): Snapshot = Snapshot(
     myIpv6 = ipv6,
@@ -35,7 +38,13 @@ fun Status.toSnapshot(): Snapshot = Snapshot(
             },
             reason = n.reason,
             devices = n.peers.map { p ->
-                Device(nodeId = p.nodeId, name = p.hostname, ipv6 = p.ipv6, online = p.state != PeerConnState.OFFLINE)
+                Device(
+                    nodeId = p.nodeId,
+                    name = p.hostname,
+                    ipv6 = p.ipv6,
+                    online = p.state != PeerConnState.OFFLINE,
+                    active = p.state == PeerConnState.ACTIVE,
+                )
             },
         )
     },

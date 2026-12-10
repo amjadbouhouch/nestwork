@@ -64,4 +64,7 @@ object Ray {
 
     /** `join` waits on the network: the coordinator's answer. */
     const val JOIN_TIMEOUT_MS = 60_000L
+
+    /** `wake_peer` blocks for up to the core's lazy-dial timeout. */
+    const val WAKE_TIMEOUT_MS = 20_000L
 }
