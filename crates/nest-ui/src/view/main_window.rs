@@ -188,13 +188,39 @@ pub struct DeviceView {
     pub search: String,
     /// The Ping section (None for this computer).
     pub ping: Option<PingView>,
-    /// M-R5: its operating system, "macOS", "Windows", "Linux" or "Other",
-    /// as reported by its Nestwork (this computer: this build's). None when
-    /// it did not answer: no Nestwork or an older one there, the network
-    /// not open to this computer, standby, a firewall, any error.
-    pub os: Option<String>,
+    /// M-R6: the icon of its operating system, as reported by its Nestwork
+    /// (M-R5; this computer: this build's), in the list row and the detail
+    /// header. The plain computer when it reported another OS or did not
+    /// answer (no Nestwork or an older one there, the port not open to this
+    /// computer, standby, a firewall, any error); never guessed from names.
+    pub os_icon: OsIcon,
     /// The detail pane's line for it ("System: Windows").
     pub system: Option<String>,
+}
+
+/// Which OS icon a device shows ([`os_icon`]). The page draws `kind` as
+/// inline SVG and gives it `label` as its accessible name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct OsIcon {
+    /// `macos` (an apple), `windows` (four panes), `linux` (a penguin) or
+    /// `computer` (a plain computer: another OS, or no answer).
+    pub kind: &'static str,
+    /// "macOS", "Windows", "Linux", "Other system" or "Unknown system".
+    pub label: &'static str,
+}
+
+/// The icon for a device's OS answer: one per known OS; the plain computer
+/// for [`DeviceOs::Other`] ("Other system") and for no answer or a word
+/// this build does not know ("Unknown system").
+pub const fn os_icon(os: Option<DeviceOs>) -> OsIcon {
+    let (kind, label) = match os {
+        Some(DeviceOs::Macos) => ("macos", "macOS"),
+        Some(DeviceOs::Windows) => ("windows", "Windows"),
+        Some(DeviceOs::Linux) => ("linux", "Linux"),
+        Some(DeviceOs::Other) => ("computer", "Other system"),
+        Some(DeviceOs::Unknown) | None => ("computer", "Unknown system"),
+    };
+    OsIcon { kind, label }
 }
 
 /// One network's name and address of a device.
@@ -543,12 +569,12 @@ fn this_device(o: &Overview, names: &DnsNames, platform: Platform) -> DeviceView
         addresses,
         short_id,
         ping: None,
-        os: os_word(Some(DeviceOs::current())),
+        os_icon: os_icon(Some(DeviceOs::current())),
         system: system_line(Some(DeviceOs::current())),
     }
 }
 
-/// The list's word for a device's OS answer.
+/// The word for a device's OS answer.
 pub fn os_word(os: Option<DeviceOs>) -> Option<String> {
     os.and_then(DeviceOs::label).map(str::to_owned)
 }
@@ -613,7 +639,7 @@ fn device(
         addresses,
         short_id,
         ping: Some(pings.view(&m.endpoint_id, now)),
-        os: os_word(peer_os(input, &m.endpoint_id)),
+        os_icon: os_icon(peer_os(input, &m.endpoint_id)),
         system: system_line(peer_os(input, &m.endpoint_id)),
     }
 }

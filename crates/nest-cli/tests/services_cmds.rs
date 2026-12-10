@@ -22,8 +22,8 @@ use nest_core::link::rpc::ServiceInfo;
 use nest_core::ray::mutate::TRUST_USER_SOCKET_ENV;
 use nest_core::services::PeerServices;
 use nest_testkit::fake_ray::{
-    Auth, FakeRay, FakeRule, FakeStatus, Kind, RayMessage, RayPeerState, RayRole, Reply,
-    endpoint_hex, endpoint_id, network, peer, short_hex,
+    Auth, Direction, FakeRay, FakeRule, FakeStatus, FwAction, Kind, Protocol, RayMessage,
+    RayPeerState, RayRole, Reply, endpoint_hex, endpoint_id, network, peer, short_hex,
 };
 use nest_testkit::homes::TempHome;
 use nest_testkit::ssh_server::{TestSshServer, sftp_server_path};
@@ -409,6 +409,35 @@ fn share_and_unshare_reject_bad_ports_as_usage() {
         }
     }
     assert!(ray.take_requests().is_empty());
+}
+
+/// M-R6: the OS answer's port is Nestwork's; its rule (the share shape)
+/// is never made or removed by `share`/`unshare`. Usage error, nothing read
+/// or sent.
+#[test]
+fn share_and_unshare_refuse_the_os_answer_port() {
+    let ray = daemon(home_roster());
+    ray.add_rule(
+        FakeRule::new(Direction::In, FwAction::Allow, Protocol::Tcp)
+            .ports(47318, 47318)
+            .network("home"),
+    );
+    let before = ray.firewall_rules();
+    for args in [
+        vec!["share", "47318"],
+        vec!["unshare", "47318"],
+        vec!["unshare", "47318", "--network", "home"],
+    ] {
+        let out = run(&ray, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            stderr(&out).contains("port 47318 is Nestwork's own"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    assert!(ray.take_requests().is_empty());
+    assert_eq!(ray.firewall_rules(), before);
 }
 
 #[test]

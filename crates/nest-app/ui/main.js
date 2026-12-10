@@ -57,6 +57,47 @@
     return e;
   }
 
+  // The OS icons (M-R6): simple monochrome shapes drawn here, in the text
+  // colour, on a 16-unit grid. Rust picks the kind and the accessible name
+  // (nest_ui::view::main_window::os_icon); an unknown kind draws the plain
+  // computer.
+  const OS_SHAPES = {
+    // An apple: body and leaf.
+    macos: [
+      ['path', { d: 'M8 5.2C6.6 4 3.5 4.3 3.5 7.6c0 2.9 2 5.9 3.2 5.9.6 0 .8-.3 1.3-.3s.7.3 1.3.3c1.2 0 3.2-3 3.2-5.9C12.5 4.3 9.4 4 8 5.2z' }],
+      ['path', { d: 'M8.2 4.4c0-1.4.9-2.6 2.3-2.9 0 1.4-.9 2.6-2.3 2.9z' }]
+    ],
+    // A window of four panes.
+    windows: [
+      ['rect', { x: 2, y: 2, width: 5.5, height: 5.5, rx: 0.5 }],
+      ['rect', { x: 8.5, y: 2, width: 5.5, height: 5.5, rx: 0.5 }],
+      ['rect', { x: 2, y: 8.5, width: 5.5, height: 5.5, rx: 0.5 }],
+      ['rect', { x: 8.5, y: 8.5, width: 5.5, height: 5.5, rx: 0.5 }]
+    ],
+    // A penguin: head with eyes, body with a light belly, feet.
+    linux: [
+      ['path', { 'fill-rule': 'evenodd', d: 'M5.5 4.3a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0zM6.6 4a.55.55 0 1 0 1.1 0a.55.55 0 1 0-1.1 0zM8.3 4a.55.55 0 1 0 1.1 0a.55.55 0 1 0-1.1 0z' }],
+      ['path', { 'fill-rule': 'evenodd', d: 'M4 9.8a4 4.4 0 1 0 8 0a4 4.4 0 1 0-8 0zM5.7 10.3a2.3 3 0 1 0 4.6 0a2.3 3 0 1 0-4.6 0z' }],
+      ['ellipse', { cx: 5.8, cy: 14.4, rx: 1.7, ry: 0.8 }],
+      ['ellipse', { cx: 10.2, cy: 14.4, rx: 1.7, ry: 0.8 }]
+    ],
+    // A plain computer: screen, stand and base (outlined).
+    computer: [
+      ['rect', { x: 1.75, y: 2.25, width: 12.5, height: 8.5, rx: 1, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5 }],
+      ['path', { d: 'M8 10.75v2.5M5 13.75h6', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round' }]
+    ]
+  };
+
+  function osIcon(icon) {
+    const kind = Object.prototype.hasOwnProperty.call(OS_SHAPES, icon.kind) ? icon.kind : 'computer';
+    const s = svg('svg', { class: 'os-icon', width: 16, height: 16, viewBox: '0 0 16 16', fill: 'currentColor', role: 'img', 'aria-label': icon.label });
+    const title = svg('title', {});
+    title.textContent = icon.label;
+    s.append(title);
+    OS_SHAPES[kind].forEach(function (shape) { s.append(svg(shape[0], shape[1])); });
+    return s;
+  }
+
   function button(label, cls, onClick) {
     const b = el('button', cls, label);
     b.type = 'button';
@@ -117,14 +158,13 @@
     b.type = 'button';
     b.setAttribute('aria-selected', d.key === selected ? 'true' : 'false');
     b.append(el('span', 'dot ' + d.dot));
+    // The OS its Nestwork reported (M-R5), as an icon (M-R6); the plain
+    // computer when it did not answer.
+    b.append(osIcon(d.os_icon));
     const text = el('span', 'item-text');
     text.append(el('span', 'item-name', d.name));
     const sub = d.ray_name || (d.addresses.length ? d.addresses[0].ipv6 : d.short_id);
-    const subLine = el('span', 'item-sub');
-    // The OS its Nestwork reported (M-R5); nothing when it did not answer.
-    if (d.os) subLine.append(el('span', 'item-os', d.os), document.createTextNode(' · '));
-    subLine.append(document.createTextNode(sub));
-    text.append(subLine);
+    text.append(el('span', 'item-sub', sub));
     b.append(text, el('span', 'item-state', d.state));
     b.addEventListener('click', function () {
       selected = d.key;
@@ -297,7 +337,7 @@
       return;
     }
     const h = el('h1');
-    h.append(el('span', 'dot ' + d.dot), el('span', null, d.name));
+    h.append(el('span', 'dot ' + d.dot), osIcon(d.os_icon), el('span', null, d.name));
     box.append(h, el('p', 'state', d.state));
     if (d.system) box.append(el('p', 'state', d.system));
 
