@@ -34,6 +34,9 @@ const APP_COMMANDS: &[&str] = &[
     "main_accept_file",
     "main_reject_file",
     "main_show_folder",
+    "main_cancel_transfer",
+    "main_files_approval",
+    "main_show_file",
 ];
 
 fn main() {

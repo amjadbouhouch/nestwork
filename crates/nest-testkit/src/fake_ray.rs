@@ -606,6 +606,45 @@ impl FakeRay {
         self
     }
 
+    /// F-2: write each accepted file where the reply says it was saved
+    /// (zeros, its size up to 1 MiB), creating the folder, as Rayfish does.
+    pub fn set_accept_writes(&self, on: bool) -> &Self {
+        self.shared.script.lock().unwrap().state.files.accept_writes = on;
+        self
+    }
+
+    /// F-2: every `CancelTransfer` id the fake answered.
+    pub fn file_cancels(&self) -> Vec<u64> {
+        self.shared
+            .script
+            .lock()
+            .unwrap()
+            .state
+            .files
+            .cancels
+            .clone()
+    }
+
+    /// F-2: a send from this node, as `ListFiles` would list it: `state`
+    /// is "offered", "transferring", "done" or "failed". Returns its
+    /// transfer id.
+    pub fn add_outgoing_transfer(
+        &self,
+        to_seed: u8,
+        filename: &str,
+        size: u64,
+        transferred: u64,
+        state: &str,
+    ) -> u64 {
+        self.shared.script.lock().unwrap().state.files.add_outgoing(
+            short_hex(to_seed),
+            filename,
+            size,
+            transferred,
+            state,
+        )
+    }
+
     /// Mesh SSH server state (default: off, port 22, no grants).
     pub fn set_ssh(&self, enabled: bool, port: u16) -> &Self {
         let mut script = self.shared.script.lock().unwrap();

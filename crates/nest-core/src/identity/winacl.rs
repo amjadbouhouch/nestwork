@@ -13,6 +13,10 @@
 //! - Pointers into a buffer are turned into offsets and read back with
 //!   bounds-checked safe code, never dereferenced.
 //! - Security descriptors are read from an open handle, never by path.
+//!
+//! One call here is not about DACLs: [`free_bytes`] (F-2: the free space a
+//! received file must leave in Downloads), kept here so Windows calls stay
+//! in one file under the same rules.
 
 #![allow(unsafe_code)]
 
@@ -32,7 +36,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, OPEN_ALWAYS,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -296,6 +300,47 @@ pub(crate) fn create_file(path: &Path, sd: &PrivateDescriptor, how: Create) -> i
     let checked = unsafe { HandleOrInvalid::from_raw_handle(raw) };
     let handle = OwnedHandle::try_from(checked).map_err(|_| io::Error::last_os_error())?;
     Ok(File::from(handle))
+}
+
+/// Free bytes this user may use on the volume of the directory `dir`
+/// (absolute, existing): `GetDiskFreeSpaceExW`'s "available to the caller"
+/// count, which honours disk quotas. F-2: the free-space check before a
+/// received file is accepted into Downloads.
+pub(crate) fn free_bytes(dir: &Path) -> io::Result<u64> {
+    if !dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not an absolute path",
+        ));
+    }
+    let mut name: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a NUL character",
+        ));
+    }
+    // A directory name ends with a backslash (required for a UNC root).
+    if name.last() != Some(&u16::from(b'\\')) {
+        name.push(u16::from(b'\\'));
+    }
+    name.push(0);
+    let mut available: u64 = 0;
+    // SAFETY: `name` is a NUL-terminated UTF-16 string we own, alive for
+    // the call; `available` is a writable u64 the call fills; the total and
+    // free-total out-pointers are optional and passed as null.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            name.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available)
 }
 
 #[cfg(test)]

@@ -6,8 +6,11 @@ Accept with `nestwork files accept <id>` (saves into your Downloads folder) or r
 
 Queued until the machine is online:
 ID    TO      SIZE  FILE
-1003  laptop  12 B  notes.txt
+1004  laptop  12 B  notes.txt
 
 Transfers:
-ID    WAY  MACHINE  PROGRESS   STATE    FILE
-1004  to   desktop  0 B / 4 B  offered  live.txt
+ID    WAY  MACHINE  PROGRESS    STATE    FILE
+1003  to   laptop   0 B / 12 B  offered  notes.txt
+1005  to   desktop  0 B / 4 B   offered  live.txt
+
+Require approval: off. The Nestwork engine is not running, so files wait until you accept them.

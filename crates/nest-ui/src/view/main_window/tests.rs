@@ -661,6 +661,21 @@ fn ping_target_is_a_listed_peer_never_this_device() {
     assert!(ping_target(Some(&o), "laptop").is_err());
 }
 
+/// F-2: a drop on This Mac / This PC sends nothing (the page never asks,
+/// and Rust refuses it with its own text).
+#[test]
+fn send_target_is_a_listed_peer_never_this_device() {
+    let o = home();
+    assert_eq!(send_target(Some(&o), &id(3)).unwrap().endpoint_id, id(3));
+    assert_eq!(
+        send_target(Some(&o), &id(0xaa)).unwrap_err(),
+        "Those files are already on this computer; nothing was sent."
+    );
+    assert!(send_target(Some(&o), &id(9)).is_err());
+    assert!(send_target(None, &id(3)).is_err());
+    assert!(send_target(Some(&o), "laptop").is_err());
+}
+
 // -- pings ------------------------------------------------------------------
 
 #[test]
@@ -977,6 +992,30 @@ fn pushes_are_tagged_and_the_add_page_has_text_and_mode() {
     assert_eq!(v.groups[0].devices[0].dot, "green");
     assert_eq!(v.add.mode, "invite");
     assert!(v.switch_enabled);
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct DroppedShape {
+        kind: String,
+        drop: u64,
+        x: i32,
+        y: i32,
+    }
+    let bytes = rmp_serde::to_vec_named(&MainPush::Dropped {
+        drop: 4,
+        x: 10,
+        y: -2,
+    })
+    .unwrap();
+    assert_eq!(
+        rmp_serde::from_slice::<DroppedShape>(&bytes).unwrap(),
+        DroppedShape {
+            kind: "dropped".into(),
+            drop: 4,
+            x: 10,
+            y: -2
+        }
+    );
 }
 
 /// The Add page's secrets live only while the page is shown, the invite

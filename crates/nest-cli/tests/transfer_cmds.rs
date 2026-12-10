@@ -35,12 +35,27 @@ impl Env {
     }
 
     fn run(&self, socket: &Path, args: &[&str]) -> Output {
+        self.run_with_home(socket, self.home.paths().home(), args)
+    }
+
+    /// The Nestwork home inside the user's home (Windows keeps written
+    /// Nestwork state only inside the profile).
+    fn profile_home(&self) -> nest_core::Paths {
+        nest_core::Paths::at(self.user().join(".nestwork")).unwrap()
+    }
+
+    /// [`Env::run`] with the Nestwork home in the user's home.
+    fn run_in_profile(&self, socket: &Path, args: &[&str]) -> Output {
+        self.run_with_home(socket, self.profile_home().home(), args)
+    }
+
+    fn run_with_home(&self, socket: &Path, nest_home: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_nestwork"))
             .args(args)
             .current_dir(self.user())
             .env("HOME", self.user())
             .env("USERPROFILE", self.user())
-            .env(NEST_HOME_ENV, self.home.paths().home())
+            .env(NEST_HOME_ENV, nest_home)
             .env(NEST_RAY_SOCKET_ENV, socket)
             .env(TRUST_USER_SOCKET_ENV, "1")
             .stdin(Stdio::null())
@@ -177,7 +192,12 @@ fn files_lists_waiting_queued_and_transfers() {
     let env = Env::new();
     let empty = env.run(ray.socket(), &["files"]);
     assert_eq!(empty.status.code(), Some(0), "{}", stderr(&empty));
-    assert_eq!(stdout(&empty), "No files waiting, queued or moving.\n");
+    assert_eq!(
+        stdout(&empty),
+        "No files waiting, queued or moving.\n\
+         Require approval: off. The Nestwork engine is not running, so files wait until you \
+         accept them.\n"
+    );
 
     ray.add_incoming_file(2, "holiday\u{1b}[31m.jpg", 3 * 1024 * 1024);
     ray.add_incoming_file(7, "from-a-stranger.txt", 12);
@@ -201,6 +221,7 @@ fn files_lists_waiting_queued_and_transfers() {
 #[test]
 fn accept_saves_into_downloads_and_reject_drops() {
     let ray = fake();
+    ray.set_accept_writes(true);
     let env = Env::new();
     let id = ray.add_incoming_file(2, "report.pdf", 5);
     let out = env.run(ray.socket(), &["files", "accept", &id.to_string()]);
@@ -216,12 +237,22 @@ fn accept_saves_into_downloads_and_reject_drops() {
         Some(downloads.to_str().unwrap())
     );
 
+    // Review F-2 r1 #8: a file that could not be marked says so (here
+    // Rayfish wrote nothing where it said).
+    ray.set_accept_writes(false);
     let id = ray.add_incoming_file(2, "x.txt", 1);
     let out = env.run(
         ray.socket(),
         &["files", "accept", &id.to_string(), "--into", "inbox"],
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).ends_with(
+            "\nNot marked as downloaded: open it only if you trust the device that sent it.\n"
+        ),
+        "{}",
+        stdout(&out)
+    );
     // A relative --into is made absolute here, not by the daemon (from the
     // current folder, which macOS reports through /private/var).
     let into = PathBuf::from(ray.file_accepts()[1].output.clone().unwrap());
@@ -263,9 +294,73 @@ fn help_touches_nothing() {
         &["send", "--help"][..],
         &["files", "--help"],
         &["files", "accept", "--help"],
+        &["files", "approval", "--help"],
     ] {
         let out = env.run(ray.socket(), args);
         assert_eq!(out.status.code(), Some(0), "{args:?}");
     }
     assert_eq!(ray.connections(), 0);
+}
+
+/// F-2: `files approval on|off` with no engine running saves the setting
+/// (private file) for the next start, and `files` shows it.
+#[test]
+fn approval_is_saved_without_an_engine_and_shown() {
+    let ray = fake();
+    let env = Env::new();
+    let out = env.run_in_profile(ray.socket(), &["files", "approval", "on"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "Require approval is on: files sent to this machine wait until you accept them \
+         (`nestwork files`).\n\
+         (Saved; the Nestwork engine is not running, it applies when it starts.)\n"
+    );
+    let settings = std::fs::read_to_string(env.profile_home().files_settings()).unwrap();
+    assert!(settings.contains("require_approval = true"), "{settings}");
+    let out = env.run_in_profile(ray.socket(), &["files"]);
+    assert!(
+        stdout(&out).ends_with(
+            "Require approval: on. The Nestwork engine is not running, so files wait until you \
+             accept them.\n"
+        ),
+        "{}",
+        stdout(&out)
+    );
+    let out = env.run_in_profile(ray.socket(), &["files", "approval", "off"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).starts_with("Require approval is off"));
+    let out = env.run_in_profile(ray.socket(), &["files", "approval", "maybe"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        ray.connections(),
+        2,
+        "only the two `files` listings reached Rayfish"
+    );
+}
+
+/// F-2: a corrupt settings file is reported, approval reads off.
+#[test]
+fn a_corrupt_settings_file_is_reported() {
+    let ray = fake();
+    let env = Env::new();
+    assert!(
+        env.run_in_profile(ray.socket(), &["files", "approval", "off"])
+            .status
+            .success()
+    );
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(env.profile_home().files_settings())
+            .unwrap();
+        f.write_all(b"\n[[[").unwrap();
+    }
+    let out = env.run_in_profile(ray.socket(), &["files"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Require approval: off."), "{text}");
+    assert!(text.contains("Settings: "), "{text}");
+    assert!(text.contains("approval off"), "{text}");
 }

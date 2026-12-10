@@ -39,6 +39,11 @@
 //!   the offer has left the waiting list ([`Accepted::Receiving`]).
 //! - **Reject** (`RejectFile`, operator rights) drops the offer here; the
 //!   sender is not told (rf:ray-proto/src/ipc.rs:327-332).
+//! - **Cancel** (`CancelTransfer`, operator rights, F-2) stops a send from
+//!   here that is queued, offered or moving
+//!   ([`RayAdmin::cancel_transfer`]).
+//! - **Receiving on its own** and marking received files as downloaded:
+//!   [`super::receive`] (F-2).
 //!
 //! Every file name, peer and message from Rayfish is peer or daemon text:
 //! cleaned and capped here ([`clean_text_max`], [`clean_message`]) before
@@ -52,7 +57,7 @@ use std::time::Duration;
 use ray_proto::ipc::{
     IpcMessage, OutboxFileInfo, PendingFileInfo, TransferFileInfo, TransferFileState,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::client::{RayClient, Stage, transport_error, unexpected};
 use super::model::{Machine, Overview, clean_message, clean_name, clean_text_max};
@@ -190,6 +195,11 @@ pub struct IncomingFile {
     pub size: u64,
     /// Rayfish says the sender is another device of this Rayfish user.
     pub own_device: bool,
+    /// F-2: its name (as the sender gave it, before cleaning) is a type
+    /// Windows' shell acts on or holds bidirectional controls
+    /// ([`super::receive::needs_ok`]): never accepted on its own.
+    #[serde(skip)]
+    pub needs_ok: bool,
 }
 
 /// A send queued until its machine is online.
@@ -240,6 +250,21 @@ pub struct Transfer {
     pub error: Option<String>,
     /// Where Rayfish saved a received file (cleaned).
     pub saved_to: Option<String>,
+    /// The same, exactly as Rayfish said it (F-2: marking and "Show in
+    /// folder", which check it first). Never shown, never serialized.
+    #[serde(skip)]
+    pub destination: Option<PathBuf>,
+}
+
+impl Transfer {
+    /// A send from here that Rayfish can still cancel (offered or moving).
+    pub fn can_cancel(&self) -> bool {
+        self.outgoing
+            && matches!(
+                self.state,
+                TransferState::Offered | TransferState::Transferring
+            )
+    }
 }
 
 /// One `ListFiles` reading.
@@ -274,6 +299,7 @@ impl FileQueues {
                     name: shown_name(&f.filename),
                     size: f.size,
                     own_device: f.own_device,
+                    needs_ok: super::receive::needs_ok(&f.filename),
                 })
                 .collect(),
             queued: outbox
@@ -307,6 +333,7 @@ impl FileQueues {
                         .destination
                         .as_deref()
                         .map(|p| shown_path(&p.to_string_lossy())),
+                    destination: t.destination,
                 })
                 .collect(),
             truncated,
@@ -408,10 +435,54 @@ pub enum Accepted {
     Saved {
         path: Option<String>,
         message: String,
+        /// The saved file exactly (F-2), when the reply names one inside
+        /// the folder Nestwork asked for; it was then marked as downloaded
+        /// ([`super::receive::mark_downloaded`]).
+        file: Option<PathBuf>,
+        /// The mark: written or already there (`Some(true)`), failed
+        /// (`Some(false)`), or none (no `file`, or Linux).
+        marked: Option<bool>,
     },
     /// No answer within the wait, and a new listing no longer shows the
     /// offer as waiting: Rayfish took it and is still receiving it.
     Receiving,
+}
+
+/// What follows one accept to its end (F-2): the receive Rayfish starts
+/// for offer `name`/`size`/`peer` gets the next free transfer id above
+/// `floor` (rf:src/daemon/file_service/receive.rs:213-260: the offer leaves
+/// the queue and `register_receive` lists it under the sender's short id,
+/// its file name and size). The engine marks the file it lists `Done` once
+/// it is inside `folder` ([`super::receive`]). Sent by the app and the CLI
+/// to the engine for a receive still running when their accept stopped
+/// waiting (`FilesWatch`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptWatch {
+    /// The offer's name as listed (cleaned, as transfers list it).
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+    /// The sender's short id, as Rayfish lists it.
+    #[serde(default)]
+    pub peer: String,
+    /// The largest transfer id listed before the accept.
+    #[serde(default)]
+    pub floor: u64,
+    /// The folder the accept named.
+    #[serde(default)]
+    pub folder: PathBuf,
+}
+
+/// The file in Rayfish's `saved to <path>` reply, exactly, when it is
+/// directly inside `folder` (the folder the accept named).
+pub fn saved_file_in(message: &str, folder: &Path) -> Option<PathBuf> {
+    let file = PathBuf::from(
+        message
+            .strip_prefix("saved to ")
+            .filter(|p| !p.is_empty())?,
+    );
+    (file.parent() == Some(folder)).then_some(file)
 }
 
 /// The path in Rayfish's `saved to <path>` reply (cleaned).
@@ -694,7 +765,9 @@ impl RayAdmin {
 
     /// Accept the waiting file `id` into `into` (absolute; Rayfish creates
     /// it if missing). The id must be listed as waiting by a fresh
-    /// `ListFiles`. Waits [`ACCEPT_WAIT`] for Rayfish to say it is saved.
+    /// `ListFiles`. Waits [`ACCEPT_WAIT`] for Rayfish to say it is saved;
+    /// a saved file inside `into` is then marked as downloaded from the
+    /// network (F-2, [`super::receive::mark_downloaded`]).
     pub async fn accept_file(&self, id: u64, into: &Path) -> Result<Accepted> {
         self.accept_file_waiting(id, into, ACCEPT_WAIT).await
     }
@@ -707,6 +780,20 @@ impl RayAdmin {
         into: &Path,
         wait: Duration,
     ) -> Result<Accepted> {
+        self.accept_file_watched(id, into, wait)
+            .await
+            .map(|(accepted, _)| accepted)
+    }
+
+    /// [`RayAdmin::accept_file`], with what follows the receive to its end
+    /// ([`AcceptWatch`]): the engine marks a file still being received
+    /// when the wait ends.
+    pub async fn accept_file_watched(
+        &self,
+        id: u64,
+        into: &Path,
+        wait: Duration,
+    ) -> Result<(Accepted, AcceptWatch)> {
         if !into.is_absolute() {
             return Err(NestError::Usage(format!(
                 "{} is not an absolute folder path",
@@ -722,22 +809,46 @@ impl RayAdmin {
                 ))
             })?
             .to_owned();
-        self.waiting_or_refuse(id).await?;
+        let list = self.client().list_files(None).await?;
+        let offer = list.waiting_file(id).ok_or_else(|| not_waiting(id))?;
+        let watch = AcceptWatch {
+            name: offer.name.clone(),
+            size: offer.size,
+            peer: offer.from.id.clone(),
+            floor: list.transfers.iter().map(|t| t.id).max().unwrap_or(0),
+            folder: into.to_path_buf(),
+        };
         tracing::debug!(id, "accepting a file through rayfish");
         let msg = IpcMessage::AcceptFile {
             id,
             output: Some(output),
         };
         match self.mutate("accept file", msg, wait).await {
-            Ok(IpcMessage::Ok { message }) => Ok(Accepted::Saved {
-                path: saved_path(&message),
-                message: clean_message(&message),
-            }),
+            Ok(IpcMessage::Ok { message }) => {
+                // F-2: mark it as downloaded from the network at once (the
+                // file was visible, unmarked, since Rayfish saved it).
+                let file = saved_file_in(&message, into);
+                let marked = match file.clone() {
+                    Some(f) => {
+                        tokio::task::spawn_blocking(move || super::receive::mark_and_log(&f))
+                            .await
+                            .unwrap_or(Some(false))
+                    }
+                    None => None,
+                };
+                let accepted = Accepted::Saved {
+                    path: saved_path(&message),
+                    message: clean_message(&message),
+                    file,
+                    marked,
+                };
+                Ok((accepted, watch))
+            }
             Ok(_) => Err(unexpected("accept file")),
             Err(timeout @ NestError::Timeout { .. }) => {
                 // Still waiting means Rayfish did not take it.
                 match self.client().list_files(None).await {
-                    Ok(list) if list.waiting_file(id).is_none() => Ok(Accepted::Receiving),
+                    Ok(list) if list.waiting_file(id).is_none() => Ok((Accepted::Receiving, watch)),
                     _ => Err(timeout),
                 }
             }
@@ -760,15 +871,44 @@ impl RayAdmin {
         }
     }
 
+    /// Cancel the outgoing transfer `id` (F-2): `CancelTransfer`, which
+    /// Rayfish takes for a send that is queued, offered or moving
+    /// (rf:src/daemon/file_service.rs:1700-1736, transfers.rs:279-294). The
+    /// id must be an outgoing transfer a fresh `ListFiles` lists as offered
+    /// or transferring (Rayfish's own check would also cancel a *receive*
+    /// with that id, rf:src/daemon/file_service.rs:1707-1712). Returns
+    /// Rayfish's answer (cleaned).
+    pub async fn cancel_transfer(&self, id: u64) -> Result<String> {
+        let list = self.client().list_files(None).await?;
+        if !list.transfers.iter().any(|t| t.id == id && t.can_cancel()) {
+            return Err(NestError::NoMatch(format!(
+                "no send with id {id} is queued or moving; `nestwork files` lists them"
+            )));
+        }
+        tracing::debug!(id, "canceling a send through rayfish");
+        let timeout = self.client().timeout();
+        match self
+            .mutate("cancel send", IpcMessage::CancelTransfer { id }, timeout)
+            .await?
+        {
+            IpcMessage::Ok { message } => Ok(clean_message(&message)),
+            _ => Err(unexpected("cancel send")),
+        }
+    }
+
     async fn waiting_or_refuse(&self, id: u64) -> Result<()> {
         let list = self.client().list_files(None).await?;
         if list.waiting_file(id).is_none() {
-            return Err(NestError::NoMatch(format!(
-                "no file with id {id} is waiting for you; `nestwork files` lists them"
-            )));
+            return Err(not_waiting(id));
         }
         Ok(())
     }
+}
+
+fn not_waiting(id: u64) -> NestError {
+    NestError::NoMatch(format!(
+        "no file with id {id} is waiting for you; `nestwork files` lists them"
+    ))
 }
 
 #[cfg(test)]

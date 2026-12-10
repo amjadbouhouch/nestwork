@@ -31,28 +31,58 @@ Nestwork talks to a running Rayfish daemon (v0.5.21) and never modifies it.
 ## Send files
 
 Nestwork sends files with Rayfish's own file sharing, the same offers that `ray send` makes and
-`ray files` lists, accepts and rejects: the file is offered to the other machine and waits there
-until someone on it accepts or rejects it, unless that machine accepts files from yours on its own
-(`ray files auto-accept`, or Rayfish's auto-accept for your own devices on a network): then
-Rayfish saves it there at once.
+`ray files` lists. It works like AirDrop between devices on your networks: a file you send is saved
+into the other device's `Downloads` folder as it arrives, without a click there, unless that device
+has **Require approval** on; then it waits there until someone accepts or rejects it. Every device
+on a network you joined can send you files this way, not only your own.
 
 ```sh
-nestwork send laptop report.pdf photo.jpg   # offer files to `laptop` (queued if it is offline)
-nestwork files                              # what waits for you, what is queued, what is moving
+nestwork send laptop report.pdf photo.jpg   # send files to `laptop` (queued if it is offline)
+nestwork files                              # what waits, what arrived, what is queued or moving
+nestwork files approval on                  # files sent here wait for you (off by default)
 nestwork files accept 3                     # save file 3 into your Downloads folder
 nestwork files reject 4                     # drop file 4 without fetching it
 ```
 
-In the app window (macOS, Windows), drop files on the window, select a device and click
-**Send to …**; the **Files** page lists what waits for you with **Accept** and **Reject**, and the
-menu shows `N files waiting…` when files wait. Accepted files go into your `Downloads` folder
-(`<home>/Downloads`; on Windows a Downloads folder moved elsewhere is not followed). When Rayfish
-has saved the file within 30 s, the window and `nestwork files accept` show the path Rayfish
-reports (control characters shown as `?`, cut after 400 characters); a larger file is still being
-received then, and they name the folder instead (the transfer list shows the path when it is
-done). Received files are never opened or run by Nestwork. Rayfish marks no received file as
-downloaded (no macOS quarantine flag, no Windows Mark of the Web), so a program you open from
-Downloads gets no Gatekeeper or SmartScreen warning: accept files only from people you trust.
+In the app window (macOS, Windows), drop files on a device in the list, or on the window while a
+device is shown, and they are sent at once; each file gets one line (`Sent`, `Waiting for laptop
+to accept`, `Queued: laptop is offline`, errors in red), a progress bar while it moves and
+**Cancel** while Rayfish still has it. Dropped on `This Mac` / `This PC`, the `Files` page or
+`Add a device`, files are kept with a choice of where to send them. The **Files** page has the
+**Require approval** switch, lists what waits for you with **Accept** and **Reject** (and why a
+file was not saved on its own), the files received recently with **Show in folder** (which selects
+the file in Finder or File Explorer, never opens it), and transfers with progress; the menu shows
+`N files waiting…` and `Received <name>` for a file received in the last hour.
+
+Receiving without a click is done by the Nestwork engine (the app's, or `nestwork daemon`), so
+files wait for a click while no engine runs. The engine looks at most every 3 s and saves at most
+two files at once (a sender that stalls keeps its slot until Rayfish gives up on it), never while
+Rayfish is on standby. It needs twice the file's size (as the sender says: Rayfish fetches into its
+own store, then copies into Downloads) plus 2 GiB free on the Downloads volume, after what the
+receives already running may still write; otherwise the file waits with `Not enough free space`
+and is checked again. At most 100 files per sender per hour are saved on their own (empty files
+count); the rest wait with `Too many files from <device> this hour`. These always wait for a click,
+with `Needs your OK`: names ending in `.lnk`, `.url`, `.scf`, `.library-ms`,
+`.searchconnector-ms`, `.desktop`, `.website` or `.appref-ms` (any case, also followed by dots or
+spaces), and names with right-to-left or other direction control characters. Each offer is tried
+once per engine run; when Rayfish refuses it, it waits with the reason. Require approval is kept
+per user in `files.toml` in the Nestwork home, a private file like the rest. Missing means off. A
+file that is refused (not private, a link) or unreadable means on: nothing is saved on its own. A
+file that is not valid TOML means off. Setting the switch again writes a fresh file.
+
+Accepted files go into your `Downloads` folder (`<home>/Downloads`; on Windows a Downloads folder
+moved elsewhere is not followed). Nestwork marks every file it accepted, on its own or by a click,
+as downloaded from the network: the macOS quarantine flag (Gatekeeper asks before a program from it
+first runs) and the Windows Mark of the Web (`Zone.Identifier`, Internet zone: SmartScreen and
+Office warn); nothing on Linux. The mark is written right after Rayfish says the file is saved, so
+for that moment the file is in Downloads unmarked. A file still being received when the accept
+stops waiting (30 s), whether the engine, the app or `nestwork files accept` accepted it, is marked
+by the engine within 3 s of Rayfish listing it done, in the folder that accept named (not while no
+engine runs; then the app and the CLI say so). Files Rayfish saves on its own
+(`ray files auto-accept`) or that `ray files accept` saves are not marked. A file that could not be
+marked shows `Not marked as downloaded`; a receive the engine loses sight of (Rayfish restarted
+it, or the engine restarted while it ran) is only counted in the engine's log, so check such a
+file by hand. Received files are never opened or run by Nestwork.
 Sending needs Rayfish operator rights, like `ray send`; on Windows Rayfish takes files up to
 4 GiB.
 

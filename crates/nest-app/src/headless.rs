@@ -23,6 +23,7 @@ use nest_core::engine::{Engine, EngineConfig};
 use nest_core::error::NestError;
 use nest_core::ray::RayClient;
 use nest_core::ray::mutate::RayAdmin;
+use nest_core::ray::receive::ReceiveOptions;
 use nest_core::services::device_os::rule::RuleConfig;
 use nest_core::{Paths, Result};
 #[cfg(unix)]
@@ -73,11 +74,14 @@ async fn serve() -> Result<()> {
     // The IPv4 bridge runs on Windows only (Rayfish bridges elsewhere).
     // The OS answer (M-R5) runs everywhere; it reads Rayfish's status every
     // 15 s even while nothing uses the engine. Its firewall rule (M-R6) is
-    // checked every minute and needs operator rights.
+    // checked every minute and needs operator rights. Auto-accept of files
+    // (F-2) reads Rayfish's file lists every 3 s and saves offers into
+    // Downloads unless "Require approval" is on.
     let config = EngineConfig {
         ipv4_bridge: true,
         device_os: true,
         device_os_rule: Some(RuleConfig::new(RayAdmin::from_env())),
+        receive: Some(ReceiveOptions::new(RayAdmin::from_env())),
         ..EngineConfig::new(paths.clone(), RayClient::from_env())
     };
     let handle = Engine::start(config).await?;

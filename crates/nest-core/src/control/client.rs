@@ -37,6 +37,8 @@ use crate::engine::{EngineEntry, EngineStatus, EngineView};
 use crate::error::{NestError, Result};
 use crate::identity::private_fs;
 use crate::link::codec::decode;
+use crate::ray::receive::ReceiveView;
+use crate::ray::transfer::AcceptWatch;
 use crate::services::RemoteService;
 use crate::services::bridge::BridgeStatus;
 
@@ -383,6 +385,30 @@ impl ControlClient {
         match self.exchange(&ControlRequest::Bridge).await? {
             ControlResponse::Bridge(s) => Ok(Some(s)),
             ControlResponse::Error(e) if e.code == ControlErrorCode::Unsupported => Ok(None),
+            ControlResponse::Error(e) => Err(e.into_nest()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Save "Require approval" for received files through the engine (F-2),
+    /// which checks again at once. `Ok(None)`: the engine is older and does
+    /// not know the request (the caller saves the file itself).
+    pub async fn files_approval(&self, on: bool) -> Result<Option<ReceiveView>> {
+        match self.exchange(&ControlRequest::FilesApproval { on }).await? {
+            ControlResponse::Receive(v) => Ok(Some(v.cleaned())),
+            ControlResponse::Error(e) if e.code == ControlErrorCode::Unsupported => Ok(None),
+            ControlResponse::Error(e) => Err(e.into_nest()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Ask the engine to mark the file of a receive this accept left
+    /// running (F-2). `Ok(false)`: the engine does not follow receives
+    /// (older, or without auto-accept).
+    pub async fn files_watch(&self, watch: AcceptWatch) -> Result<bool> {
+        match self.exchange(&ControlRequest::FilesWatch { watch }).await? {
+            ControlResponse::Receive(_) => Ok(true),
+            ControlResponse::Error(e) if e.code == ControlErrorCode::Unsupported => Ok(false),
             ControlResponse::Error(e) => Err(e.into_nest()),
             _ => Err(unexpected()),
         }

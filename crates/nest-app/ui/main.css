@@ -201,13 +201,25 @@ button:disabled { opacity: .5; }
 .p60 { width: 60%; } .p70 { width: 70%; } .p80 { width: 80%; } .p90 { width: 90%; } .p100 { width: 100%; }
 .results { margin: 10px 0 0; padding: 0; list-style: none; }
 .results li { padding: 3px 0; word-break: break-all; }
-.drop-area { border: 2px dashed var(--border); border-radius: 8px; padding: 14px; text-align: center; color: var(--muted); background: var(--bg); }
+.drop-area { border: 2px dashed var(--border); border-radius: 8px; padding: 18px 14px; text-align: center; color: var(--muted); background: var(--bg); }
 .dragging .drop-area { border-color: var(--accent); color: var(--text); background: var(--select); }
+.drop-icon { display: block; margin: 0 auto 6px; }
+.drop-icon path { stroke: currentColor; }
+.drop-title { margin: 0; font-weight: 500; }
 .drop-names { margin: 8px 0; padding: 0; list-style: none; color: var(--text); word-break: break-all; }
-.drop-buttons { display: flex; gap: 8px; justify-content: center; margin-top: 8px; }
+.drop-buttons { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 8px; }
+.send-to { font: inherit; max-width: 220px; padding: 3px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); }
 .send-lines { margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; }
-.send-lines li { padding: 2px 0; overflow-wrap: anywhere; }
-.send-lines .failed { color: var(--danger); }
+.send-line { display: flex; align-items: center; gap: 10px; padding: 5px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.send-line:first-child { border-top: 0; }
+.send-status { color: var(--muted); }
+.send-line.failed .send-status { color: var(--danger); }
+.file-error { color: var(--danger); }
+.files-approval { margin: 0 0 12px; }
+.files-approval .switch { padding: 4px 0; font-size: 13px; }
+.files-approval .hint { margin: 2px 0 0; }
+.files-approval .error { color: var(--danger); margin: 6px 0 0; }
+.files .error { color: var(--danger); }
 
 /* Add a device (M-R4): invite and join flows */
 .add h1 { font-size: 20px; font-weight: 600; margin: 0; }

@@ -1,7 +1,12 @@
-//! The main window's files (slice F-1): the Files page (files waiting for
-//! this computer with Accept / Reject, sends queued for an offline machine,
-//! transfers) and a device's "Send files" area. nest-app's
-//! `commands/main_window.rs` wires these to Tauri; every decision is here.
+//! The main window's files: the Files page (files waiting for this
+//! computer, received files, transfers, queued sends, the "Require
+//! approval" switch) and a device's SEND FILES area (slices F-1, F-2).
+//! nest-app's `commands/main_window.rs` wires these to Tauri; every
+//! decision is here.
+//!
+//! F-2 (owner decision 2026-12-10): files dropped while a device is chosen
+//! are sent at once; on the receiving side the engine saves files into
+//! Downloads unless "Require approval" is on (`nest_core::ray::receive`).
 //!
 //! Boundaries:
 //! - **Paths never come from the page.** Files dropped on the window arrive
@@ -10,24 +15,29 @@
 //!   and cleaned. The page sends back a drop number and a device key; the
 //!   paths are taken from here ([`FileActions::take_staged`]).
 //! - **Accept and reject send only an id the last reading lists as
-//!   waiting** ([`waiting_target`]); `RayAdmin` checks again against a fresh
-//!   `ListFiles` before it sends.
+//!   waiting** ([`waiting_target`]); Cancel only the id of a send from here
+//!   the last reading lists as offered or moving ([`cancel_target`]);
+//!   `RayAdmin` checks each again against a fresh `ListFiles`.
+//! - **"Show in folder"** takes a received file's number; the path comes
+//!   from the engine's view and is checked here ([`reveal_target`]): a
+//!   regular file, not a link, directly in the Downloads folder.
 //! - File names and machine names are peer text: cleaned in
-//!   `nest_core::ray::transfer`, cleaned again here when they are local
-//!   names, and inserted by the page with `textContent` only.
+//!   `nest_core::ray::transfer` / `receive`, cleaned again here when they
+//!   are local names, and inserted by the page with `textContent` only.
 //! - Nothing here logs a file name or content.
 
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nest_core::ray::model::{clean_message, clean_text_max};
+use nest_core::ray::receive::ReceiveView;
 use nest_core::ray::transfer::{
     Accepted, FileQueues, MAX_SHOWN_NAME_CHARS, SentFile, TransferState, format_size,
 };
 use serde::Serialize;
 
-use crate::view::FilesReading;
+use crate::view::{EngineState, FilesReading, Platform};
 
 /// Files one drop may hold; the rest are left out and the drop says so.
 pub const MAX_DROP_FILES: usize = 50;
@@ -49,10 +59,14 @@ pub const SHOW_FOLDER_REPEAT: Duration = Duration::from_secs(2);
 /// Names of a drop shown at most; the rest are counted.
 pub const MAX_DROP_NAMES: usize = 8;
 
+/// A "Require approval" click shows the state asked for this long at most
+/// while the engine's view does not show it yet.
+pub const APPROVAL_PENDING_FOR: Duration = Duration::from_secs(10);
+
 /// What the Files page says when Rayfish's lists were not read yet.
 pub const NOT_READ: &str = "Reading Rayfish's file lists…";
 
-/// Files dropped on the window, waiting for a Send click.
+/// Files dropped on the window, waiting for a device to be chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Staged {
     id: u64,
@@ -68,15 +82,46 @@ struct SendEntry {
     device: String,
     device_name: String,
     name: String,
+    /// Transfers listed before the send started have ids up to this one;
+    /// the send's own transfer has a larger id.
+    floor: u64,
+    /// Rayfish's transfer for this send, once a reading showed it.
+    transfer: Option<u64>,
     state: SendState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SendState {
+    /// Handing the file to Rayfish.
     Sending,
-    Offered { size: u64 },
-    Queued { size: u64 },
+    /// Offered; the device has not started fetching it.
+    Waiting {
+        size: u64,
+    },
+    /// The device is offline; Rayfish offers it when it comes online.
+    Queued {
+        size: u64,
+    },
+    /// The device is fetching it.
+    Moving {
+        done: u64,
+        size: u64,
+    },
+    /// The device has every byte.
+    Sent,
     Failed(String),
+    Canceled,
+}
+
+impl SendState {
+    fn size(&self) -> Option<u64> {
+        match self {
+            SendState::Waiting { size }
+            | SendState::Queued { size }
+            | SendState::Moving { size, .. } => Some(*size),
+            _ => None,
+        }
+    }
 }
 
 /// An accept or reject of one offer.
@@ -87,7 +132,7 @@ pub enum Decision {
 }
 
 /// The window's file actions: the staged drop, the sends it started, the
-/// accepts and rejects running, and what the last ones said.
+/// accepts, rejects and cancels running, and what the last ones said.
 #[derive(Debug, Default)]
 pub struct FileActions {
     staged: Option<Staged>,
@@ -97,11 +142,35 @@ pub struct FileActions {
     running: HashMap<u64, Decision>,
     results: VecDeque<String>,
     folder_shown: Option<Instant>,
+    /// Cancels running, by transfer id.
+    canceling: BTreeSet<u64>,
+    /// Transfers this window canceled (their `Failed` reads "Canceled").
+    canceled: BTreeSet<u64>,
+    /// The last "Require approval" click: the state asked for, and when.
+    approval_asked: Option<(bool, Instant)>,
+    /// What the last click saved without an engine (it applies at its start).
+    approval_saved: Option<bool>,
+    approval_error: Option<String>,
 }
 
 /// A ticket for one file of a send ([`FileActions::send_started`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendTicket(u64);
+
+/// The largest transfer id a reading lists (0 without one): what a send
+/// started now is told ([`FileActions::send_started`]).
+pub fn transfer_floor(reading: &FilesReading) -> u64 {
+    reading
+        .queues()
+        .and_then(|q| q.transfers.iter().map(|t| t.id).max())
+        .unwrap_or(0)
+}
+
+fn local_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| clean_text_max(&n.to_string_lossy(), MAX_SHOWN_NAME_CHARS))
+        .unwrap_or_else(|| "(no name)".to_owned())
+}
 
 impl FileActions {
     pub fn new() -> Self {
@@ -148,8 +217,9 @@ impl FileActions {
         self.staged = None;
     }
 
-    /// Whether a "Show Downloads folder" click at `now` opens the folder:
-    /// not within [`SHOW_FOLDER_REPEAT`] of the last one that did.
+    /// Whether a "Show Downloads folder" or "Show in folder" click at `now`
+    /// opens a window: not within [`SHOW_FOLDER_REPEAT`] of the last one
+    /// that did.
     pub fn show_folder(&mut self, now: Instant) -> bool {
         if self
             .folder_shown
@@ -162,23 +232,23 @@ impl FileActions {
     }
 
     /// One file of a send to `device` (key; `device_name` as shown) starts.
-    /// `path` gives the name shown (its last component, cleaned).
+    /// `path` gives the name shown (its last component, cleaned); `floor`
+    /// is [`transfer_floor`] of the reading now.
     pub fn send_started(
         &mut self,
         device: &str,
         device_name: &str,
-        path: &std::path::Path,
+        path: &Path,
+        floor: u64,
     ) -> SendTicket {
         self.next_ticket += 1;
-        let name = path
-            .file_name()
-            .map(|n| clean_text_max(&n.to_string_lossy(), MAX_SHOWN_NAME_CHARS))
-            .unwrap_or_else(|| "(no name)".to_owned());
         self.sends.push_front(SendEntry {
             ticket: self.next_ticket,
             device: device.to_owned(),
             device_name: device_name.to_owned(),
-            name,
+            name: local_name(path),
+            floor,
+            transfer: None,
             state: SendState::Sending,
         });
         self.sends.truncate(MAX_SEND_LINES);
@@ -186,7 +256,7 @@ impl FileActions {
     }
 
     /// The send `ticket` ended: what Rayfish said, or why it failed (text
-    /// already cleaned by the caller, or cleaned here).
+    /// cleaned here).
     pub fn send_finished(&mut self, ticket: SendTicket, result: Result<SentFile, String>) {
         let Some(e) = self.sends.iter_mut().find(|e| e.ticket == ticket.0) else {
             return;
@@ -195,11 +265,100 @@ impl FileActions {
             // Rayfish answers `queued …` when the machine has no live link
             // (rf:src/daemon/file_service.rs:1352-1362).
             Ok(sent) if sent.message.starts_with("queued ") => {
+                e.name = sent.name;
                 SendState::Queued { size: sent.size }
             }
-            Ok(sent) => SendState::Offered { size: sent.size },
+            Ok(sent) => {
+                e.name = sent.name;
+                SendState::Waiting { size: sent.size }
+            }
             Err(why) => SendState::Failed(clean_message(&why)),
         };
+    }
+
+    /// Follow each send in a reading of Rayfish's lists: a send is matched
+    /// once with its outgoing transfer (same device, name and size, an id
+    /// above the send's floor, not matched to another send; the oldest
+    /// send takes the lowest id), then shows that transfer's state.
+    /// A transfer that left the lists (Rayfish keeps an ended one for a
+    /// minute) leaves the line as it last was.
+    pub fn observe(&mut self, q: &FileQueues) {
+        let mut claimed: BTreeSet<u64> = self.sends.iter().filter_map(|e| e.transfer).collect();
+        for e in self.sends.iter_mut().rev() {
+            let Some(size) = e.state.size() else { continue };
+            if e.transfer.is_none() {
+                let found = q
+                    .transfers
+                    .iter()
+                    .filter(|t| {
+                        t.outgoing
+                            && t.id > e.floor
+                            && t.size == size
+                            && t.name == e.name
+                            && t.peer.key.as_deref() == Some(e.device.as_str())
+                            && !claimed.contains(&t.id)
+                    })
+                    .map(|t| t.id)
+                    .min();
+                if let Some(id) = found {
+                    claimed.insert(id);
+                    e.transfer = Some(id);
+                }
+            }
+            let Some(t) = e
+                .transfer
+                .and_then(|id| q.transfers.iter().find(|t| t.id == id))
+            else {
+                continue;
+            };
+            e.state = match t.state {
+                TransferState::Offered => {
+                    let still_queued = q.queued.iter().any(|s| {
+                        s.to.key.as_deref() == Some(e.device.as_str())
+                            && s.name == e.name
+                            && s.size == size
+                    });
+                    if matches!(e.state, SendState::Queued { .. }) && still_queued {
+                        SendState::Queued { size }
+                    } else {
+                        SendState::Waiting { size }
+                    }
+                }
+                TransferState::Transferring => SendState::Moving {
+                    done: t.transferred,
+                    size: t.size,
+                },
+                TransferState::Done => SendState::Sent,
+                TransferState::Failed if self.canceled.contains(&t.id) => SendState::Canceled,
+                TransferState::Failed => SendState::Failed(
+                    t.error
+                        .clone()
+                        .unwrap_or_else(|| "Rayfish stopped it".to_owned()),
+                ),
+            };
+        }
+    }
+
+    /// A Cancel of transfer `id` starts: refused while one runs for it.
+    pub fn cancel_started(&mut self, id: u64) -> Result<(), String> {
+        if !self.canceling.insert(id) {
+            return Err("Nestwork is already canceling that file.".to_owned());
+        }
+        Ok(())
+    }
+
+    /// A Cancel ended.
+    pub fn cancel_finished(&mut self, id: u64, result: Result<String, String>) {
+        self.canceling.remove(&id);
+        match result {
+            Ok(_) => {
+                self.canceled.insert(id);
+                for e in self.sends.iter_mut().filter(|e| e.transfer == Some(id)) {
+                    e.state = SendState::Canceled;
+                }
+            }
+            Err(why) => self.push_result(format!("Could not cancel: {}", clean_message(&why))),
+        }
     }
 
     /// Start an accept or reject of offer `id`: refused while one runs for
@@ -218,22 +377,36 @@ impl FileActions {
     }
 
     /// An accept ended. `name`: the file's name as listed (cleaned);
-    /// `folder`: the folder Nestwork asked Rayfish to save it in.
+    /// `folder`: the folder Nestwork asked Rayfish to save it in;
+    /// `followed`: for a receive still running, whether the engine took it
+    /// to mark it as downloaded when it is saved (None: not asked).
     pub fn accept_finished(
         &mut self,
         id: u64,
         name: &str,
         folder: &str,
         result: Result<Accepted, String>,
+        followed: Option<bool>,
     ) {
         self.running.remove(&id);
-        let line = match result {
+        let mut line = match result {
             Ok(Accepted::Saved {
-                path: Some(path), ..
-            }) => format!("Saved {name} to {path}"),
+                path: Some(path),
+                marked,
+                ..
+            }) => {
+                let mut l = format!("Saved {name} to {path}");
+                if marked == Some(false) {
+                    l.push_str(". ");
+                    l.push_str(NOT_MARKED);
+                    l.push('.');
+                }
+                l
+            }
             Ok(Accepted::Saved {
                 path: None,
                 message,
+                ..
             }) => format!("Accepted {name}. Rayfish: {message}"),
             Ok(Accepted::Receiving) => format!(
                 "Rayfish took {name} and is still receiving it into {}; see Transfers.",
@@ -241,6 +414,11 @@ impl FileActions {
             ),
             Err(why) => format!("Could not accept {name}: {}", clean_message(&why)),
         };
+        if followed == Some(false) {
+            line.push_str(
+                " It is not marked as downloaded when it arrives: the Nestwork engine does not answer.",
+            );
+        }
         self.push_result(line);
     }
 
@@ -259,6 +437,24 @@ impl FileActions {
         self.results.truncate(MAX_RESULT_LINES);
     }
 
+    /// The "Require approval" switch was set to `on` at `now`.
+    pub fn approval_started(&mut self, on: bool, now: Instant) {
+        self.approval_asked = Some((on, now));
+        self.approval_error = None;
+    }
+
+    /// It ended: `engine` says whether the running engine took it (else the
+    /// file was saved for the next engine start); an error is shown.
+    pub fn approval_finished(&mut self, on: bool, result: Result<bool, String>) {
+        match result {
+            Ok(engine) => self.approval_saved = (!engine).then_some(on),
+            Err(why) => {
+                self.approval_asked = None;
+                self.approval_error = Some(clean_message(&why));
+            }
+        }
+    }
+
     /// The drop the page shows, if files wait to be sent.
     pub fn drop_view(&self) -> Option<DropView> {
         let s = self.staged.as_ref()?;
@@ -266,11 +462,7 @@ impl FileActions {
             .paths
             .iter()
             .take(MAX_DROP_NAMES)
-            .map(|p| {
-                p.file_name()
-                    .map(|n| clean_text_max(&n.to_string_lossy(), MAX_SHOWN_NAME_CHARS))
-                    .unwrap_or_else(|| "(no name)".to_owned())
-            })
+            .map(|p| local_name(p))
             .collect();
         let hidden = s.paths.len().saturating_sub(MAX_DROP_NAMES);
         if hidden > 0 {
@@ -299,56 +491,84 @@ impl FileActions {
         self.sends
             .iter()
             .map(|e| {
-                let (state, text) = match &e.state {
-                    SendState::Sending => ("sending", format!("Sending {}…", e.name)),
-                    SendState::Offered { size } => (
-                        "sent",
-                        format!(
-                            "{} ({}) offered to {}. It waits there: on {}, open Nestwork, \
-                             go to Files and click Accept. (If {} accepts files from this \
-                             device on its own, it is already saved there.)",
-                            e.name,
-                            format_size(*size),
-                            e.device_name,
-                            e.device_name,
-                            e.device_name
-                        ),
+                let (state, status, percent) = match &e.state {
+                    SendState::Sending => ("sending", "Sending…".to_owned(), None),
+                    SendState::Waiting { .. } => (
+                        "waiting",
+                        format!("Waiting for {} to accept", e.device_name),
+                        None,
                     ),
-                    SendState::Queued { size } => (
-                        "sent",
-                        format!(
-                            "{} ({}) queued for {}; Rayfish offers it when {} comes online.",
-                            e.name,
-                            format_size(*size),
-                            e.device_name,
-                            e.device_name
-                        ),
+                    SendState::Queued { .. } => (
+                        "queued",
+                        format!("Queued: {} is offline", e.device_name),
+                        None,
                     ),
-                    SendState::Failed(why) => ("failed", format!("{} was not sent: {why}", e.name)),
+                    SendState::Moving { done, size } => (
+                        "moving",
+                        format!("Sending {} of {}", format_size(*done), format_size(*size)),
+                        percent(*done, *size),
+                    ),
+                    SendState::Sent => ("sent", "Sent".to_owned(), None),
+                    SendState::Failed(why) => ("failed", format!("Not sent: {why}"), None),
+                    SendState::Canceled => ("canceled", "Canceled".to_owned(), None),
+                };
+                let cancel = match e.state {
+                    SendState::Waiting { .. }
+                    | SendState::Queued { .. }
+                    | SendState::Moving { .. } => e.transfer,
+                    _ => None,
                 };
                 SendLine {
                     device: e.device.clone(),
                     state,
-                    text,
+                    name: e.name.clone(),
+                    status,
+                    percent,
+                    cancel,
+                    canceling: cancel.is_some_and(|id| self.canceling.contains(&id)),
                 }
             })
             .collect()
     }
 
     /// The Files page for `reading`; `folder` is where accepted files go
-    /// (None: the home folder is unknown, accepting is off).
-    pub fn page(&self, reading: &FilesReading, folder: Option<&str>) -> FilesView {
+    /// (None: the home folder is unknown, accepting is off); `engine` and
+    /// `now` give the receiving part (F-2).
+    pub fn page(
+        &self,
+        reading: &FilesReading,
+        folder: Option<&str>,
+        engine: &EngineState,
+        now: Instant,
+    ) -> FilesView {
+        let receive = match engine {
+            EngineState::Reachable(v) => v.receive.as_ref(),
+            _ => None,
+        };
         let mut view = FilesView {
             notice: None,
             folder: match folder {
-                Some(f) => format!(
-                    "Accepted files are saved in {} (Rayfish creates the folder if it is missing).",
-                    clean_text_max(f, 400)
-                ),
+                Some(f) => format!("Files are saved in {}.", clean_text_max(f, 400)),
                 None => "Nestwork cannot find your home folder, so it cannot accept files.".into(),
             },
             can_accept: folder.is_some(),
+            approval: self.approval_view(engine, now),
+            receiving: receiving_line(engine),
             waiting: Vec::new(),
+            received: receive
+                .map(|r| {
+                    r.recent
+                        .iter()
+                        .map(|f| ReceivedView {
+                            seq: f.seq,
+                            name: f.name.clone(),
+                            line: format!("From {}", f.from),
+                            can_show: !f.path.is_empty(),
+                            note: f.unmarked.then(|| NOT_MARKED.to_owned()),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             queued: Vec::new(),
             transfers: Vec::new(),
             results: self.results.iter().cloned().collect(),
@@ -385,6 +605,7 @@ impl FileActions {
                     Decision::Accept => "Accepting…",
                     Decision::Reject => "Rejecting…",
                 }),
+                note: receive.and_then(|r| r.note(f.id)).map(str::to_owned),
             })
             .collect();
         view.queued = queues
@@ -413,15 +634,70 @@ impl FileActions {
                 state: t.state,
                 error: t.error.clone(),
                 saved_to: t.saved_to.as_ref().map(|p| format!("Saved to {p}")),
+                cancel: t.can_cancel().then_some(t.id),
+                canceling: self.canceling.contains(&t.id),
             })
             .collect();
-        if view.waiting.is_empty() && view.queued.is_empty() && view.transfers.is_empty() {
-            view.empty = Some(
-                "No files waiting for you, queued or moving. To send files, open a device and drop them on this window."
-                    .to_owned(),
-            );
+        if view.waiting.is_empty()
+            && view.queued.is_empty()
+            && view.transfers.is_empty()
+            && view.received.is_empty()
+        {
+            view.empty = Some("No files yet.".to_owned());
         }
         view
+    }
+
+    /// The switch: the state asked for while the engine does not show it
+    /// yet (at most [`APPROVAL_PENDING_FOR`]), else the engine's, else what
+    /// was saved without one (off by default).
+    fn approval_view(&self, engine: &EngineState, now: Instant) -> ApprovalView {
+        let receive = match engine {
+            EngineState::Reachable(v) => v.receive.as_ref(),
+            _ => None,
+        };
+        let shown = receive.map(|r| r.require_approval);
+        let asked = self
+            .approval_asked
+            .filter(|(on, at)| {
+                Some(*on) != shown && now.saturating_duration_since(*at) < APPROVAL_PENDING_FOR
+            })
+            .map(|(on, _)| on);
+        let on = asked.or(shown).or(self.approval_saved).unwrap_or(false);
+        ApprovalView {
+            on,
+            note: if on {
+                "Files wait until you accept them.".to_owned()
+            } else {
+                "Files from devices on your networks are saved as they arrive.".to_owned()
+            },
+            error: self
+                .approval_error
+                .clone()
+                .or_else(|| receive.and_then(|r| r.settings_error.clone())),
+        }
+    }
+}
+
+/// Whether files arrive on their own now, when not plainly so: the engine
+/// is not running, does not accept on its own, or is paused (standby, …).
+fn receiving_line(engine: &EngineState) -> Option<String> {
+    match engine {
+        EngineState::Reachable(v) => match &v.receive {
+            Some(r) if r.require_approval => None,
+            Some(r) => r
+                .paused
+                .as_ref()
+                .map(|p| format!("Not saving files on their own now: {p}.")),
+            None => Some(
+                "This Nestwork engine does not save files on its own; restart it to update it."
+                    .to_owned(),
+            ),
+        },
+        EngineState::Unreachable { .. } => Some(
+            "Files wait until you accept them: the Nestwork engine does not answer.".to_owned(),
+        ),
+        EngineState::Unknown => None,
     }
 }
 
@@ -443,6 +719,83 @@ pub fn waiting_target(reading: &FilesReading, id: u64) -> Result<String, String>
         .ok_or_else(|| "That file is not waiting for you (any more).".to_owned())
 }
 
+/// Transfer `id`, if the last reading lists it as a send from here that is
+/// offered or moving: what Cancel may name. Errors are fixed texts.
+pub fn cancel_target(reading: &FilesReading, id: u64) -> Result<(), String> {
+    let q: &FileQueues = reading
+        .queues()
+        .ok_or_else(|| "Nestwork has no reading of Rayfish's file lists now.".to_owned())?;
+    if q.transfers.iter().any(|t| t.id == id && t.can_cancel()) {
+        Ok(())
+    } else {
+        Err("That file is not being sent (any more).".to_owned())
+    }
+}
+
+/// The received file `seq` of the engine's view, checked for "Show in
+/// folder": its exact path names a regular file (not a link, not a
+/// reparse point) directly inside `folder` (the user's Downloads). Reads
+/// the file's metadata (blocking). Errors are fixed texts.
+pub fn reveal_target(
+    receive: Option<&ReceiveView>,
+    seq: u64,
+    folder: &Path,
+) -> Result<PathBuf, String> {
+    let gone = || "That file is no longer in your Downloads folder.".to_owned();
+    let f = receive
+        .and_then(|r| r.recent.iter().find(|f| f.seq == seq))
+        .ok_or_else(|| "That file is not in the list (any more).".to_owned())?;
+    if f.path.is_empty() {
+        return Err(gone());
+    }
+    let path = PathBuf::from(&f.path);
+    if !path.is_absolute() || path.parent() != Some(folder) {
+        return Err(gone());
+    }
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| gone())?;
+    if !meta.is_file() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+        return Err(gone());
+    }
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // FILE_ATTRIBUTE_REPARSE_POINT
+    meta.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Where a drop landed, in the page's CSS pixels. Tauri hands over
+/// wry's position unconverted: on macOS in view points, flipped to a top
+/// origin (wry-0.57.4 src/wkwebview/drag_drop.rs:121); on Windows in client
+/// pixels (src/webview2/drag_drop.rs:340-347), so divided by the window's
+/// scale factor. Rounded down; a scale below 0.5 counts as 1.
+pub fn drop_point(platform: Platform, x: f64, y: f64, scale: f64) -> (i32, i32) {
+    let scale = if scale.is_finite() && scale >= 0.5 {
+        scale
+    } else {
+        1.0
+    };
+    let (x, y) = match platform {
+        Platform::Mac => (x, y),
+        Platform::Windows => (x / scale, y / scale),
+    };
+    let clamp = |v: f64| {
+        if v.is_finite() {
+            v.floor().clamp(-1.0e6, 1.0e6) as i32
+        } else {
+            -1
+        }
+    };
+    (clamp(x), clamp(y))
+}
+
 // ---------------------------------------------------------------------------
 // What the page gets
 
@@ -462,10 +815,49 @@ pub struct DropView {
 pub struct SendLine {
     /// The device key it went to (the page shows a device's own lines).
     pub device: String,
-    /// "sending", "sent" or "failed".
+    /// "sending", "waiting", "queued", "moving", "sent", "failed" or
+    /// "canceled".
     pub state: &'static str,
-    pub text: String,
+    /// The file's name (cleaned).
+    pub name: String,
+    /// "Sent", "Waiting for desktop to accept", "Queued: desktop is
+    /// offline", "Not sent: …".
+    pub status: String,
+    /// Progress while it moves.
+    pub percent: Option<u8>,
+    /// The transfer id Cancel sends, while it can be canceled.
+    pub cancel: Option<u64>,
+    /// A Cancel runs.
+    pub canceling: bool,
 }
+
+/// The "Require approval" switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalView {
+    pub on: bool,
+    /// One short line under it.
+    pub note: String,
+    /// Why the last click failed, or what is wrong with the settings file.
+    pub error: Option<String>,
+}
+
+/// One received file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReceivedView {
+    /// What "Show in folder" sends.
+    pub seq: u64,
+    pub name: String,
+    /// "From desktop".
+    pub line: String,
+    /// "Show in folder" works (the exact path is known).
+    pub can_show: bool,
+    /// Shown in red: [`NOT_MARKED`] when marking it failed.
+    pub note: Option<String>,
+}
+
+/// A received file Nestwork could not mark as downloaded from the network
+/// (Gatekeeper and SmartScreen do not ask before it runs).
+pub const NOT_MARKED: &str = "Not marked as downloaded";
 
 /// The Files page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -476,7 +868,12 @@ pub struct FilesView {
     pub folder: String,
     /// The Accept buttons work (the folder is known).
     pub can_accept: bool,
+    pub approval: ApprovalView,
+    /// Why files do not arrive on their own now, when they would otherwise.
+    pub receiving: Option<String>,
     pub waiting: Vec<WaitingView>,
+    /// Files received into Downloads, newest first (from the engine).
+    pub received: Vec<ReceivedView>,
     pub queued: Vec<QueuedView>,
     pub transfers: Vec<TransferView>,
     /// What the last accepts and rejects did, newest first.
@@ -494,6 +891,8 @@ pub struct WaitingView {
     pub size: String,
     /// "Accepting…" / "Rejecting…" while one runs (buttons off).
     pub busy: Option<&'static str>,
+    /// Why the engine did not save it on its own (F-2), if it says.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -514,243 +913,11 @@ pub struct TransferView {
     pub error: Option<String>,
     /// "Saved to <path>", where Rayfish says it saved a received file.
     pub saved_to: Option<String>,
+    /// The id Cancel sends, for a send from here that is offered or moving.
+    pub cancel: Option<u64>,
+    /// A Cancel runs.
+    pub canceling: bool,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use nest_core::ray::transfer::{FilePeer, IncomingFile, QueuedSend, Transfer};
-
-    fn peer(name: &str) -> FilePeer {
-        FilePeer {
-            id: "0123456789".into(),
-            key: None,
-            name: Some(name.into()),
-        }
-    }
-
-    fn queues() -> FileQueues {
-        FileQueues {
-            waiting: vec![IncomingFile {
-                id: 7,
-                from: peer("desktop"),
-                name: "photo.jpg".into(),
-                size: 2048,
-                own_device: false,
-            }],
-            queued: vec![QueuedSend {
-                id: 9,
-                to: peer("laptop"),
-                name: "notes.txt".into(),
-                size: 12,
-            }],
-            transfers: vec![Transfer {
-                id: 3,
-                outgoing: false,
-                peer: peer("desktop"),
-                name: "a.bin".into(),
-                size: 4096,
-                transferred: 1024,
-                state: TransferState::Transferring,
-                error: None,
-                saved_to: None,
-            }],
-            truncated: false,
-        }
-    }
-
-    #[test]
-    fn a_drop_keeps_its_paths_in_rust_and_shows_clean_names() {
-        let mut a = FileActions::new();
-        assert_eq!(a.stage(Vec::new()), None);
-        let paths: Vec<PathBuf> = (0..MAX_DROP_FILES + 3)
-            .map(|i| PathBuf::from(format!("/tmp/f{i}\u{1b}.txt")))
-            .collect();
-        let id = a.stage(paths.clone()).unwrap();
-        let v = a.drop_view().unwrap();
-        assert_eq!(v.id, id);
-        assert_eq!(v.title, format!("{MAX_DROP_FILES} files ready to send"));
-        assert_eq!(v.names[0], "f0?.txt");
-        assert_eq!(v.names.len(), MAX_DROP_NAMES + 1);
-        assert_eq!(
-            v.names.last().unwrap(),
-            &format!("and {} more", MAX_DROP_FILES - MAX_DROP_NAMES)
-        );
-        assert!(v.left_out.unwrap().starts_with("3 more files"));
-        // Another number is refused; the right one gives the paths once.
-        assert!(a.take_staged(id + 1).is_err());
-        assert_eq!(a.take_staged(id).unwrap(), paths[..MAX_DROP_FILES]);
-        assert!(a.take_staged(id).is_err());
-        assert_eq!(a.drop_view(), None);
-    }
-
-    #[test]
-    fn a_new_drop_replaces_the_old_and_clear_needs_its_number() {
-        let mut a = FileActions::new();
-        let first = a.stage(vec![PathBuf::from("/a")]).unwrap();
-        let second = a.stage(vec![PathBuf::from("/b")]).unwrap();
-        assert!(a.take_staged(first).is_err());
-        a.clear_staged(first);
-        assert_eq!(a.drop_view().unwrap().id, second);
-        a.clear_staged(second);
-        assert_eq!(a.drop_view(), None);
-    }
-
-    #[test]
-    fn closing_the_window_forgets_the_drop_but_not_the_sends() {
-        let mut a = FileActions::new();
-        let t = a.send_started("k", "desktop", std::path::Path::new("/a.txt"));
-        let drop = a.stage(vec![PathBuf::from("/b.txt")]).unwrap();
-        a.window_closed();
-        assert_eq!(a.drop_view(), None);
-        assert!(a.take_staged(drop).is_err());
-        a.send_finished(t, Err("Rayfish: unknown peer".into()));
-        assert_eq!(a.send_lines().len(), 1);
-    }
-
-    #[test]
-    fn show_folder_ignores_a_quick_second_click() {
-        let mut a = FileActions::new();
-        let t0 = Instant::now();
-        assert!(a.show_folder(t0));
-        assert!(!a.show_folder(t0 + Duration::from_millis(500)));
-        assert!(!a.show_folder(t0 + SHOW_FOLDER_REPEAT - Duration::from_millis(1)));
-        assert!(a.show_folder(t0 + SHOW_FOLDER_REPEAT));
-        assert!(!a.show_folder(t0 + SHOW_FOLDER_REPEAT + Duration::from_millis(1)));
-    }
-
-    #[test]
-    fn send_lines_say_what_rayfish_did() {
-        let mut a = FileActions::new();
-        let key = "ab".repeat(32);
-        let t1 = a.send_started(&key, "desktop", std::path::Path::new("/x/a.txt"));
-        let t2 = a.send_started(&key, "desktop", std::path::Path::new("/x/b.txt"));
-        let t3 = a.send_started(&key, "desktop", std::path::Path::new("/x/c.txt"));
-        assert_eq!(a.send_lines()[2].text, "Sending a.txt…");
-        let sent = |message: &str| SentFile {
-            name: "x".into(),
-            size: 5,
-            message: message.into(),
-        };
-        a.send_finished(t1, Ok(sent("sending a.txt (5 B) to abab")));
-        a.send_finished(t2, Ok(sent("queued b.txt (5 B) for abab; …")));
-        a.send_finished(t3, Err("Rayfish: unknown peer\u{7}".into()));
-        let lines = a.send_lines();
-        assert_eq!(
-            lines[2].text,
-            "a.txt (5 B) offered to desktop. It waits there: on desktop, open Nestwork, \
-             go to Files and click Accept. (If desktop accepts files from this device on its \
-             own, it is already saved there.)"
-        );
-        assert_eq!(lines[2].state, "sent");
-        assert!(
-            lines[1].text.contains("queued for desktop"),
-            "{}",
-            lines[1].text
-        );
-        assert_eq!(lines[0].state, "failed");
-        assert_eq!(lines[0].text, "c.txt was not sent: Rayfish: unknown peer?");
-        assert!(lines.iter().all(|l| l.device == key));
-    }
-
-    #[test]
-    fn send_lines_are_capped() {
-        let mut a = FileActions::new();
-        for _ in 0..MAX_SEND_LINES + 5 {
-            a.send_started("k", "d", std::path::Path::new("/f"));
-        }
-        assert_eq!(a.send_lines().len(), MAX_SEND_LINES);
-    }
-
-    #[test]
-    fn decisions_are_one_per_file_and_limited() {
-        let mut a = FileActions::new();
-        a.decision_started(1, Decision::Accept).unwrap();
-        assert!(a.decision_started(1, Decision::Reject).is_err());
-        for id in 2..=MAX_RUNNING_DECISIONS as u64 {
-            a.decision_started(id, Decision::Reject).unwrap();
-        }
-        assert!(a.decision_started(99, Decision::Accept).is_err());
-        a.accept_finished(
-            1,
-            "photo.jpg",
-            "/home/u/Downloads",
-            Ok(Accepted::Saved {
-                path: Some("/home/u/Downloads/photo.jpg".into()),
-                message: "saved to /home/u/Downloads/photo.jpg".into(),
-            }),
-        );
-        a.decision_started(99, Decision::Accept).unwrap();
-        a.accept_finished(99, "big.iso", "/home/u/Downloads", Ok(Accepted::Receiving));
-        a.reject_finished(2, "spam.txt", Ok("declined".into()));
-        a.reject_finished(3, "x", Err("Rayfish: no pending file with id 3".into()));
-        let page = a.page(&FilesReading::Read(queues()), Some("/home/u/Downloads"));
-        assert_eq!(
-            page.results,
-            [
-                "Could not reject x: Rayfish: no pending file with id 3",
-                "Rejected spam.txt; it was not fetched.",
-                "Rayfish took big.iso and is still receiving it into /home/u/Downloads; see Transfers.",
-                "Saved photo.jpg to /home/u/Downloads/photo.jpg",
-            ]
-        );
-    }
-
-    #[test]
-    fn the_page_lists_what_rayfish_listed() {
-        let mut a = FileActions::new();
-        a.decision_started(7, Decision::Accept).unwrap();
-        let page = a.page(&FilesReading::Read(queues()), Some("/home/u/Downloads"));
-        assert_eq!(page.notice, None);
-        assert!(page.can_accept);
-        assert!(page.folder.contains("/home/u/Downloads"));
-        let w = &page.waiting[0];
-        assert_eq!(
-            (w.id, w.name.as_str(), w.from.as_str()),
-            (7, "photo.jpg", "desktop")
-        );
-        assert_eq!(w.size, "2.0 KiB (as the sender says)");
-        assert_eq!(w.busy, Some("Accepting…"));
-        assert_eq!(page.queued[0].to, "laptop");
-        let t = &page.transfers[0];
-        assert_eq!(t.line, "From desktop · 1.0 KiB of 4.0 KiB · transferring");
-        assert_eq!(t.percent, Some(25));
-        assert_eq!(page.empty, None);
-    }
-
-    #[test]
-    fn the_page_says_when_it_cannot_list() {
-        let a = FileActions::new();
-        let page = a.page(&FilesReading::NotRead, None);
-        assert_eq!(page.notice.as_deref(), Some(NOT_READ));
-        assert!(!page.can_accept);
-        let page = a.page(
-            &FilesReading::Failed("Rayfish is not running\n".into()),
-            None,
-        );
-        assert_eq!(
-            page.notice.as_deref(),
-            Some("Nestwork cannot read Rayfish's file lists: Rayfish is not running?")
-        );
-        let page = a.page(&FilesReading::Read(FileQueues::default()), Some("/d"));
-        assert!(page.empty.is_some());
-    }
-
-    #[test]
-    fn only_listed_offers_may_be_decided() {
-        let r = FilesReading::Read(queues());
-        assert_eq!(waiting_target(&r, 7).unwrap(), "photo.jpg");
-        assert!(
-            waiting_target(&r, 9).is_err(),
-            "a queued send is not an offer"
-        );
-        assert!(waiting_target(&FilesReading::NotRead, 7).is_err());
-    }
-
-    #[test]
-    fn percent_is_bounded() {
-        assert_eq!(percent(0, 0), None);
-        assert_eq!(percent(5, 4), Some(100));
-        assert_eq!(percent(u64::MAX, u64::MAX), Some(100));
-    }
-}
+mod tests;

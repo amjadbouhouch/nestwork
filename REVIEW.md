@@ -15,7 +15,7 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `crates/nest-core/src/term.rs` | remote shell = full control of a machine |
 | `crates/nest-core/src/forward.rs` | opens local listeners into remote services |
 | `crates/nest-core/src/identity.rs` | private key storage |
-| `crates/nest-core/src/identity/winacl.rs` | unsafe code (Windows): creates private dirs/files with a DACL, reads it back |
+| `crates/nest-core/src/identity/winacl.rs` | unsafe code (Windows): creates private dirs/files with a DACL, reads it back; reads a volume's free space (F-2) |
 | `crates/nest-core/src/identity/acl.rs` | decides whether a Windows DACL is private (0600/0700 twin); parses OS bytes |
 | `crates/nest-core/src/approvals.rs` | who may use clipboard and services |
 | `crates/nest-core/src/link/**` | engine-to-engine auth; parses hostile input |
@@ -23,8 +23,9 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `crates/nest-core/src/clip/concealed.rs` | unsafe code (macOS pasteboard); password-manager skip |
 | `crates/nest-app/src/menu_switch.rs` | unsafe code (macOS AppKit): the menu's switch row view, a notification observer and the switch's target (one, never freed); runs the Connected toggle and starts the idle checks when the menu opens; every AppKit-called entry is panic-free (`try_borrow`) |
 | `crates/nest-app/src/agents_windows.rs` | writes the user's Run value (what Windows starts at sign-in); must never change or remove a value Nestwork did not write |
-| `crates/nest-core/src/ray/transfer.rs` | sends local files to peers with operator rights; accepts peer files into the user's Downloads; parses peer-supplied file names (F-1) |
-| `crates/nest-ui/src/view/main_window/files.rs` | holds dropped file paths (never from the page) and decides which offer ids the window may accept or reject; cleans peer file names (F-1) |
+| `crates/nest-core/src/ray/transfer.rs` | sends local files to peers with operator rights; accepts peer files into the user's Downloads; parses peer-supplied file names (F-1); cancels sends (F-2) |
+| `crates/nest-core/src/ray/receive.rs`, `crates/nest-core/src/ray/receive/**` | accepts peer files into Downloads without a click unless Require approval is on (F-2): the settings file (private, fail closed when refused), the free-space margin, each offer tried once, marking every accepted file as downloaded (quarantine / Zone.Identifier) |
+| `crates/nest-ui/src/view/main_window/files.rs` | holds dropped file paths (never from the page) and decides which offer ids the window may accept or reject, which sends it may cancel, and which received file "Show in folder" may select (F-1, F-2); cleans peer file names |
 | `crates/nest-core/src/clip/sync.rs` | moves possibly-secret text between machines |
 | `crates/nest-cli/src/cmd/shell.rs` | raw terminal mode and escape handling |
 | `Cargo.toml` | dependency pins (supply chain: `ray-proto` git tag, Tauri, qrcode) |

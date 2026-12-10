@@ -42,21 +42,35 @@
 //! folder" opens the folder Nestwork asks Rayfish to save into (the user's
 //! `Downloads`), never a path from Rayfish or a peer, and never a received
 //! file.
+//!
+//! F-2: a drop is staged, then the page hears where it landed
+//! (`MainPush::Dropped`, in CSS pixels) and sends it to the device under
+//! the point or the device shown, or keeps it with a "Send to" choice.
+//! Cancel takes a transfer id the last reading lists as a send from here
+//! that is offered or moving (`RayAdmin::cancel_transfer` checks again).
+//! "Show in folder" takes a received file's number from the engine's view;
+//! the file is checked (`files::reveal_target`: a regular file directly in
+//! Downloads) and selected in Finder / File Explorer, never opened or run.
+//! The "Require approval" switch sends on/off only.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use nest_core::Paths;
 use nest_core::ray::RayClient;
 use nest_core::ray::model::Overview;
-use nest_core::ray::transfer::downloads_dir;
-use nest_ui::view::main_window::files::{Decision, FileActions, waiting_target};
+use nest_core::ray::receive::{ReceiveView, set_require_approval};
+use nest_core::ray::transfer::{Accepted, downloads_dir};
+use nest_ui::view::main_window::files::{
+    Decision, FileActions, cancel_target, drop_point, reveal_target, transfer_floor, waiting_target,
+};
 use nest_ui::view::main_window::{
     AddChange, AddPage, CopyKind, MainPush, MainView, PING_INTERVAL, PING_PROBES, Page,
     PingRefused, Pings, WINDOW_LABEL, WINDOW_TITLE, ping_error, ping_limit, ping_target,
     ping_timed_out, send_target,
 };
-use nest_ui::view::{FilesReading, MenuInput};
+use nest_ui::view::{EngineState, FilesReading, MenuInput, Platform};
 use tauri::ipc::Channel;
 use tauri::{
     AppHandle, DragDropEvent, Manager, Runtime, State, WebviewUrl, WebviewWindow,
@@ -94,8 +108,12 @@ struct Inner {
     view: Option<MainView>,
     /// The reading it was built from (what Ping looks up).
     overview: Option<Overview>,
-    /// The file lists it was built from (what Accept and Reject look up).
+    /// The file lists it was built from (what Accept, Reject and Cancel
+    /// look up).
     reading: FilesReading,
+    /// The engine's receiving view it was built from (what "Show in folder"
+    /// looks up).
+    receive: Option<ReceiveView>,
     /// The view last sent through `channel`.
     sent: Option<MainView>,
     /// Whether the page reported it shows Add a device (`main_page`; a
@@ -192,15 +210,25 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>, page: Page) {
 }
 
 /// Files dragged over or dropped on the window (native event, in Rust).
-/// A drop is kept for a Send click; the page gets its names.
+/// A drop is kept; the page gets its names, then where it landed (F-2) and
+/// sends it on from there.
 fn on_drag<R: Runtime>(app: &AppHandle<R>, drag: &DragDropEvent) {
     let Some(mw) = app.try_state::<MainWindow>() else {
         return;
     };
+    let mut dropped = None;
     let over = match drag {
         DragDropEvent::Enter { .. } | DragDropEvent::Over { .. } => true,
-        DragDropEvent::Drop { paths, .. } => {
-            lock(&mw.files).stage(paths.clone());
+        DragDropEvent::Drop { paths, position } => {
+            if let Some(id) = lock(&mw.files).stage(paths.clone()) {
+                let scale = app
+                    .get_webview_window(LABEL)
+                    .and_then(|w| w.scale_factor().ok())
+                    .unwrap_or(1.0);
+                let (x, y) = drop_point(Platform::current(), position.x, position.y, scale);
+                dropped = Some(MainPush::Dropped { drop: id, x, y });
+            }
+            // The view with the drop goes first, then where it landed.
             crate::tray::refresh(app);
             false
         }
@@ -212,6 +240,9 @@ fn on_drag<R: Runtime>(app: &AppHandle<R>, drag: &DragDropEvent) {
     let channel = lock(&mw.inner).channel.clone();
     if let Some(ch) = channel {
         let _ = ch.send(MainPush::Drag { over });
+        if let Some(push) = dropped {
+            let _ = ch.send(push);
+        }
     }
 }
 
@@ -221,6 +252,10 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, input: &MenuInput) {
     let Some(mw) = app.try_state::<MainWindow>() else {
         return;
     };
+    // Sends follow Rayfish's lists while the window is closed too (F-2).
+    if let Some(q) = input.files.queues() {
+        lock(&mw.files).observe(q);
+    }
     if lock(&mw.inner).channel.is_none() {
         return;
     }
@@ -236,6 +271,10 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, input: &MenuInput) {
         let mut inner = lock(&mw.inner);
         inner.overview = input.engine.overview().cloned();
         inner.reading = input.files.clone();
+        inner.receive = match &input.engine {
+            EngineState::Reachable(v) => v.receive.as_deref().cloned(),
+            _ => None,
+        };
         inner.view = Some(view.clone());
         let invite_live = inner
             .add
@@ -455,9 +494,10 @@ pub fn main_send_files<R: Runtime>(
     drop: u64,
 ) -> Result<(), String> {
     check_window(window.label())?;
-    let machine = {
+    let (machine, floor) = {
         let inner = lock(&state.inner);
-        send_target(inner.overview.as_ref(), &device)?.clone()
+        let machine = send_target(inner.overview.as_ref(), &device)?.clone();
+        (machine, transfer_floor(&inner.reading))
     };
     let admin = app
         .try_state::<crate::tray::Shared<R>>()
@@ -470,7 +510,7 @@ pub fn main_send_files<R: Runtime>(
         paths
             .into_iter()
             .map(|p| {
-                let ticket = files.send_started(&machine.endpoint_id, &name, &p);
+                let ticket = files.send_started(&machine.endpoint_id, &name, &p, floor);
                 (p, ticket)
             })
             .collect::<Vec<_>>()
@@ -557,12 +597,20 @@ fn decide<R: Runtime>(
         match folder {
             Some(folder) => {
                 let result = admin
-                    .accept_file(id, &folder)
-                    .await
-                    .map_err(|e| e.to_string());
+                    .accept_file_watched(id, &folder, nest_core::ray::transfer::ACCEPT_WAIT)
+                    .await;
+                // Still arriving: the engine marks it as downloaded when
+                // Rayfish lists it saved (review F-2 r1 #1).
+                let followed = match &result {
+                    Ok((Accepted::Receiving | Accepted::Saved { file: None, .. }, watch)) => {
+                        Some(follow(watch.clone()).await)
+                    }
+                    _ => None,
+                };
+                let result = result.map(|(a, _)| a).map_err(|e| e.to_string());
                 if let Some(mw) = handle.try_state::<MainWindow>() {
                     let shown = folder.display().to_string();
-                    lock(&mw.files).accept_finished(id, &name, &shown, result);
+                    lock(&mw.files).accept_finished(id, &name, &shown, result, followed);
                 }
             }
             None => {
@@ -576,6 +624,107 @@ fn decide<R: Runtime>(
         crate::tray::files_changed(&handle);
     });
     Ok(())
+}
+
+/// Hand a receive still running to the engine (`FilesWatch`); false when
+/// no engine follows it.
+async fn follow(watch: nest_core::ray::transfer::AcceptWatch) -> bool {
+    let Ok(paths) = Paths::from_env() else {
+        return false;
+    };
+    nest_core::control::ControlClient::new(&paths)
+        .files_watch(watch)
+        .await
+        .unwrap_or(false)
+}
+
+/// Cancel the send `id` (a transfer id the last reading lists as a send from
+/// here, offered or moving) in the background; Rayfish stops it, or removes
+/// it from the queue. The outcome comes with the view.
+#[tauri::command]
+pub fn main_cancel_transfer<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    id: u64,
+) -> Result<(), String> {
+    check_window(window.label())?;
+    cancel_target(&lock(&state.inner).reading, id)?;
+    let admin = app
+        .try_state::<crate::tray::Shared<R>>()
+        .map(|s| s.admin().clone())
+        .ok_or_else(|| "Nestwork is still starting; try again.".to_owned())?;
+    lock(&state.files).cancel_started(id)?;
+    crate::tray::refresh(&app);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = admin.cancel_transfer(id).await.map_err(|e| e.to_string());
+        if let Some(mw) = handle.try_state::<MainWindow>() {
+            lock(&mw.files).cancel_finished(id, result);
+        }
+        crate::tray::refresh(&handle);
+        crate::tray::files_changed(&handle);
+    });
+    Ok(())
+}
+
+/// The Files page's "Require approval" switch (F-2): `on` is the state
+/// asked for. The running engine saves it and checks again at once; with no
+/// engine the setting is saved for its next start. Shown at once; the
+/// engine's view confirms it.
+#[tauri::command]
+pub fn main_files_approval<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    on: bool,
+) -> Result<(), String> {
+    check_window(window.label())?;
+    lock(&state.files).approval_started(on, Instant::now());
+    crate::tray::refresh(&app);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = match Paths::from_env() {
+            Ok(paths) => set_require_approval(&paths, on)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = &result {
+            crate::logs::error(format_args!("cannot set Require approval: {e}"));
+        }
+        if let Some(mw) = handle.try_state::<MainWindow>() {
+            lock(&mw.files).approval_finished(on, result);
+        }
+        crate::tray::refresh(&handle);
+    });
+    Ok(())
+}
+
+/// "Show in folder" for received file `seq` of the engine's view: selects
+/// it in Finder (`/usr/bin/open -R`) or File Explorer (`explorer.exe
+/// /select,`). Never opens or runs it; the path is checked first
+/// (`files::reveal_target`: a regular file, not a link, directly in the
+/// user's Downloads). A second click within 2 s is ignored.
+#[tauri::command]
+pub async fn main_show_file<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    seq: u64,
+) -> Result<(), String> {
+    check_window(window.label())?;
+    let receive = lock(&state.inner).receive.clone();
+    if !lock(&state.files).show_folder(Instant::now()) {
+        return Ok(());
+    }
+    let folder =
+        downloads_dir().ok_or_else(|| "Nestwork cannot find your home folder.".to_owned())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = reveal_target(receive.as_ref(), seq, &folder)?;
+        reveal_file(&file)
+    })
+    .await
+    .map_err(|_| "The folder could not be opened.".to_owned())?
 }
 
 /// Open the folder accepted files go to (the user's Downloads) in Finder or
@@ -605,17 +754,46 @@ const OPEN_FOLDER_DEADLINE: Duration = Duration::from_secs(5);
 /// `/usr/bin/open <folder>` on macOS, `<SystemRoot>\explorer.exe <folder>`
 /// on Windows. Blocking; waits at most [`OPEN_FOLDER_DEADLINE`].
 fn open_folder(folder: &Path) -> Result<(), String> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     if !folder.is_dir() {
         return Err(
             "Your Downloads folder does not exist yet; Rayfish creates it when it saves a file."
                 .to_owned(),
         );
     }
+    let mut command = Command::new(folder_opener());
+    command.arg(folder);
+    run_opener(command)
+}
+
+/// Select `file` (checked by `files::reveal_target`) in Finder or File
+/// Explorer: `/usr/bin/open -R <file>` (reveals, never opens) on macOS,
+/// `explorer.exe /select,"<file>"` on Windows. Blocking.
+fn reveal_file(file: &Path) -> Result<(), String> {
+    let mut command = std::process::Command::new(folder_opener());
+    #[cfg(target_os = "macos")]
+    command.arg("-R").arg(file);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // explorer.exe parses its own command line: `/select,"<path>"` as
+        // one raw argument. A Windows file name cannot hold `"`; refuse one
+        // anyway so the quoting cannot be broken.
+        let text = file
+            .to_str()
+            .filter(|t| !t.contains('"'))
+            .ok_or_else(|| "That file name cannot be shown.".to_owned())?;
+        command.raw_arg(format!("/select,\"{text}\""));
+    }
+    run_opener(command)
+}
+
+/// Start Finder's `open` or File Explorer and wait for it at most
+/// [`OPEN_FOLDER_DEADLINE`] (blocking).
+fn run_opener(mut command: std::process::Command) -> Result<(), String> {
+    use std::process::Stdio;
     let failed = || "The folder could not be opened.".to_owned();
-    let program = folder_opener();
-    let mut child = Command::new(program)
-        .arg(folder)
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -662,7 +840,7 @@ mod tests {
     const MOD_RS: &str = include_str!("mod.rs");
     const HTML: &str = include_str!("../../ui/main.html");
     const JS: &str = include_str!("../../ui/main.js");
-    const COMMANDS: [&str; 10] = [
+    const COMMANDS: [&str; 13] = [
         "main_subscribe",
         "main_ping",
         "main_copy",
@@ -673,6 +851,9 @@ mod tests {
         "main_accept_file",
         "main_reject_file",
         "main_show_folder",
+        "main_cancel_transfer",
+        "main_files_approval",
+        "main_show_file",
     ];
 
     /// The Add a device page's invite commands (`commands/invite.rs`).
@@ -713,7 +894,7 @@ mod tests {
         }
     }
 
-    /// The capability grants exactly our ten commands and the Add page's
+    /// The capability grants exactly our thirteen commands and the Add page's
     /// invite and setup-flow commands, to our window only; each is in
     /// `APP_COMMANDS` and the handler.
     #[test]
@@ -813,5 +994,7 @@ mod tests {
         }
         // The Connected switch sends on/off only.
         assert!(JS.contains("invoke('main_connect', { up: "), "{JS}");
+        // So does the Require approval switch (F-2).
+        assert!(JS.contains("invoke('main_files_approval', { on: "), "{JS}");
     }
 }

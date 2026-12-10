@@ -8,10 +8,13 @@
 //! - `mutate`: invites, join, grants (slice S2).
 //! - [`transfer`]: send files to a machine, list, accept and reject the files
 //!   sent to this one, through Rayfish's own file sharing (slice F-1).
+//! - [`receive`]: accept files on their own into Downloads unless "Require
+//!   approval" is on, and mark received files as downloaded (slice F-2).
 
 pub mod client;
 pub mod model;
 pub mod mutate;
+pub mod receive;
 pub mod transfer;
 
 pub use client::RayClient;

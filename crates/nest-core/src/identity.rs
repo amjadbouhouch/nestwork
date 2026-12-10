@@ -32,6 +32,13 @@ mod acl;
 #[cfg(windows)]
 mod winacl;
 
+/// Free bytes for this user on the volume of the existing directory `dir`
+/// (Windows; F-2's free-space check, `ray::receive`).
+#[cfg(windows)]
+pub(crate) fn volume_free_bytes(dir: &std::path::Path) -> std::io::Result<u64> {
+    winacl::free_bytes(dir)
+}
+
 /// Length of an Ed25519 public key in bytes.
 pub const PUBLIC_KEY_LEN: usize = 32;
 /// Length of an Ed25519 signature in bytes.
