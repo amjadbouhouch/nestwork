@@ -42,7 +42,17 @@
 
     <section id="page-add" class="page add" aria-label="Add a device" hidden>
       <h1>Add a device</h1>
-      <p id="add-text" class="lead"></p>
+      <div class="lead-row">
+        <p id="add-text" class="lead"></p>
+        <button id="add-help-btn" class="help" type="button" aria-label="How invites work" title="How invites work"
+                aria-expanded="false" aria-controls="add-help" hidden>
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="11"></line><line x1="12" y1="7.5" x2="12.01" y2="7.5"></line>
+          </svg>
+        </button>
+      </div>
+      <p id="add-help" class="help-pop" role="note" tabindex="-1" hidden></p>
 
       <!-- On a network: the invite flow (add.js). -->
       <div id="inv" hidden>
@@ -57,13 +67,11 @@
             <input id="inv-hostname" type="text" maxlength="63" placeholder="e.g. laptop" autocomplete="off"
                    autocapitalize="off" autocorrect="off" spellcheck="false">
           </label>
-          <p class="hint">Lowercase letters, digits and “-”. Single use · expires in 24 hours.</p>
           <button id="inv-create" class="primary" type="button">Create invite</button>
         </div>
         <div id="inv-notes"></div>
 
         <section id="inv-code-box" class="code-box" hidden>
-          <p class="hint">Invite code: shown only while this page is open. Share it only with the person setting up the new device.</p>
           <output id="inv-code" class="code"></output>
           <p id="inv-code-meta" class="hint"></p>
           <div class="buttons">
@@ -78,8 +86,7 @@
         <p id="inv-error" class="error" role="alert" hidden></p>
 
         <section id="inv-list-box" hidden>
-          <h2>Invites on this network</h2>
-          <p id="inv-list-empty" class="hint" hidden>No single-use invites yet.</p>
+          <h2>Unused invites</h2>
           <ul id="inv-list" class="invites"></ul>
         </section>
       </div>
@@ -135,7 +142,6 @@
               <span class="label">Network name</span>
               <input id="join-name" type="text" maxlength="63" spellcheck="false" autocapitalize="off">
             </label>
-            <p class="hint">Lowercase letters, digits and “-”.</p>
             <button class="primary" type="submit">Create network</button>
           </form>
         </section>

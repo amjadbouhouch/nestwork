@@ -130,12 +130,12 @@ async fn create_show_copy_revoke() {
     svc.copy(LABEL).unwrap();
     assert_eq!(clip.writes(), std::slice::from_ref(&created.code));
 
-    // Listed as this window's invite, revocable.
+    // Listed as this window's invite (every listed invite has Revoke).
     let rows = svc.list(LABEL, "home").await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, created.id);
-    assert!(rows[0].current && rows[0].revocable);
-    assert_eq!(rows[0].status, "Not used yet");
+    assert!(rows[0].current);
+    assert_eq!(rows[0].status, "", "plain unused invite: no status word");
 
     // Revoke: Rayfish marks it, the window forgets the code.
     let view = svc.revoke(LABEL, "home", &created.id).await.unwrap();
@@ -143,9 +143,8 @@ async fn create_show_copy_revoke() {
     assert_eq!(ray.invites("home")[0].status, "revoked");
     assert!(svc.qr(LABEL).is_err());
     assert!(svc.copy(LABEL).is_err());
-    let rows = svc.list(LABEL, "home").await.unwrap();
-    assert_eq!(rows[0].status, "Revoked");
-    assert!(!rows[0].revocable && !rows[0].current);
+    // M-R7: a revoked invite leaves the list.
+    assert!(svc.list(LABEL, "home").await.unwrap().is_empty());
 
     // Revoking again: reported, nothing sent.
     ray.take_requests();
@@ -263,8 +262,7 @@ async fn reopen_forgets_the_code_and_lists_the_old_invite_with_revoke() {
     let rows = svc.list(LABEL, "home").await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, created.id);
-    assert!(rows[0].revocable, "old invite can be revoked");
-    assert!(!rows[0].current, "but its code is gone");
+    assert!(!rows[0].current, "listed with Revoke, but its code is gone");
     svc.revoke(LABEL, "home", &rows[0].id).await.unwrap();
     assert_eq!(ray.invites("home")[0].status, "revoked");
 }
@@ -319,34 +317,29 @@ async fn page_left_while_creating_keeps_nothing() {
 }
 
 #[tokio::test]
-async fn used_or_expired_invites_are_shown_as_such() {
+async fn only_unused_invites_are_listed() {
     let ray = fake();
     let mut used = FakeInvite::pending("b0000001").status("redeemed");
     used.redeemer = Some("0202020202".into());
     ray.add_invite("home", used);
     ray.add_invite("home", FakeInvite::pending("b0000002").status("expired"));
     ray.add_invite("home", FakeInvite::pending("b0000003").reusable());
+    // Pending in Rayfish's ledger but past its expiry by our clock.
+    ray.add_invite("home", FakeInvite::pending("b0000005"));
+    let mut live = FakeInvite::pending("b0000004");
+    live.expires = u64::MAX / 2;
+    ray.add_invite("home", live);
     let (svc, _) = service(&ray);
 
     let rows = svc.list(LABEL, "home").await.unwrap();
-    let got: Vec<(&str, &str, &str, bool)> = rows
+    let got: Vec<(&str, &str)> = rows
         .iter()
-        .map(|r| {
-            (
-                r.id.as_str(),
-                r.status.as_str(),
-                r.detail.as_str(),
-                r.revocable,
-            )
-        })
+        .map(|r| (r.id.as_str(), r.status.as_str()))
         .collect();
     assert_eq!(
         got,
-        [
-            ("b0000001", "Used", "by 0202020202", false),
-            ("b0000002", "Expired", "", false),
-        ],
-        "reusable keys are not listed"
+        [("b0000004", "")],
+        "used, expired, revoked and reusable invites are not listed"
     );
 
     // Used meanwhile (another window, the CLI): Rayfish's refusal is shown.

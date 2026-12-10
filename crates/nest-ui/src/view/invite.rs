@@ -38,7 +38,7 @@ pub const INVITE_EXPIRY: Duration = Duration::from_secs(24 * 3_600);
 /// characters (rf:src/invite.rs:47-48, 76).
 pub const MAX_ARG_LEN: usize = 64;
 
-/// Most invites listed (newest first).
+/// Most invites listed (newest first, unused only).
 pub const MAX_ROWS: usize = 50;
 
 /// Longest error line shown on the page.
@@ -317,67 +317,56 @@ impl Session {
 // Invite list
 // ---------------------------------------------------------------------------
 
-/// One row of the page's invite list.
+/// One row of the page's invite list: an invite whose code still works,
+/// each with a Revoke button (M-R7: used, revoked and expired invites are
+/// not listed; `nestwork invite list` keeps the full history).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InviteRow {
     pub id: String,
-    /// "Not used yet", "Used", "Expired", "Revoked", "Refused: …".
+    /// Empty for a plain unused invite; "Refused: …" when Rayfish refused
+    /// a join with it (it still works).
     pub status: String,
-    /// "expires in 23 hours", "used by a1b2c3d4e5", … (may be empty).
+    /// "expires in 23 hours".
     pub detail: String,
     pub hostname: Option<String>,
-    /// A Revoke button makes sense (unused, not expired).
-    pub revocable: bool,
     /// The invite whose code the page shows now.
     pub current: bool,
 }
 
 /// Rows for the single-use invites of `entries` (reusable keys are not part
-/// of this page, v1), newest first, at most [`MAX_ROWS`]. `now` is Unix
-/// seconds; `current` is the id of the invite whose code is shown.
+/// of this page, v1) that are not used yet, not revoked and not expired by
+/// `now` (Unix seconds), newest first, at most [`MAX_ROWS`] (filtered
+/// before the cap, so old used invites never push unused ones out).
+/// `current` is the id of the invite whose code is shown.
 pub fn invite_rows(entries: &[InviteEntry], now: u64, current: Option<&str>) -> Vec<InviteRow> {
-    let mut list: Vec<&InviteEntry> = entries.iter().filter(|e| !e.reusable).collect();
-    list.sort_by(|a, b| b.created.cmp(&a.created).then(a.id.cmp(&b.id)));
+    let mut list: Vec<(&InviteEntry, String)> = entries
+        .iter()
+        .filter(|e| !e.reusable && now < e.expires)
+        .filter_map(|e| unused_status(&e.status).map(|status| (e, status)))
+        .collect();
+    list.sort_by(|(a, _), (b, _)| b.created.cmp(&a.created).then(a.id.cmp(&b.id)));
     list.into_iter()
         .take(MAX_ROWS)
-        .map(|e| row(e, now, current))
+        .map(|(e, status)| InviteRow {
+            id: clean_name(&e.id),
+            status,
+            detail: format!("expires in {}", span(e.expires - now)),
+            hostname: e.hostname.as_deref().map(clean_name),
+            current: current == Some(e.id.as_str()),
+        })
         .collect()
 }
 
-fn row(e: &InviteEntry, now: u64, current: Option<&str>) -> InviteRow {
-    let unused_until = |label: String| {
-        if now >= e.expires {
-            ("Expired".to_owned(), String::new(), false)
-        } else {
-            (label, format!("expires in {}", span(e.expires - now)), true)
-        }
-    };
-    // Statuses as Rayfish lists them (rf:src/invite.rs:476-500).
-    let (status, detail, revocable) = match e.status.as_str() {
-        "pending" => unused_until("Not used yet".to_owned()),
-        "redeemed" => (
-            "Used".to_owned(),
-            e.redeemer
-                .as_deref()
-                .map(|r| format!("by {}", clean_name(r)))
-                .unwrap_or_default(),
-            false,
-        ),
-        "revoked" => ("Revoked".to_owned(), String::new(), false),
-        "expired" => ("Expired".to_owned(), String::new(), false),
-        s => match s.strip_prefix("refused: ") {
-            // Still pending in Rayfish's ledger: revocable.
-            Some(reason) => unused_until(format!("Refused: {}", clean_name(reason))),
-            None => (clean_name(s), String::new(), false),
-        },
-    };
-    InviteRow {
-        id: clean_name(&e.id),
-        status,
-        detail,
-        hostname: e.hostname.as_deref().map(clean_name),
-        revocable,
-        current: current == Some(e.id.as_str()),
+/// The row's status of an invite Rayfish still holds as unused, None for
+/// every other status. Statuses as Rayfish lists them
+/// (rf:src/invite.rs:476-500): "pending", "redeemed", "revoked",
+/// "expired", or "refused: <reason>" (still pending in its ledger).
+fn unused_status(status: &str) -> Option<String> {
+    match status {
+        "pending" => Some(String::new()),
+        s => s
+            .strip_prefix("refused: ")
+            .map(|reason| format!("Refused: {}", clean_name(reason))),
     }
 }
 
@@ -410,7 +399,7 @@ impl RevokeView {
         match outcome {
             RevokeOutcome::Revoked { id, .. } => Self {
                 id: clean_name(id),
-                message: "Invite revoked; its code no longer works.".into(),
+                message: "Invite revoked.".into(),
             },
             RevokeOutcome::AlreadyRevoked { id } => Self {
                 id: clean_name(id),
@@ -445,3 +434,6 @@ pub fn clean_error(msg: &str, secret: Option<&str>) -> String {
 // the fake Rayfish daemon (a Unix socket) or macOS paths and tools.
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(test)]
+mod rows_tests;

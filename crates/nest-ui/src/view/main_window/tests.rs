@@ -342,6 +342,7 @@ fn starting_shows_nothing_but_the_status() {
     assert!(view.groups.is_empty());
     assert_eq!(view.add_mode(), AddMode::Wait);
     assert_eq!(view.add.text, "Reading Rayfish's status…");
+    assert_eq!(view.add.help, None);
     assert!(!view.switch_enabled);
     assert!(!view.switch_allows(true) && !view.switch_allows(false));
 }
@@ -410,17 +411,22 @@ fn standby_and_pending_joins_and_truncation_are_noticed() {
 fn add_page_shows_invite_or_join() {
     let view = build(&reachable(home()));
     assert_eq!(view.add_mode(), AddMode::Invite);
+    // M-R7: how the code is used moved to the (i) help.
+    assert_eq!(
+        view.add.help.as_deref(),
+        Some(
+            "On the new device, choose Join a network… in Nestwork's menu and paste the code, or run “nestwork join” there. A code works once and expires in 24 hours. Share it only with the person setting up that device; it shows only while this page is open."
+        )
+    );
     assert_eq!(
         view.add.text,
-        "Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked."
+        "Create an invite, then enter its code on the new device."
     );
 
     let view = build(&reachable(overview(Vec::new(), Vec::new())));
     assert_eq!(view.add_mode(), AddMode::Join);
-    assert_eq!(
-        view.add.text,
-        "This Mac is not on a network yet. Paste an invite code from a device that coordinates a network to join it, or create a new network that this Mac coordinates."
-    );
+    assert_eq!(view.add.text, "This Mac is not on a network yet.");
+    assert_eq!(view.add.help, None);
     assert_eq!(view.notices, ["This Mac is not on a network yet"]);
     assert_eq!(view.this_device.as_ref().unwrap().addresses, Vec::new());
 }
@@ -552,15 +558,12 @@ fn windows_texts_say_this_pc() {
     assert_eq!(me.dot, "self");
     assert_eq!(
         view.add.text,
-        "Create a single-use invite code here; it expires in 24 hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked."
+        "Create an invite, then enter its code on the new device."
     );
 
     let view = w(reachable(overview(Vec::new(), Vec::new())));
     assert_eq!(view.notices, ["This PC is not on a network yet"]);
-    assert_eq!(
-        view.add.text,
-        "This PC is not on a network yet. Paste an invite code from a device that coordinates a network to join it, or create a new network that this PC coordinates."
-    );
+    assert_eq!(view.add.text, "This PC is not on a network yet.");
 
     let mut o = home();
     o.active = false;
@@ -583,10 +586,7 @@ fn windows_texts_say_this_pc() {
             "No reading of Rayfish's status, so no devices are listed",
         ]
     );
-    assert_eq!(
-        view.add.text,
-        "Nestwork cannot read Rayfish's status now, so it cannot tell which networks this PC is on."
-    );
+    assert_eq!(view.add.text, "Nestwork cannot read Rayfish's status now.");
 }
 
 // -- page arguments ---------------------------------------------------------
@@ -667,10 +667,6 @@ fn ping_target_is_a_listed_peer_never_this_device() {
 fn ping_limit_and_texts() {
     // RayClient::ping's own limit: 5 s + 15 s dial + 5 × (0.5 s + 1 s).
     assert_eq!(ping_limit(), Duration::from_millis(27_500));
-    assert_eq!(
-        ping_hint(),
-        "Asks Rayfish to send 5 probes to this device, 0.5 s apart, and shows the round trip of each reply."
-    );
     assert_eq!(ping_timed_out(), "Rayfish did not answer within 28 s");
 }
 
@@ -688,7 +684,9 @@ fn one_ping_per_device_at_a_time() {
     let v = p.view(&id(2), t0 + Duration::from_secs(1));
     assert!(v.running);
     assert_eq!(v.button, "Pinging…");
-    assert_eq!(v.summary, "Waiting for Rayfish's answer (at most 28 s)…");
+    // M-R7: the button says it; no waiting line.
+    assert_eq!(v.result, None);
+    assert_eq!(v.details, None);
 
     p.finish(&id(2), a, Ok(report(vec![Some(3.0)], Conn::Direct, "home")));
     assert!(!p.view(&id(2), t0).running);
@@ -700,10 +698,13 @@ fn one_ping_per_device_at_a_time() {
     p.finish(&id(2), a, Err("old".into()));
     assert!(p.view(&id(2), t0 + Duration::from_secs(3)).running);
     p.finish(&id(3), other, Err("Rayfish: peer not found\n".into()));
+    let v = p.view(&id(3), t0);
     assert_eq!(
-        p.view(&id(3), t0).summary,
-        "The ping did not finish: Rayfish: peer not found?"
+        v.result.as_deref(),
+        Some("The ping did not finish: Rayfish: peer not found?")
     );
+    assert!(v.failed);
+    assert_eq!(v.details, None);
 }
 
 #[test]
@@ -715,7 +716,11 @@ fn a_ping_that_never_reports_frees_the_button() {
     assert!(p.view(&id(2), late - Duration::from_millis(1)).running);
     let v = p.view(&id(2), late);
     assert!(!v.running);
-    assert_eq!(v.summary, "The last ping did not report back.");
+    assert_eq!(
+        v.result.as_deref(),
+        Some("The last ping did not report back.")
+    );
+    assert!(v.failed);
     assert!(p.start(&id(2), late).is_ok());
 }
 
@@ -736,10 +741,11 @@ fn at_most_four_pings_run_and_a_fifth_is_refused_on_its_device() {
     assert!(!v.running);
     assert_eq!(v.button, "Ping");
     assert_eq!(
-        v.summary,
-        "4 pings are already running in this window. Try again when one ends."
+        v.result.as_deref(),
+        Some("4 pings are already running in this window. Try again when one ends.")
     );
-    assert_eq!(too_many_pings(), v.summary);
+    assert!(v.failed);
+    assert_eq!(too_many_pings(), v.result.unwrap());
     // A device whose ping runs is not affected by the refusal.
     assert!(p.view(&id(2), t0).running);
 
@@ -770,12 +776,12 @@ fn pings_of_devices_that_left_the_reading_are_dropped() {
     assert_eq!(p.start(&id(8), t0), Ok(PingTicket(3)));
 
     p.prune(Some(&home()), t0);
-    assert_eq!(p.view(&id(2), t0).lines, ["Probe 1: 1 ms"], "kept: listed");
     assert_eq!(
-        p.view(&id(9), t0).summary,
-        ping_hint(),
-        "dropped: not listed"
+        p.view(&id(2), t0).result.as_deref(),
+        Some("1 ms"),
+        "kept: listed"
     );
+    assert_eq!(p.view(&id(9), t0), never_pinged(), "dropped: not listed");
     assert!(
         p.view(&id(8), t0).running,
         "kept while running: holds its slot"
@@ -783,7 +789,7 @@ fn pings_of_devices_that_left_the_reading_are_dropped() {
 
     // No reading: only running pings stay.
     p.prune(None, t0);
-    assert_eq!(p.view(&id(2), t0).summary, ping_hint());
+    assert_eq!(p.view(&id(2), t0), never_pinged());
     assert!(p.view(&id(8), t0).running);
     let late = t0 + ping_limit() + PING_GRACE;
     p.prune(None, late);
@@ -800,27 +806,63 @@ fn closing_the_window_forgets_results_but_keeps_running_slots() {
         p.start(&id(k), t0).unwrap();
     }
     p.window_closed(t0);
-    assert_eq!(p.view(&id(2), t0).summary, ping_hint(), "result forgotten");
+    assert_eq!(p.view(&id(2), t0), never_pinged(), "result forgotten");
     assert_eq!(p.running(t0), 4, "still running, still counted");
     assert_eq!(p.start(&id(2), t0), Err(PingRefused::TooMany));
 }
 
-#[test]
-fn unpinged_device_shows_what_ping_does() {
-    let v = Pings::new().view(&id(2), Instant::now());
-    assert!(!v.running);
-    assert_eq!(v.button, "Ping");
-    assert_eq!(v.summary, ping_hint());
-    assert!(v.lines.is_empty() && v.bars.is_empty() && v.via.is_none());
+/// A device never pinged: the button only (M-R7: no hint text).
+fn never_pinged() -> PingView {
+    PingView {
+        running: false,
+        button: "Ping".into(),
+        result: None,
+        failed: false,
+        details: None,
+    }
 }
 
 #[test]
-fn report_lists_each_probe_and_the_summary() {
-    let v = report_view(&report(
+fn unpinged_device_shows_only_the_button() {
+    assert_eq!(Pings::new().view(&id(2), Instant::now()), never_pinged());
+}
+
+/// M-R7: one result beside the button; the probes go behind "Details".
+#[test]
+fn report_shows_one_result() {
+    let one = |probes: Vec<Option<f64>>| {
+        let v = report_view(&report(probes, Conn::Direct, "home"));
+        (v.result.unwrap(), v.failed)
+    };
+    assert_eq!(one(vec![Some(8.6); 5]), ("9 ms".to_owned(), false));
+    assert_eq!(
+        one(vec![Some(2.0), Some(4.0), None, Some(3.0), None]),
+        ("3 ms · 2 of 5 lost".to_owned(), false)
+    );
+    assert_eq!(one(vec![Some(0.2)]), ("<1 ms".to_owned(), false));
+    assert_eq!(one(vec![None; 5]), ("No reply".to_owned(), true));
+    assert_eq!(
+        one(Vec::new()),
+        ("Rayfish sent no probes.".to_owned(), true)
+    );
+    // Replies whose times are not readable: no average to show.
+    assert_eq!(
+        one(vec![Some(f64::NAN), Some(f64::INFINITY)]),
+        ("2 of 2 answered".to_owned(), false)
+    );
+}
+
+#[test]
+fn report_details_list_each_probe_and_the_summary() {
+    let details = |probes: Vec<Option<f64>>, conn: Conn, network: &str| {
+        report_view(&report(probes, conn, network)).details
+    };
+    let v = details(
         vec![Some(12.4), None, Some(0.3), Some(30.0), Some(f64::NAN)],
         Conn::Relay,
         "home",
-    ));
+    )
+    .unwrap();
     assert_eq!(
         v.lines,
         [
@@ -840,23 +882,21 @@ fn report_lists_each_probe_and_the_summary() {
         v.summary
     );
 
-    let v = report_view(&report(vec![Some(2.0), Some(4.0)], Conn::Direct, ""));
+    let v = details(vec![Some(2.0), Some(4.0)], Conn::Direct, "").unwrap();
     assert_eq!(
         v.summary,
         "2 of 2 probes answered (0% lost); round trip min 2 ms, avg 3 ms, max 4 ms."
     );
     assert_eq!(v.via.as_deref(), Some("Direct link"));
 
-    let v = report_view(&report(vec![None; 5], Conn::Unknown, "home"));
+    let v = details(vec![None; 5], Conn::Unknown, "home").unwrap();
     assert_eq!(v.summary, "No reply to any of the 5 probes.");
     assert_eq!(v.via.as_deref(), Some("Link type unknown on home"));
 
-    let v = report_view(&report(Vec::new(), Conn::Direct, "home"));
-    assert_eq!(v.summary, "Rayfish sent no probes.");
-    assert_eq!(v.via, None);
+    assert_eq!(details(Vec::new(), Conn::Direct, "home"), None);
 
     // A hostile network name from the daemon is cleaned.
-    let v = report_view(&report(vec![Some(1.0)], Conn::Tor, "a\nb\u{202E}"));
+    let v = details(vec![Some(1.0)], Conn::Tor, "a\nb\u{202E}").unwrap();
     let via = v.via.unwrap();
     assert!(!via.contains('\n') && !via.contains('\u{202E}'), "{via:?}");
 }
@@ -869,16 +909,17 @@ fn the_view_carries_each_devices_ping() {
     pings.finish(&id(2), t, Ok(report(vec![Some(5.0)], Conn::Direct, "home")));
     let view = MainView::build(&reachable(home()), &pings, t0);
     let ping = view.device(&id(2)).unwrap().ping.as_ref().unwrap();
-    assert_eq!(ping.lines, ["Probe 1: 5 ms"]);
+    assert_eq!(ping.result.as_deref(), Some("5 ms"));
+    assert_eq!(ping.details.as_ref().unwrap().lines, ["Probe 1: 5 ms"]);
     let other = view.device(&id(3)).unwrap().ping.as_ref().unwrap();
-    assert_eq!(other.summary, ping_hint());
+    assert_eq!(*other, never_pinged());
 }
 
 // -- wire shape -------------------------------------------------------------
 
 /// What main.js reads, decoded from the named-map encoding serde produces
-/// for it; `deny_unknown_fields` on the Add page proves it carries its text
-/// and mode only.
+/// for it; `deny_unknown_fields` on the Add page proves it carries its text,
+/// (i) help and mode only.
 #[derive(serde::Deserialize)]
 struct Push {
     kind: String,
@@ -910,6 +951,7 @@ struct DeviceShape {
 #[allow(dead_code)]
 struct AddShape {
     text: String,
+    help: Option<String>,
     mode: String,
 }
 

@@ -69,24 +69,6 @@ pub fn ping_limit() -> Duration {
     ping_timeout(DEFAULT_TIMEOUT, PING_PROBES, PING_INTERVAL)
 }
 
-/// What the Ping section says before a device was pinged.
-pub fn ping_hint() -> String {
-    format!(
-        "Asks Rayfish to send {PING_PROBES} probes to this device, {} s apart, and shows the round trip of each reply.",
-        secs_text(PING_INTERVAL)
-    )
-}
-
-/// `0.5`, `2`: seconds without trailing zeros.
-fn secs_text(d: Duration) -> String {
-    let ms = d.as_millis();
-    if ms.is_multiple_of(1000) {
-        (ms / 1000).to_string()
-    } else {
-        format!("{}", ms as f64 / 1000.0)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // What the page gets
 // ---------------------------------------------------------------------------
@@ -231,14 +213,28 @@ pub struct AddressView {
     pub ipv6: String,
 }
 
-/// The Ping section of a device.
+/// The Ping action of a device (M-R7: one result beside the button, the
+/// probes behind a "Ping details" disclosure).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PingView {
     /// A Ping runs: the button is disabled.
     pub running: bool,
     /// The button's label.
     pub button: String,
-    /// What the section says above the results.
+    /// One short result beside the button: "9 ms", "9 ms · 2 of 5 lost",
+    /// "No reply", or why there is none. None before the first Ping and
+    /// while one runs (the button says "Pinging…").
+    pub result: Option<String>,
+    /// `result` says the Ping failed (shown as an error).
+    pub failed: bool,
+    /// What Rayfish reported, for the "Ping details" disclosure.
+    pub details: Option<PingDetails>,
+}
+
+/// The probes of a Ping report, behind the "Ping details" disclosure.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PingDetails {
+    /// "5 of 5 probes answered (0% lost); round trip min …, avg …, max …."
     pub summary: String,
     /// The link Rayfish says the probes used, and the network.
     pub via: Option<String>,
@@ -251,8 +247,11 @@ pub struct PingView {
 /// The Add-a-device page.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AddView {
-    /// One or two sentences: what to do here and on the other device.
+    /// One short line: what to do now, or the state.
     pub text: String,
+    /// The page's (i) help: how an invite is used on the other device
+    /// (M-R7: moved out of the page's text). None: no help control.
+    pub help: Option<String>,
     /// Which flow the page shows.
     pub mode: AddMode,
 }
@@ -490,35 +489,36 @@ fn more_devices(n: usize) -> String {
 }
 
 fn add_view(input: &MenuInput, overview: Option<&Overview>) -> AddView {
-    let (this, this_lower) = (
-        input.platform.this_device(),
-        input.platform.this_device_lower(),
-    );
+    let this = input.platform.this_device();
     match overview {
         Some(o) if !o.networks.is_empty() => AddView {
-            text: format!(
-                "Create a single-use invite code here; it expires in {} hours. On the new device, once Rayfish runs there (Nestwork's menu says how to set it up), choose Join a network… in Nestwork's menu and paste the code, or run `nestwork join` there and paste it when asked.",
-                INVITE_EXPIRY.as_secs() / 3_600
-            ),
+            text: "Create an invite, then enter its code on the new device.".to_owned(),
+            help: Some(invite_help()),
             mode: AddMode::Invite,
         },
         Some(_) => AddView {
-            text: format!(
-                "{this} is not on a network yet. Paste an invite code from a device that coordinates a network to join it, or create a new network that {this_lower} coordinates."
-            ),
+            text: format!("{this} is not on a network yet."),
+            help: None,
             mode: AddMode::Join,
         },
         None => AddView {
             text: if input.engine == EngineState::Unknown {
                 "Reading Rayfish's status…".to_owned()
             } else {
-                format!(
-                    "Nestwork cannot read Rayfish's status now, so it cannot tell which networks {this_lower} is on."
-                )
+                "Nestwork cannot read Rayfish's status now.".to_owned()
             },
+            help: None,
             mode: AddMode::Wait,
         },
     }
+}
+
+/// The Add page's (i) help in invite mode.
+pub fn invite_help() -> String {
+    format!(
+        "On the new device, choose Join a network… in Nestwork's menu and paste the code, or run “nestwork join” there. A code works once and expires in {} hours. Share it only with the person setting up that device; it shows only while this page is open.",
+        INVITE_EXPIRY.as_secs() / 3_600
+    )
 }
 
 fn dot_name(dot: Dot) -> &'static str {
@@ -809,36 +809,41 @@ impl Pings {
 
     /// The Ping section of `id` at `now`.
     pub fn view(&self, id: &str, now: Instant) -> PingView {
-        let idle = |summary: String| PingView {
+        let failed = |result: String| PingView {
             running: false,
             button: "Ping".to_owned(),
-            summary,
-            via: None,
-            lines: Vec::new(),
-            bars: Vec::new(),
+            result: Some(result),
+            failed: true,
+            details: None,
         };
         match self.entries.get(id) {
-            None => idle(ping_hint()),
+            None => PingView {
+                running: false,
+                button: "Ping".to_owned(),
+                result: None,
+                failed: false,
+                details: None,
+            },
             Some(e @ PingEntry::Running { .. }) if e.running(now) => PingView {
                 running: true,
                 button: "Pinging…".to_owned(),
-                summary: format!("Waiting for Rayfish's answer (at most {} s)…", limit_secs()),
-                via: None,
-                lines: Vec::new(),
-                bars: Vec::new(),
+                result: None,
+                failed: false,
+                details: None,
             },
             Some(PingEntry::Running { .. }) => {
-                idle("The last ping did not report back.".to_owned())
+                failed("The last ping did not report back.".to_owned())
             }
-            Some(PingEntry::Refused) => idle(too_many_pings()),
-            Some(PingEntry::Done(Err(msg))) => idle(format!("The ping did not finish: {msg}")),
+            Some(PingEntry::Refused) => failed(too_many_pings()),
+            Some(PingEntry::Done(Err(msg))) => failed(format!("The ping did not finish: {msg}")),
             Some(PingEntry::Done(Ok(report))) => report_view(report),
         }
     }
 }
 
-/// What the window shows for Rayfish's report: each probe, the summary and
-/// the link Rayfish says the probes used.
+/// What the window shows for Rayfish's report: one result (the average
+/// round trip, and the lost probes when any), and behind "Ping details" each
+/// probe, the summary and the link Rayfish says the probes used.
 fn report_view(r: &PingReport) -> PingView {
     let time = |ms: f64| rtt_text(ms).unwrap_or_else(|| "time not readable".to_owned());
     let lines = r
@@ -857,6 +862,22 @@ fn report_view(r: &PingReport) -> PingView {
         .collect();
     let sent = r.sent();
     let received = r.received();
+    let lost = sent - received;
+    let (result, failed) = if sent == 0 {
+        ("Rayfish sent no probes.".to_owned(), true)
+    } else if received == 0 {
+        ("No reply".to_owned(), true)
+    } else {
+        let avg = r
+            .rtt_stats()
+            .and_then(|(_, avg, _)| rtt_text(avg))
+            .unwrap_or_else(|| format!("{received} of {sent} answered"));
+        if lost > 0 {
+            (format!("{avg} · {lost} of {sent} lost"), false)
+        } else {
+            (avg, false)
+        }
+    };
     let summary = if sent == 0 {
         "Rayfish sent no probes.".to_owned()
     } else if received == 0 {
@@ -887,10 +908,14 @@ fn report_view(r: &PingReport) -> PingView {
     PingView {
         running: false,
         button: "Ping".to_owned(),
-        summary,
-        via: (sent > 0).then_some(via),
-        lines,
-        bars,
+        result: Some(result),
+        failed,
+        details: (sent > 0).then_some(PingDetails {
+            summary,
+            via: Some(via),
+            lines,
+            bars,
+        }),
     }
 }
 
