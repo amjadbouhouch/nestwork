@@ -327,7 +327,7 @@
     return out;
   }
 
-  // The probes of the last Ping, behind a "Details" disclosure (M-R7).
+  // The probes of the last Ping, behind a "Ping details" disclosure (M-R7).
   function pingDetails(d) {
     const p = d.ping.details;
     const box = el('details', 'disclosure');

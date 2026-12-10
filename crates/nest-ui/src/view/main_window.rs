@@ -188,7 +188,7 @@ pub struct AddressView {
 }
 
 /// The Ping action of a device (M-R7: one result beside the button, the
-/// probes behind a "Details" disclosure).
+/// probes behind a "Ping details" disclosure).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PingView {
     /// A Ping runs: the button is disabled.
@@ -201,11 +201,11 @@ pub struct PingView {
     pub result: Option<String>,
     /// `result` says the Ping failed (shown as an error).
     pub failed: bool,
-    /// What Rayfish reported, for the "Details" disclosure.
+    /// What Rayfish reported, for the "Ping details" disclosure.
     pub details: Option<PingDetails>,
 }
 
-/// The probes of a Ping report, behind the "Details" disclosure.
+/// The probes of a Ping report, behind the "Ping details" disclosure.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PingDetails {
     /// "5 of 5 probes answered (0% lost); round trip min …, avg …, max …."
@@ -816,7 +816,7 @@ impl Pings {
 }
 
 /// What the window shows for Rayfish's report: one result (the average
-/// round trip, and the lost probes when any), and behind "Details" each
+/// round trip, and the lost probes when any), and behind "Ping details" each
 /// probe, the summary and the link Rayfish says the probes used.
 fn report_view(r: &PingReport) -> PingView {
     let time = |ms: f64| rtt_text(ms).unwrap_or_else(|| "time not readable".to_owned());

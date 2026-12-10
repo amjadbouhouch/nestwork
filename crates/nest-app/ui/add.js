@@ -460,14 +460,13 @@ window.NestAdd = (function () {
   }
 
   $('add-help-btn').addEventListener('click', () => setHelp($('add-help').hidden));
-  $('add-help').addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      setHelp(false);
-      $('add-help-btn').focus();
-    }
-  });
-  $('add-help-btn').addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') setHelp(false);
+  // Esc closes the help wherever focus is: WKWebView does not focus a button
+  // on a mouse click, so a listener on the button alone would miss it.
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || $('add-help').hidden) return;
+    const inside = $('add-help').contains(document.activeElement);
+    setHelp(false);
+    if (inside) $('add-help-btn').focus();
   });
 
   // -- which flow -----------------------------------------------------------
