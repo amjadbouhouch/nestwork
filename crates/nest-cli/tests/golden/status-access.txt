@@ -8,6 +8,8 @@ lab      member       fd00::3:1  0      0       open (suggested by the network) 
 
 4 machine(s) on your networks; `nestwork peers` lists them.
 
+System info port (TCP 47318): open to "work"; no rule for "home", "lab".
+
 Closed: "work".
 Machines on a closed network reach only the ports you share,
 unless they are also on an open network with this machine.

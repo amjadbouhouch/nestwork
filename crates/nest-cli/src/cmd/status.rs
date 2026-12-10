@@ -1,5 +1,5 @@
 //! `nestwork status`. Slice S1; ACCESS column slice L3 (plan-lan-access §2.4);
-//! the host-firewall lines slice L5 (§2.5).
+//! the host-firewall lines slice L5 (§2.5); the system info port line M-R6.
 
 use std::fmt::Write as _;
 use std::net::Ipv6Addr;
@@ -7,9 +7,9 @@ use std::process::ExitCode;
 
 use nest_core::ray::model::clean_name;
 use nest_core::ray::mutate::{FirewallList, RESERVED_NETWORK_NAME, RayAdmin};
-use nest_core::ray::{NetworkInfo, Overview};
+use nest_core::ray::{Machine, NetworkInfo, Overview};
 use nest_core::services::host_fw;
-use nest_core::services::{self, Access};
+use nest_core::services::{self, Access, device_os};
 
 use super::open::host_firewall_text;
 use super::peers::{NO_NETWORKS, table};
@@ -159,6 +159,52 @@ fn access_notes(
     notes
 }
 
+/// The line about the OS answer's port (M-R6), in three groups: the
+/// networks whose firewall holds an allow rule for it
+/// ([`device_os::rule::present`], whoever added it), those where a deny rule
+/// keeps the engine from adding one ([`device_os::rule::denied`], the
+/// engine's own check over `machines`), and the rest, with no rule. It
+/// never says the engine will add one: it may not run, may lack operator
+/// rights, or may have given up. Network `any` is left out (the engine
+/// never adds it there). `None` on no network.
+fn system_info_line(
+    networks: &[NetworkInfo],
+    machines: &[Machine],
+    firewall: &FirewallList,
+) -> Option<String> {
+    let (mut open, mut denied, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    for n in networks.iter().filter(|n| n.name != RESERVED_NETWORK_NAME) {
+        if device_os::rule::present(firewall, &n.name) {
+            open.push(n.name.clone());
+        } else if device_os::rule::denied(firewall, &n.name, machines) {
+            denied.push(n.name.clone());
+        } else {
+            missing.push(n.name.clone());
+        }
+    }
+    let mut parts = Vec::new();
+    if !open.is_empty() {
+        parts.push(format!("open to {}", quoted(&open, usize::MAX)));
+    }
+    if !denied.is_empty() {
+        parts.push(format!(
+            "a deny rule closes it on {}",
+            quoted(&denied, usize::MAX)
+        ));
+    }
+    if !missing.is_empty() {
+        parts.push(format!("no rule for {}", quoted(&missing, usize::MAX)));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "System info port (TCP {}): {}.\n",
+        device_os::PORT,
+        parts.join("; ")
+    ))
+}
+
 /// Asserts that no backticked span (a command the user may paste) of `out`
 /// holds one of `names` as a word: network names are only quoted outside
 /// commands (REVIEW.md "No peer-supplied text inside a command"). Shared by
@@ -262,6 +308,12 @@ pub fn render_text(
         }
     }
 
+    if let Ok(fw) = firewall
+        && let Some(line) = system_info_line(&o.networks, &o.machines, fw)
+    {
+        out.push('\n');
+        out.push_str(&line);
+    }
     if let (Ok(fw), Some(a)) = (firewall, &accesses) {
         for note in access_notes(&o.networks, a, fw, o) {
             out.push('\n');
@@ -508,7 +560,10 @@ mod tests {
         o.networks[0].role = "coordinator".into();
         o.networks[0].pending_requests = 1;
         o.machines = vec![machine(2, &["home"]), machine(3, &["home", "work"])];
-        let f = fw(vec![open_rule("home")]);
+        let f = fw(vec![
+            open_rule("home"),
+            rule("allow", "tcp", "47318", "home"),
+        ]);
         let out = render(&o, &f);
         eprintln!("{out}");
         assert_eq!(
@@ -523,11 +578,78 @@ mod tests {
              \n\
              2 machine(s) on your networks; `nestwork peers` lists them.\n\
              \n\
+             System info port (TCP 47318): open to \"home\"; no rule for \"work\", \"lab\".\n\
+             \n\
              Closed: \"work\", \"lab\".\n\
              Machines on a closed network reach only the ports you share,\n\
              unless they are also on an open network with this machine.\n\
              Open a network to every port with `nestwork open <network>`.\n"
         );
+    }
+
+    /// M-R6: the line names the networks whose firewall holds an allow rule
+    /// for the OS answer (Nestwork's, or the same rule suggested by the
+    /// network), those a deny rule closes, and those without a rule; never
+    /// `any`, never inside a command, never "yet".
+    #[test]
+    fn system_info_port_line() {
+        let both = [net("home", 1, 1), net("work", 2, 1)];
+        let ours = |n: &str| rule("allow", "tcp", "47318", n);
+        let line = |f: FirewallList| system_info_line(&both, &[], &f);
+        assert_eq!(
+            line(fw(vec![ours("home"), ours("work")])).as_deref(),
+            Some("System info port (TCP 47318): open to \"home\", \"work\".\n")
+        );
+        assert_eq!(
+            line(fw(vec![])).as_deref(),
+            Some("System info port (TCP 47318): no rule for \"home\", \"work\".\n")
+        );
+        let mut sugg = ours("work");
+        sugg.suggested_by = Some("work".into());
+        assert_eq!(
+            line(fw(vec![ours("home"), sugg])).as_deref(),
+            Some("System info port (TCP 47318): open to \"home\", \"work\".\n")
+        );
+        // A deny covering the port: the engine's own check, named as such.
+        assert_eq!(
+            line(fw(vec![ours("home"), rule("deny", "tcp", "47318", "work")])).as_deref(),
+            Some(
+                "System info port (TCP 47318): open to \"home\"; a deny rule closes it on \
+                 \"work\".\n"
+            )
+        );
+        assert_eq!(
+            system_info_line(
+                &[net("home", 1, 1), net("work", 2, 1), net("lab", 3, 0)],
+                &[],
+                &fw(vec![ours("home"), rule("deny", "any", "*", "work")])
+            )
+            .as_deref(),
+            Some(
+                "System info port (TCP 47318): open to \"home\"; a deny rule closes it on \
+                 \"work\"; no rule for \"lab\".\n"
+            )
+        );
+        // Not the rule: another port, every network.
+        for other in [
+            rule("allow", "tcp", "8080", "home"),
+            rule("allow", "tcp", "47318", "any"),
+        ] {
+            assert_eq!(
+                system_info_line(&both[..1], &[], &fw(vec![other.clone()])).as_deref(),
+                Some("System info port (TCP 47318): no rule for \"home\".\n"),
+                "{other:?}"
+            );
+        }
+        // No network, or only `any`: no line.
+        assert_eq!(system_info_line(&[], &[], &fw(vec![])), None);
+        assert_eq!(
+            system_info_line(&[net("any", 1, 0)], &[], &fw(vec![])),
+            None
+        );
+        let out = render(&overview(both.to_vec()), &fw(vec![]));
+        assert_no_name_in_commands(&out, &["home", "work"]);
+        assert!(!out.contains(" yet"), "{out}");
     }
 
     #[test]

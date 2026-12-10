@@ -1046,18 +1046,20 @@ fn each_device_shows_the_os_its_nestwork_reported_and_nothing_else() {
     }
     let view = build(&i);
     let d = |k: &str| view.device(k).unwrap();
-    assert_eq!(d(&ids[0]).os.as_deref(), Some("Windows"));
+    assert_eq!(d(&ids[0]).os_icon.kind, "windows");
+    assert_eq!(d(&ids[0]).os_icon.label, "Windows");
     assert_eq!(d(&ids[0]).system.as_deref(), Some("System: Windows"));
-    assert_eq!(d(&ids[1]).os.as_deref(), Some("Linux"));
-    // A word this build does not know, and no answer: blank.
-    assert_eq!(d(&ids[2]).os, None);
+    assert_eq!(d(&ids[1]).os_icon.kind, "linux");
+    // A word this build does not know, and no answer: the plain computer.
+    assert_eq!(d(&ids[2]).os_icon, os_icon(None));
+    assert_eq!(d(&ids[2]).os_icon.label, "Unknown system");
     assert_eq!(d(&ids[2]).system, None);
-    assert_eq!(d(&ids[3]).os, None);
+    assert_eq!(d(&ids[3]).os_icon, os_icon(None));
 
-    // This computer: this build's OS.
+    // This computer: this build's OS, with its icon.
     let me = view.this_device.as_ref().unwrap();
-    assert_eq!(me.os, os_word(Some(DeviceOs::current())));
-    assert!(me.os.is_some());
+    assert_eq!(me.os_icon, os_icon(Some(DeviceOs::current())));
+    assert_ne!(me.os_icon.label, "Unknown system");
     assert_eq!(
         me.system.as_deref().map(|s| s.starts_with("System: ")),
         Some(true)
@@ -1073,7 +1075,7 @@ fn without_the_engine_no_peer_os_is_shown() {
         view.groups[0]
             .devices
             .iter()
-            .all(|d| d.os.is_none() && d.system.is_none())
+            .all(|d| d.os_icon == os_icon(None) && d.system.is_none())
     );
 }
 
@@ -1088,4 +1090,43 @@ fn os_words_and_lines() {
         Some("System: macOS")
     );
     assert_eq!(system_line(Some(DeviceOs::Unknown)), None);
+}
+
+/// M-R6: each answer maps to one icon and name; another OS and no answer
+/// are the plain computer (never guessed from a device's name).
+#[test]
+fn os_icons_map_each_answer() {
+    use nest_core::services::device_os::DeviceOs;
+    let cases = [
+        (Some(DeviceOs::Macos), "macos", "macOS"),
+        (Some(DeviceOs::Windows), "windows", "Windows"),
+        (Some(DeviceOs::Linux), "linux", "Linux"),
+        (Some(DeviceOs::Other), "computer", "Other system"),
+        (Some(DeviceOs::Unknown), "computer", "Unknown system"),
+        (None, "computer", "Unknown system"),
+    ];
+    for (os, kind, label) in cases {
+        assert_eq!(os_icon(os), OsIcon { kind, label }, "{os:?}");
+    }
+}
+
+/// A device named like an OS still shows the plain computer without an
+/// answer.
+#[test]
+fn os_icon_is_never_guessed_from_names() {
+    let mut o = home();
+    for (m, name) in o
+        .machines
+        .iter_mut()
+        .zip(["macbook", "windows-pc", "ubuntu"])
+    {
+        m.hostname = Some(name.into());
+        m.networks[0].hostname = Some(name.into());
+    }
+    let view = build(&reachable(o));
+    let devices: Vec<&DeviceView> = view.groups.iter().flat_map(|g| &g.devices).collect();
+    assert_eq!(devices.len(), 4);
+    for d in devices {
+        assert_eq!(d.os_icon, os_icon(None), "{}", d.name);
+    }
 }

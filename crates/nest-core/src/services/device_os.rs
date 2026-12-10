@@ -33,10 +33,16 @@
 //! on the peer, the network not open to us, a host firewall, standby, any
 //! error) shows no OS; it is never inferred.
 //!
-//! Like any port, Rayfish's firewall decides who reaches it: only members of
-//! a network this machine opened (and, on Windows, through Nestwork's
+//! Like any port, Rayfish's firewall decides who reaches it. The engine
+//! keeps one narrow allow rule for this port on each network it is on
+//! ([`rule`], orchestrator decision M-R6), with operator rights only; on
+//! Windows, Windows Firewall must let it in too (Nestwork's
 //! `Nestwork-Mesh-In` rule, [`super::host_fw`]). `nestwork services` leaves
-//! this listener out ([`super::ScanSkip::skips`]).
+//! this listener out ([`super::ScanSkip::skips`]); `share` and `unshare`
+//! refuse its port, and `close` and `status` do not list its rule as a
+//! share.
+
+pub mod rule;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

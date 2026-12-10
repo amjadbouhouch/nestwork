@@ -1035,35 +1035,73 @@ Use the bundle from `scripts/bundle-app.sh` in `/Applications` (a Dock icon need
   `state = running`. Open the app again, right-click its Dock icon → **Quit**: the same.
   Closing the last window with the red button does not quit (the menu bar icon stays).
 
-### Device OS (`mac` ↔ `win2`, both on `home`; M-R5)
+### Device OS (`mac` ↔ `win2`, both on `home`; M-R5, M-R6)
 
 The OS comes from each device's Nestwork engine, on its mesh addresses, TCP port 47318
-(README "Each device's operating system"). Both run this build's engine.
+(README "Each device's operating system"). Each engine adds the Rayfish rule
+`in allow tcp 47318 any <network>` for each network it is on (docs/lan-access.md §4, "The system
+info port rule"). Both run this build's engine, both users are Rayfish operators, and `win2` has
+the `Nestwork-Mesh-In` rule. `home` is closed on both (`nestwork close home`).
 
-- [ ] **19.49 Mac sees the PC's OS.**
-  Do: open `home` both ways (`nestwork open home` on `mac` and on `win2`, docs/lan-access.md), make
-  sure `win2` shows `Connected` in `mac`'s window (Ping it once if it is `Not checked`), wait up to
-  a minute.
-  Expect: in `mac`'s window, `win2`'s list row reads `Windows · <its .ray name or address>` and its
-  details have `System: Windows` under the state; `This Mac` shows `macOS` and `System: macOS`. On
-  `win2`'s window: `mac` shows `macOS`, `This PC` shows `Windows`. `nestwork services` on either
-  machine does not list port 47318.
-- [ ] **19.50 Opened later: blank until the next try, at most 5 minutes.**
-  Do: close `home` on `win2` (`nestwork.exe close home`), restart `mac`'s engine (quit and reopen
-  the app, or `launchctl kickstart -k gui/$(id -u)/app.nestwork.Nestwork.engine`), wait until
-  `win2` is `Connected` in `mac`'s window. Expect: `win2` shows no OS. Do: `nestwork.exe open home`
-  on `win2` and leave `win2` connected. Expect: `win2` shows `Windows` within at most 5 minutes,
-  without a reconnect.
-- [ ] **19.51 Blank on standby.**
-  Do: on `mac`, `ray down`; reopen the window. Expect: no device shows an OS (only `This Mac`).
-  `ray up`: once `win2` is `Connected` again, its OS comes back within a minute or so.
-  Do: `ray down` on `win2`. Expect: once `mac` shows `win2` `Not connected`, its OS line goes
-  away; back after `ray up` there and a reconnect (within a minute or so).
-- [ ] **19.52 Blank without Nestwork, or with the port blocked.**
+- [ ] **19.49 Mac sees the PC's OS on a closed network.**
+  Do: make sure `win2` shows `Connected` in `mac`'s window (Ping it once if it is `Not checked`),
+  wait up to a minute.
+  Expect: `ray firewall show` on each machine lists `in allow tcp 47318 any home` once, and
+  `nestwork status` there has `System info port (TCP 47318): open to "home".`; the ACCESS column
+  still says `closed`. In `mac`'s window, `win2`'s list row shows the four-pane Windows icon
+  before its name (hover: `Windows`) and only `<its .ray name or address>` under the name, no
+  `Windows ·` word; its details header shows the same icon and `System: Windows` under the state.
+  `This Mac` shows the apple icon and `System: macOS`. In `win2`'s window: `mac` shows the apple,
+  `This PC` shows the Windows icon. A screen reader reads the icon as `macOS` / `Windows`.
+  `nestwork services` on either machine does not list port 47318.
+- [ ] **19.50 Rule removed by hand: back once, then left out.**
+  Do: on `win2`, `ray firewall show`, then `ray firewall remove <index>` for the
+  `in allow tcp 47318 any home` rule. Expect: within a minute, `ray firewall show` lists it again.
+  Do: remove it again. Expect: it stays gone (check after 3 minutes); `win2`'s engine log has one
+  line saying the rule was removed again and is left out until the engine restarts; `mac`'s window
+  shows `win2` with the plain computer icon and no `System:` line within 5 minutes once `mac`'s
+  engine restarted or `win2` reconnected. Restart `win2`'s app (Quit, start it). Expect: the rule
+  is back within a minute and `win2` shows the Windows icon in `mac`'s window within 5 minutes.
+- [ ] **19.51 Plain computer on standby, rule untouched.**
+  Do: on `mac`, `ray down`; reopen the window. Expect: every device shows the plain computer icon
+  (only `This Mac` keeps the apple); `ray firewall show` is unchanged. `ray up`: once `win2` is
+  `Connected` again, its Windows icon comes back within a minute or so.
+  Do: `ray down` on `win2`. Expect: once `mac` shows `win2` `Not connected`, its icon becomes the
+  plain computer; back after `ray up` there and a reconnect (within a minute or so).
+- [ ] **19.52 Plain computer without Nestwork, without operator rights, or with the port blocked.**
   Do: a device on `home` that runs Rayfish but no Nestwork engine (or an older one). Expect: it
-  never shows an OS, also when `Connected`. Expect the same for `win2` while its Windows Firewall
-  blocks the port (the `Nestwork-Mesh-In` rule removed, docs/lan-access.md §6), and within 5 minutes
-  of the rule being added back, `Windows` again.
+  shows the plain computer icon (hover: `Unknown system`) and no `System:` line, also when
+  `Connected`, also when its name contains `mac` or `windows`.
+  Do: on `mac`, remove the rule (`ray firewall remove <index>`) and the operator
+  (make another user the operator: `sudo ray set-operator <another user>`), restart the engine
+  (`launchctl kickstart -k gui/$(id -u)/app.nestwork.Nestwork.engine`). Expect: the engine log
+  (`~/Library/Logs/Nestwork/engine.log`) has one line saying Rayfish refused the rule (no network
+  name), and no more such lines over the next 5 minutes; no rule appears; `win2`'s window shows the
+  plain computer for `mac`. Give the operator back (`sudo ray set-operator $USER`); restart the
+  engine. Expect: the rule is there within a minute.
+  Do: on `mac`, `ray firewall add in deny --protocol tcp --port 47318 --network home`. Expect: the
+  engine adds no allow rule for `home` (the deny stays, check after 2 minutes; one log line); remove
+  the deny afterwards.
+  Expect the plain computer for `win2` too while its Windows Firewall blocks the port (the
+  `Nestwork-Mesh-In` rule removed, docs/lan-access.md §6), and within 5 minutes of the rule being
+  added back, the Windows icon again.
+- [ ] **19.53 The rule is not a share.**
+  Do: on `mac`, `nestwork share 47318`, `nestwork unshare 47318`, `nestwork unshare 47318 --network
+  home`. Expect: each says `port 47318 is Nestwork's own: …`, exit 2, and `ray firewall show` is
+  unchanged. Do: `nestwork open home`, then `nestwork close home`. Expect: `close` removes only the
+  open rule, says `Machines on "home" can now reach only Nestwork's system answer (TCP 47318) here
+  (and pings, if allowed).` (with mesh SSH on: `… only mesh SSH and Nestwork's system answer
+  (TCP 47318) …`) and a line `Rule <n> lets in TCP 47318 (Nestwork's system answer: …)`, exits 0,
+  and the 47318 rule is still in `ray firewall show`. Do: on `mac`,
+  `ray firewall add in deny --protocol tcp --port 47318 --network home` after removing the 47318
+  rule. Expect: `nestwork status` says `System info port (TCP 47318): a deny rule closes it on
+  "home".`; remove the deny afterwards.
+- [ ] **19.54 A network joined while the engine runs.**
+  Do: on `mac`, join a second network `lab` (invite from another of its machines). Expect: within a
+  minute `ray firewall show` lists `in allow tcp 47318 any lab`, and `nestwork status` names both
+  networks after `open to`. Leave `lab` (`ray leave lab`). Expect: the `lab` rule stays in
+  `ray firewall show` (Rayfish keeps a network's rules) and `nestwork status` no longer names `lab`.
+  Remove it with `ray firewall remove <index>`.
 
 ## 20. Open networks (LAN access)
 
@@ -1193,7 +1231,9 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
   Do on `win`: `nestwork close home; $LASTEXITCODE`
   Expect: `Closed "home": removed the open rule (it was rule <n>).`, then
   `Machines on "home" can no longer reach any service here (pings may still get through).` (or,
-  with mesh SSH on, `… can now reach only mesh SSH here …` and a mesh SSH line); exit 0.
+  with mesh SSH on, `… can now reach only mesh SSH here …` and a mesh SSH line; with the Nestwork
+  engine's 47318 rule, `… Nestwork's system answer (TCP 47318) …` and a line for that rule);
+  exit 0.
   `nestwork status`: ACCESS `closed`, and the `Closed: "home".` note. `nestwork services`: port
   8000 shows MESH `not shared`. On `mac`, the `curl` of 20.5 gets no answer.
   Do: `nestwork close home` again.
@@ -1418,14 +1458,22 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
   $HOME\huge.bin`. Expect: `… is larger than 4 GiB, the most Rayfish takes on Windows`, exit 1, and
   nothing in `mac`'s `nestwork files`. Delete `huge.bin`.
 
-### Device OS on Windows (`win2` with `mac`, both on `home`, open both ways; M-R5)
+### Device OS on Windows (`win2` with `mac`, both on `home`; M-R5, M-R6)
 
-- [ ] **22.26 Windows Firewall prompt at the engine's first start.**
-  Do: on `win2`, after a fresh install with `install.ps1` (or after deleting every Windows Firewall
-  rule for `nestwork-app.exe` in `wf.msc`), sign in or start the app. Note whether Windows shows
-  its "allow access" prompt for `nestwork-app.exe` and record it in the results (section 21).
-  If it shows: choose **Cancel**. Expect: `mac`'s window shows no OS for `win2` (wait 5 minutes
-  with `win2` `Connected`), and in `wf.msc` an inbound block rule for `nestwork-app.exe` may
-  appear. Fix it as docs/lan-access.md §6 (Windows) says for block rules (delete the block rule).
-  Expect: `win2` shows `Windows` in `mac`'s window within 5 minutes. If no prompt shows: `win2`
-  shows `Windows` in `mac`'s window within a minute of being `Connected`.
+- [ ] **22.26 Windows Firewall prompt at the engine's first start, and the Rayfish rule.**
+  Do: on `win2`, after a fresh install with `install.ps1 -WithRayfish` (or after deleting every
+  Windows Firewall rule for `nestwork-app.exe` in `wf.msc`), sign in or start the app, with `home`
+  closed on both machines. Expect: within a minute `ray firewall show` lists
+  `in allow tcp 47318 any home`, and `nestwork.exe status` has
+  `System info port (TCP 47318): open to "home".`. Note whether Windows shows its "allow access"
+  prompt for `nestwork-app.exe` and record it in the results (section 21).
+  If it shows: choose **Cancel**. Expect: `mac`'s window shows the plain computer for `win2` (wait
+  5 minutes with `win2` `Connected`), and in `wf.msc` an inbound block rule for `nestwork-app.exe`
+  may appear. Fix it as docs/lan-access.md §6 (Windows) says for block rules (delete the block
+  rule). Expect: `win2` shows the Windows icon in `mac`'s window within 5 minutes. If no prompt
+  shows: `win2` shows the Windows icon in `mac`'s window within a minute of being `Connected`.
+  Do: remove the `Nestwork-Mesh-In` rule (the removal script in docs/lan-access.md §6). Expect:
+  within 5 minutes of the next ask (reconnect `win2`), `mac` shows the plain computer for `win2`;
+  the Rayfish rule is still there and Nestwork changed no Windows Firewall rule. Add
+  `Nestwork-Mesh-In` back (`install.ps1` or the hint's script). Expect: the Windows icon again
+  within 5 minutes.

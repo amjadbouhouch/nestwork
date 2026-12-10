@@ -223,6 +223,11 @@ again and tells you what still lets the network's machines in. For example: a po
 - If mesh SSH is on and nothing else lets them in, it prints
   `Machines on "home" can now reach only mesh SSH here (and pings, if allowed).`, then a line that
   says mesh SSH stays reachable while it is on. It exits with code 0.
+- The Nestwork engine's system info port rule (§4) lets in TCP 47318 (Nestwork's system answer).
+  `close` leaves it and names it in a line of its own, for example
+  `Machines on "home" can now reach only Nestwork's system answer (TCP 47318) here (and pings, if
+  allowed).`, or `… only mesh SSH and Nestwork's system answer (TCP 47318) …`. It exits with
+  code 0.
 - If something else still lets them in, it lists each item and exits with code 1. For a port
   share, it gives the `nestwork unshare` command.
 - If there was no open rule and nothing else lets them in, it prints
@@ -274,6 +279,60 @@ Port 47318 on this machine's mesh addresses belongs to Nestwork: its engine answ
 question about this machine's operating system there (README, "Each device's operating system"),
 so `nestwork services` does not list it. A program that listens on port 47318 on `::` or
 `0.0.0.0` is still listed; connections to that port over the mesh reach Nestwork's engine, not it.
+
+### The system info port rule
+
+Rayfish's firewall blocks incoming TCP unless a rule lets it in, so the Nestwork engine (in the
+app, or `nestwork daemon`) adds one Rayfish rule per network this machine is on. Each rule lets
+the machines on that network reach TCP port 47318 on this machine and nothing else:
+
+```text
+in allow tcp 47318 any <network>
+```
+
+- The engine checks at its start and then once a minute, while Rayfish is up (not on standby).
+  It adds a rule only where it is missing, so a network you join gets its rule within a minute.
+- A network whose rule is there gets nothing. The same rule suggested by the network counts too.
+- A network named `any` never gets the rule (Rayfish shows a rule for it like a rule for every
+  network).
+- If a deny rule may block TCP 47318 on that network, on every network, or on another network
+  that a machine on it also shares with this machine, the engine adds no rule there. Rayfish puts
+  a new rule first, so the rule would override your deny rule. The engine logs this once per
+  start.
+- The check runs only before the rule is added. A deny rule you add later on another network does
+  not override the rule for a machine that is on both networks: Rayfish matches a rule against
+  every network the machine shares with this one, and the allow rule may come first. To close the
+  port to that machine, add the deny rule for this rule's network too, or remove the rule.
+- Adding a rule needs Rayfish operator rights. Only the installs that set up Rayfish as
+  administrator give them: `install.sh --with-rayfish`, `install.ps1 -WithRayfish`, and the Mac
+  app's Rayfish setup (it asks for your password). Otherwise run `sudo ray set-operator $USER`
+  (Windows: `ray set-operator <user>` in an Administrator PowerShell). Without them, Rayfish
+  refuses. The engine logs this once per start and tries again every 30 minutes. Another error:
+  that network is tried again after 5 minutes.
+- If you remove the rule with `ray firewall remove <rule>`, the engine adds it back once. If you
+  remove it again, the engine leaves it out until the engine starts again. To keep the port
+  closed on a network for good, add a deny rule:
+  `ray firewall add in deny --protocol tcp --port 47318 --network <network>`.
+
+The rule is not a share:
+
+- `nestwork share 47318` and `nestwork unshare 47318` refuse the port (exit 2) and change nothing.
+- `nestwork close` never removes the rule. It names it apart as letting in TCP 47318
+  (Nestwork's system answer), and it is no reason for `close` to fail (§3).
+- `nestwork status` shows the rule in one line under the table, for example
+  `System info port (TCP 47318): open to "home"; a deny rule closes it on "work"; no rule for
+  "lab".`. "open to" means an allow rule for the port (Nestwork's, or the same rule suggested by
+  the network) is in Rayfish's firewall for that network. "a deny rule closes it" means the
+  engine's own check found a deny rule (see above), so it adds none. "no rule" means neither: the
+  engine may not run, may lack operator rights, or may have stopped adding it back. An open network
+  lets the port in too, but the line looks only for the rule.
+
+The rule stays after the engine stops, after Nestwork is uninstalled and after `ray leave` (§7):
+it keeps letting in TCP 47318, and with no Nestwork engine nothing answers there.
+
+On Windows, Windows Firewall must let the port in too. The `Nestwork-Mesh-In` rule (§6) does
+this; the engine never changes Windows Firewall. Without that rule, Windows Firewall blocks the
+port on a public network, and other devices show no OS for this PC (the plain computer icon).
 
 ## 5. Reach a machine
 
@@ -413,12 +472,22 @@ Remove the rule with `nestwork close <network>`.
 `nestwork close home` works for a network this machine has left. Close a network before you leave
 it, or remove the left-over rule after.
 
+The system info port rule (§4) for that network stays too. It lets nothing in while this machine
+is not on that network: Rayfish applies a network's rule only to machines that share that network
+with this machine. If this machine joins a network with that name again, the rule applies again,
+and lets its machines reach port 47318 only. To remove it, find it with `ray firewall show`
+(`in allow tcp 47318 any <network>`) and run `ray firewall remove <rule>`.
+
 ### When you remove Nestwork
 
 The open rules are Rayfish's rules. They stay when you remove Nestwork, so your machines can still
 reach this machine's services. Before you remove Nestwork, run `nestwork close <network>` for each
 open network. Later, `ray firewall show` lists the rules and `ray firewall remove <rule>` removes
 one.
+
+The system info port rules (§4) stay too; with no Nestwork engine, nothing answers on port 47318.
+Stop the engine first (or it adds them back), then remove each `in allow tcp 47318 any <network>`
+rule with `ray firewall remove <rule>`.
 
 On Windows, the `Nestwork-Mesh-In` rule is a Windows Firewall rule, not a Rayfish rule. To remove
 it, use the removal script in section 6.
