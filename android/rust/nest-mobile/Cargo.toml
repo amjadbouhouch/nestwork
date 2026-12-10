@@ -1,0 +1,19 @@
+[package]
+name = "nest-mobile"
+description = "Nestwork Android library: Rayfish's mobile core (ray-mobile) plus Nestwork's own Android Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "nest_mobile"
+# cdylib = libnest_mobile.so for the app; lib = host tests.
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+ray-mobile.workspace = true
+
+[lints]
+workspace = true

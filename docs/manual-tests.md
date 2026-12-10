@@ -1569,3 +1569,72 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
   the Rayfish rule is still there and Nestwork changed no Windows Firewall rule. Add
   `Nestwork-Mesh-In` back (`install.ps1` or the hint's script). Expect: the Windows icon again
   within 5 minutes.
+- [ ] **22.26 Windows Firewall prompt at the engine's first start.**
+  Do: on `win2`, after a fresh install with `install.ps1` (or after deleting every Windows Firewall
+  rule for `nestwork-app.exe` in `wf.msc`), sign in or start the app. Note whether Windows shows
+  its "allow access" prompt for `nestwork-app.exe` and record it in the results (section 21).
+  If it shows: choose **Cancel**. Expect: `mac`'s window shows no OS for `win2` (wait 5 minutes
+  with `win2` `Connected`), and in `wf.msc` an inbound block rule for `nestwork-app.exe` may
+  appear. Fix it as docs/lan-access.md §6 (Windows) says for block rules (delete the block rule).
+  Expect: `win2` shows `Windows` in `mac`'s window within 5 minutes. If no prompt shows: `win2`
+  shows `Windows` in `mac`'s window within a minute of being `Connected`.
+
+## 23. Android app
+
+Needs: an Android phone (Android 8 or newer, arm64) with USB debugging on, or the arm64 emulator
+on an Apple silicon Mac. Build: `android/build-rust.sh`, then `cd android && ./gradlew
+assembleDebug`; install: `adb install -r android/app/build/outputs/apk/debug/app-debug.apk`
+(or the `nestwork-android-debug` artifact of the `android` CI job). The debug app is
+`Nestwork` with id `dev.nestwork.android.dev`; it installs beside the Tailscale and Rayfish apps.
+
+- [ ] **23.1 First connect (A1).** Do: open Nestwork. Expect: `Not connected`, `Connect to reach
+  your other devices.` and **Connect**. Tap **Connect**. Expect (Android 13+, first time only):
+  the notification question; either answer goes on. Expect: Android's `Connection request` for
+  a VPN; tap **OK**. Expect: the switch on, `Connected`, a key icon in the status bar, and
+  `Join a network` with this phone's mesh address (it starts with `2` or `3`, in `200::/7`).
+  With Tailscale connected before: Tailscale shows disconnected (one VPN at a time).
+- [ ] **23.2 VPN refused (A1).** Do: disconnect, then in Settings > Network > VPN remove Nestwork's
+  permission if listed, open Nestwork, **Connect**, then **Cancel** in `Connection request`.
+  Expect: `Not connected` and `Nestwork needs your OK to set up a VPN before it can connect.`
+- [ ] **23.3 Internet still works (A1).** Connected, on Wi-Fi and then on mobile data: open a web
+  page and a video app. Expect: both work as before.
+- [ ] **23.4 Join (A1).** Do: on `mac`, Nestwork window > `Add a device`, make an invite code, copy it
+  to the phone (e.g. a note), paste it under `Invite code`, **Join**. Expect: the network's name,
+  `Connected`, `<phone name> (this device)` and the other devices with a green dot when online.
+  A used or wrong code: a red reason under the button, nothing else changes.
+- [ ] **23.5 Reach a device (A1).** Connected and joined: in a browser on the phone open
+  `http://<mac name>.ray:<port>` of a service on `mac` (e.g. `python3 -m http.server 8000`).
+  Expect: the page. Also by the mesh address `http://[<mac IPv6>]:8000`.
+- [ ] **23.6 Notification (A1).** Expect while connected: one silent `Connected` notification with
+  **Disconnect**. Tap **Disconnect**. Expect: the VPN key icon goes, the notification becomes
+  `Not connected` with **Connect** (swipe it away to hide it); tap **Connect**: `Connected` again
+  without opening the app.
+- [ ] **23.7 Quick settings tile (A1).** Do: edit quick settings, add `Nestwork`. Tap it. Expect: it
+  turns the connection off and on; its subtitle says `Connected` / `Not connected`. With the VPN
+  permission removed (23.2), a tap opens Nestwork, which asks for it. Right after installing a
+  new build the tile may show its old state until it is tapped once.
+- [ ] **23.8 Same identity (A0).** Do: rotate the phone, then swipe Nestwork away and open it again.
+  Expect: the same address both times.
+- [ ] **23.9 Network change (A1).** Connected: switch Wi-Fi off and on, then airplane mode on and off.
+  Expect: within about 30 s the devices answer again (23.5 works), with no reconnect by hand.
+- [ ] **23.10 App killed (A1).** Connected: in Settings > Apps > Nestwork, **Force stop**. Expect:
+  the VPN key icon goes; opening Nestwork shows `Not connected`. Android does not restart it on
+  its own; for that, turn on Settings > Network > VPN > Nestwork > **Always-on VPN**, and repeat:
+  Android reconnects Nestwork by itself.
+- [ ] **23.11 Devices (A2).** Connected and joined, with `mac` and `win` on the network. Expect: each
+  network as a heading, `<phone> (this device)`, then the devices, online ones first, a green dot
+  for online and grey for offline, each with its mesh address. Type part of a name in `Search`:
+  only matching devices stay; clear it: all come back.
+- [ ] **23.12 Device page (A2).** Tap `mac`. Expect: its name, `Connected`/`Online`/`Offline`, `Name
+  (Magic DNS)` (`<host>.<network>.ray`; absent when the name has characters outside `a-z0-9-`),
+  `IPv6`, `Network`, `Endpoint ID`. Tap a row: the value is copied (Android 13+ shows its own
+  confirmation; older: `Copied`). **Check connection**: `Reachable (answered in N ms)`; with `mac`
+  asleep or offline: `No answer. The device may be asleep or offline.` within 20 s. Back (gesture
+  or arrow) returns to the list.
+- [ ] **23.13 Pin (A2).** On `mac`'s page tap **Pin**, go back. Expect: a `Pinned` section on top with
+  `mac`, and `mac` no longer under its network. Swipe Nestwork away and reopen: still pinned.
+  **Unpin**: back under its network.
+- [ ] **23.14 Device leaves (A2).** With `win`'s page open, remove `win` from the network (or kick it on
+  a coordinator). Expect: `This device is no longer on the network.` with **Back**.
+- [ ] **23.15 Keyboard (A2).** On `Join a network`, tap `Invite code`. Expect: **Join** stays visible
+  above the keyboard; the keyboard's Go key joins too.
