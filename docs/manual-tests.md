@@ -1412,3 +1412,21 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
   appear. Fix it as docs/lan-access.md §6 (Windows) says for block rules (delete the block rule).
   Expect: `win2` shows `Windows` in `mac`'s window within 5 minutes. If no prompt shows: `win2`
   shows `Windows` in `mac`'s window within a minute of being `Connected`.
+
+## 23. Android app
+
+Needs: an Android phone (Android 8 or newer, arm64) with USB debugging on, or the arm64 emulator
+on an Apple silicon Mac. Build: `android/build-rust.sh`, then `cd android && ./gradlew
+assembleDebug`; install: `adb install -r android/app/build/outputs/apk/debug/app-debug.apk`
+(or the `nestwork-android-debug` artifact of the `android` CI job). The debug app is
+`Nestwork` with id `dev.nestwork.android.dev`; it installs beside the Tailscale and Rayfish apps.
+
+- **23.1 First start (A0).** Do: open Nestwork. Expect: `Starting…` for a moment, then
+  `Not on a network`, `This phone has not joined a network yet.` and this phone's mesh address
+  (it starts with `2` or `3`, in `200::/7`). No crash; the screen stays responsive while it starts.
+- **23.2 Same identity (A0).** Do: rotate the phone, then swipe Nestwork away and open it again.
+  Expect: the same address both times.
+- **23.3 No network at all (A0).** Do: airplane mode on, swipe Nestwork away, open it. Expect:
+  `Not on a network` with the address (Rayfish starts without a network), or `Could not start`
+  with a reason and **Retry**; never a hang on `Starting…` longer than 50 s. Airplane mode off,
+  **Retry** (if shown). Expect: the address.

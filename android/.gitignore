@@ -1,0 +1,9 @@
+/rust/target/
+/app/src/main/jniLibs/
+/app/build/
+/build/
+/.gradle/
+/local.properties
+/.idea/
+*.iml
+/.kotlin/

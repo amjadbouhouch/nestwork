@@ -10,6 +10,9 @@
 #   then PSScriptAnalyzer (scripts/ps-lint.ps1) on the template, the
 #   rendered copy the test leaves in target/install-ps1, the elevated
 #   Rayfish script and the test script itself.
+# - android: the phone app (docs/android-plan.md): pin checks, the Rust
+#   library for arm64 (its own Cargo workspace, android/rust), Kotlin
+#   bindings, the debug APK and the JVM unit tests. It does not run check.sh.
 # Every action is pinned to a full commit SHA; the comment names its release.
 name: ci
 
@@ -137,3 +140,52 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: scripts/check.sh
         run: scripts/check.sh
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      NEST_ANDROID_ABIS: arm64-v8a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # gradlew runs this jar: it must be Gradle's own (services.gradle.org
+      # gradle-8.11.1-wrapper.jar.sha256). The distribution zip it downloads is
+      # checked by distributionSha256Sum in gradle-wrapper.properties.
+      - name: Gradle wrapper jar is Gradle 8.11.1's
+        run: echo "2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046  android/gradle/wrapper/gradle-wrapper.jar" | sha256sum -c -
+      - name: shellcheck android scripts
+        run: shellcheck android/*.sh
+      - name: android/check-pins-test.sh
+        run: android/check-pins-test.sh
+      - name: Rust toolchain, Android target, cargo-ndk
+        run: |
+          rustup toolchain install && rustc -vV
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked --version 4.1.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: android/rust -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: android/check-pins.sh
+        run: android/check-pins.sh
+      - name: cargo fmt (android/rust)
+        working-directory: android/rust
+        run: cargo fmt --all -- --check
+      - name: android/build-rust.sh
+        run: android/build-rust.sh
+      - name: cargo clippy (android/rust, arm64)
+        working-directory: android/rust
+        run: cargo ndk -t arm64-v8a --platform 26 clippy --locked --workspace --profile android-dev -- -D warnings
+      - name: Debug APK and unit tests
+        working-directory: android
+        # JAVA_HOME_17_X64: the runner image's JDK 17 (AGP 8.10 needs 17+).
+        run: JAVA_HOME="$JAVA_HOME_17_X64" ./gradlew --no-daemon --console=plain assembleDebug testDebugUnitTest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nestwork-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
