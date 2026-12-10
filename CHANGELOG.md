@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Android: plan and repo rules for a Nestwork phone app (docs/android-plan.md; orchestrator decision NW-A, user-approved: the app embeds Rayfish's core through `ray-mobile` at the ray-proto tag, in its own Cargo workspace under `android/`, with a Kotlin + Jetpack Compose UI) and its first build: the app starts Rayfish on the phone and shows this device's network and address (A0).
+
 ### Changed
 - The Nestwork window's `SEND FILES` texts say how the other device gets the file (open Nestwork there, go to Files, click Accept) instead of naming a Rayfish command, and long lines there break between words.
 

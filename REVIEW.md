@@ -37,6 +37,10 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | `crates/nest-app/build.rs` | `APP_COMMANDS`: which commands need a capability grant |
 | `crates/nest-app/tauri.conf.json` | CSP, local-only frontend |
 | `crates/nest-app/capabilities/**` | what each window may call |
+| `android/rust/Cargo.toml`, `android/rust/Cargo.lock` | Android supply chain: `ray-mobile` git tag (must equal `ray-proto`'s), UniFFI; the Rayfish core runs inside the app |
+| `android/app/build.gradle.kts` | Android dependencies (exact versions), signing, minify, what goes into the APK |
+| `android/app/src/main/AndroidManifest.xml` | permissions and exported components (only launcher, VpnService, tile; each behind its system permission) |
+| `android/app/src/main/java/dev/nestwork/android/vpn/**` | the VPN tunnel: routes, DNS, which apps go through it; foreground service lifecycle |
 | `.github/workflows/**` | CI and release jobs: token permissions, what gets built and published |
 | `scripts/release.sh` | makes release tags; checks version and CHANGELOG before a release |
 | `scripts/release-steps.sh` | release.yml's verify checks (version, main, CHANGELOG, Rayfish pins vs sidecars, CI) and the draft-release replacement (runs with write token) |
@@ -53,6 +57,7 @@ A change to any of these is reviewed as High, whatever the slice tier.
 - The terminal is left in raw mode, or a command reports success when it failed.
 - Root runs anything not verified against the pinned hash, or anything user-controlled besides the numeric uid. On Windows: the elevated `rayfish_windows.ps1` gets anything besides a validated SID, one fixed mode word and nest-core's fixed `WINDOWS_RULE_SCRIPT`, loads a module or command from a user-writable folder (its first lines after `param` pin `PSModulePath` and `Path`), or runs anything not verified against the pinned MSI hash.
 - The webview can call more than the typed commands granted to its window, or loads remote content.
+- Android: another app can start, stop or bind a Nestwork component; the tunnel routes more than `200::/7` (plus the IPv6 probe routes) or captures Nestwork's own traffic; a `Node` call runs on the main thread or waits without a limit; anything is sent off the device besides the mesh (telemetry, crash upload).
 
 ## Checked every time
 Each line is a finding that repeated across tasks; reviewers check it on every diff.
