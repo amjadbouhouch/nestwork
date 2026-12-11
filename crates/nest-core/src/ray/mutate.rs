@@ -74,7 +74,7 @@ pub const RENAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Names Rayfish treats as no name: several machines report them, so a
 /// device whose OS name folds to one gets a random word instead
-/// (rf:src/hostname.rs:7-11, 109-112). A rename refuses them
+/// (rf:src/hostname.rs:7-11, 110-113). A rename refuses them
 /// (orchestrator decision R-1).
 pub const PLACEHOLDER_HOSTNAMES: [&str; 3] = ["localhost", "unknown", "android"];
 

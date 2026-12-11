@@ -1218,8 +1218,8 @@ first (`nestwork status`); 19.67 gives it back.
   Do: rename `mac` to `linux` (the name of the other device on `home`). Expect: on `home`
   (coordinated here) the name is `linux-1` at once: `Renamed to linux. On “home” it is linux-1:
   another device there is named linux.`; on `work` it is `linux` unless its coordinator corrects
-  it, which the window then shows within a minute. While `work` lists `linux` twice, `This Mac`
-  shows no `.ray` name there (no **Copy name** for `work`).
+  it, which the window then shows within a minute. (If `linux` is also on `work`: while `work`
+  lists `linux` twice, `This Mac` shows no `.ray` name there and no **Copy name** for `work`.)
   Not a manual step: a network that refuses the name, one Rayfish is still starting after a
   restart, and Rayfish not answering in time cannot be brought about on purpose on a real machine
   (Rayfish runs as root and saves its config itself). The automated tests cover them against the
