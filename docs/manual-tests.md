@@ -987,6 +987,8 @@ on at the receiving end (`nestwork files approval on`); 19.55-19.61 test it off 
   Do: `ray down` on `win2`, drop `f1.txt` on `win2`. Expect: `Queued: win2 is offline` with
   **Cancel**; **Cancel**: `Canceled`, and `nestwork files` on `mac` no longer lists it under
   `Queued until the machine is online:`. `ray up` on `win2` afterwards.
+  Do: drop a file of 500 MB or more on `win2` and click **Cancel** while it shows `Sending … of …`.
+  Expect: `Canceled. win2 may still get it` (the file may still arrive on `win2`).
 - [ ] **19.41 Receive with approval on: the window and the menu row.**
   Do: on `mac`, `nestwork files approval on` (or the window's **Require approval** switch on
   `Files`). On `win2`, `nestwork.exe send mac C:\Users\<you>\f1.txt`.

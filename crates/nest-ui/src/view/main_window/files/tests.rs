@@ -302,6 +302,32 @@ fn cancel_needs_a_listed_send_and_runs_once() {
     a.cancel_started(9).unwrap();
 }
 
+/// Rayfish cannot stop a fetch the device already runs: the line says so.
+#[test]
+fn a_cancel_while_moving_says_the_device_may_still_get_it() {
+    let mut a = FileActions::new();
+    let t = a.send_started(KEY, "desktop", Path::new("/x/a.txt"), 0);
+    a.send_finished(t, Ok(sent("a.txt", 9, "sending")));
+    let mut q = FileQueues {
+        transfers: vec![transfer(3, true, keyed("desktop"), "a.txt", 9)],
+        ..FileQueues::default()
+    };
+    q.transfers[0].state = TransferState::Transferring;
+    a.observe(&q);
+    assert_eq!(a.send_lines()[0].state, "moving");
+    a.cancel_started(3).unwrap();
+    a.cancel_finished(3, Ok("canceled file transfer 3".into()));
+    q.transfers[0].state = TransferState::Failed;
+    a.observe(&q);
+    let l = &a.send_lines()[0];
+    assert_eq!(l.state, "canceled");
+    assert!(
+        l.status.starts_with("Canceled. ") && l.status.ends_with(" may still get it"),
+        "{}",
+        l.status
+    );
+}
+
 #[test]
 fn a_failed_transfer_shows_rayfishs_reason() {
     let mut a = FileActions::new();

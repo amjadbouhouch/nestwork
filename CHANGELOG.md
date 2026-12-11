@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- A send canceled while the device was already fetching it now reads `Canceled. <device> may still get it` in the window: Rayfish only drops the sender's copy, so a fetch already running may finish and the device is not told (owner report 2026-12-11: a 25 MB file canceled on `mac` still arrived on `win2`).
+
 ## [0.2.5] - 2026-12-10
 
 ### Added

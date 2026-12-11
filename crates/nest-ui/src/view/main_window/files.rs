@@ -146,6 +146,10 @@ pub struct FileActions {
     canceling: BTreeSet<u64>,
     /// Transfers this window canceled (their `Failed` reads "Canceled").
     canceled: BTreeSet<u64>,
+    /// Of those, the ones canceled while the device was fetching. Rayfish
+    /// only drops its own copy (rf:src/daemon/file_service.rs:1700-1732): a
+    /// fetch already running may still finish, and the receiver is not told.
+    canceled_moving: BTreeSet<u64>,
     /// The last "Require approval" click: the state asked for, and when.
     approval_asked: Option<(bool, Instant)>,
     /// What the last click saved without an engine (it applies at its start).
@@ -353,6 +357,13 @@ impl FileActions {
         match result {
             Ok(_) => {
                 self.canceled.insert(id);
+                if self
+                    .sends
+                    .iter()
+                    .any(|e| e.transfer == Some(id) && matches!(e.state, SendState::Moving { .. }))
+                {
+                    self.canceled_moving.insert(id);
+                }
                 for e in self.sends.iter_mut().filter(|e| e.transfer == Some(id)) {
                     e.state = SendState::Canceled;
                 }
@@ -510,6 +521,16 @@ impl FileActions {
                     ),
                     SendState::Sent => ("sent", "Sent".to_owned(), None),
                     SendState::Failed(why) => ("failed", format!("Not sent: {why}"), None),
+                    SendState::Canceled
+                        if e.transfer
+                            .is_some_and(|id| self.canceled_moving.contains(&id)) =>
+                    {
+                        (
+                            "canceled",
+                            format!("Canceled. {} may still get it", e.device_name),
+                            None,
+                        )
+                    }
                     SendState::Canceled => ("canceled", "Canceled".to_owned(), None),
                 };
                 let cancel = match e.state {
