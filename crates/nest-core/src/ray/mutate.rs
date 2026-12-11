@@ -1,7 +1,8 @@
 //! Changes to the Rayfish network with operator rights: invites, join, join
 //! requests, mesh SSH grants, firewall port rules, kick (slice S2); create a
 //! network, up, down (slice S-M1); open and close a network to its machines
-//! (slice L1); rename this machine (slice R-1). **High review.**
+//! (slice L1); rename this machine (slice R-1); make another device a
+//! coordinator ([`coordinator`], slice C-1). **High review.**
 //!
 //! Every change goes through [`RayAdmin`], which, before it sends anything:
 //! 1. checks arguments locally (invite code decode and length, `reusable` with
@@ -116,6 +117,10 @@ pub const TRUST_USER_SOCKET_WARNING: &str = "nestwork: warning: NEST_TEST_TRUST_
 const MAX_USER_CHARS: usize = 32;
 /// Most login users in one grant.
 const MAX_USERS: usize = 16;
+
+/// Make another device a coordinator (slice C-1).
+mod coordinator;
+pub use coordinator::{CoordinatorEntry, Coordinators, GRANT_TIMEOUT, Grant, GrantOutcome};
 
 // ---------------------------------------------------------------------------
 // Invite codes
@@ -912,6 +917,7 @@ pub struct RayAdmin {
     create_timeout: Duration,
     up_down_timeout: Duration,
     rename_timeout: Duration,
+    grant_timeout: Duration,
 }
 
 impl RayAdmin {
@@ -924,6 +930,7 @@ impl RayAdmin {
             create_timeout: CREATE_TIMEOUT,
             up_down_timeout: UP_DOWN_TIMEOUT,
             rename_timeout: RENAME_TIMEOUT,
+            grant_timeout: GRANT_TIMEOUT,
         }
     }
 
@@ -2001,7 +2008,7 @@ impl RayAdmin {
         };
         let reply = match self.mutate("kick", msg, self.client.timeout()).await {
             // Status was stale: Rayfish says it is a coordinator
-            // (rf:src/daemon/mesh/runtime.rs:563-568).
+            // (rf:src/daemon/mesh/runtime.rs:565-569).
             Err(NestError::Ray { message }) if message.contains("is a coordinator") => {
                 return Err(coordinator_error());
             }

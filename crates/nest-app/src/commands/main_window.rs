@@ -65,6 +65,17 @@
 //! under the field, and renames this computer on every network it is on
 //! through the tray's `RayAdmin` (operator rights, one `SetHostname` per
 //! network), one rename at a time.
+//!
+//! Coordinators (C-1): a device's page offers Make coordinator on each
+//! network this computer coordinates and the device is on without the key.
+//! The page asks first (a dialog), then sends the device key and the
+//! network's name as the view shows it; `nest_ui::view::main_window::coordinator`
+//! takes them only when they name a device and network of the last reading
+//! that still qualify, and the tray's `RayAdmin` sends the reading's own
+//! network name and endpoint id (operator rights; it checks again). Cancel
+//! drops a grant that waits for its device. One change at a time; which
+//! grants wait is read from Rayfish when the page subscribes, when the
+//! window comes to the front, and after each change.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -75,6 +86,7 @@ use nest_core::ray::RayClient;
 use nest_core::ray::model::Overview;
 use nest_core::ray::receive::{ReceiveView, cancel_file, cancel_queued, set_require_approval};
 use nest_core::ray::transfer::{Accepted, downloads_dir};
+use nest_ui::view::main_window::coordinator::{self, Grants, Op};
 use nest_ui::view::main_window::files::{
     Decision, FileActions, cancel_target, decision_for, drop_point, reveal_target, transfer_floor,
     waiting_target,
@@ -115,6 +127,10 @@ pub struct MainWindow {
     renaming: InFlight,
     /// R-1: new names the reading may not show yet.
     renames: Mutex<Renames>,
+    /// C-1: coordinator grants (waiting, running, lines).
+    grants: Mutex<Grants>,
+    /// C-1: one read of the waiting grants at a time.
+    grants_reading: InFlight,
 }
 
 #[derive(Default)]
@@ -211,6 +227,7 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>, page: Page) {
                         *lock(&mw.inner) = Inner::default();
                         lock(&mw.pings).window_closed(Instant::now());
                         lock(&mw.files).window_closed();
+                        lock(&mw.grants).window_closed();
                     }
                     // The invite code and the join flow go with the window.
                     add_page_left(&handle);
@@ -219,7 +236,10 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>, page: Page) {
                 // menu opens (same limits: once a minute per device, four
                 // at a time), so an open window does not drift to
                 // "Not checked".
-                WindowEvent::Focused(true) => crate::tray::menu_opened(&handle),
+                WindowEvent::Focused(true) => {
+                    crate::tray::menu_opened(&handle);
+                    read_grants(&handle);
+                }
                 WindowEvent::DragDrop(drag) => on_drag(&handle, drag),
                 _ => {}
             });
@@ -286,6 +306,7 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, input: &MenuInput) {
         let files = lock(&mw.files);
         let mut view = MainView::build_with_files(input, &pings, &files, folder.as_deref(), now);
         lock(&mw.renames).apply(&mut view, input.engine.overview(), input.platform, now);
+        lock(&mw.grants).apply(&mut view, input.engine.overview(), input.platform, now);
         view
     };
     let (send, invite_live) = {
@@ -393,7 +414,98 @@ pub fn main_subscribe<R: Runtime>(
     let _ = channel.send(MainPush::Show { page });
     crate::tray::refresh(&app);
     crate::tray::menu_opened(&app);
+    read_grants(&app);
     Ok(())
+}
+
+/// Make the device with this key a coordinator of `network` (C-1), in the
+/// background. The page has asked the person first. The outcome comes with
+/// the view; a second change while one runs is refused.
+#[tauri::command]
+pub fn main_make_coordinator<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    device: String,
+    network: String,
+) -> Result<(), String> {
+    coordinator_change(app, window, state, &device, &network, Op::Grant)
+}
+
+/// Drop a grant to the device with this key on `network` that waits for the
+/// device to come online (C-1), in the background.
+#[tauri::command]
+pub fn main_cancel_coordinator<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    device: String,
+    network: String,
+) -> Result<(), String> {
+    coordinator_change(app, window, state, &device, &network, Op::Cancel)
+}
+
+fn coordinator_change<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    device: &str,
+    network: &str,
+    op: Op,
+) -> Result<(), String> {
+    check_window(window.label())?;
+    let overview = lock(&state.inner).overview.clone();
+    let target = lock(&state.grants).target(overview.as_ref(), device, network)?;
+    let admin = app
+        .try_state::<crate::tray::Shared<R>>()
+        .map(|s| s.admin().clone())
+        .ok_or_else(|| "Nestwork is still starting; try again.".to_owned())?;
+    lock(&state.grants).start(target.clone(), op)?;
+    crate::tray::refresh(&app);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // RayAdmin bounds each request (GRANT_TIMEOUT for the grant).
+        let done = coordinator::run(&admin, &target, op).await;
+        if let Some(mw) = handle.try_state::<MainWindow>() {
+            lock(&mw.grants).finished(&target, done, Instant::now());
+        }
+        crate::tray::refresh(&handle);
+        read_grants(&handle);
+    });
+    Ok(())
+}
+
+/// Read which coordinator grants wait, for every network this computer
+/// coordinates (one read at a time; each request has the client's time
+/// limit). A failed read changes nothing.
+fn read_grants<R: Runtime>(app: &AppHandle<R>) {
+    let Some(mw) = app.try_state::<MainWindow>() else {
+        return;
+    };
+    let networks = Grants::networks_to_read(lock(&mw.inner).overview.as_ref());
+    if networks.is_empty() {
+        return;
+    }
+    let Some(slot) = mw.grants_reading.try_start() else {
+        return;
+    };
+    let Some(admin) = app
+        .try_state::<crate::tray::Shared<R>>()
+        .map(|s| s.admin().clone())
+    else {
+        return;
+    };
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _slot = slot;
+        for network in networks {
+            let read = admin.coordinators(&network).await;
+            if let Some(mw) = handle.try_state::<MainWindow>() {
+                lock(&mw.grants).read_finished(&network, read);
+            }
+        }
+        crate::tray::refresh(&handle);
+    });
 }
 
 /// Ping the device with this key (a full endpoint id): [`PING_PROBES`]
@@ -915,7 +1027,7 @@ mod tests {
     const MOD_RS: &str = include_str!("mod.rs");
     const HTML: &str = include_str!("../../ui/main.html");
     const JS: &str = include_str!("../../ui/main.js");
-    const COMMANDS: [&str; 15] = [
+    const COMMANDS: [&str; 17] = [
         "main_subscribe",
         "main_ping",
         "main_copy",
@@ -931,6 +1043,8 @@ mod tests {
         "main_show_file",
         "main_rename_preview",
         "main_rename",
+        "main_make_coordinator",
+        "main_cancel_coordinator",
     ];
 
     /// The Add a device page's invite commands (`commands/invite.rs`).
@@ -971,7 +1085,7 @@ mod tests {
         }
     }
 
-    /// The capability grants exactly our fifteen commands and the Add page's
+    /// The capability grants exactly our seventeen commands and the Add page's
     /// invite and setup-flow commands, to our window only; each is in
     /// `APP_COMMANDS` and the handler.
     #[test]
@@ -1099,5 +1213,20 @@ mod tests {
             JS.contains("invoke('main_rename_preview', { name: "),
             "{JS}"
         );
+        // C-1: a device key and a shown network name only, and only after
+        // the dialog; the dialog says it cannot be undone (Rust's text).
+        assert!(
+            JS.contains("invoke(cmd, { device: key, network: network })"),
+            "{JS}"
+        );
+        assert!(JS.contains("coordinatorCall('main_make_coordinator', asked.key, asked.network)"));
+        assert!(HTML.contains(r#"<dialog id="confirm""#), "{HTML}");
+        assert!(HTML.contains(
+            r#"<button id="confirm-ok" class="primary" type="button">Make coordinator</button>"#
+        ));
+        assert!(JS.contains("'main_make_coordinator'") && JS.contains("'main_cancel_coordinator'"));
+        // The focus starts on Cancel: a stray Enter cannot hand over a key.
+        assert!(JS.contains("byId('confirm-cancel').focus();"), "{JS}");
+        assert!(!JS.contains("byId('confirm-ok').focus()"), "{JS}");
     }
 }

@@ -56,6 +56,13 @@
 //! kept ([`FakeRay::hostnames_set`]); [`FakeRay::fail_hostname_save`] makes
 //! one network fail like a config that cannot be saved.
 //!
+//! **`AdminAdd`, `AdminCancel`, `AdminList` (slice C-1)**: the caller
+//! check (none is an open read), then Rayfish's handlers: network active,
+//! this node holds the key, the target resolved like `resolve_admin_target`;
+//! a grant to an `Active` member is delivered at once, any other queued
+//! until [`FakeRay::admins`] says otherwise; cancel drops a queued one;
+//! list gives this node, the granted and the queued.
+//!
 //! **Transport.** Unix: a Unix socket in its own temp dir. Windows (X-W2):
 //! a named pipe on a fresh random name (`\\.\pipe\nestwork-fake-ray-…`),
 //! served like Rayfish serves `\\.\pipe\rayfish`: the first instance is
@@ -100,6 +107,10 @@ use tokio::sync::oneshot;
 
 /// File sharing (F-1): `ListFiles`, sends, accept, reject.
 mod files;
+
+/// Co-coordinator grants (C-1): `AdminAdd`, `AdminCancel`, `AdminList`.
+mod admin;
+pub use admin::FakeAdmins;
 
 /// `ray_proto`'s framed connection over `S`.
 mod tokio_util_framed {
@@ -535,6 +546,33 @@ impl FakeRay {
             .hostname_save_fails
             .push(network.to_owned());
         self
+    }
+
+    /// C-1: seed a grant of the key of `network` to the peer of `seed`, as
+    /// delivered (`pending` false) or waiting for its device (true).
+    pub fn add_admin_grant(&self, network: &str, seed: u8, pending: bool) -> &Self {
+        self.shared
+            .script
+            .lock()
+            .unwrap()
+            .state
+            .admin
+            .add(network, endpoint_hex(seed), pending);
+        self
+    }
+
+    /// C-1: the grants of `network` now (full ids).
+    pub fn admins(&self, network: &str) -> FakeAdmins {
+        self.shared
+            .script
+            .lock()
+            .unwrap()
+            .state
+            .admin
+            .networks
+            .get(network)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Put an invite in `network`'s ledger (what `InviteList` reports and
@@ -1181,6 +1219,7 @@ async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             .or_else(|| script.next(&std::mem::discriminant(&request)))
             .or_else(|| script.state.answer_node(script.roster.as_ref(), &request))
             .or_else(|| script.state.answer(script.roster.as_ref(), &request))
+            .or_else(|| script.state.admin.answer(script.roster.as_ref(), &request))
             .or_else(|| script.state.files.answer(&request))
     });
     let kind = kind_name(&request);
@@ -1685,6 +1724,8 @@ struct FakeState {
     hostnames: Vec<(String, String)>,
     /// R-1: networks whose `SetHostname` fails to save the config.
     hostname_save_fails: Vec<String>,
+    /// C-1: co-coordinator grants per network.
+    admin: admin::AdminState,
 }
 
 /// Rayfish's open reads (rf:src/daemon/ipc_dispatch.rs:15-42).
@@ -3725,5 +3766,146 @@ mod tests {
             ask(&ray, create(Some("lab"), None)).await.unwrap(),
             IpcMessage::Created { .. }
         ));
+    }
+
+    // -- C-1: admin grants ----------------------------------------------
+
+    fn admin_add(network: &str, who: &str) -> IpcMessage {
+        IpcMessage::AdminAdd {
+            network: network.into(),
+            identity: who.into(),
+        }
+    }
+
+    fn admin_cancel(network: &str, who: &str) -> IpcMessage {
+        IpcMessage::AdminCancel {
+            network: network.into(),
+            identity: who.into(),
+        }
+    }
+
+    fn admin_list(network: &str) -> IpcMessage {
+        IpcMessage::AdminList {
+            network: network.into(),
+        }
+    }
+
+    async fn admin_ok(ray: &FakeRay, msg: IpcMessage) -> String {
+        match ask(ray, msg).await.unwrap() {
+            IpcMessage::Ok { message } => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Coordinator of "home" (desktop online, seed 3 offline and nameless),
+    /// member of "work".
+    fn admin_roster() -> FakeStatus {
+        let mut r = roster();
+        r.networks[0].role = NetworkRole::Coordinator;
+        r.networks[0].peers.push(peer(3, None, PeerState::Idle));
+        r
+    }
+
+    #[tokio::test]
+    async fn admin_messages_need_the_operator_list_included() {
+        let ray = FakeRay::start();
+        ray.set_roster(admin_roster());
+        ray.set_auth(Auth::NotOperator);
+        for msg in [
+            admin_add("home", "desktop"),
+            admin_cancel("home", "desktop"),
+            admin_list("home"),
+        ] {
+            assert_eq!(error_of(&ray, msg).await, NOT_OPERATOR_MESSAGE);
+        }
+        assert_eq!(ray.admins("home"), FakeAdmins::default());
+    }
+
+    #[tokio::test]
+    async fn admin_add_checks_like_rayfish() {
+        let ray = FakeRay::start();
+        ray.set_roster(admin_roster());
+        // rf:src/daemon/mesh/admin.rs:213-225
+        assert_eq!(
+            error_of(&ray, admin_add("school", "desktop")).await,
+            "network 'school' not active"
+        );
+        assert_eq!(
+            error_of(&ray, admin_add("work", "desktop")).await,
+            "only a coordinator (network key holder) can grant admin"
+        );
+        // rf:src/daemon/mesh/admin.rs:191
+        assert_eq!(
+            error_of(&ray, admin_add("home", "nobody")).await,
+            "could not resolve member 'nobody' on 'home'"
+        );
+        // rf:src/daemon/mesh/admin.rs:232-236
+        assert_eq!(
+            admin_ok(&ray, admin_add("home", "laptop")).await,
+            "this device is already a coordinator on 'home'"
+        );
+        assert_eq!(ray.admins("home"), FakeAdmins::default());
+    }
+
+    #[tokio::test]
+    async fn admin_add_delivers_online_queues_offline_cancel_and_list() {
+        let ray = FakeRay::start();
+        ray.set_roster(admin_roster());
+        let (s2, s3) = (short_hex(2), short_hex(3));
+        assert_eq!(
+            admin_ok(&ray, admin_add("home", &ipv6(1, 2).to_string())).await,
+            format!("granted network key to desktop ({s2})")
+        );
+        assert_eq!(
+            admin_ok(&ray, admin_add("home", &s3)).await,
+            format!("queued admin grant for {s3} on 'home' (will deliver when connected)")
+        );
+        assert_eq!(
+            admin_ok(&ray, admin_add("home", &endpoint_hex(3))).await,
+            format!(
+                "admin grant for {s3} on 'home' is already queued (will deliver when connected)"
+            )
+        );
+        match ask(&ray, admin_list("home")).await.unwrap() {
+            IpcMessage::AdminListResponse { admins } => {
+                let rows: Vec<(String, bool, bool, Option<String>)> = admins
+                    .into_iter()
+                    .map(|a| (a.short_id, a.self_node, a.pending, a.hostname))
+                    .collect();
+                assert_eq!(
+                    rows,
+                    vec![
+                        (short_hex(1), true, false, Some("laptop".into())),
+                        (s2.clone(), false, false, Some("desktop".into())),
+                        (s3.clone(), false, true, None),
+                    ]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // rf:src/daemon/mesh/admin.rs:384-395
+        assert_eq!(
+            error_of(&ray, admin_cancel("home", "desktop")).await,
+            format!(
+                "desktop ({s2}) has already been granted the network key on 'home' (cannot be cancelled)"
+            )
+        );
+        assert_eq!(
+            admin_ok(&ray, admin_cancel("home", &s3)).await,
+            format!("cancelled queued admin grant for {s3} on 'home'")
+        );
+        assert_eq!(
+            error_of(&ray, admin_cancel("home", &s3)).await,
+            format!("no queued admin grant for {s3} on 'home'")
+        );
+        assert_eq!(
+            error_of(&ray, admin_cancel("work", "desktop")).await,
+            "only a coordinator (network key holder) can cancel a queued admin grant"
+        );
+        // A member has no list (rf:src/daemon/mesh/admin.rs:803-807).
+        assert_eq!(
+            error_of(&ray, admin_list("work")).await,
+            "network 'work' not found or not a coordinator"
+        );
     }
 }

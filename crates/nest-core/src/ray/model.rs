@@ -183,6 +183,25 @@ impl Machine {
         self.networks.iter().map(|n| n.name.as_str()).collect()
     }
 
+    /// The machine holds the key of `network` (the signed roster's flag).
+    pub fn coordinates(&self, network: &str) -> bool {
+        self.networks
+            .iter()
+            .any(|n| n.name == network && n.is_coordinator)
+    }
+
+    /// Its name on `network` (cleaned): the name that network's roster
+    /// gives it, which can differ from [`Machine::name`] (`laptop-1` after a
+    /// clash, rf:src/hostname.rs:127-158); else [`Machine::display_name`].
+    pub fn name_on(&self, network: &str) -> String {
+        self.networks
+            .iter()
+            .find(|n| n.name == network)
+            .and_then(|n| n.hostname.as_deref())
+            .filter(|h| !h.trim().is_empty())
+            .map_or_else(|| self.display_name(), clean_name)
+    }
+
     /// "desktop (a1b2c3d4e5, on home, work)": a label that tells two
     /// same-named machines apart.
     pub fn label(&self) -> String {
@@ -642,6 +661,26 @@ mod tests {
         };
         assert_eq!(m.name().len(), 80);
         assert_eq!(m.display_name().chars().count(), MAX_NAME_CHARS + 1);
+    }
+
+    #[test]
+    fn name_and_key_are_per_network() {
+        let mut m = Machine {
+            hostname: Some("laptop".into()),
+            ..sample()
+        };
+        m.networks.push(MachineNetwork {
+            name: "work".into(),
+            ipv6: "fd00::2".parse().unwrap(),
+            is_coordinator: true,
+            hostname: Some("laptop-1".into()),
+        });
+        assert_eq!(m.name_on("home"), "laptop");
+        assert_eq!(m.name_on("work"), "laptop-1");
+        assert_eq!(m.name_on("other"), "laptop");
+        assert!(!m.coordinates("home"));
+        assert!(m.coordinates("work"));
+        assert!(!m.coordinates("other"));
     }
 
     fn sample() -> Machine {

@@ -39,6 +39,8 @@ const APP_COMMANDS: &[&str] = &[
     "main_show_file",
     "main_rename_preview",
     "main_rename",
+    "main_make_coordinator",
+    "main_cancel_coordinator",
 ];
 
 fn main() {

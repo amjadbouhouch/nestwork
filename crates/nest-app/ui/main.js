@@ -25,6 +25,14 @@
 // or Save saves, Esc or Cancel leaves it. The page sends the typed text
 // only ('main_rename_preview' for the line under the field, 'main_rename'
 // to save); Rust folds it and renames this computer on every network.
+//
+// Coordinators (C-1): a key holder shows "Coordinator" in the list and on its
+// page. On a network this computer coordinates, another device's page has
+// Make coordinator (one per network, from Rust). A click opens a dialog
+// (the focus on Cancel: Enter or Esc closes it; the confirm button takes a
+// click or Tab, then Enter); only then the page sends the
+// device key and the network name the view shows ('main_make_coordinator').
+// A grant waiting for its device shows with Cancel ('main_cancel_coordinator').
 'use strict';
 
 (function () {
@@ -61,6 +69,12 @@
   let previewAsked = 0;
   // Put the focus back on Rename once the field closes.
   let focusRename = false;
+  // C-1: a refused coordinator click's error, by device key.
+  const coordErrors = new Map();
+  // C-1: the dialog's question: { key, network } while it is open.
+  let confirmFor = null;
+  // C-1: put the focus back on this action ({ key, network }) after a render.
+  let focusCoord = null;
 
   function byId(id) {
     return document.getElementById(id);
@@ -136,6 +150,12 @@
     rename: [
       ['path', { d: 'M12 20h9' }],
       ['path', { d: 'M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z' }]
+    ],
+    // A key (C-1: a coordinator holds the network's key).
+    key: [
+      ['circle', { cx: 7.5, cy: 15.5, r: 5.5 }],
+      ['path', { d: 'M21 2l-9.6 9.6' }],
+      ['path', { d: 'M15.5 7.5l3 3L22 7l-3-3' }]
     ],
     copy: [
       ['rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }],
@@ -223,7 +243,9 @@
     // computer when it did not answer.
     b.append(osIcon(d.os_icon));
     const text = el('span', 'item-text');
-    text.append(el('span', 'item-name', d.name));
+    const name = el('span', 'item-name', d.name);
+    if (d.coordinator) name.append(' ', el('span', 'tag', 'Coordinator'));
+    text.append(name);
     const sub = d.ray_name || (d.addresses.length ? d.addresses[0].ipv6 : d.short_id);
     text.append(el('span', 'item-sub', sub));
     b.append(text, el('span', 'item-state', d.state));
@@ -543,6 +565,7 @@
     const f = renameField;
     const h = el('h1');
     h.append(el('span', 'dot ' + d.dot), osIcon(d.os_icon), f ? f.input : el('span', null, d.name));
+    if (d.coordinator && !f) h.append(el('span', 'tag', 'Coordinator'));
     box.append(h);
     if (f) box.append(f.note);
     box.append(el('p', 'state', d.state));
@@ -562,8 +585,10 @@
         renameButton = iconButton('rename', 'Rename', function () { startRename(d); }).button;
         actions.append(renameButton);
       }
+      coordinateButtons(d).forEach(function (b) { actions.append(b); });
     }
     if (actions.childNodes.length) box.append(actions);
+    if (!f) coordinateLines(d).forEach(function (l) { box.append(l); });
     if (renameResult && renameResult.key === d.key && !f) {
       const r = el('p', renameResult.failed ? 'error' : 'rename-done', renameResult.message);
       r.setAttribute('role', renameResult.failed ? 'alert' : 'status');
@@ -576,6 +601,12 @@
     // Only right after the field closed on this device, never later.
     if (focusRename && renameButton) renameButton.focus();
     focusRename = false;
+    if (focusCoord && focusCoord.key === d.key) {
+      box.querySelectorAll('[data-coordinate]').forEach(function (b) {
+        if (b.getAttribute('data-coordinate') === focusCoord.network) b.focus();
+      });
+    }
+    focusCoord = null;
     if (pingErrors.has(d.key)) box.append(el('p', 'error', pingErrors.get(d.key)));
     if (d.ping && d.ping.details) box.append(pingDetails(d));
 
@@ -602,6 +633,104 @@
     info.append(el('h2', null, 'Networks'), nets);
     box.append(info);
   }
+
+  // -- coordinators (C-1) ---------------------------------------------------
+
+  // Make coordinator, one per network (not for a grant that waits).
+  function coordinateButtons(d) {
+    return (d.coordinate || []).filter(function (c) { return !c.waiting; }).map(function (c) {
+      const ib = iconButton('key', c.busy || c.label, function () { openConfirm(d, c); });
+      ib.button.setAttribute('data-coordinate', c.network);
+      ib.button.setAttribute('aria-haspopup', 'dialog');
+      ib.button.disabled = !!c.busy;
+      return ib.button;
+    });
+  }
+
+  // A grant waiting for its device ("Waiting for … to come online" and
+  // Cancel), the last change's line, a refused click's error.
+  function coordinateLines(d) {
+    const out = [];
+    (d.coordinate || []).filter(function (c) { return c.waiting; }).forEach(function (c) {
+      const line = el('div', 'coord-wait');
+      line.append(icon('key'), el('span', null, c.busy || c.waiting));
+      const cancel = button('Cancel', 'btn', function () {
+        cancel.disabled = true;
+        coordinatorCall('main_cancel_coordinator', d.key, c.network);
+      });
+      cancel.setAttribute('data-coordinate', c.network);
+      cancel.setAttribute('aria-label', 'Cancel: ' + c.waiting);
+      cancel.disabled = !!c.busy;
+      line.append(cancel);
+      out.push(line);
+    });
+    if (d.coordinator_note) {
+      const n = d.coordinator_note;
+      const p = el('p', n.failed ? 'error' : 'rename-done', n.text);
+      p.setAttribute('role', n.failed ? 'alert' : 'status');
+      out.push(p);
+    }
+    if (coordErrors.has(d.key)) out.push(el('p', 'error', coordErrors.get(d.key)));
+    return out;
+  }
+
+  function coordinatorCall(cmd, key, network) {
+    coordErrors.delete(key);
+    focusCoord = { key: key, network: network };
+    invoke(cmd, { device: key, network: network })
+      .catch(function (e) { coordErrors.set(key, errorText(e)); })
+      .finally(render);
+  }
+
+  // The dialog: the device can add and remove devices there, and this
+  // cannot be undone. The focus starts on Cancel, so Enter cancels; Esc
+  // too; the confirm button takes a click (or Tab, then Enter). The focus
+  // goes back to the action.
+  const dialog = byId('confirm');
+
+  function openConfirm(d, c) {
+    confirmFor = { key: d.key, network: c.network };
+    byId('confirm-text').textContent = c.confirm;
+    if (typeof dialog.showModal === 'function') {
+      dialog.showModal();
+    } else {
+      dialog.setAttribute('open', '');
+    }
+    // Cancel has the focus: an Enter pressed once too often (a key that
+    // cannot be taken back) cancels; Make coordinator takes a click or Tab.
+    byId('confirm-cancel').focus();
+  }
+
+  function closeConfirm(ok) {
+    const asked = confirmFor;
+    confirmFor = null;
+    if (typeof dialog.close === 'function') {
+      if (dialog.open) dialog.close();
+    } else {
+      dialog.removeAttribute('open');
+    }
+    if (!asked) return;
+    if (ok) {
+      coordinatorCall('main_make_coordinator', asked.key, asked.network);
+    } else {
+      focusCoord = asked;
+      renderDetail();
+    }
+  }
+
+  byId('confirm-ok').addEventListener('click', function () { closeConfirm(true); });
+  byId('confirm-cancel').addEventListener('click', function () { closeConfirm(false); });
+  // Esc (the dialog's own cancel).
+  dialog.addEventListener('cancel', function (e) {
+    e.preventDefault();
+    closeConfirm(false);
+  });
+  dialog.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeConfirm(false);
+    }
+  });
 
   // -- files ----------------------------------------------------------------
 
