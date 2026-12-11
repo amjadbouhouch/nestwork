@@ -123,6 +123,15 @@ pub enum ControlRequest {
         #[serde(default)]
         id: u64,
     },
+    /// [`Engine::files_cancel_offer`](crate::engine::Engine::files_cancel_offer)
+    /// (F-3): reject the waiting offer `id` (a Rayfish offer id; the window's
+    /// Cancel on a queued offer), marking it never to be accepted on its
+    /// own first. A request of its own: an older engine would read an
+    /// offer id in `FilesCancel` as a transfer id.
+    FilesCancelOffer {
+        #[serde(default)]
+        id: u64,
+    },
     /// A request type this build does not know.
     #[serde(other)]
     Unknown,
@@ -150,6 +159,7 @@ impl ControlRequest {
             ControlRequest::FilesApproval { .. } => "FilesApproval",
             ControlRequest::FilesWatch { .. } => "FilesWatch",
             ControlRequest::FilesCancel { .. } => "FilesCancel",
+            ControlRequest::FilesCancelOffer { .. } => "FilesCancelOffer",
             ControlRequest::Unknown => "Unknown",
         }
     }
@@ -179,7 +189,7 @@ pub enum ControlResponse {
     Bridge(BridgeStatus),
     /// The engine's receiving after `FilesApproval` or `FilesWatch` (F-2).
     Receive(ReceiveView),
-    /// What `FilesCancel` did (F-3).
+    /// What `FilesCancel` or `FilesCancelOffer` did (F-3).
     Canceled(ReceiveCanceled),
     Error(ControlError),
     #[serde(other)]

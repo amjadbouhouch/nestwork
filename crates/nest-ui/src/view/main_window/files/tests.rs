@@ -866,6 +866,70 @@ fn a_queued_offer_is_a_transfer_with_cancel_not_a_question() {
     assert_eq!(p.transfers.len(), 2);
 }
 
+/// Review F-3 r1 #5: the click rule (Reject on a queued offer is its
+/// Cancel) lives here, on the view the app keeps.
+#[test]
+fn reject_on_a_queued_offer_is_its_cancel() {
+    let queued = queuing(&[12]);
+    assert_eq!(
+        decision_for(Decision::Reject, Some(&queued), 12),
+        Decision::Cancel
+    );
+    assert_eq!(
+        decision_for(Decision::Reject, Some(&queued), 13),
+        Decision::Reject,
+        "not queued"
+    );
+    assert_eq!(
+        decision_for(Decision::Accept, Some(&queued), 12),
+        Decision::Accept
+    );
+    assert_eq!(decision_for(Decision::Reject, None, 12), Decision::Reject);
+    let approval_on = ReceiveView {
+        require_approval: true,
+        ..queuing(&[12])
+    };
+    assert_eq!(
+        decision_for(Decision::Reject, Some(&approval_on), 12),
+        Decision::Reject,
+        "approval on: unchanged"
+    );
+    // The same rule as the page's.
+    assert!(queued_in(Some(&queued), 12));
+    assert!(is_queued(&engine(Some(queued)), 12));
+    assert!(!is_queued(&engine(Some(approval_on)), 12));
+}
+
+/// Review F-3 r1 #4: the Cancel of a queued offer goes through the engine
+/// (which marks it first); its outcomes read like the reject's.
+#[test]
+fn a_queued_offers_cancel_says_what_happened() {
+    let mut a = FileActions::new();
+    a.decision_started(12, Decision::Cancel).unwrap();
+    a.offer_cancel_finished(12, "c.jpg", Ok(ReceiveCanceled::Rejected { offer: 12 }));
+    a.decision_started(13, Decision::Cancel).unwrap();
+    a.offer_cancel_finished(
+        13,
+        "d.jpg",
+        Ok(ReceiveCanceled::RejectFailed {
+            offer: 13,
+            why: "busy".into(),
+        }),
+    );
+    a.decision_started(14, Decision::Cancel).unwrap();
+    a.offer_cancel_finished(14, "e.jpg", Err("file 14 started arriving".into()));
+    let r = FilesReading::Read(three_from_the_phone());
+    let p = a.page(&r, None, &engine(None), Instant::now());
+    assert_eq!(
+        p.results,
+        [
+            "Could not cancel e.jpg: file 14 started arriving",
+            "Could not cancel d.jpg: busy",
+            "Canceled c.jpg; it was not fetched.",
+        ]
+    );
+}
+
 #[test]
 fn with_approval_on_or_no_engine_a_listed_queued_id_is_still_a_question() {
     let a = FileActions::new();
@@ -958,7 +1022,7 @@ fn canceling_a_receive_reads_canceled_and_says_what_happened() {
     let p = page(&b, &FilesReading::Read(q.clone()));
     assert_eq!(
         p.results[0],
-        "b.jpg finished before Cancel reached it; it is saved."
+        "b.jpg: It finished before Cancel reached it; it is saved."
     );
     assert_eq!(p.transfers[1].state, "done");
     b.cancel_finished(

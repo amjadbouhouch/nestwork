@@ -208,9 +208,14 @@ enum Action {
 pub struct Reply {
     action: Action,
     delay: Duration,
+    /// F-3: the delay ends early once this gives a time that has passed (a
+    /// canceled receive answers its accept when its task ends).
+    ends: Option<Ends>,
     /// Set by [`Reply::status`]: becomes the roster peer names resolve against.
     roster: Option<FakeStatus>,
 }
+
+type Ends = Arc<dyn Fn() -> Option<std::time::Instant> + Send + Sync>;
 
 impl Reply {
     /// Reply with whatever `make` builds (called once per request, since
@@ -283,10 +288,20 @@ impl Reply {
         self
     }
 
+    /// F-3: end the delay early once `ends` gives a time that has passed.
+    pub(crate) fn ends_early(
+        mut self,
+        ends: impl Fn() -> Option<std::time::Instant> + Send + Sync + 'static,
+    ) -> Self {
+        self.ends = Some(Arc::new(ends));
+        self
+    }
+
     fn new(action: Action) -> Self {
         Self {
             action,
             delay: Duration::ZERO,
+            ends: None,
             roster: None,
         }
     }
@@ -1174,7 +1189,19 @@ async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         reply.unwrap_or_else(|| Reply::error(format!("fake ray: no reply scripted for {kind}")));
 
     if !reply.delay.is_zero() {
-        tokio::time::sleep(reply.delay).await;
+        match &reply.ends {
+            None => tokio::time::sleep(reply.delay).await,
+            Some(ends) => {
+                let deadline = std::time::Instant::now() + reply.delay;
+                loop {
+                    let now = std::time::Instant::now();
+                    if now >= deadline || ends().is_some_and(|t| now >= t) {
+                        break;
+                    }
+                    tokio::time::sleep((deadline - now).min(Duration::from_millis(10))).await;
+                }
+            }
+        }
     }
     match reply.action {
         Action::Send(make) => {

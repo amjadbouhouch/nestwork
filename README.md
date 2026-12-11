@@ -42,7 +42,7 @@ nestwork files                              # what waits, what arrived, what is 
 nestwork files approval on                  # files sent here wait for you (off by default)
 nestwork files accept 3                     # save file 3 into your Downloads folder
 nestwork files reject 4                     # drop file 4 without fetching it
-nestwork files cancel 12                    # stop transfer 12 (a file being received is also dropped)
+nestwork files cancel 12                    # stop transfer 12 (one being received is dropped)
 ```
 
 In the app window (macOS, Windows), drop files on a device in the list, or on the window while a
@@ -59,18 +59,23 @@ the file in Finder or File Explorer, never opens it), and transfers with progres
 drops only the sender's copy, so the file may still arrive (the line reads `Canceled. <device> may
 still get it`). **Cancel** on the receiving device stops it: a file being received has **Cancel**
 under Transfers (and `nestwork files cancel <id>`), which stops it and rejects it, so it is not
-saved and the engine does not take it again; if the reject fails, the file waits under `Waiting for
-you` with the reason. A file that finished first stays saved.
+saved and the engine does not take it again, also after a restart (it keeps a short list of
+canceled files, `files-canceled.toml` in the Nestwork home, and rejects them again until Rayfish
+drops them); if the reject fails, the file waits under `Waiting for you` with the reason. A file
+that finished first stays saved. A file from the same device with the same name and size that
+arrives while the canceled one stops, or in the 5 minutes after, is not saved on its own either: it
+waits with `Like a file you canceled`.
 
 Receiving without a click is done by the Nestwork engine (the app's, or `nestwork daemon`), so
 files wait for a click while no engine runs. The engine looks at most every 3 s and saves at most
 two files at once (a sender that stalls keeps its slot until Rayfish gives up on it), never while
 Rayfish is on standby. A file that only waits for one of those two slots is `Queued`: it is listed
-under Transfers with **Cancel** (which rejects it), is not counted as waiting for you, and is saved
-when a slot frees (`nestwork files` lists it under `Queued`). It needs twice the file's size (as the sender says: Rayfish fetches into its
-own store, then copies into Downloads) plus 2 GiB free on the Downloads volume, after what the
-receives already running may still write; otherwise the file waits with `Not enough free space`
-and is checked again. At most 100 files per sender per hour are saved on their own (empty files
+under Transfers with **Cancel** (which rejects it, and the engine never takes it after), is not
+counted as waiting for you, and is saved when a slot frees (`nestwork files` lists it under
+`Queued`). It needs twice the file's size (as the sender says: Rayfish fetches into its own store,
+then copies into Downloads) plus 2 GiB free on the Downloads volume, after what the receives
+already running may still write; otherwise the file waits with `Not enough free space` and is
+checked again. At most 100 files per sender per hour are saved on their own (empty files
 count); the rest wait with `Too many files from <device> this hour`. These always wait for a click,
 with `Needs your OK`: names ending in `.lnk`, `.url`, `.scf`, `.library-ms`,
 `.searchconnector-ms`, `.desktop`, `.website` or `.appref-ms` (any case, also followed by dots or

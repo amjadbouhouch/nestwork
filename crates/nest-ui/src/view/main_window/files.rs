@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nest_core::ray::model::{clean_message, clean_text_max};
-use nest_core::ray::receive::{Canceled, ReceiveCanceled, ReceiveView};
+use nest_core::ray::receive::{Canceled, FINISHED_FIRST, ReceiveCanceled, ReceiveView};
 use nest_core::ray::transfer::{
     Accepted, FileQueues, MAX_SHOWN_NAME_CHARS, SentFile, TransferState, format_size,
 };
@@ -395,9 +395,7 @@ impl FileActions {
                 format!("Canceled {name}. Rayfish did not list it again, so it was not rejected.")
             }
             ReceiveCanceled::FinishedFirst => {
-                self.push_result(format!(
-                    "{name} finished before Cancel reached it; it is saved."
-                ));
+                self.push_result(format!("{name}: {FINISHED_FIRST}."));
                 return;
             }
             ReceiveCanceled::Unknown => format!("Canceled {name}."),
@@ -477,6 +475,22 @@ impl FileActions {
             Err(why) => format!("Could not reject {name}: {}", clean_message(&why)),
         };
         self.push_result(line);
+    }
+
+    /// F-3: the Cancel of the queued offer `id` (a reject that marks it
+    /// first, `nest_core::ray::receive::cancel_queued`) ended.
+    pub fn offer_cancel_finished(
+        &mut self,
+        id: u64,
+        name: &str,
+        result: Result<ReceiveCanceled, String>,
+    ) {
+        let result = match result {
+            Ok(ReceiveCanceled::RejectFailed { why, .. }) => Err(why),
+            Ok(_) => Ok(String::new()),
+            Err(why) => Err(why),
+        };
+        self.reject_finished(id, name, result);
     }
 
     fn push_result(&mut self, line: String) {
@@ -776,9 +790,9 @@ impl FileActions {
 
 /// The engine's receiving view while it saves files on its own (F-3: its
 /// queued offers count only then).
-fn saving_on_its_own(engine: &EngineState) -> Option<&ReceiveView> {
+fn engine_receive(engine: &EngineState) -> Option<&ReceiveView> {
     match engine {
-        EngineState::Reachable(v) => v.receive.as_deref().filter(|r| !r.require_approval),
+        EngineState::Reachable(v) => v.receive.as_deref(),
         _ => None,
     }
 }
@@ -786,7 +800,24 @@ fn saving_on_its_own(engine: &EngineState) -> Option<&ReceiveView> {
 /// F-3: whether the engine holds offer `id` only for a free receive slot
 /// (listed as `Queued` under Transfers, not as a question).
 pub fn is_queued(engine: &EngineState, id: u64) -> bool {
-    saving_on_its_own(engine).is_some_and(|r| r.is_queued(id))
+    queued_in(engine_receive(engine), id)
+}
+
+/// F-3: whether the engine's receiving `receive` (as the window last read
+/// it) holds offer `id` only for a free slot: [`is_queued`] on the view the
+/// app keeps.
+pub fn queued_in(receive: Option<&ReceiveView>, id: u64) -> bool {
+    receive.is_some_and(|r| !r.require_approval && r.is_queued(id))
+}
+
+/// F-3: what a click on offer `id` does: Reject on a queued offer is its
+/// Cancel (the page shows it under Transfers with Cancel, which reaches
+/// the app as a reject of the offer).
+pub fn decision_for(asked: Decision, receive: Option<&ReceiveView>, id: u64) -> Decision {
+    match asked {
+        Decision::Reject if queued_in(receive, id) => Decision::Cancel,
+        other => other,
+    }
 }
 
 /// Offers waiting for this computer's answer (0 unless read): what the

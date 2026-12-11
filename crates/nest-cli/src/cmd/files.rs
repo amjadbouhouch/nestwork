@@ -16,8 +16,8 @@ use std::process::ExitCode;
 use nest_core::control::ControlClient;
 use nest_core::ray::mutate::RayAdmin;
 use nest_core::ray::receive::{
-    Canceled, FilesSettings, ReceiveCanceled, ReceiveView, SettingsReading, cancel_file,
-    set_require_approval,
+    Canceled, FINISHED_FIRST, FilesSettings, ReceiveCanceled, ReceiveView, SettingsReading,
+    cancel_file, cancel_queued, set_require_approval,
 };
 use nest_core::ray::transfer::{
     ACCEPT_WAIT, AcceptWatch, Accepted, FileQueues, downloads_dir, format_size,
@@ -127,8 +127,26 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             );
         }
         Some(Action::Reject { id }) => {
-            let message = admin.reject_file(id).await?;
-            println!("Rejected file {id}. Rayfish: {message}");
+            // F-3: a queued offer goes through the engine, which marks it
+            // never to be saved on its own before the reject.
+            let queued = matches!(
+                receiving().await,
+                Ok(Receiving::Engine(v)) if !v.require_approval && v.is_queued(id)
+            );
+            if queued {
+                let paths = Paths::from_env().ok();
+                match cancel_queued(paths.as_ref(), &admin, id).await? {
+                    ReceiveCanceled::RejectFailed { why, .. } => {
+                        anyhow::bail!(
+                            "could not reject file {id}: {why}; Nestwork does not save it on its own"
+                        );
+                    }
+                    _ => println!("Rejected queued file {id}; it was not fetched."),
+                }
+            } else {
+                let message = admin.reject_file(id).await?;
+                println!("Rejected file {id}. Rayfish: {message}");
+            }
         }
         Some(Action::Cancel { id }) => {
             let paths = Paths::from_env().ok();
@@ -292,10 +310,9 @@ pub fn render_canceled(id: u64, done: &Canceled) -> String {
             "Canceled transfer {id}. Rayfish did not list its file again, so it was not rejected; \
              `nestwork files` shows whether it waits.\n"
         ),
-        Canceled::Receive(ReceiveCanceled::FinishedFirst) => format!(
-            "Transfer {id} finished before Cancel reached it; the file is saved. Nothing was \
-             rejected.\n"
-        ),
+        Canceled::Receive(ReceiveCanceled::FinishedFirst) => {
+            format!("Transfer {id}: {FINISHED_FIRST}. Nothing was rejected.\n")
+        }
         Canceled::Receive(ReceiveCanceled::Unknown) => format!("Canceled transfer {id}.\n"),
     }
 }
@@ -318,7 +335,7 @@ pub fn render_list(list: &FileQueues, receiving: &Receiving) -> String {
         Receiving::Engine(v) if !v.require_approval => &v.queued,
         _ => &[],
     };
-    let (slot, waiting): (Vec<_>, Vec<_>) = list
+    let (queued_offers, waiting): (Vec<_>, Vec<_>) = list
         .waiting
         .iter()
         .partition(|f| queued_ids.contains(&f.id));
@@ -347,12 +364,12 @@ pub fn render_list(list: &FileQueues, receiving: &Receiving) -> String {
              reject with `nestwork files reject <id>`. Sizes and names are what the sender says.\n",
         );
     }
-    if !slot.is_empty() {
+    if !queued_offers.is_empty() {
         if !out.is_empty() {
             out.push('\n');
         }
         out.push_str("Queued (saved on its own when a receive ends):\n");
-        let rows: Vec<Vec<String>> = slot
+        let rows: Vec<Vec<String>> = queued_offers
             .iter()
             .map(|f| {
                 vec![
@@ -498,7 +515,10 @@ mod tests {
             "Canceled transfer 5, but could not reject its file: busy\n\
              It waits as file 3: `nestwork files reject 3`.\n"
         );
-        assert!(r(ReceiveCanceled::FinishedFirst).contains("finished before Cancel"));
+        assert_eq!(
+            r(ReceiveCanceled::FinishedFirst),
+            "Transfer 5: It finished before Cancel reached it; it is saved. Nothing was rejected.\n"
+        );
         assert!(r(ReceiveCanceled::NotListed).contains("was not rejected"));
         let send = Canceled::Send {
             message: "canceled file transfer 5".into(),

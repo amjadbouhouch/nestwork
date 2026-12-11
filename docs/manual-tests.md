@@ -1049,7 +1049,14 @@ Require approval off on `mac` (`nestwork files approval off`; the default). The 
   Do: the same with `nestwork files cancel <id>` (the transfer id from `nestwork files`).
   Expect: `Canceled transfer <id> and rejected its file (offer <n>); it was not saved.`
   Do: a small file that is saved before you can click (or a transfer id that just ended).
-  Expect: `<name> finished before Cancel reached it; it is saved.`; the file stays in Downloads.
+  Expect: `<name>: It finished before Cancel reached it; it is saved.`; the file stays in
+  Downloads.
+  Do: cancel a 2 GiB receive as above, and right after the click send the same file again from
+  `win2`. Expect: the first is canceled as above; the second waits under `WAITING FOR YOU` with
+  `Like a file you canceled` (not saved on its own); **Accept** saves it by hand.
+  Expect after each cancel: no `~/.nestwork/files-canceled.toml` is left once the file was
+  rejected (a failed reject and the engine restart after it are covered by
+  `crates/nest-core/tests/receive.rs`).
   Compare: **Cancel** on `win2` (the sender) while `mac` fetches: `Canceled. mac may still get
   it`, and the file still arrives on `mac`. Delete the files after.
 - [ ] **19.57 Not enough free space.**

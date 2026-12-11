@@ -50,7 +50,10 @@
 //! that is offered or moving (`RayAdmin::cancel_transfer` checks again),
 //! or (F-3) a receive it lists as moving: the engine stops it and rejects
 //! its offer (`nest_core::ray::receive::cancel_file`; without an engine,
-//! the app does). Cancel on a queued offer (F-3) is `main_reject_file`.
+//! the app does). Cancel on a queued offer (F-3) is `main_reject_file`
+//! (`files::decision_for` makes it a Cancel): the engine marks the offer
+//! never to be saved on its own, then rejects it
+//! (`nest_core::ray::receive::cancel_queued`).
 //! "Show in folder" takes a received file's number from the engine's view;
 //! the file is checked (`files::reveal_target`: a regular file directly in
 //! Downloads) and selected in Finder / File Explorer, never opened or run.
@@ -70,10 +73,11 @@ use std::time::{Duration, Instant};
 use nest_core::Paths;
 use nest_core::ray::RayClient;
 use nest_core::ray::model::Overview;
-use nest_core::ray::receive::{ReceiveView, cancel_file, set_require_approval};
+use nest_core::ray::receive::{ReceiveView, cancel_file, cancel_queued, set_require_approval};
 use nest_core::ray::transfer::{Accepted, downloads_dir};
 use nest_ui::view::main_window::files::{
-    Decision, FileActions, cancel_target, drop_point, reveal_target, transfer_floor, waiting_target,
+    Decision, FileActions, cancel_target, decision_for, drop_point, reveal_target, transfer_floor,
+    waiting_target,
 };
 use nest_ui::view::main_window::rename::{self, RenamePreview, RenameView, Renames};
 use nest_ui::view::main_window::{
@@ -632,18 +636,10 @@ fn decide<R: Runtime>(
     what: Decision,
 ) -> Result<(), String> {
     check_window(window.label())?;
-    let (name, queued) = {
+    let (name, what) = {
         let inner = lock(&state.inner);
-        let queued = inner
-            .receive
-            .as_ref()
-            .is_some_and(|r| !r.require_approval && r.is_queued(id));
-        (waiting_target(&inner.reading, id)?, queued)
-    };
-    // F-3: Reject on a queued offer is its Cancel.
-    let what = match what {
-        Decision::Reject if queued => Decision::Cancel,
-        other => other,
+        let what = decision_for(what, inner.receive.as_ref(), id);
+        (waiting_target(&inner.reading, id)?, what)
     };
     let folder = match what {
         Decision::Accept => Some(downloads_dir().ok_or_else(|| {
@@ -676,6 +672,16 @@ fn decide<R: Runtime>(
                 if let Some(mw) = handle.try_state::<MainWindow>() {
                     let shown = folder.display().to_string();
                     lock(&mw.files).accept_finished(id, &name, &shown, result, followed);
+                }
+            }
+            // F-3: through the engine, which marks it first.
+            None if what == Decision::Cancel => {
+                let paths = Paths::from_env().ok();
+                let result = cancel_queued(paths.as_ref(), &admin, id)
+                    .await
+                    .map_err(|e| e.to_string());
+                if let Some(mw) = handle.try_state::<MainWindow>() {
+                    lock(&mw.files).offer_cancel_finished(id, &name, result);
                 }
             }
             None => {

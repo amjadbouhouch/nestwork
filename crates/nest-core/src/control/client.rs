@@ -421,7 +421,18 @@ impl ControlClient {
     /// timeout of
     /// [`CANCEL_REPLY_TIMEOUT`](crate::ray::receive::CANCEL_REPLY_TIMEOUT).
     pub async fn files_cancel(&self, id: u64) -> Result<Option<ReceiveCanceled>> {
-        match self.exchange(&ControlRequest::FilesCancel { id }).await? {
+        self.canceled(ControlRequest::FilesCancel { id }).await
+    }
+
+    /// Reject the waiting offer `id` through the engine (F-3, a queued
+    /// offer's Cancel), which first marks it never to be accepted on its
+    /// own. `Ok(None)`: as [`ControlClient::files_cancel`].
+    pub async fn files_cancel_offer(&self, id: u64) -> Result<Option<ReceiveCanceled>> {
+        self.canceled(ControlRequest::FilesCancelOffer { id }).await
+    }
+
+    async fn canceled(&self, req: ControlRequest) -> Result<Option<ReceiveCanceled>> {
+        match self.exchange(&req).await? {
             ControlResponse::Canceled(c) => Ok(Some(c.cleaned())),
             ControlResponse::Error(e) if e.code == ControlErrorCode::Unsupported => Ok(None),
             ControlResponse::Error(e) => Err(e.into_nest()),

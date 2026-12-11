@@ -1273,3 +1273,161 @@ fn cancel_outcomes_cross_the_socket_and_unknown_ones_stay_unknown() {
         }
     );
 }
+
+/// Review F-3 r1 #3: an offer held because it looks like a canceled
+/// receive waits under Waiting for you with a reason, not a blank row.
+#[test]
+fn an_offer_held_like_a_canceled_one_says_why() {
+    let mut s = state();
+    let _ticket = s.hold(
+        &receive_of(70, 7, 5, TransferState::Transferring),
+        BTreeSet::new(),
+    );
+    let q = queues(vec![returned(9, 7, 5)], Vec::new());
+    assert!(plan(&mut s, &q).accept.is_empty());
+    assert_eq!(s.view(0).note(9), Some(LIKE_CANCELED));
+    assert!(!s.view(0).is_queued(9));
+    // The cancel saw it too: the reason stays; a reason it had is kept.
+    s.note_offer(9, "Not enough free space".into());
+    s.like_canceled(&[9]);
+    assert_eq!(s.view(0).note(9), Some("Not enough free space"));
+}
+
+/// Review F-3 r1 #1: the hold lasts HOLD_FOR after the offer was found, so
+/// an offer like it that shows later (the real one, if a look-alike was
+/// taken) is not saved on its own either.
+#[test]
+fn the_hold_lasts_after_the_offer_was_found() {
+    let mut s = state();
+    let ticket = s.hold(
+        &receive_of(70, 7, 5, TransferState::Transferring),
+        BTreeSet::new(),
+    );
+    s.release(ticket, Some(7), NOW);
+    let q = queues(vec![returned(8, 7, 5)], Vec::new());
+    assert!(plan(&mut s, &q).accept.is_empty());
+    assert_eq!(s.view(0).note(8), Some(LIKE_CANCELED));
+    // A new run of the same check after HOLD_FOR: a fresh look-alike is.
+    let q = queues(vec![returned(11, 7, 5)], Vec::new());
+    let later = NOW + HOLD_FOR.as_secs();
+    let p = s.plan(&q, Rayfish::Active, plenty(), FREE_SPACE_MARGIN, 2, later);
+    assert_eq!(ids(&p), [11]);
+}
+
+/// Review F-3 r1 #4: Cancel on a queued offer marks it before the reject;
+/// a slot that frees then does not start it. One the engine already
+/// started accepting is refused (it is a receive by then).
+#[test]
+fn a_canceled_queued_offer_is_not_started_by_a_freed_slot() {
+    let mut s = state();
+    let busy = vec![
+        receive_of(70, 7, 5, TransferState::Transferring),
+        receive_of(71, 8, 5, TransferState::Transferring),
+    ];
+    let q = queues(vec![offer(3, 1)], busy);
+    assert!(plan(&mut s, &q).accept.is_empty());
+    assert!(s.view(0).is_queued(3));
+    assert!(s.cancel_offer(3));
+    assert!(!s.view(0).is_queued(3));
+    // The receives ended: the slots are free.
+    let q = queues(vec![offer(3, 1)], Vec::new());
+    assert!(plan(&mut s, &q).accept.is_empty());
+    // An offer whose accept runs cannot be canceled as an offer.
+    let q = queues(vec![offer(4, 1)], Vec::new());
+    assert_eq!(ids(&plan(&mut s, &q)), [4]);
+    assert!(!s.cancel_offer(4));
+}
+
+fn canceled_entry(id: Option<u64>, n: u64, size: u64, at: u64) -> CanceledOffer {
+    CanceledOffer {
+        id,
+        peer: peer().id,
+        name: format!("f{n}.bin"),
+        size,
+        at,
+    }
+}
+
+/// Review F-3 r1 #2: offers on the list of canceled offers (from an
+/// earlier run) are never accepted on their own: the offer itself (same id,
+/// sender, name, size) waits with a reason; an entry whose offer was not
+/// seen again holds offers like it for HOLD_FOR; an id that now names
+/// another file holds nothing.
+#[test]
+fn listed_canceled_offers_are_never_accepted_on_their_own() {
+    let mut s = state();
+    s.set_canceled(
+        vec![
+            canceled_entry(Some(7), 7, 5, NOW),
+            canceled_entry(None, 9, 3, NOW),
+            canceled_entry(Some(4), 99, 1, NOW),
+        ],
+        NOW,
+    );
+    let q = queues(
+        vec![
+            returned(7, 7, 5),
+            returned(12, 9, 3),
+            offer(4, 1),
+            returned(13, 7, 6),
+        ],
+        Vec::new(),
+    );
+    let p = s.plan(&q, Rayfish::Active, plenty(), FREE_SPACE_MARGIN, 4, NOW);
+    assert_eq!(
+        ids(&p),
+        [4, 13],
+        "another file under a listed id is not held"
+    );
+    let v = s.view(0);
+    assert_eq!(v.note(7), Some(NOT_REJECTED_YET));
+    assert_eq!(v.note(12), Some(LIKE_CANCELED));
+    // An entry without an id ends after HOLD_FOR.
+    let mut s = state();
+    let later = NOW + HOLD_FOR.as_secs();
+    s.set_canceled(vec![canceled_entry(None, 9, 3, NOW)], later);
+    let q = queues(vec![returned(12, 9, 3)], Vec::new());
+    let p = s.plan(&q, Rayfish::Active, plenty(), FREE_SPACE_MARGIN, 2, later);
+    assert_eq!(ids(&p), [12]);
+}
+
+/// Review F-3 r1 #2: `files-canceled.toml` is a private file in the home,
+/// keeps the newest MAX_CANCELED_KEPT entries, and is removed when empty.
+#[test]
+fn the_list_of_canceled_offers_is_private_bounded_and_removed_when_empty() {
+    let (_tmp, paths) = home();
+    assert!(read_canceled(&paths).unwrap().is_empty(), "missing: empty");
+    change_canceled(&paths, |list| {
+        for n in 0..(MAX_CANCELED_KEPT as u64 + 10) {
+            list.push(canceled_entry(Some(n), n, 1, NOW));
+        }
+    })
+    .unwrap();
+    let list = read_canceled(&paths).unwrap();
+    assert_eq!(list.len(), MAX_CANCELED_KEPT);
+    assert_eq!(list[0].id, Some(10), "the oldest went");
+    // Private like the other Nestwork state.
+    private_fs::read_private_file(&paths.files_canceled(), 1 << 20).unwrap();
+    change_canceled(&paths, Vec::clear).unwrap();
+    assert!(!paths.files_canceled().exists());
+    // Not valid: refused, and a change starts it again.
+    std::fs::write(paths.files_canceled(), "offers = 3").unwrap();
+    assert!(read_canceled(&paths).is_err());
+    std::fs::remove_file(paths.files_canceled()).unwrap();
+    change_canceled(&paths, |l| l.push(canceled_entry(Some(1), 1, 1, NOW))).unwrap();
+    assert_eq!(read_canceled(&paths).unwrap().len(), 1);
+}
+
+/// A link in place of the list is refused.
+#[test]
+fn a_symlinked_list_of_canceled_offers_is_refused() {
+    let (tmp, paths) = home();
+    change_canceled(&paths, |l| l.push(canceled_entry(Some(1), 1, 1, NOW))).unwrap();
+    let target = tmp.path().join("elsewhere.toml");
+    std::fs::copy(paths.files_canceled(), &target).unwrap();
+    std::fs::remove_file(paths.files_canceled()).unwrap();
+    if !symlink_file(&target, &paths.files_canceled()) {
+        return;
+    }
+    assert!(read_canceled(&paths).is_err());
+}

@@ -1278,6 +1278,15 @@ impl Engine {
                     ));
                 }
             },
+            ControlRequest::FilesCancelOffer { id } => match self.files_cancel_offer(id).await {
+                Some(done) => done.map(ControlResponse::Canceled),
+                None => {
+                    return ControlResponse::Error(ControlError::new(
+                        ControlErrorCode::Unsupported,
+                        "this engine does not accept files on its own",
+                    ));
+                }
+            },
             ControlRequest::Unknown => {
                 return ControlResponse::Error(ControlError::new(
                     ControlErrorCode::Unsupported,
@@ -1439,6 +1448,16 @@ impl Engine {
     pub async fn files_cancel(&self, id: u64) -> Option<Result<receive::ReceiveCanceled>> {
         let r = self.inner.receiver.as_ref()?;
         let done = r.cancel(id).await;
+        self.update_view().await;
+        Some(done)
+    }
+
+    /// Reject the waiting offer `id` (F-3, a queued offer's Cancel,
+    /// [`receive::cancel_offer`]): auto-accept never saves it on its own,
+    /// from before the reject. None without auto-accept.
+    pub async fn files_cancel_offer(&self, id: u64) -> Option<Result<receive::ReceiveCanceled>> {
+        let r = self.inner.receiver.as_ref()?;
+        let done = r.cancel_offer(id).await;
         self.update_view().await;
         Some(done)
     }
