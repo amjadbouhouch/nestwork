@@ -3254,7 +3254,7 @@ dependencies = [
 
 [[package]]
 name = "nest-app"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "arboard",
  "nest-core",
@@ -3273,7 +3273,7 @@ dependencies = [
 
 [[package]]
 name = "nest-cli"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "nest-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -3317,7 +3317,7 @@ dependencies = [
 
 [[package]]
 name = "nest-testkit"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "ed25519-dalek",
  "nest-core",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "nest-ui"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "nest-core",
  "nest-testkit",
