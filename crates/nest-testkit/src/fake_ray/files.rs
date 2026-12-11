@@ -427,7 +427,7 @@ impl FakeFiles {
                     short_hex(file.from_seed)
                 )))
             }
-            // rf:src/daemon/file_service.rs:1706-1736: a receive whose task
+            // rf:src/daemon/file_service.rs:1706-1732: a receive whose task
             // still runs, by that id, first (F-3: the cancel is answered at
             // once; the receive stays listed moving until its task ends
             // [`FakeFiles::return_delay`] later, then fails with "receive
