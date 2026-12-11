@@ -295,6 +295,7 @@ fn help_touches_nothing() {
         &["files", "--help"],
         &["files", "accept", "--help"],
         &["files", "approval", "--help"],
+        &["files", "cancel", "--help"],
     ] {
         let out = env.run(ray.socket(), args);
         assert_eq!(out.status.code(), Some(0), "{args:?}");
@@ -363,4 +364,65 @@ fn a_corrupt_settings_file_is_reported() {
     assert!(text.contains("Require approval: off."), "{text}");
     assert!(text.contains("Settings: "), "{text}");
     assert!(text.contains("approval off"), "{text}");
+}
+
+/// F-3: `files cancel <id>` with no engine running stops a receive and
+/// rejects its offer, cancels a send as before (saying a moving one may
+/// still arrive), and refuses an id nothing is moving under.
+#[test]
+fn cancel_stops_a_receive_and_rejects_its_offer() {
+    use nest_core::ray::RayClient;
+    use nest_core::ray::mutate::{RayAdmin, SocketOwner};
+    use std::time::Duration;
+
+    let ray = fake();
+    ray.set_accept_delay(Duration::from_secs(60));
+    let env = Env::new();
+    let offer = ray.add_incoming_file(2, "movie.mkv", 50);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let admin =
+        RayAdmin::new(RayClient::new(ray.socket())).with_socket_owner(SocketOwner::CurrentUser);
+    let downloads = env.user().join("Downloads");
+    rt.block_on(admin.accept_file_waiting(offer, &downloads, Duration::from_millis(200)))
+        .unwrap();
+    let id = rt
+        .block_on(admin.client().list_files(None))
+        .unwrap()
+        .transfers
+        .iter()
+        .find(|t| !t.outgoing)
+        .unwrap()
+        .id;
+    let out = env.run(ray.socket(), &["files", "cancel", &id.to_string()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "Canceled transfer {id} and rejected its file (offer {offer}); it was not saved.\n"
+        )
+    );
+    assert!(ray.incoming_files().is_empty());
+    assert_eq!(ray.file_cancels(), [id]);
+
+    let send = ray.add_outgoing_transfer(2, "out.bin", 10, 5, "transferring");
+    let out = env.run(ray.socket(), &["files", "cancel", &send.to_string()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).starts_with(&format!("Canceled transfer {send}. Rayfish: canceled")),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("may still get it"),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = env.run(ray.socket(), &["files", "cancel", "99"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("no file with id 99 is being sent or received"),
+        "{}",
+        stderr(&out)
+    );
 }

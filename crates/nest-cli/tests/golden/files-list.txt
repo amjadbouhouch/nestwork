@@ -12,5 +12,6 @@ Transfers:
 ID    WAY  MACHINE  PROGRESS    STATE    FILE
 1003  to   laptop   0 B / 12 B  offered  notes.txt
 1005  to   desktop  0 B / 4 B   offered  live.txt
+Stop one with `nestwork files cancel <id>` (a file being received is also rejected; a file this machine sends may still arrive once it is moving).
 
 Require approval: off. The Nestwork engine is not running, so files wait until you accept them.

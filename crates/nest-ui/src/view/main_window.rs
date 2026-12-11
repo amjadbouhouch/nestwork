@@ -380,7 +380,7 @@ impl MainView {
             groups: Vec::new(),
             add: add_view(input, overview),
             files: files.page(&input.files, folder, &input.engine, now),
-            files_waiting: input.files.waiting(),
+            files_waiting: files::waiting_count(&input.files, &input.engine),
             drop: files.drop_view(),
             sends: files.send_lines(),
         };

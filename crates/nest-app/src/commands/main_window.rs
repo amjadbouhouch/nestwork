@@ -47,7 +47,13 @@
 //! (`MainPush::Dropped`, in CSS pixels) and sends it to the device under
 //! the point or the device shown, or keeps it with a "Send to" choice.
 //! Cancel takes a transfer id the last reading lists as a send from here
-//! that is offered or moving (`RayAdmin::cancel_transfer` checks again).
+//! that is offered or moving (`RayAdmin::cancel_transfer` checks again),
+//! or (F-3) a receive it lists as moving: the engine stops it and rejects
+//! its offer (`nest_core::ray::receive::cancel_file`; without an engine,
+//! the app does). Cancel on a queued offer (F-3) is `main_reject_file`
+//! (`files::decision_for` makes it a Cancel): the engine marks the offer
+//! never to be saved on its own, then rejects it
+//! (`nest_core::ray::receive::cancel_queued`).
 //! "Show in folder" takes a received file's number from the engine's view;
 //! the file is checked (`files::reveal_target`: a regular file directly in
 //! Downloads) and selected in Finder / File Explorer, never opened or run.
@@ -67,10 +73,11 @@ use std::time::{Duration, Instant};
 use nest_core::Paths;
 use nest_core::ray::RayClient;
 use nest_core::ray::model::Overview;
-use nest_core::ray::receive::{ReceiveView, set_require_approval};
+use nest_core::ray::receive::{ReceiveView, cancel_file, cancel_queued, set_require_approval};
 use nest_core::ray::transfer::{Accepted, downloads_dir};
 use nest_ui::view::main_window::files::{
-    Decision, FileActions, cancel_target, drop_point, reveal_target, transfer_floor, waiting_target,
+    Decision, FileActions, cancel_target, decision_for, drop_point, reveal_target, transfer_floor,
+    waiting_target,
 };
 use nest_ui::view::main_window::rename::{self, RenamePreview, RenameView, Renames};
 use nest_ui::view::main_window::{
@@ -629,12 +636,16 @@ fn decide<R: Runtime>(
     what: Decision,
 ) -> Result<(), String> {
     check_window(window.label())?;
-    let name = waiting_target(&lock(&state.inner).reading, id)?;
+    let (name, what) = {
+        let inner = lock(&state.inner);
+        let what = decision_for(what, inner.receive.as_ref(), id);
+        (waiting_target(&inner.reading, id)?, what)
+    };
     let folder = match what {
         Decision::Accept => Some(downloads_dir().ok_or_else(|| {
             "Nestwork cannot find your home folder, so it cannot accept files.".to_owned()
         })?),
-        Decision::Reject => None,
+        Decision::Reject | Decision::Cancel => None,
     };
     let admin = app
         .try_state::<crate::tray::Shared<R>>()
@@ -663,6 +674,16 @@ fn decide<R: Runtime>(
                     lock(&mw.files).accept_finished(id, &name, &shown, result, followed);
                 }
             }
+            // F-3: through the engine, which marks it first.
+            None if what == Decision::Cancel => {
+                let paths = Paths::from_env().ok();
+                let result = cancel_queued(paths.as_ref(), &admin, id)
+                    .await
+                    .map_err(|e| e.to_string());
+                if let Some(mw) = handle.try_state::<MainWindow>() {
+                    lock(&mw.files).offer_cancel_finished(id, &name, result);
+                }
+            }
             None => {
                 let result = admin.reject_file(id).await.map_err(|e| e.to_string());
                 if let Some(mw) = handle.try_state::<MainWindow>() {
@@ -688,9 +709,10 @@ async fn follow(watch: nest_core::ray::transfer::AcceptWatch) -> bool {
         .unwrap_or(false)
 }
 
-/// Cancel the send `id` (a transfer id the last reading lists as a send from
-/// here, offered or moving) in the background; Rayfish stops it, or removes
-/// it from the queue. The outcome comes with the view.
+/// Cancel transfer `id` (the last reading lists it as a send from here,
+/// offered or moving, or (F-3) a receive that is moving) in the background:
+/// Rayfish stops a send or removes it from the queue; a receive is stopped
+/// and its offer rejected (decision F-3). The outcome comes with the view.
 #[tauri::command]
 pub fn main_cancel_transfer<R: Runtime>(
     app: AppHandle<R>,
@@ -699,7 +721,7 @@ pub fn main_cancel_transfer<R: Runtime>(
     id: u64,
 ) -> Result<(), String> {
     check_window(window.label())?;
-    cancel_target(&lock(&state.inner).reading, id)?;
+    let name = cancel_target(&lock(&state.inner).reading, id)?;
     let admin = app
         .try_state::<crate::tray::Shared<R>>()
         .map(|s| s.admin().clone())
@@ -708,9 +730,12 @@ pub fn main_cancel_transfer<R: Runtime>(
     crate::tray::refresh(&app);
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = admin.cancel_transfer(id).await.map_err(|e| e.to_string());
+        let paths = Paths::from_env().ok();
+        let result = cancel_file(paths.as_ref(), &admin, id)
+            .await
+            .map_err(|e| e.to_string());
         if let Some(mw) = handle.try_state::<MainWindow>() {
-            lock(&mw.files).cancel_finished(id, result);
+            lock(&mw.files).cancel_finished(id, &name, result);
         }
         crate::tray::refresh(&handle);
         crate::tray::files_changed(&handle);

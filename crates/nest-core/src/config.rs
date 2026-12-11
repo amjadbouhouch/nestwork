@@ -111,6 +111,12 @@ impl Paths {
         self.home.join("files.toml")
     }
 
+    /// Offers of receives the user canceled (F-3): the engine never saves
+    /// one on its own and rejects it again until Rayfish drops it. 0600.
+    pub fn files_canceled(&self) -> PathBuf {
+        self.home.join("files-canceled.toml")
+    }
+
     /// Runtime directory for sockets and the lock file. 0700.
     pub fn run_dir(&self) -> PathBuf {
         self.home.join("run")
@@ -162,6 +168,7 @@ impl Paths {
             self.known_peers(),
             self.clip_settings(),
             self.files_settings(),
+            self.files_canceled(),
             self.run_dir(),
             self.control_socket(),
             self.link_socket(),

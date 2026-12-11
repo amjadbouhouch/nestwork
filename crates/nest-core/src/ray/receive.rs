@@ -33,6 +33,23 @@
 //!   and is checked again each time); never an offer whose name
 //!   [`needs_ok`] (a type Windows' shell acts on, or bidirectional
 //!   controls: it waits with [`NEEDS_OK`]; orchestrator decision F-2).
+//!   An offer that passes every check but waits only for a free slot is
+//!   **queued** (F-3, [`ReceiveView::queued`]): no question to the user;
+//!   the window lists it under Transfers as `Queued` with one Cancel
+//!   (which rejects it), and it is saved when a slot frees.
+//! - **Cancel of a receive** ([`cancel_receive`], F-3, orchestrator
+//!   decision F-3; the rules are in [`cancel`]'s docs): Rayfish's
+//!   `CancelTransfer` on a receive stops the fetch and, when the receive
+//!   task ends, puts the offer back in its queue under the same offer id
+//!   (rf:src/daemon/file_service.rs:1700-1712, 320-354); Nestwork then
+//!   rejects that offer, so Cancel stops the file and drops it. From
+//!   before the cancel until [`HOLD_FOR`] after it, no offer like it
+//!   (sender, name, size) that was not waiting before is accepted on its
+//!   own ([`ReceiveState::hold`]); the offer found is never accepted on its
+//!   own, also when the reject fails (it then waits with the reason), and
+//!   is remembered across restarts ([`CanceledOffer`]) until Rayfish drops
+//!   it. The Cancel of a queued offer ([`cancel_offer`]) marks it the same
+//!   way before its reject.
 //! - **Marking** ([`mark_downloaded`]): every file Nestwork accepted, on its
 //!   own or by a click (`RayAdmin::accept_file`), is marked as downloaded
 //!   from the network once Rayfish says it is saved: macOS
@@ -65,12 +82,19 @@ use tokio_util::sync::CancellationToken;
 use super::model::{Overview, clean_message, clean_name, clean_text_max};
 use super::mutate::RayAdmin;
 use super::transfer::{
-    ACCEPT_WAIT, AcceptWatch, Accepted, FileQueues, MAX_SHOWN_NAME_CHARS, MAX_SHOWN_PATH_CHARS,
-    TransferState, downloads_dir,
+    ACCEPT_WAIT, AcceptWatch, Accepted, FileQueues, IncomingFile, MAX_SHOWN_NAME_CHARS,
+    MAX_SHOWN_PATH_CHARS, Transfer, TransferState, downloads_dir,
 };
 use crate::config::Paths;
 use crate::error::{NestError, Result};
 use crate::identity::private_fs;
+
+mod cancel;
+pub use cancel::{
+    CANCEL_REPLY_TIMEOUT, CancelWait, Canceled, CanceledOffer, LIKE_CANCELED, MAX_CANCELED_KEPT,
+    NOT_REJECTED_YET, ReceiveCanceled, cancel_file, cancel_offer, cancel_queued, cancel_receive,
+    change_canceled, not_rejected, read_canceled,
+};
 
 /// How often the file lists are read while Rayfish answers.
 pub const RECEIVE_EVERY: Duration = Duration::from_secs(3);
@@ -147,6 +171,21 @@ pub const MAX_REMEMBERED: usize = 4096;
 /// Longest saved path kept for "Show in folder" (bytes); a longer one is
 /// listed without it.
 pub const MAX_KEPT_PATH_BYTES: usize = 4096;
+
+/// How long a cancel of a receive waits for Rayfish to list its offer
+/// waiting again (F-3; Rayfish returns it as the receive task ends).
+pub const CANCEL_RETURN_WAIT: Duration = Duration::from_secs(10);
+
+/// How often that wait reads the lists.
+pub const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// How long the engine keeps holding offers like a canceled receive's
+/// when its offer was not seen again (F-3).
+pub const HOLD_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// What a cancel of a receive that finished first says (nothing was
+/// rejected).
+pub const FINISHED_FIRST: &str = "It finished before Cancel reached it; it is saved";
 
 /// Largest `files.toml` read.
 const MAX_SETTINGS_LEN: u64 = 4096;
@@ -540,6 +579,10 @@ pub struct ReceiveView {
     /// Received files, newest first.
     #[serde(default)]
     pub recent: Vec<ReceivedFile>,
+    /// F-3: offers the engine saves on its own as soon as a receive slot
+    /// is free (no question to the user), by id.
+    #[serde(default)]
+    pub queued: Vec<u64>,
 }
 
 impl ReceiveView {
@@ -557,6 +600,7 @@ impl ReceiveView {
         for n in &mut self.notes {
             n.reason = clean_message(&n.reason);
         }
+        self.queued.truncate(MAX_REMEMBERED);
         self.recent.truncate(MAX_RECENT);
         for r in &mut self.recent {
             r.name = clean_text_max(&r.name, MAX_SHOWN_NAME_CHARS);
@@ -567,6 +611,11 @@ impl ReceiveView {
             }
         }
         self
+    }
+
+    /// Whether offer `id` only waits for a free receive slot (F-3).
+    pub fn is_queued(&self, id: u64) -> bool {
+        self.queued.contains(&id)
     }
 
     /// The note of offer `id`.
@@ -662,14 +711,60 @@ impl<T: Ord + Clone> Remembered<T> {
     }
 }
 
+/// A receive being canceled here (F-3): until its offer is found again,
+/// no waiting offer like it (same sender, name and size) that was not
+/// waiting before the cancel is accepted on its own; each one seen is
+/// marked tried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Hold {
+    ticket: u64,
+    peer: String,
+    name: String,
+    size: u64,
+    before: BTreeSet<u64>,
+    /// Unix seconds after which it is dropped (set when the cancel ended
+    /// without finding the offer; None while the cancel runs).
+    until: Option<u64>,
+}
+
+impl Hold {
+    fn covers(&self, f: &IncomingFile) -> bool {
+        offer_like(f, &self.peer, &self.name, self.size, &self.before)
+    }
+}
+
+/// Whether the waiting offer `f` is like a receive from `peer` (Rayfish's
+/// short id) of `name` (as listed, cleaned) and `size`, and was not
+/// waiting before (`before`). Rayfish lists a receive under its offer's
+/// sender, name and size (rf:src/daemon/file_service/receive.rs:244-248)
+/// and returns the offer itself, same id, when the receive stops
+/// (rf:src/daemon/file_service.rs:330-354).
+fn offer_like(f: &IncomingFile, peer: &str, name: &str, size: u64, before: &BTreeSet<u64>) -> bool {
+    f.from.id == peer && f.name == name && f.size == size && !before.contains(&f.id)
+}
+
 /// The receiving's state for one engine run.
 #[derive(Debug, Default)]
 pub struct ReceiveState {
-    /// Offer ids an accept was started for (each once per run).
+    /// Offer ids an accept was started for (each once per run), and the
+    /// offers of receives canceled here (F-3).
     tried: Remembered<u64>,
     /// Accepts running now.
     running: BTreeSet<u64>,
     notes: BTreeMap<u64, String>,
+    /// F-3: offers the last check would accept but for a free slot.
+    queued: BTreeSet<u64>,
+    /// F-3: receives being canceled.
+    holds: Vec<Hold>,
+    /// F-3: offers of receives canceled here (their accept's error is not
+    /// shown as a note).
+    canceled: Remembered<u64>,
+    next_hold: u64,
+    /// F-3: `files-canceled.toml` as the last check read it (entries
+    /// without an id past [`HOLD_FOR`] left out).
+    canceled_list: Vec<CanceledOffer>,
+    /// F-3: that file could not be read (logged once).
+    canceled_unreadable: bool,
     /// Receives followed to their end (marking).
     watches: VecDeque<Watch>,
     /// Transfer ids a watch took.
@@ -721,9 +816,114 @@ impl ReceiveState {
     pub fn wants_to_accept(&self, q: &FileQueues) -> bool {
         self.folder.is_some()
             && !self.require_approval()
-            && q.waiting.iter().any(|f| {
-                !f.needs_ok && !self.tried.contains(&f.id) && !self.running.contains(&f.id)
-            })
+            && q.waiting.iter().any(|f| self.eligible(f))
+    }
+
+    /// An offer a check may accept on its own: not one whose name needs an
+    /// OK, not tried, not being accepted, not held by a cancel nor on the
+    /// list of canceled offers (F-3).
+    fn eligible(&self, f: &IncomingFile) -> bool {
+        !f.needs_ok
+            && !self.tried.contains(&f.id)
+            && !self.running.contains(&f.id)
+            && self.like_canceled_why(f).is_none()
+    }
+
+    /// F-3: why the waiting offer `f` is never accepted on its own as a
+    /// canceled one, if so.
+    fn like_canceled_why(&self, f: &IncomingFile) -> Option<&'static str> {
+        if self.canceled_list.iter().any(|e| e.is(f)) {
+            Some(NOT_REJECTED_YET)
+        } else if self.holds.iter().any(|h| h.covers(f))
+            || self.canceled_list.iter().any(|e| e.resembles(f))
+        {
+            Some(LIKE_CANCELED)
+        } else {
+            None
+        }
+    }
+
+    /// F-3: a cancel of the receive `t` starts; `before`: the offer ids
+    /// waiting before it. Returns the ticket [`ReceiveState::release`]
+    /// takes.
+    pub fn hold(&mut self, t: &Transfer, before: BTreeSet<u64>) -> u64 {
+        self.next_hold += 1;
+        self.holds.push(Hold {
+            ticket: self.next_hold,
+            peer: t.peer.id.clone(),
+            name: t.name.clone(),
+            size: t.size,
+            before,
+            until: None,
+        });
+        self.next_hold
+    }
+
+    /// F-3: the cancel `ticket` ended at unix time `now`; the hold stays
+    /// [`HOLD_FOR`] more (an offer like it that shows late is not accepted
+    /// on its own either). `offer`: its offer, found waiting again: never
+    /// accepted on its own from now on (also when the reject fails).
+    pub fn release(&mut self, ticket: u64, offer: Option<u64>, now: u64) {
+        if let Some(id) = offer {
+            self.mark_canceled(id);
+        }
+        for h in self.holds.iter_mut().filter(|h| h.ticket == ticket) {
+            h.until = Some(now.saturating_add(HOLD_FOR.as_secs()));
+        }
+    }
+
+    fn mark_canceled(&mut self, id: u64) {
+        self.tried.insert(id);
+        self.canceled.insert(id);
+        self.queued.remove(&id);
+    }
+
+    /// F-3: the waiting offers `ids` are like a receive being canceled:
+    /// never accepted on its own; each waits with [`LIKE_CANCELED`]
+    /// (unless it has a reason already).
+    pub fn like_canceled(&mut self, ids: &[u64]) {
+        for id in ids {
+            self.tried.insert(*id);
+            self.notes
+                .entry(*id)
+                .or_insert_with(|| LIKE_CANCELED.to_owned());
+        }
+    }
+
+    /// F-3: the queued offer `id` is canceled (its reject follows): never
+    /// accepted on its own from now on. False: an accept of it already
+    /// runs (it is then a receive).
+    pub fn cancel_offer(&mut self, id: u64) -> bool {
+        if self.running.contains(&id) {
+            return false;
+        }
+        self.mark_canceled(id);
+        true
+    }
+
+    /// F-3: the list of canceled offers as read at unix time `now`.
+    pub fn set_canceled(&mut self, mut list: Vec<CanceledOffer>, now: u64) {
+        list.retain(|e| e.current(now));
+        self.canceled_list = list;
+    }
+
+    /// F-3: whether that list could not be read; true when it just became
+    /// so (log it then only).
+    pub fn canceled_unreadable(&mut self, unreadable: bool) -> bool {
+        let was = std::mem::replace(&mut self.canceled_unreadable, unreadable);
+        unreadable && !was
+    }
+
+    /// F-3: the cancel `ticket` ended with nothing to hold (the receive
+    /// finished first).
+    pub fn unhold(&mut self, ticket: u64) {
+        self.holds.retain(|h| h.ticket != ticket);
+    }
+
+    /// F-3: why offer `id` still waits (a canceled receive whose reject
+    /// failed).
+    pub fn note_offer(&mut self, id: u64, reason: String) {
+        self.notes.insert(id, reason);
     }
 
     /// Rayfish answered nothing: returns true the first time in a row (log
@@ -769,6 +969,21 @@ impl ReceiveState {
         self.notes.retain(|id, _| q.waiting_file(*id).is_some());
         plan.lost = self.follow(q, now, &mut plan.mark);
         self.paused = None;
+        self.queued.clear();
+        // F-3: an offer like a receive being canceled, or on the list of
+        // canceled offers, is never accepted on its own (whatever the
+        // setting) and waits with the reason; holds that outlived their
+        // cancel end.
+        self.holds.retain(|h| h.until.is_none_or(|t| now < t));
+        for f in &q.waiting {
+            if let Some(why) = self.like_canceled_why(f) {
+                self.tried.insert(f.id);
+                if why == NOT_REJECTED_YET {
+                    self.canceled.insert(f.id);
+                }
+                self.notes.entry(f.id).or_insert_with(|| why.to_owned());
+            }
+        }
         let Some(folder) = self.folder.clone() else {
             self.paused = Some("Nestwork cannot find your home folder for Downloads".into());
             return plan;
@@ -804,7 +1019,7 @@ impl ReceiveState {
             Some(Ok(n)) => Some(n.saturating_sub(self.in_flight(q))),
             Some(Err(why)) => {
                 for f in &q.waiting {
-                    if !f.needs_ok && !self.tried.contains(&f.id) && !self.running.contains(&f.id) {
+                    if self.eligible(f) {
                         self.notes.insert(
                             f.id,
                             format!("Nestwork cannot read the free space in Downloads: {why}"),
@@ -826,15 +1041,12 @@ impl ReceiveState {
         let mut waiting: Vec<_> = q.waiting.iter().collect();
         waiting.sort_by_key(|f| f.id);
         for f in waiting {
-            if f.needs_ok || self.tried.contains(&f.id) || self.running.contains(&f.id) {
+            if !self.eligible(f) {
                 continue;
             }
             let sent = self.per_sender.get(&f.from.id).map_or(0, VecDeque::len);
             if sent >= MAX_PER_SENDER_HOUR {
                 self.notes.insert(f.id, too_many_from(f.from.label()));
-                continue;
-            }
-            if slots == 0 {
                 continue;
             }
             if let Some(left) = free_left {
@@ -844,9 +1056,16 @@ impl ReceiveState {
                     self.notes.insert(f.id, NOT_ENOUGH_SPACE.to_owned());
                     continue;
                 }
-                free_left = Some(left - need);
+                if slots > 0 {
+                    free_left = Some(left - need);
+                }
             }
             self.notes.remove(&f.id);
+            if slots == 0 {
+                // F-3: it only waits for a slot: queued, not a question.
+                self.queued.insert(f.id);
+                continue;
+            }
             self.tried.insert(f.id);
             self.running.insert(f.id);
             slots -= 1;
@@ -984,10 +1203,12 @@ impl ReceiveState {
             Ok(_) => self.accept_ended(job.id, false, now),
             Err(why) => {
                 self.watches.retain(|w| w.offer != Some(job.id));
-                self.notes.insert(
-                    job.id,
-                    format!("Nestwork could not accept it: {}", clean_message(&why)),
-                );
+                if !self.canceled.contains(&job.id) {
+                    self.notes.insert(
+                        job.id,
+                        format!("Nestwork could not accept it: {}", clean_message(&why)),
+                    );
+                }
             }
         }
     }
@@ -1040,6 +1261,7 @@ impl ReceiveState {
                     reason: reason.clone(),
                 })
                 .collect(),
+            queued: self.queued.iter().copied().collect(),
             recent: self
                 .recent
                 .iter()
@@ -1091,6 +1313,9 @@ pub struct ReceiveOptions {
     pub max_accepts: usize,
     /// How long one accept waits for Rayfish to say the file is saved.
     pub accept_wait: Duration,
+    /// F-3: how often a cancel of a receive reads the lists for its offer
+    /// ([`CANCEL_POLL`]; tests slow it to widen the moment it waits).
+    pub cancel_poll: Duration,
 }
 
 impl ReceiveOptions {
@@ -1103,6 +1328,7 @@ impl ReceiveOptions {
             margin: FREE_SPACE_MARGIN,
             max_accepts: MAX_AUTO_ACCEPTS,
             accept_wait: ACCEPT_WAIT,
+            cancel_poll: CANCEL_POLL,
         }
     }
 }
@@ -1149,6 +1375,22 @@ impl Receiver {
     /// Check again now (the setting changed).
     pub fn wake(&self) {
         self.wake.notify_one();
+    }
+
+    /// Stop the receive `id` and reject its offer, holding it from
+    /// auto-accept meanwhile (F-3, [`cancel_receive`]).
+    pub async fn cancel(&self, id: u64) -> Result<ReceiveCanceled> {
+        let wait = CancelWait {
+            wait: CANCEL_RETURN_WAIT,
+            poll: self.opts.cancel_poll,
+        };
+        cancel_receive(Some(&self.paths), &self.opts.admin, id, Some(self), wait).await
+    }
+
+    /// Reject the queued offer `id`, marked never to be accepted on its own
+    /// first (F-3, [`cancel_offer`]).
+    pub async fn cancel_offer(&self, id: u64) -> Result<ReceiveCanceled> {
+        cancel_offer(Some(&self.paths), &self.opts.admin, id, Some(self)).await
     }
 
     /// Follow a receive an app or CLI accept left running, to mark it when
@@ -1201,6 +1443,7 @@ async fn check<H: ReceiveHost>(
         receiver.state().set_settings(reading);
     }
     let overview = host.overview();
+    let listed_at = unix_now();
     let q = match opts.admin.client().list_files(overview.as_deref()).await {
         Ok(q) => q,
         Err(e) => {
@@ -1213,6 +1456,8 @@ async fn check<H: ReceiveHost>(
             return opts.every_down;
         }
     };
+    // F-3: canceled offers (also from before a restart) first.
+    cancel::check_canceled(receiver, &q, listed_at).await;
     let (wants, folder) = {
         let s = receiver.state();
         (s.wants_to_accept(&q), s.folder.clone())

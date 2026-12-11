@@ -710,8 +710,10 @@ fn the_view_crossing_the_socket_is_cleaned_again() {
             fresh: false,
             unmarked: true,
         }],
+        queued: (0..MAX_REMEMBERED as u64 + 5).collect(),
     }
     .cleaned();
+    assert_eq!(v.queued.len(), MAX_REMEMBERED, "capped");
     assert_eq!(v.settings_error.as_deref(), Some("bad?file"));
     assert_eq!(v.folder, "/d?");
     assert_eq!(v.notes[0].reason, "x?");
@@ -1036,4 +1038,396 @@ fn free_space_is_read_for_a_missing_folder_from_its_parent() {
     let dir = tempfile::tempdir().unwrap();
     let n = free_bytes(&dir.path().join("Downloads").join("deeper")).unwrap();
     assert!(n > 0);
+}
+
+// ---------------------------------------------------------------------------
+// F-3: queued offers, holds of canceled receives
+
+#[test]
+fn an_offer_waiting_only_for_a_slot_is_queued_not_a_question() {
+    let mut s = state();
+    let q = queues(vec![offer(1, 1), offer(2, 1), offer(3, 1)], Vec::new());
+    assert_eq!(ids(&plan(&mut s, &q)), [1, 2]);
+    let v = s.view(0);
+    assert_eq!(v.queued, [3]);
+    assert!(v.is_queued(3) && !v.is_queued(1));
+    assert_eq!(v.note(3), None, "no reason: it is not waiting for the user");
+    // A slot frees: it is saved with no click, and no longer queued.
+    s.accept_finished(&job(1), saved(folder().join("f1.bin"), Some(true)), 5);
+    let q = queues(vec![offer(2, 1), offer(3, 1)], Vec::new());
+    assert_eq!(ids(&plan(&mut s, &q)), [3]);
+    assert!(s.view(0).queued.is_empty());
+}
+
+#[test]
+fn receives_moving_in_rayfish_queue_the_rest() {
+    let mut s = state();
+    let moving = [
+        incoming(50, TransferState::Transferring, None),
+        incoming(51, TransferState::Transferring, None),
+    ];
+    let q = queues(vec![offer(1, 1)], moving.to_vec());
+    assert!(plan(&mut s, &q).accept.is_empty());
+    assert_eq!(s.view(0).queued, [1]);
+}
+
+#[test]
+fn offers_waiting_for_another_reason_are_not_queued() {
+    let full = || {
+        vec![
+            incoming(50, TransferState::Transferring, None),
+            incoming(51, TransferState::Transferring, None),
+        ]
+    };
+    // Approval on: a question, as before.
+    let mut s = state();
+    s.set_settings(SettingsReading::Read(FilesSettings {
+        require_approval: true,
+    }));
+    plan(&mut s, &queues(vec![offer(1, 1)], full()));
+    assert!(s.view(0).queued.is_empty());
+    // Needs your OK.
+    let mut s = state();
+    let mut risky = offer(1, 1);
+    risky.needs_ok = true;
+    plan(&mut s, &queues(vec![risky], full()));
+    assert!(s.view(0).queued.is_empty());
+    assert_eq!(s.view(0).note(1), Some(NEEDS_OK));
+    // Not enough space, even with no slot free.
+    let mut s = state();
+    let q = queues(vec![offer(1, 3 * GIB)], full());
+    s.plan(
+        &q,
+        Rayfish::Active,
+        Some(Ok(4 * GIB)),
+        FREE_SPACE_MARGIN,
+        2,
+        NOW,
+    );
+    assert!(s.view(0).queued.is_empty());
+    assert_eq!(s.view(0).note(1), Some(NOT_ENOUGH_SPACE));
+    // Standby (and an unreadable status).
+    for rayfish in [Rayfish::Standby, Rayfish::Unknown] {
+        let mut s = state();
+        s.plan(&queues(vec![offer(1, 1)], full()), rayfish, None, 0, 2, NOW);
+        assert!(s.view(0).queued.is_empty());
+    }
+    // Too many from a sender this hour.
+    let mut s = state();
+    for n in 0..MAX_PER_SENDER_HOUR as u64 {
+        let p = plan(&mut s, &queues(vec![offer(1000 + n, 1)], Vec::new()));
+        s.accept_finished(&p.accept[0], saved(folder().join("x"), None), NOW);
+    }
+    plan(&mut s, &queues(vec![offer(1, 1)], full()));
+    assert!(s.view(0).queued.is_empty());
+    assert!(s.view(0).note(1).is_some_and(|n| n.starts_with("Too many")));
+}
+
+#[test]
+fn a_queued_offer_already_queued_does_not_count_its_space_twice() {
+    let mut s = state();
+    // 2 slots busy; two queued offers that each fit but not together: both
+    // are queued (space is counted when one is accepted).
+    let full = vec![
+        incoming(50, TransferState::Transferring, None),
+        incoming(51, TransferState::Transferring, None),
+    ];
+    let q = queues(vec![offer(1, GIB), offer(2, GIB)], full);
+    s.plan(
+        &q,
+        Rayfish::Active,
+        Some(Ok(5 * GIB)),
+        FREE_SPACE_MARGIN,
+        2,
+        NOW,
+    );
+    assert_eq!(s.view(0).queued.len(), 2);
+}
+
+/// The offer Rayfish puts back for the receive `receive_of(_, n, size, _)`.
+fn returned(id: u64, n: u64, size: u64) -> IncomingFile {
+    IncomingFile {
+        name: format!("f{n}.bin"),
+        ..offer(id, size)
+    }
+}
+
+#[test]
+fn a_held_receive_is_never_accepted_again_on_its_own() {
+    let mut s = state();
+    let moving = receive_of(70, 7, 5, TransferState::Transferring);
+    let other = offer(2, 1);
+    let ticket = s.hold(&moving, [2].into_iter().collect());
+    // Its offer back in the queue (id 7) while the cancel still runs: not
+    // accepted, also across further checks; an offer waiting before is.
+    let q = queues(vec![other.clone(), returned(7, 7, 5)], Vec::new());
+    assert_eq!(ids(&plan(&mut s, &q)), [2]);
+    assert!(plan(&mut s, &q).accept.is_empty());
+    assert!(!s.view(0).is_queued(7));
+    // The cancel found it: still never accepted (the reject failed, say).
+    s.release(ticket, Some(7), NOW);
+    s.note_offer(7, "Canceled; Nestwork could not reject it: busy".into());
+    assert!(plan(&mut s, &q).accept.is_empty());
+    assert_eq!(
+        s.view(0).note(7),
+        Some("Canceled; Nestwork could not reject it: busy")
+    );
+    assert!(!s.wants_to_accept(&queues(vec![returned(7, 7, 5)], Vec::new())));
+}
+
+#[test]
+fn a_held_receive_is_not_accepted_with_approval_on_and_then_off() {
+    let mut s = state();
+    s.set_settings(SettingsReading::Read(FilesSettings {
+        require_approval: true,
+    }));
+    let ticket = s.hold(
+        &receive_of(70, 7, 5, TransferState::Transferring),
+        BTreeSet::new(),
+    );
+    let q = queues(vec![returned(7, 7, 5)], Vec::new());
+    plan(&mut s, &q);
+    s.unhold(ticket);
+    s.set_settings(SettingsReading::Read(FilesSettings::default()));
+    assert!(plan(&mut s, &q).accept.is_empty(), "seen while held: tried");
+}
+
+#[test]
+fn a_hold_whose_offer_was_not_found_lasts_a_while() {
+    let mut s = state();
+    let ticket = s.hold(
+        &receive_of(70, 7, 5, TransferState::Transferring),
+        BTreeSet::new(),
+    );
+    s.release(ticket, None, NOW);
+    // It comes back late: not accepted on its own.
+    let q = queues(vec![returned(7, 7, 5)], Vec::new());
+    assert!(plan(&mut s, &q).accept.is_empty());
+    // A different file from the same sender is.
+    let q = queues(vec![offer(8, 1)], Vec::new());
+    assert_eq!(ids(&plan(&mut s, &q)), [8]);
+    // After HOLD_FOR the hold is gone.
+    let mut s = state();
+    let ticket = s.hold(
+        &receive_of(70, 7, 5, TransferState::Transferring),
+        BTreeSet::new(),
+    );
+    s.release(ticket, None, NOW);
+    let q = queues(vec![returned(9, 7, 5)], Vec::new());
+    let later = NOW + HOLD_FOR.as_secs();
+    let p = s.plan(&q, Rayfish::Active, plenty(), FREE_SPACE_MARGIN, 2, later);
+    assert_eq!(ids(&p), [9]);
+}
+
+#[test]
+fn a_canceled_receives_accept_error_is_not_shown_as_its_note() {
+    let mut s = state();
+    let q = queues(vec![returned(7, 7, 5)], Vec::new());
+    let p = plan(&mut s, &q);
+    assert_eq!(ids(&p), [7]);
+    let ticket = s.hold(
+        &receive_of(70, 7, 5, TransferState::Transferring),
+        BTreeSet::new(),
+    );
+    s.release(ticket, Some(7), NOW);
+    s.accept_finished(
+        &p.accept[0],
+        Err("receive canceled; retry with `ray files accept 7`".into()),
+        NOW,
+    );
+    assert_eq!(s.view(0).note(7), None);
+}
+
+#[test]
+fn cancel_outcomes_cross_the_socket_and_unknown_ones_stay_unknown() {
+    for c in [
+        ReceiveCanceled::Rejected { offer: 3 },
+        ReceiveCanceled::RejectFailed {
+            offer: 3,
+            why: "no".into(),
+        },
+        ReceiveCanceled::NotListed,
+        ReceiveCanceled::FinishedFirst,
+    ] {
+        let bytes = rmp_serde::to_vec_named(&c).unwrap();
+        assert_eq!(rmp_serde::from_slice::<ReceiveCanceled>(&bytes).unwrap(), c);
+    }
+    #[derive(Serialize)]
+    struct Later {
+        outcome: &'static str,
+    }
+    let bytes = rmp_serde::to_vec_named(&Later { outcome: "paused" }).unwrap();
+    assert_eq!(
+        rmp_serde::from_slice::<ReceiveCanceled>(&bytes).unwrap(),
+        ReceiveCanceled::Unknown
+    );
+    let dirty = ReceiveCanceled::RejectFailed {
+        offer: 1,
+        why: "a\u{1b}b".into(),
+    };
+    assert_eq!(
+        dirty.cleaned(),
+        ReceiveCanceled::RejectFailed {
+            offer: 1,
+            why: "a?b".into()
+        }
+    );
+}
+
+/// Review F-3 r1 #3: an offer held because it looks like a canceled
+/// receive waits under Waiting for you with a reason, not a blank row.
+#[test]
+fn an_offer_held_like_a_canceled_one_says_why() {
+    let mut s = state();
+    let _ticket = s.hold(
+        &receive_of(70, 7, 5, TransferState::Transferring),
+        BTreeSet::new(),
+    );
+    let q = queues(vec![returned(9, 7, 5)], Vec::new());
+    assert!(plan(&mut s, &q).accept.is_empty());
+    assert_eq!(s.view(0).note(9), Some(LIKE_CANCELED));
+    assert!(!s.view(0).is_queued(9));
+    // The cancel saw it too: the reason stays; a reason it had is kept.
+    s.note_offer(9, "Not enough free space".into());
+    s.like_canceled(&[9]);
+    assert_eq!(s.view(0).note(9), Some("Not enough free space"));
+}
+
+/// Review F-3 r1 #1: the hold lasts HOLD_FOR after the offer was found, so
+/// an offer like it that shows later (the real one, if a look-alike was
+/// taken) is not saved on its own either.
+#[test]
+fn the_hold_lasts_after_the_offer_was_found() {
+    let mut s = state();
+    let ticket = s.hold(
+        &receive_of(70, 7, 5, TransferState::Transferring),
+        BTreeSet::new(),
+    );
+    s.release(ticket, Some(7), NOW);
+    let q = queues(vec![returned(8, 7, 5)], Vec::new());
+    assert!(plan(&mut s, &q).accept.is_empty());
+    assert_eq!(s.view(0).note(8), Some(LIKE_CANCELED));
+    // A new run of the same check after HOLD_FOR: a fresh look-alike is.
+    let q = queues(vec![returned(11, 7, 5)], Vec::new());
+    let later = NOW + HOLD_FOR.as_secs();
+    let p = s.plan(&q, Rayfish::Active, plenty(), FREE_SPACE_MARGIN, 2, later);
+    assert_eq!(ids(&p), [11]);
+}
+
+/// Review F-3 r1 #4: Cancel on a queued offer marks it before the reject;
+/// a slot that frees then does not start it. One the engine already
+/// started accepting is refused (it is a receive by then).
+#[test]
+fn a_canceled_queued_offer_is_not_started_by_a_freed_slot() {
+    let mut s = state();
+    let busy = vec![
+        receive_of(70, 7, 5, TransferState::Transferring),
+        receive_of(71, 8, 5, TransferState::Transferring),
+    ];
+    let q = queues(vec![offer(3, 1)], busy);
+    assert!(plan(&mut s, &q).accept.is_empty());
+    assert!(s.view(0).is_queued(3));
+    assert!(s.cancel_offer(3));
+    assert!(!s.view(0).is_queued(3));
+    // The receives ended: the slots are free.
+    let q = queues(vec![offer(3, 1)], Vec::new());
+    assert!(plan(&mut s, &q).accept.is_empty());
+    // An offer whose accept runs cannot be canceled as an offer.
+    let q = queues(vec![offer(4, 1)], Vec::new());
+    assert_eq!(ids(&plan(&mut s, &q)), [4]);
+    assert!(!s.cancel_offer(4));
+}
+
+fn canceled_entry(id: Option<u64>, n: u64, size: u64, at: u64) -> CanceledOffer {
+    CanceledOffer {
+        id,
+        peer: peer().id,
+        name: format!("f{n}.bin"),
+        size,
+        at,
+    }
+}
+
+/// Review F-3 r1 #2: offers on the list of canceled offers (from an
+/// earlier run) are never accepted on their own: the offer itself (same id,
+/// sender, name, size) waits with a reason; an entry whose offer was not
+/// seen again holds offers like it for HOLD_FOR; an id that now names
+/// another file holds nothing.
+#[test]
+fn listed_canceled_offers_are_never_accepted_on_their_own() {
+    let mut s = state();
+    s.set_canceled(
+        vec![
+            canceled_entry(Some(7), 7, 5, NOW),
+            canceled_entry(None, 9, 3, NOW),
+            canceled_entry(Some(4), 99, 1, NOW),
+        ],
+        NOW,
+    );
+    let q = queues(
+        vec![
+            returned(7, 7, 5),
+            returned(12, 9, 3),
+            offer(4, 1),
+            returned(13, 7, 6),
+        ],
+        Vec::new(),
+    );
+    let p = s.plan(&q, Rayfish::Active, plenty(), FREE_SPACE_MARGIN, 4, NOW);
+    assert_eq!(
+        ids(&p),
+        [4, 13],
+        "another file under a listed id is not held"
+    );
+    let v = s.view(0);
+    assert_eq!(v.note(7), Some(NOT_REJECTED_YET));
+    assert_eq!(v.note(12), Some(LIKE_CANCELED));
+    // An entry without an id ends after HOLD_FOR.
+    let mut s = state();
+    let later = NOW + HOLD_FOR.as_secs();
+    s.set_canceled(vec![canceled_entry(None, 9, 3, NOW)], later);
+    let q = queues(vec![returned(12, 9, 3)], Vec::new());
+    let p = s.plan(&q, Rayfish::Active, plenty(), FREE_SPACE_MARGIN, 2, later);
+    assert_eq!(ids(&p), [12]);
+}
+
+/// Review F-3 r1 #2: `files-canceled.toml` is a private file in the home,
+/// keeps the newest MAX_CANCELED_KEPT entries, and is removed when empty.
+#[test]
+fn the_list_of_canceled_offers_is_private_bounded_and_removed_when_empty() {
+    let (_tmp, paths) = home();
+    assert!(read_canceled(&paths).unwrap().is_empty(), "missing: empty");
+    change_canceled(&paths, |list| {
+        for n in 0..(MAX_CANCELED_KEPT as u64 + 10) {
+            list.push(canceled_entry(Some(n), n, 1, NOW));
+        }
+    })
+    .unwrap();
+    let list = read_canceled(&paths).unwrap();
+    assert_eq!(list.len(), MAX_CANCELED_KEPT);
+    assert_eq!(list[0].id, Some(10), "the oldest went");
+    // Private like the other Nestwork state.
+    private_fs::read_private_file(&paths.files_canceled(), 1 << 20).unwrap();
+    change_canceled(&paths, Vec::clear).unwrap();
+    assert!(!paths.files_canceled().exists());
+    // Not valid: refused, and a change starts it again.
+    std::fs::write(paths.files_canceled(), "offers = 3").unwrap();
+    assert!(read_canceled(&paths).is_err());
+    std::fs::remove_file(paths.files_canceled()).unwrap();
+    change_canceled(&paths, |l| l.push(canceled_entry(Some(1), 1, 1, NOW))).unwrap();
+    assert_eq!(read_canceled(&paths).unwrap().len(), 1);
+}
+
+/// A link in place of the list is refused.
+#[test]
+fn a_symlinked_list_of_canceled_offers_is_refused() {
+    let (tmp, paths) = home();
+    change_canceled(&paths, |l| l.push(canceled_entry(Some(1), 1, 1, NOW))).unwrap();
+    let target = tmp.path().join("elsewhere.toml");
+    std::fs::copy(paths.files_canceled(), &target).unwrap();
+    std::fs::remove_file(paths.files_canceled()).unwrap();
+    if !symlink_file(&target, &paths.files_canceled()) {
+        return;
+    }
+    assert!(read_canceled(&paths).is_err());
 }

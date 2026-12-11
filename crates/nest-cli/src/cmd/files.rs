@@ -1,7 +1,9 @@
-//! `nestwork files [accept <id> | reject <id> | approval on|off]`. Slice
-//! F-1 (orchestrator decision, CHANGELOG); `approval` and the receiving
-//! line: F-2 (owner decision 2026-12-10: files arrive without asking unless
-//! "Require approval" is on).
+//! `nestwork files [accept <id> | reject <id> | cancel <id> | approval
+//! on|off]`. Slice F-1 (orchestrator decision, CHANGELOG); `approval` and
+//! the receiving line: F-2 (owner decision 2026-12-10: files arrive without
+//! asking unless "Require approval" is on); `cancel` and queued offers: F-3
+//! (orchestrator decision F-3: cancel on a receive stops it and rejects its
+//! offer).
 //!
 //! File names and machine names in the lists come from the sending machine
 //! and Rayfish: cleaned in `nest_core::ray::transfer` and never put inside
@@ -13,7 +15,10 @@ use std::process::ExitCode;
 
 use nest_core::control::ControlClient;
 use nest_core::ray::mutate::RayAdmin;
-use nest_core::ray::receive::{FilesSettings, ReceiveView, SettingsReading, set_require_approval};
+use nest_core::ray::receive::{
+    Canceled, FINISHED_FIRST, FilesSettings, ReceiveCanceled, ReceiveView, SettingsReading,
+    cancel_file, cancel_queued, set_require_approval,
+};
 use nest_core::ray::transfer::{
     ACCEPT_WAIT, AcceptWatch, Accepted, FileQueues, downloads_dir, format_size,
 };
@@ -47,6 +52,12 @@ pub enum Action {
     /// Drop a waiting file without fetching it (the sender is not told)
     Reject {
         /// Id from `nestwork files`
+        id: u64,
+    },
+    /// Stop a transfer: a send from here (a file already moving may still
+    /// arrive), or a file being received here (stopped and rejected)
+    Cancel {
+        /// Transfer id from `nestwork files`
         id: u64,
     },
     /// Require approval for received files (on) or save them in Downloads
@@ -116,8 +127,31 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             );
         }
         Some(Action::Reject { id }) => {
-            let message = admin.reject_file(id).await?;
-            println!("Rejected file {id}. Rayfish: {message}");
+            // F-3: a queued offer goes through the engine, which marks it
+            // never to be saved on its own before the reject.
+            let queued = matches!(
+                receiving().await,
+                Ok(Receiving::Engine(v)) if !v.require_approval && v.is_queued(id)
+            );
+            if queued {
+                let paths = Paths::from_env().ok();
+                match cancel_queued(paths.as_ref(), &admin, id).await? {
+                    ReceiveCanceled::RejectFailed { why, .. } => {
+                        anyhow::bail!(
+                            "could not reject file {id}: {why}; Nestwork does not save it on its own"
+                        );
+                    }
+                    _ => println!("Rejected queued file {id}; it was not fetched."),
+                }
+            } else {
+                let message = admin.reject_file(id).await?;
+                println!("Rejected file {id}. Rayfish: {message}");
+            }
+        }
+        Some(Action::Cancel { id }) => {
+            let paths = Paths::from_env().ok();
+            let done = cancel_file(paths.as_ref(), &admin, id).await?;
+            print!("{}", render_canceled(id, &done));
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -252,6 +286,37 @@ pub fn render_accepted(id: u64, into: &str, accepted: &Accepted, followed: Optio
     out
 }
 
+/// What `files cancel <id>` printed (F-3).
+pub fn render_canceled(id: u64, done: &Canceled) -> String {
+    match done {
+        Canceled::Send { message, moving } => {
+            let mut out = format!("Canceled transfer {id}. Rayfish: {message}\n");
+            if *moving {
+                out.push_str(
+                    "The device was already fetching it and may still get it: Rayfish stops only \
+                     this machine's copy.\n",
+                );
+            }
+            out
+        }
+        Canceled::Receive(ReceiveCanceled::Rejected { offer }) => format!(
+            "Canceled transfer {id} and rejected its file (offer {offer}); it was not saved.\n"
+        ),
+        Canceled::Receive(ReceiveCanceled::RejectFailed { offer, why }) => format!(
+            "Canceled transfer {id}, but could not reject its file: {why}\n\
+             It waits as file {offer}: `nestwork files reject {offer}`.\n"
+        ),
+        Canceled::Receive(ReceiveCanceled::NotListed) => format!(
+            "Canceled transfer {id}. Rayfish did not list its file again, so it was not rejected; \
+             `nestwork files` shows whether it waits.\n"
+        ),
+        Canceled::Receive(ReceiveCanceled::FinishedFirst) => {
+            format!("Transfer {id}: {FINISHED_FIRST}. Nothing was rejected.\n")
+        }
+        Canceled::Receive(ReceiveCanceled::Unknown) => format!("Canceled transfer {id}.\n"),
+    }
+}
+
 /// A saved file the accept could not mark as downloaded from the network.
 pub const NOT_MARKED_LINE: &str =
     "Not marked as downloaded: open it only if you trust the device that sent it.\n";
@@ -265,11 +330,19 @@ pub fn render_list(list: &FileQueues, receiving: &Receiving) -> String {
         Receiving::Engine(v) => v.notes.clone(),
         _ => Vec::new(),
     };
+    // F-3: offers the engine saves as soon as a receive slot is free.
+    let queued_ids: &[u64] = match receiving {
+        Receiving::Engine(v) if !v.require_approval => &v.queued,
+        _ => &[],
+    };
+    let (queued_offers, waiting): (Vec<_>, Vec<_>) = list
+        .waiting
+        .iter()
+        .partition(|f| queued_ids.contains(&f.id));
     let mut out = String::new();
-    if !list.waiting.is_empty() {
+    if !waiting.is_empty() {
         out.push_str("Waiting for you:\n");
-        let rows: Vec<Vec<String>> = list
-            .waiting
+        let rows: Vec<Vec<String>> = waiting
             .iter()
             .map(|f| {
                 vec![
@@ -281,7 +354,7 @@ pub fn render_list(list: &FileQueues, receiving: &Receiving) -> String {
             })
             .collect();
         out.push_str(&super::table(&["ID", "FROM", "SIZE", "FILE"], &rows));
-        for f in &list.waiting {
+        for f in &waiting {
             if let Some(n) = notes.iter().find(|n| n.id == f.id) {
                 let _ = writeln!(out, "File {} waits: {}", f.id, n.reason);
             }
@@ -290,6 +363,25 @@ pub fn render_list(list: &FileQueues, receiving: &Receiving) -> String {
             "Accept with `nestwork files accept <id>` (saves into your Downloads folder) or \
              reject with `nestwork files reject <id>`. Sizes and names are what the sender says.\n",
         );
+    }
+    if !queued_offers.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("Queued (saved on its own when a receive ends):\n");
+        let rows: Vec<Vec<String>> = queued_offers
+            .iter()
+            .map(|f| {
+                vec![
+                    f.id.to_string(),
+                    f.from.label().to_owned(),
+                    format_size(f.size),
+                    f.name.clone(),
+                ]
+            })
+            .collect();
+        out.push_str(&super::table(&["ID", "FROM", "SIZE", "FILE"], &rows));
+        out.push_str("Cancel one with `nestwork files reject <id>`.\n");
     }
     if !list.queued.is_empty() {
         if !out.is_empty() {
@@ -337,6 +429,12 @@ pub fn render_list(list: &FileQueues, receiving: &Receiving) -> String {
             &["ID", "WAY", "MACHINE", "PROGRESS", "STATE", "FILE"],
             &rows,
         ));
+        if list.transfers.iter().any(|t| t.can_cancel()) {
+            out.push_str(
+                "Stop one with `nestwork files cancel <id>` (a file being received is also \
+                 rejected; a file this machine sends may still arrive once it is moving).\n",
+            );
+        }
         for t in list.transfers.iter().filter(|t| t.saved_to.is_some()) {
             let _ = writeln!(
                 out,
@@ -352,4 +450,83 @@ pub fn render_list(list: &FileQueues, receiving: &Receiving) -> String {
     out.push('\n');
     out.push_str(&receiving_text);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nest_core::ray::transfer::{FilePeer, IncomingFile};
+
+    fn offer(id: u64, name: &str) -> IncomingFile {
+        IncomingFile {
+            id,
+            from: FilePeer {
+                id: "0123456789".into(),
+                key: None,
+                name: Some("phone".into()),
+            },
+            name: name.into(),
+            size: 12,
+            own_device: false,
+            needs_ok: false,
+        }
+    }
+
+    /// F-3: offers the engine only queues for a free slot are listed as
+    /// queued, not as waiting for you; with approval on they wait.
+    #[test]
+    fn queued_offers_are_listed_as_queued() {
+        let list = FileQueues {
+            waiting: vec![offer(1, "a.jpg"), offer(2, "b.lnk")],
+            ..FileQueues::default()
+        };
+        let view = ReceiveView {
+            queued: vec![1],
+            folder: "/home/u/Downloads".into(),
+            ..ReceiveView::default()
+        };
+        let out = render_list(&list, &Receiving::Engine(view.clone()));
+        let (waiting, queued) = out.split_once("Queued (saved").unwrap();
+        assert!(
+            waiting.contains("b.lnk") && !waiting.contains("a.jpg"),
+            "{out}"
+        );
+        assert!(
+            queued.contains("a.jpg") && !queued.contains("b.lnk"),
+            "{out}"
+        );
+        assert!(queued.contains("`nestwork files reject <id>`"), "{out}");
+        let on = ReceiveView {
+            require_approval: true,
+            ..view
+        };
+        let out = render_list(&list, &Receiving::Engine(on));
+        assert!(!out.contains("Queued (saved"), "{out}");
+    }
+
+    #[test]
+    fn cancel_outcomes_read_plainly() {
+        let r = |c| render_canceled(5, &Canceled::Receive(c));
+        assert_eq!(
+            r(ReceiveCanceled::RejectFailed {
+                offer: 3,
+                why: "busy".into()
+            }),
+            "Canceled transfer 5, but could not reject its file: busy\n\
+             It waits as file 3: `nestwork files reject 3`.\n"
+        );
+        assert_eq!(
+            r(ReceiveCanceled::FinishedFirst),
+            "Transfer 5: It finished before Cancel reached it; it is saved. Nothing was rejected.\n"
+        );
+        assert!(r(ReceiveCanceled::NotListed).contains("was not rejected"));
+        let send = Canceled::Send {
+            message: "canceled file transfer 5".into(),
+            moving: false,
+        };
+        assert_eq!(
+            render_canceled(5, &send),
+            "Canceled transfer 5. Rayfish: canceled file transfer 5\n"
+        );
+    }
 }

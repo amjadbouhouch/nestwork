@@ -839,11 +839,13 @@
       const card = el('div', 'card');
       f.transfers.forEach(function (t) {
         let actions = null;
-        if (t.cancel !== null) {
+        // A transfer's Cancel; a queued offer's Cancel rejects it (F-3).
+        if (t.cancel !== null || t.reject !== null) {
           actions = el('div', 'file-actions');
           const c = button(t.canceling ? 'Canceling…' : 'Cancel', 'btn', function () {
             c.disabled = true;
-            filesCall('main_cancel_transfer', { id: t.cancel });
+            if (t.cancel !== null) filesCall('main_cancel_transfer', { id: t.cancel });
+            else filesCall('main_reject_file', { id: t.reject });
           });
           c.disabled = t.canceling;
           actions.append(c);

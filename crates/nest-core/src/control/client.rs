@@ -37,7 +37,7 @@ use crate::engine::{EngineEntry, EngineStatus, EngineView};
 use crate::error::{NestError, Result};
 use crate::identity::private_fs;
 use crate::link::codec::decode;
-use crate::ray::receive::ReceiveView;
+use crate::ray::receive::{ReceiveCanceled, ReceiveView};
 use crate::ray::transfer::AcceptWatch;
 use crate::services::RemoteService;
 use crate::services::bridge::BridgeStatus;
@@ -409,6 +409,32 @@ impl ControlClient {
         match self.exchange(&ControlRequest::FilesWatch { watch }).await? {
             ControlResponse::Receive(_) => Ok(true),
             ControlResponse::Error(e) if e.code == ControlErrorCode::Unsupported => Ok(false),
+            ControlResponse::Error(e) => Err(e.into_nest()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Stop the receive `id` and reject its offer through the engine
+    /// (F-3), which holds the offer from auto-accept meanwhile. `Ok(None)`:
+    /// the engine does not know the request (older) or does not accept on
+    /// its own (the caller cancels itself). Give this client a reply
+    /// timeout of
+    /// [`CANCEL_REPLY_TIMEOUT`](crate::ray::receive::CANCEL_REPLY_TIMEOUT).
+    pub async fn files_cancel(&self, id: u64) -> Result<Option<ReceiveCanceled>> {
+        self.canceled(ControlRequest::FilesCancel { id }).await
+    }
+
+    /// Reject the waiting offer `id` through the engine (F-3, a queued
+    /// offer's Cancel), which first marks it never to be accepted on its
+    /// own. `Ok(None)`: as [`ControlClient::files_cancel`].
+    pub async fn files_cancel_offer(&self, id: u64) -> Result<Option<ReceiveCanceled>> {
+        self.canceled(ControlRequest::FilesCancelOffer { id }).await
+    }
+
+    async fn canceled(&self, req: ControlRequest) -> Result<Option<ReceiveCanceled>> {
+        match self.exchange(&req).await? {
+            ControlResponse::Canceled(c) => Ok(Some(c.cleaned())),
+            ControlResponse::Error(e) if e.code == ControlErrorCode::Unsupported => Ok(None),
             ControlResponse::Error(e) => Err(e.into_nest()),
             _ => Err(unexpected()),
         }
