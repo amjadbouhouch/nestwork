@@ -41,7 +41,12 @@
 //!   sender is not told (rf:ray-proto/src/ipc.rs:327-332).
 //! - **Cancel** (`CancelTransfer`, operator rights, F-2) stops a send from
 //!   here that is queued, offered or moving
-//!   ([`RayAdmin::cancel_transfer`]).
+//!   ([`RayAdmin::cancel_transfer`]); Rayfish only drops this machine's
+//!   copy, so a fetch already running may still finish
+//!   (rf:src/daemon/file_service.rs:1713-1731). On a receive (F-3,
+//!   [`RayAdmin::stop_receive`]) it stops the fetch and returns the offer
+//!   to the queue (rf:src/daemon/file_service.rs:1700-1712);
+//!   [`super::receive::cancel_receive`] then rejects it.
 //! - **Receiving on its own** and marking received files as downloaded:
 //!   [`super::receive`] (F-2).
 //!
@@ -257,13 +262,13 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    /// A send from here that Rayfish can still cancel (offered or moving).
+    /// A transfer Rayfish can still cancel: a send from here that is
+    /// offered or moving, or (F-3) a receive that is moving.
     pub fn can_cancel(&self) -> bool {
-        self.outgoing
-            && matches!(
-                self.state,
-                TransferState::Offered | TransferState::Transferring
-            )
+        matches!(
+            self.state,
+            TransferState::Offered | TransferState::Transferring
+        )
     }
 }
 
@@ -880,7 +885,11 @@ impl RayAdmin {
     /// Rayfish's answer (cleaned).
     pub async fn cancel_transfer(&self, id: u64) -> Result<String> {
         let list = self.client().list_files(None).await?;
-        if !list.transfers.iter().any(|t| t.id == id && t.can_cancel()) {
+        if !list
+            .transfers
+            .iter()
+            .any(|t| t.id == id && t.outgoing && t.can_cancel())
+        {
             return Err(NestError::NoMatch(format!(
                 "no send with id {id} is queued or moving; `nestwork files` lists them"
             )));
@@ -893,6 +902,35 @@ impl RayAdmin {
         {
             IpcMessage::Ok { message } => Ok(clean_message(&message)),
             _ => Err(unexpected("cancel send")),
+        }
+    }
+
+    /// Stop the receive `id` (F-3): `CancelTransfer` on a transfer a fresh
+    /// `ListFiles` lists as incoming and moving. Rayfish cancels the fetch
+    /// and returns the offer to its queue under the same offer id, with
+    /// what arrived (rf:src/daemon/file_service.rs:1700-1712, 320-354), so
+    /// it could be accepted again: callers reject it
+    /// ([`super::receive::cancel_receive`]). Returns Rayfish's answer
+    /// (cleaned).
+    pub async fn stop_receive(&self, id: u64) -> Result<String> {
+        let list = self.client().list_files(None).await?;
+        if !list
+            .transfers
+            .iter()
+            .any(|t| t.id == id && !t.outgoing && t.can_cancel())
+        {
+            return Err(NestError::NoMatch(format!(
+                "no file with id {id} is being received; `nestwork files` lists them"
+            )));
+        }
+        tracing::debug!(id, "canceling a receive through rayfish");
+        let timeout = self.client().timeout();
+        match self
+            .mutate("cancel receive", IpcMessage::CancelTransfer { id }, timeout)
+            .await?
+        {
+            IpcMessage::Ok { message } => Ok(clean_message(&message)),
+            _ => Err(unexpected("cancel receive")),
         }
     }
 

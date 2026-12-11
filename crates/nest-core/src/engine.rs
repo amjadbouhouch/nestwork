@@ -1269,6 +1269,15 @@ impl Engine {
                     ));
                 }
             },
+            ControlRequest::FilesCancel { id } => match self.files_cancel(id).await {
+                Some(done) => done.map(ControlResponse::Canceled),
+                None => {
+                    return ControlResponse::Error(ControlError::new(
+                        ControlErrorCode::Unsupported,
+                        "this engine does not accept files on its own",
+                    ));
+                }
+            },
             ControlRequest::Unknown => {
                 return ControlResponse::Error(ControlError::new(
                     ControlErrorCode::Unsupported,
@@ -1422,6 +1431,16 @@ impl Engine {
     /// when done (F-2). None without auto-accept.
     pub fn files_watch(&self, watch: AcceptWatch) -> Option<ReceiveView> {
         self.inner.receiver.as_ref().map(|r| r.watch(watch))
+    }
+
+    /// Stop the receive `id` and reject its offer (F-3,
+    /// [`receive::cancel_receive`]); auto-accept holds that offer
+    /// meanwhile and never saves it on its own. None without auto-accept.
+    pub async fn files_cancel(&self, id: u64) -> Option<Result<receive::ReceiveCanceled>> {
+        let r = self.inner.receiver.as_ref()?;
+        let done = r.cancel(id).await;
+        self.update_view().await;
+        Some(done)
     }
 }
 
@@ -1875,6 +1894,7 @@ mod tests {
                     id: 4,
                     reason: receive::NOT_ENOUGH_SPACE.into(),
                 }],
+                queued: vec![5, 6],
                 recent: vec![receive::ReceivedFile {
                     seq: 1,
                     name: "a.txt".into(),

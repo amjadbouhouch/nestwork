@@ -42,6 +42,7 @@ nestwork files                              # what waits, what arrived, what is 
 nestwork files approval on                  # files sent here wait for you (off by default)
 nestwork files accept 3                     # save file 3 into your Downloads folder
 nestwork files reject 4                     # drop file 4 without fetching it
+nestwork files cancel 12                    # stop transfer 12 (a file being received is also dropped)
 ```
 
 In the app window (macOS, Windows), drop files on a device in the list, or on the window while a
@@ -54,10 +55,19 @@ file was not saved on its own), the files received recently with **Show in folde
 the file in Finder or File Explorer, never opens it), and transfers with progress; the menu shows
 `N files waiting…` and `Received <name>` for a file received in the last hour.
 
+**Cancel** on the sending device cannot stop a file the other device is already fetching: Rayfish
+drops only the sender's copy, so the file may still arrive (the line reads `Canceled. <device> may
+still get it`). **Cancel** on the receiving device stops it: a file being received has **Cancel**
+under Transfers (and `nestwork files cancel <id>`), which stops it and rejects it, so it is not
+saved and the engine does not take it again; if the reject fails, the file waits under `Waiting for
+you` with the reason. A file that finished first stays saved.
+
 Receiving without a click is done by the Nestwork engine (the app's, or `nestwork daemon`), so
 files wait for a click while no engine runs. The engine looks at most every 3 s and saves at most
 two files at once (a sender that stalls keeps its slot until Rayfish gives up on it), never while
-Rayfish is on standby. It needs twice the file's size (as the sender says: Rayfish fetches into its
+Rayfish is on standby. A file that only waits for one of those two slots is `Queued`: it is listed
+under Transfers with **Cancel** (which rejects it), is not counted as waiting for you, and is saved
+when a slot frees (`nestwork files` lists it under `Queued`). It needs twice the file's size (as the sender says: Rayfish fetches into its
 own store, then copies into Downloads) plus 2 GiB free on the Downloads volume, after what the
 receives already running may still write; otherwise the file waits with `Not enough free space`
 and is checked again. At most 100 files per sender per hour are saved on their own (empty files

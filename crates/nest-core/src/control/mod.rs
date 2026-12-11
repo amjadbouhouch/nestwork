@@ -29,7 +29,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::clip::{ClipReport, ClipStatus};
 use crate::engine::{EngineEntry, EngineStatus, EngineView};
 use crate::error::{NestError, Result};
-use crate::ray::receive::ReceiveView;
+use crate::ray::receive::{ReceiveCanceled, ReceiveView};
 use crate::ray::transfer::AcceptWatch;
 use crate::services::PeerServices;
 use crate::services::bridge::BridgeStatus;
@@ -116,6 +116,13 @@ pub enum ControlRequest {
         #[serde(default)]
         watch: AcceptWatch,
     },
+    /// [`Engine::files_cancel`](crate::engine::Engine::files_cancel)
+    /// (F-3): stop the receive `id` (a Rayfish transfer id) and reject its
+    /// offer, holding the offer from auto-accept meanwhile.
+    FilesCancel {
+        #[serde(default)]
+        id: u64,
+    },
     /// A request type this build does not know.
     #[serde(other)]
     Unknown,
@@ -142,6 +149,7 @@ impl ControlRequest {
             ControlRequest::Bridge => "Bridge",
             ControlRequest::FilesApproval { .. } => "FilesApproval",
             ControlRequest::FilesWatch { .. } => "FilesWatch",
+            ControlRequest::FilesCancel { .. } => "FilesCancel",
             ControlRequest::Unknown => "Unknown",
         }
     }
@@ -171,6 +179,8 @@ pub enum ControlResponse {
     Bridge(BridgeStatus),
     /// The engine's receiving after `FilesApproval` or `FilesWatch` (F-2).
     Receive(ReceiveView),
+    /// What `FilesCancel` did (F-3).
+    Canceled(ReceiveCanceled),
     Error(ControlError),
     #[serde(other)]
     Unknown,

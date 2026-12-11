@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Cancel on a file being received (owner report 2026-12-11, slice F-3): in the window's `Files` page a receive Rayfish lists as moving has **Cancel**, and `nestwork files cancel <id>` (new; also cancels a send) takes it too. Orchestrator decision F-3: Cancel on an incoming file stops it and drops it: Rayfish's `CancelTransfer` on the receive (which stops the fetch and puts the offer back in its queue under the same id), then `RejectFile` on that offer once Rayfish lists it waiting again. The row then reads `Canceled`. Through the running engine (new control request `FilesCancel`), which never accepts that offer on its own again, also in the moment between the stop and the reject; with no engine the app or CLI does the same. If the reject fails, the file waits under `Waiting for you` with `Canceled; Nestwork could not reject it: …`; a receive that finished before Cancel says so and nothing is rejected.
+
+### Changed
+- A file the engine would save on its own but that waits for one of the two receive slots is no longer a question (owner report 2026-12-11: the third of three photos sat under `WAITING FOR YOU` with **Accept**/**Reject** and no reason): it is `Queued` under `TRANSFERS` with one **Cancel** (which rejects it), is not counted in the `Files` badge or the menu's `N files waiting…`, and is saved when a slot frees. `nestwork files` lists it under `Queued (saved on its own when a receive ends)`. With **Require approval** on nothing changes; files waiting for another reason (`Needs your OK`, not enough space, too many from a sender, standby) stay under `WAITING FOR YOU` with it.
+- The `Files` page's Transfers rows canceled from this window read `Canceled` (a send canceled while moving adds `<device> may still get it`), not Rayfish's `failed`. `nestwork files` says how to stop a transfer.
+
 ## [0.2.6] - 2026-12-11
 
 ### Added

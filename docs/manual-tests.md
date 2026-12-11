@@ -1029,10 +1029,29 @@ Require approval off on `mac` (`nestwork files approval off`; the default). The 
   `Require approval: off. The Nestwork engine saves files that devices on your networks send
   into /Users/<you>/Downloads as they arrive.` The engine log names the offer id, never the
   file's text. Delete the files after.
-- [ ] **19.56 Two at once, a third waits.**
+- [ ] **19.56 Two at once, a third is queued.**
   Do: on `win2`, make three 1 GiB files and send all three to `mac` in one drop.
   Expect on `mac`'s `Files`: two `From win2 · … · transferring` rows at a time; the third under
-  `WAITING FOR YOU` until one is done, then saved on its own. Delete them on both after.
+  `TRANSFERS` as `From win2 · 1.0 GiB · Queued` with **Cancel** (not under `WAITING FOR YOU`, no
+  **Accept**/**Reject**, the `Files` badge and the menu show no waiting file); `nestwork files`
+  lists it under `Queued (saved on its own when a receive ends):`. When one is done it is saved
+  on its own, with no click. Do it again and click **Cancel** on the queued row: `Canceled <name>;
+  it was not fetched.`, the row goes, nothing in Downloads. With **Require approval** on, the same
+  drop waits under `WAITING FOR YOU` with **Accept**/**Reject** as before. Delete them on both
+  after.
+- [ ] **19.68 Cancel on the receiving device stops the file.**
+  Do: on `win2`, make a 2 GiB file and send it to `mac` (approval off). On `mac`'s `Files`, click
+  **Cancel** on its `From win2 · … · transferring` row while it moves.
+  Expect: the row shows `Canceling…`, then reads `… · Canceled`; `DONE HERE` says `Canceled
+  <name>; it was not saved.`; within ~5 s the file is not in `~/Downloads`, `nestwork files` on
+  `mac` lists it neither under `Waiting for you` nor as moving, and it is not received again on
+  its own (watch for a minute).
+  Do: the same with `nestwork files cancel <id>` (the transfer id from `nestwork files`).
+  Expect: `Canceled transfer <id> and rejected its file (offer <n>); it was not saved.`
+  Do: a small file that is saved before you can click (or a transfer id that just ended).
+  Expect: `<name> finished before Cancel reached it; it is saved.`; the file stays in Downloads.
+  Compare: **Cancel** on `win2` (the sender) while `mac` fetches: `Canceled. mac may still get
+  it`, and the file still arrives on `mac`. Delete the files after.
 - [ ] **19.57 Not enough free space.**
   Do: on `mac`, fill the disk until under ~3.5 GiB is free, send a 1 GiB file from `win2` (it
   needs twice its size plus 2 GiB: 4 GiB).

@@ -598,14 +598,16 @@ impl FakeRay {
 
     /// F-1: the offers still waiting.
     pub fn incoming_files(&self) -> Vec<FakeIncoming> {
-        self.shared
-            .script
-            .lock()
-            .unwrap()
-            .state
-            .files
-            .pending
-            .clone()
+        let mut script = self.shared.script.lock().unwrap();
+        script.state.files.settle();
+        script.state.files.pending.clone()
+    }
+
+    /// F-3: queue a canceled receive's offer again only `delay` after the
+    /// cancel's answer (Rayfish's receive task ends after it answers).
+    pub fn set_cancel_return_delay(&self, delay: Duration) -> &Self {
+        self.shared.script.lock().unwrap().state.files.return_delay = delay;
+        self
     }
 
     /// F-1: every file the fake took for sending, in order.
