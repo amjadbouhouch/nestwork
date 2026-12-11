@@ -122,6 +122,28 @@ anything).
   rule ([docs/lan-access.md, §6 Windows](docs/lan-access.md#windows), the paragraph on block
   rules).
 
+## Your device's name
+
+A device that joins a network with no name given takes its own name, folded to what Rayfish
+allows: a Mac named `Laptop-Pro` becomes `laptop-pro`. A device that has no usable name of its
+own (phones report `localhost` or `android`), or whose name another device on the network already
+has, gets a random word instead. `Add a device` and `nestwork join` send no name unless you type
+one.
+
+To change this device's name, select `This Mac` / `This PC` in the Nestwork window and click
+**Rename** (next to **Copy name**), or run `nestwork rename <name>` (`--network <network>` for one
+network; all networks by default). Type it as you like (`Laptop Pro`, `my_laptop`): Nestwork
+keeps letters a-z, digits and `-`, turns spaces, `_` and `.` into `-`, drops other characters
+(also accented letters: `École` becomes `cole`) and cuts it to 63 characters; the window shows
+the result under the field (`Saved as laptop-pro`) when it differs. `localhost`, `unknown` and
+`android` cannot be used: Rayfish keeps them for devices without a name. The new name also changes
+this device's address `<name>.<network>.ray` on each network, so other devices reach it under the
+new name, and the old one stops working. On a network this device coordinates, a name another
+device already has gets a number (`laptop-1`); on the others the coordinator may still change it,
+and the window shows the name Rayfish reports. A network Rayfish is still starting (just after a
+restart) keeps its old name; Nestwork says so, and you rename again a minute later. Renaming
+needs Rayfish operator rights, like sending files. Only this device can be renamed here; another device renames itself.
+
 ## Install
 
 macOS and Linux, for your user (no sudo):

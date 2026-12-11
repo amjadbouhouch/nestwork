@@ -50,6 +50,12 @@
 //! networks created here); then the fake creates the network or flips its
 //! data plane ([`FakeRay::set_active`]) and answers with Rayfish's texts.
 //!
+//! **`SetHostname` (slice R-1)**: the caller check, then Rayfish's name rule
+//! and network lookup; a coordinator gets a clash suffix (`-1`) against the
+//! other members' names, a member the name as asked; the applied names are
+//! kept ([`FakeRay::hostnames_set`]); [`FakeRay::fail_hostname_save`] makes
+//! one network fail like a config that cannot be saved.
+//!
 //! **Transport.** Unix: a Unix socket in its own temp dir. Windows (X-W2):
 //! a named pipe on a fresh random name (`\\.\pipe\nestwork-fake-ray-…`),
 //! served like Rayfish serves `\\.\pipe\rayfish`: the first instance is
@@ -494,6 +500,26 @@ impl FakeRay {
             .node
             .created
             .clone()
+    }
+
+    /// R-1: every name `SetHostname` applied, as (network, name), oldest
+    /// first. Scripted `Status` replies do not change: script the renamed
+    /// roster when a test reads it again.
+    pub fn hostnames_set(&self) -> Vec<(String, String)> {
+        self.shared.script.lock().unwrap().state.hostnames.clone()
+    }
+
+    /// R-1: `SetHostname` on `network` fails as when Rayfish cannot save its
+    /// config (rf:src/daemon/mod.rs:1219-1229): nothing changes, an error.
+    pub fn fail_hostname_save(&self, network: &str) -> &Self {
+        self.shared
+            .script
+            .lock()
+            .unwrap()
+            .state
+            .hostname_save_fails
+            .push(network.to_owned());
+        self
     }
 
     /// Put an invite in `network`'s ledger (what `InviteList` reports and
@@ -1626,6 +1652,10 @@ struct FakeState {
     node: FakeNode,
     /// F-1: offers, sends, transfers.
     files: files::FakeFiles,
+    /// R-1: every name `SetHostname` applied, as (network, name), in order.
+    hostnames: Vec<(String, String)>,
+    /// R-1: networks whose `SetHostname` fails to save the config.
+    hostname_save_fails: Vec<String>,
 }
 
 /// Rayfish's open reads (rf:src/daemon/ipc_dispatch.rs:15-42).
@@ -1840,6 +1870,17 @@ impl FakeState {
                 let len = self.firewall.rules.len();
                 if *index >= len {
                     return err(format!("index {index} out of range (have {len} rules)"));
+                }
+                None
+            }
+            // R-1: the name first, then the network
+            // (rf:src/daemon/mod.rs:1184-1199).
+            IpcMessage::SetHostname { network, hostname } => {
+                if !is_valid_hostname(hostname) {
+                    return err("invalid hostname (lowercase ASCII, 1-63 chars)");
+                }
+                if net(network).is_none() {
+                    return err(format!("network '{network}' not found"));
                 }
                 None
             }
@@ -2170,9 +2211,55 @@ impl FakeState {
                     networks: ssh.networks.clone(),
                 }))
             }
+            // R-1: `set_hostname` (rf:src/daemon/mod.rs:1181-1278), after
+            // the checks in `reject_like_rayfish`.
+            IpcMessage::SetHostname { network, hostname } => {
+                let net = roster.and_then(|r| r.networks.iter().find(|n| &n.name == network))?;
+                // A coordinator resolves a clash against the other members'
+                // names at once; a member takes the name as asked
+                // (rf:src/daemon/mod.rs:1206-1212).
+                let new = if net.role == NetworkRole::Coordinator {
+                    let taken: Vec<&str> = net
+                        .peers
+                        .iter()
+                        .filter_map(|p| p.hostname.as_deref())
+                        .collect();
+                    resolve_collision(hostname, &taken)
+                } else {
+                    hostname.clone()
+                };
+                // The config is saved first; a failed save changes nothing
+                // (rf:src/daemon/mod.rs:1219-1229).
+                if self.hostname_save_fails.contains(network) {
+                    return err("could not save hostname: fake ray: disk full");
+                }
+                self.hostnames.push((network.clone(), new.clone()));
+                // rf:src/daemon/mod.rs:1276-1277
+                Some(Reply::ok(format!(
+                    "hostname set to {new} ({new}.{network}.ray)"
+                )))
+            }
             _ => None,
         }
     }
+}
+
+/// Rayfish's `resolve_collision` (rf:src/hostname.rs:158-172): `desired`
+/// if free, else the first free `<desired>-<n>`, the base cut so the result
+/// fits 63 characters.
+fn resolve_collision(desired: &str, taken: &[&str]) -> String {
+    if !taken.contains(&desired) {
+        return desired.to_owned();
+    }
+    for i in 1u32.. {
+        let suffix = format!("-{i}");
+        let base: String = desired.chars().take(63 - suffix.len()).collect();
+        let candidate = format!("{}{suffix}", base.trim_end_matches('-'));
+        if !taken.contains(&candidate.as_str()) {
+            return candidate;
+        }
+    }
+    unreachable!()
 }
 
 /// `coordinator_handle` (rf:src/daemon/network_registry.rs:1245-1258).
@@ -2684,10 +2771,15 @@ impl FakeStatus {
             inactive_networks: self
                 .inactive_networks
                 .iter()
+                // Rayfish reports the saved network with it
+                // (rf:src/daemon/mesh/diagnostics.rs:451-463, built by
+                // `saved_network_status`, :1446-1500: this machine's saved
+                // name, members offline); here as [`network`] makes it, no
+                // peers.
                 .map(|(name, reason)| InactiveNetwork {
                     name: name.clone(),
                     reason: reason.clone(),
-                    saved: None,
+                    saved: Some(network(name, NetworkRole::Member, Vec::new())),
                 })
                 .collect(),
             lan_peers: Vec::new(),

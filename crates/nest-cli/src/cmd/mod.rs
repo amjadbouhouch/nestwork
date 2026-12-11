@@ -2,7 +2,7 @@
 //! slices edit only their own file. The subcommand list lives in `main.rs`
 //! and is fixed by slice S0, except by a decision recorded in the CHANGELOG
 //! (`open`, `close`: orchestrator decision, L2; `send`, `files`: orchestrator
-//! decision, F-1).
+//! decision, F-1; `rename`: orchestrator decision, R-1).
 
 use std::fmt;
 use std::process::ExitCode;
@@ -29,6 +29,7 @@ pub mod pending;
 pub mod ping;
 /// Shared `<peer>:<path>` resolver (S4; reused by S7/S9). Not a subcommand.
 pub mod remote;
+pub mod rename;
 pub mod requests;
 pub mod revoke;
 pub mod send;

@@ -45,5 +45,7 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         main_window::main_cancel_transfer,
         main_window::main_files_approval,
         main_window::main_show_file,
+        main_window::main_rename_preview,
+        main_window::main_rename,
     ]
 }

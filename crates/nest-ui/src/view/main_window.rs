@@ -23,6 +23,9 @@
 //! Files (F-1, [`files`]): the Files page and a device's "Send files"
 //! area. Dropped files' paths stay in Rust; the page sends a drop number
 //! and a device key ([`send_target`]), or an offer id the reading lists.
+//!
+//! Rename (R-1, [`rename`]): this computer's row offers Rename
+//! ([`DeviceView::rename`]); the page sends the typed text only.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -42,6 +45,9 @@ use super::{
 
 /// The window's files: the Files page, drops and sends (F-1).
 pub mod files;
+
+/// Rename this computer (R-1).
+pub mod rename;
 
 /// The main window's label; its commands refuse every other window.
 pub const WINDOW_LABEL: &str = "main";
@@ -183,6 +189,11 @@ pub struct DeviceView {
     pub os_icon: OsIcon,
     /// The detail pane's line for it ("System: Windows").
     pub system: Option<String>,
+    /// R-1: Rename is offered, with this text in the field to start from
+    /// (its current name, empty when Rayfish lists none). Only this
+    /// computer, and only when it is on a network; None for every other
+    /// device (a device renames only itself).
+    pub rename: Option<String>,
 }
 
 /// Which OS icon a device shows ([`os_icon`]). The page draws `kind` as
@@ -576,6 +587,8 @@ fn this_device(o: &Overview, names: &DnsNames, platform: Platform) -> DeviceView
         ping: None,
         os_icon: os_icon(Some(DeviceOs::current())),
         system: system_line(Some(DeviceOs::current())),
+        rename: (!o.networks.is_empty())
+            .then(|| o.my_hostname().map(clean_name).unwrap_or_default()),
     }
 }
 
@@ -646,6 +659,7 @@ fn device(
         ping: Some(pings.view(&m.endpoint_id, now)),
         os_icon: os_icon(peer_os(input, &m.endpoint_id)),
         system: system_line(peer_os(input, &m.endpoint_id)),
+        rename: None,
     }
 }
 

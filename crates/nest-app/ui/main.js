@@ -19,6 +19,12 @@
 // device, elsewhere to the device shown; This Mac / This PC, the Files and
 // Add pages keep it, with a "Send to" choice. The "Require approval" switch
 // sends on/off only; Cancel a transfer id; "Show in folder" a number.
+//
+// Rename (R-1): only This Mac / This PC has Rename (Rust sets `rename` on
+// that row only). The name turns into a field with the name selected; Enter
+// or Save saves, Esc or Cancel leaves it. The page sends the typed text
+// only ('main_rename_preview' for the line under the field, 'main_rename'
+// to save); Rust folds it and renames this computer on every network.
 'use strict';
 
 (function () {
@@ -45,6 +51,16 @@
   const pingOpen = new Set();
   // A refused files click's error (until the next click).
   let filesError = null;
+  // R-1: the rename field while it is open. The same input element is put
+  // back on every render, so what was typed, the focus and the selection
+  // survive a new view. { key, input, note, save, cancel, canSave, saving }
+  let renameField = null;
+  // The reply to the last Save: { key, message, failed }.
+  let renameResult = null;
+  // 'main_rename_preview' calls; only the newest reply is shown.
+  let previewAsked = 0;
+  // Put the focus back on Rename once the field closes.
+  let focusRename = false;
 
   function byId(id) {
     return document.getElementById(id);
@@ -116,6 +132,11 @@
   // M-R7: monochrome line icons (24×24, drawn with the text colour).
   const ICONS = {
     ping: [['polyline', { points: '22 12 18 12 15 21 9 3 6 12 2 12' }]],
+    // A pencil (R-1).
+    rename: [
+      ['path', { d: 'M12 20h9' }],
+      ['path', { d: 'M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z' }]
+    ],
     copy: [
       ['rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }],
       ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }]
@@ -392,25 +413,169 @@
     return box;
   }
 
+  // -- rename (R-1) ---------------------------------------------------------
+
+  function syncRename(f) {
+    f.save.disabled = f.saving || !f.canSave;
+    f.cancel.disabled = f.saving;
+    f.input.readOnly = f.saving;
+    f.save.textContent = f.saving ? 'Saving…' : 'Save';
+  }
+
+  function showNote(f, text, isError) {
+    f.note.textContent = text || '';
+    f.note.hidden = !text;
+    f.note.className = isError ? 'rename-note error' : 'rename-note';
+  }
+
+  // The line under the field: the name that is saved, when it differs.
+  function previewRename() {
+    const f = renameField;
+    if (!f) return;
+    const ask = ++previewAsked;
+    invoke('main_rename_preview', { name: f.input.value })
+      .then(function (p) {
+        if (ask !== previewAsked || renameField !== f || f.saving) return;
+        f.canSave = !!p.can_save;
+        showNote(f, p.note, !p.can_save && !!p.note);
+        syncRename(f);
+      })
+      .catch(function () {});
+  }
+
+  function startRename(d) {
+    renameResult = null;
+    const input = el('input', 'rename-input');
+    input.type = 'text';
+    input.value = d.rename;
+    // = MAX_TYPED_LEN in nest-ui rename.rs (256). maxLength counts UTF-16
+    // units, Rust counts bytes: ASCII text fits both the same; longer
+    // non-ASCII text gets Rust's "That name is too long." under the field.
+    input.maxLength = 256;
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.setAttribute('autocapitalize', 'off');
+    input.setAttribute('autocorrect', 'off');
+    input.setAttribute('aria-label', 'Name of ' + d.state);
+    input.setAttribute('aria-describedby', 'rename-note');
+    const note = el('p', 'rename-note');
+    note.id = 'rename-note';
+    note.setAttribute('aria-live', 'polite');
+    note.hidden = true;
+    const f = {
+      key: d.key, input: input, note: note, canSave: d.rename !== '', saving: false,
+      save: button('Save', 'primary', function () { saveRename(); }),
+      cancel: button('Cancel', 'btn', function () { stopRename(); })
+    };
+    input.addEventListener('input', previewRename);
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        saveRename();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        stopRename();
+      }
+    });
+    renameField = f;
+    syncRename(f);
+    renderDetail();
+    input.focus();
+    input.select();
+    previewRename();
+  }
+
+  function stopRename() {
+    if (!renameField || renameField.saving) return;
+    renameField = null;
+    previewAsked++;
+    focusRename = true;
+    renderDetail();
+  }
+
+  function saveRename() {
+    const f = renameField;
+    if (!f || f.saving || !f.canSave) return;
+    f.saving = true;
+    syncRename(f);
+    invoke('main_rename', { name: f.input.value })
+      .then(function (r) {
+        renameResult = { key: f.key, message: r.message, failed: !!r.failed };
+        if (renameField === f) {
+          renameField = null;
+          focusRename = true;
+        }
+        if (!r.failed) {
+          setTimeout(function () {
+            if (renameResult && renameResult.message === r.message) {
+              renameResult = null;
+              renderDetail();
+            }
+          }, 8000);
+        }
+      })
+      .catch(function (e) {
+        // Nothing was renamed: the field stays, with why.
+        if (renameField !== f) return;
+        f.saving = false;
+        showNote(f, errorText(e), true);
+        syncRename(f);
+        f.input.focus();
+      })
+      .finally(render);
+  }
+
   function renderDetail() {
     const box = byId('detail');
+    // The rename field keeps its focus and selection across a render.
+    const field = renameField && document.activeElement === renameField.input
+      ? { start: renameField.input.selectionStart, end: renameField.input.selectionEnd }
+      : null;
     box.replaceChildren();
     const d = allDevices().find(function (x) { return x.key === selected; });
+    if (renameField && (!d || renameField.key !== d.key || d.rename === null)) {
+      renameField = null;
+    }
     if (!d) {
       box.append(el('p', 'empty', view ? 'No device selected.' : 'Loading…'));
       return;
     }
+    const f = renameField;
     const h = el('h1');
-    h.append(el('span', 'dot ' + d.dot), osIcon(d.os_icon), el('span', null, d.name));
-    box.append(h, el('p', 'state', d.state));
+    h.append(el('span', 'dot ' + d.dot), osIcon(d.os_icon), f ? f.input : el('span', null, d.name));
+    box.append(h);
+    if (f) box.append(f.note);
+    box.append(el('p', 'state', d.state));
     if (d.system) box.append(el('p', 'state', d.system));
 
-    // Actions: Ping (peers) and Copy name (its .ray name on its first
-    // network, when it has one).
+    // Actions: Ping (peers), Copy name (its .ray name on its first
+    // network, when it has one) and Rename (this computer, R-1); Save and
+    // Cancel while its name is a field.
     const actions = el('div', 'actions');
-    if (d.ping) actions.append.apply(actions, pingAction(d));
-    if (d.ray_name) actions.append(copyButton(d, 'name', 0, 'Copy name'));
+    let renameButton = null;
+    if (f) {
+      actions.append(f.save, f.cancel);
+    } else {
+      if (d.ping) actions.append.apply(actions, pingAction(d));
+      if (d.ray_name) actions.append(copyButton(d, 'name', 0, 'Copy name'));
+      if (d.rename !== null && d.rename !== undefined) {
+        renameButton = iconButton('rename', 'Rename', function () { startRename(d); }).button;
+        actions.append(renameButton);
+      }
+    }
     if (actions.childNodes.length) box.append(actions);
+    if (renameResult && renameResult.key === d.key && !f) {
+      const r = el('p', renameResult.failed ? 'error' : 'rename-done', renameResult.message);
+      r.setAttribute('role', renameResult.failed ? 'alert' : 'status');
+      box.append(r);
+    }
+    if (f && field) {
+      f.input.focus();
+      f.input.setSelectionRange(field.start, field.end);
+    }
+    // Only right after the field closed on this device, never later.
+    if (focusRename && renameButton) renameButton.focus();
+    focusRename = false;
     if (pingErrors.has(d.key)) box.append(el('p', 'error', pingErrors.get(d.key)));
     if (d.ping && d.ping.details) box.append(pingDetails(d));
 

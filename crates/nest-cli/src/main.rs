@@ -19,8 +19,9 @@ struct Cli {
 
 /// The command list, fixed by slice S0 except by a decision recorded in the
 /// CHANGELOG (`open`/`close`: orchestrator decision, L2; `send`/`files`:
-/// orchestrator decision, F-1). Help text and arguments live in each
-/// `cmd/<name>.rs`, so slices never edit this enum.
+/// orchestrator decision, F-1; `rename`: orchestrator decision, R-1). Help
+/// text and arguments live in each `cmd/<name>.rs`, so slices never edit
+/// this enum.
 #[derive(Debug, Subcommand)]
 enum Command {
     // Network (Rayfish)
@@ -31,6 +32,7 @@ enum Command {
     Join(cmd::join::Args),
     Requests(cmd::requests::Args),
     SshAccess(cmd::ssh_access::Args),
+    Rename(cmd::rename::Args),
     // Send files (Rayfish file sharing)
     Send(cmd::send::Args),
     Files(cmd::files::Args),
@@ -68,6 +70,7 @@ async fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         Command::Join(a) => cmd::join::run(a).await,
         Command::Requests(a) => cmd::requests::run(a).await,
         Command::SshAccess(a) => cmd::ssh_access::run(a).await,
+        Command::Rename(a) => cmd::rename::run(a).await,
         Command::Send(a) => cmd::send::run(a).await,
         Command::Files(a) => cmd::files::run(a).await,
         Command::Ls(a) => cmd::ls::run(a).await,
