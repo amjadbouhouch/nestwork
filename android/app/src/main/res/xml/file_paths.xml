@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The only files the FileProvider serves: received files on Android 8-9 (API 26-28),
+     kept in this app's own external Download/Nestwork folder. Nothing else is reachable. -->
+<paths>
+    <external-files-path name="received" path="Download/Nestwork/" />
+</paths>

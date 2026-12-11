@@ -74,8 +74,8 @@ android/
 5. **No telemetry.** Rayfish's app sends crash reports to Sentry; ours sends nothing. Logs
    follow the repo rule: never invite codes, keys, clipboard text or file contents.
 6. **A0–A3 run no Nestwork engine on the phone**: the phone is a plain Rayfish member of the
-   network (it shows and reaches devices; clipboard, approvals, files over Nestwork come with
-   A4). Desktop Nestwork already treats a device without an engine as such.
+   network (it shows and reaches devices; clipboard and approvals over Nestwork come with A4;
+   files use Rayfish's own transfer, slice AF). Desktop Nestwork already treats a device without an engine as such.
 7. Tests never need a phone, an emulator or network: Kotlin logic is plain JVM unit tests
    (`./gradlew testDebugUnitTest`); Rust logic is `cargo test` on the host. Things only a
    phone shows go to `docs/manual-tests.md`.
@@ -120,6 +120,42 @@ its Nestwork engine), ping round-trip time and direct/relayed path (`PeerInfo` h
 `wake_peer` only says whether the device answered).
 Must work: zero devices; one; 200 devices (no jank: stable keys); a peer name with odd
 characters; a peer that goes offline while its detail shows; copy with the clipboard locked.
+
+### AF — Files (owner decisions 2026-12-11)
+Send and receive files like desktop F-2, over Rayfish's own file transfer, which ray-mobile
+v0.5.21 already exposes (`send_file`, `watch_files`, `list_file_offers`, `accept_file_offer`,
+`reject_file_offer`, `list_transfers`, `cancel_transfer`). No Nestwork engine needed.
+- **Send = the Android share sheet only** (owner): `ShareActivity`, exported, filters
+  `SEND`/`SEND_MULTIPLE` for any type. It takes only `content://` streams from another app
+  (never `file://` or our own provider: a hostile app must not make us send our own files),
+  copies each into `cache/send/<random>/<cleaned name>`, calls `send_file(path, nodeId)` and
+  deletes the copy (Rayfish copies the file into its store: iroh-blobs `ImportMode::Copy`).
+  Device choice: devices on the phone's networks, online first. Not connected: says so, with
+  a button that opens Nestwork to connect. No file picker: no permission either way, the share
+  sheet covers it; a picker can come later.
+- **Receive like desktop** (owner): every offer is accepted on its own unless "Require
+  approval" is on (off by default). Owner: **no file-type exceptions** (desktop's `needs_ok`
+  list is not used; `.apk` installs still need Android's own consent). Limits as desktop: 2
+  receives at once, each offer tried once per run (a failure waits for a manual Accept, reason
+  shown), 100 files per sender per hour, and free space after `3 x size` (Rayfish's store, the
+  staged file, the published copy) and what running receives may still write must stay above
+  1 GiB (desktop: 2 GiB, 2x; a phone has less room). Only while connected (the VPN service
+  runs the receiver; `watch_files` pushes changes, nothing polls).
+- **Saved to Downloads/Nestwork**: accepted into `incoming/<offer id>/` in the app's own external folder (Rayfish names the file with a hard link, which private app storage refuses with EACCES; it falls back to a rename only on EPERM, which shared storage answers),
+  then published with MediaStore (`Download/Nestwork`, API 29+) or to the app's own
+  `Download/Nestwork` folder on external storage (API 26–28, no permission; opened through a
+  non-exported FileProvider), and the staged copy deleted. No storage permission at all.
+- **Notifications** (channel "Files"): a progress one per transfer with Cancel; "Received
+  <file> from <device>" with Open; with approval on, an offer with Accept / Decline (actions go
+  to the non-exported VPN service).
+- **Files screen**: approval switch, waiting offers, in progress (Cancel), the last 20 received
+  (tap = open). Policy and lists are plain Kotlin with JVM tests.
+- Also: a device with no live link (`Idle`, desktop "unknown") shows as idle, not as connected.
+Must work: share 0 / 1 / many items; a `file://` or own-provider URI (refused); a name with
+`/`, control or bidi characters; share while not connected; peer offline (Rayfish queues the
+offer); 3 offers at once (2 run, 1 waits); one sender past 100/hour; not enough space; a
+failed accept; approval on, then Accept and Decline from the notification; cancel a receive;
+two files with the same name; disconnect during a receive; API 26–28 and 29+ save paths.
 
 ### A3 — Add a device and polish
 Scan an invite QR code (camera permission asked only then), create an invite on a

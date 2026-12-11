@@ -200,4 +200,11 @@ class HomeStateTest {
         assertEquals(keys.size, keys.toSet().size)
         assertEquals("home", s.networks[1].devices.single().networkLabel)
     }
+
+    @Test
+    fun idleIsNotShownAsConnected() {
+        assertEquals("Connected", statusLabel(online = true, active = true))
+        assertEquals("Idle", statusLabel(online = true, active = false))
+        assertEquals("Offline", statusLabel(online = false, active = false))
+    }
 }

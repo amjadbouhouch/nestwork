@@ -36,6 +36,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.res.painterResource
+import dev.nestwork.android.R
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -75,7 +78,11 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.nestwork.android.core.NetworkState
 
 @Composable
-fun HomeRoute(connectRequest: MutableStateFlow<Boolean>, vm: HomeViewModel = viewModel()) {
+fun HomeRoute(
+    connectRequest: MutableStateFlow<Boolean>,
+    filesRequest: MutableStateFlow<Boolean>,
+    vm: HomeViewModel = viewModel(),
+) {
     val tunnel by vm.tunnel.collectAsStateWithLifecycle()
     val state by vm.state.collectAsStateWithLifecycle()
     val join by vm.join.collectAsStateWithLifecycle()
@@ -90,6 +97,20 @@ fun HomeRoute(connectRequest: MutableStateFlow<Boolean>, vm: HomeViewModel = vie
             connectRequest.value = false
             if (tunnel.phase == Phase.Disconnected) connect()
         }
+    }
+
+    var showFiles by rememberSaveable { mutableStateOf(false) }
+    val wantsFiles by filesRequest.collectAsStateWithLifecycle()
+    LaunchedEffect(wantsFiles) {
+        if (wantsFiles) {
+            filesRequest.value = false
+            showFiles = true
+        }
+    }
+    if (showFiles) {
+        BackHandler { showFiles = false }
+        FilesScreen(connected = tunnel.phase == Phase.Connected, onBack = { showFiles = false })
+        return
     }
 
     // The open device page, by endpoint id and network; survives rotation.
@@ -124,6 +145,7 @@ fun HomeRoute(connectRequest: MutableStateFlow<Boolean>, vm: HomeViewModel = vie
         onRetry = vm::retry,
         onJoin = vm::join,
         onOpen = { d -> openId = d.nodeId; openNet = d.network },
+        onFiles = { showFiles = true },
     )
 }
 
@@ -174,6 +196,7 @@ fun HomeScreen(
     onRetry: () -> Unit,
     onJoin: (String) -> Unit,
     onOpen: (DeviceRow) -> Unit,
+    onFiles: () -> Unit,
 ) {
     Scaffold(
         topBar = {
@@ -189,6 +212,9 @@ fun HomeScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = onFiles) {
+                        Icon(painterResource(R.drawable.ic_files), contentDescription = "Files")
+                    }
                     Switch(
                         checked = tunnel.phase.isOn,
                         enabled = tunnel.phase != Phase.Disconnecting,
@@ -308,7 +334,7 @@ private fun Networks(state: HomeState.Ready, query: String, onQuery: (String) ->
         if (state.pinned.isNotEmpty()) {
             item(key = "pinned") { SectionHeader("Pinned", null) }
             items(state.pinned, key = { it.key }) { d ->
-                DeviceLine(d.name, d.ipv6, d.online, Modifier.clickable { onOpen(d) })
+                DeviceLine(d.name, d.ipv6, d.online, d.active, Modifier.clickable { onOpen(d) })
                 HorizontalDivider()
             }
         }
@@ -325,12 +351,12 @@ private fun Networks(state: HomeState.Ready, query: String, onQuery: (String) ->
             }
             if (query.isBlank()) {
                 item(key = "me:$i") {
-                    DeviceLine(n.myName + " (this device)", n.myIpv6, online = n.state == NetworkState.Connected)
+                    DeviceLine(n.myName + " (this device)", n.myIpv6, online = n.state == NetworkState.Connected, active = n.state == NetworkState.Connected)
                     HorizontalDivider()
                 }
             }
             items(n.devices, key = { it.key }) { d ->
-                DeviceLine(d.name, d.ipv6, d.online, Modifier.clickable { onOpen(d) })
+                DeviceLine(d.name, d.ipv6, d.online, d.active, Modifier.clickable { onOpen(d) })
                 HorizontalDivider()
             }
         }
@@ -348,14 +374,9 @@ private fun SectionHeader(title: String, subtitle: String?) {
 }
 
 @Composable
-private fun DeviceLine(name: String, ipv6: String, online: Boolean, modifier: Modifier = Modifier) {
+private fun DeviceLine(name: String, ipv6: String, online: Boolean, active: Boolean, modifier: Modifier = Modifier) {
     Row(modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier.size(10.dp).background(
-                if (online) OnlineGreen else MaterialTheme.colorScheme.outline,
-                CircleShape,
-            ),
-        )
+        StatusDot(online, active)
         Spacer(Modifier.width(14.dp))
         Column {
             Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)

@@ -73,14 +73,10 @@ fun DeviceScreen(device: DeviceRow?, check: CheckUi?, onBack: () -> Unit, onPin:
                         Text(device?.name ?: "Device", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (device != null) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.size(8.dp).background(if (device.online) OnlineGreen else MaterialTheme.colorScheme.outline, CircleShape))
+                                StatusDot(device.online, device.active, 8.dp)
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    when {
-                                        device.active -> "Connected"
-                                        device.online -> "Online"
-                                        else -> "Offline"
-                                    },
+                                    statusLabel(device.online, device.active),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

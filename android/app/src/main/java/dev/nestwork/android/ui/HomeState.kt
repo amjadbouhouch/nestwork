@@ -156,3 +156,13 @@ fun feedFlow(
         emit(Feed.Starting)
     }
 }
+
+/**
+ * A device's state in words. Rayfish's `Idle` (no live link right now, presumed reachable;
+ * desktop says "unknown") is not shown as connected.
+ */
+fun statusLabel(online: Boolean, active: Boolean): String = when {
+    active -> "Connected"
+    online -> "Idle"
+    else -> "Offline"
+}

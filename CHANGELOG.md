@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Android: files (slice AF, owner decisions 2026-12-11). **Send** from any app's Share menu: pick Nestwork, then a device on your networks (the share target is the app's one new exported component; it reads only other apps' `content://` streams, never `file://` or Nestwork's own files, copies each to the app cache, offers it with Rayfish's `send_file` and deletes the copy). **Receive** like desktop F-2: every file a device sends saves to `Downloads/Nestwork` on its own unless **Require approval** is on (off by default), with no file-type exceptions; at most 2 at once, each offer tried once per connection, 100 files per sender per hour, and only while free space after three times the file's size stays at or above 1 GiB; only while connected. No storage permission (MediaStore on Android 10+, the app's own folder on 8-9). Notifications: progress with Cancel, "Received <file>" (tap opens it), offers waiting for approval with Accept / Decline. A **Files** screen (folder icon on the home screen) with the switch, waiting offers, transfers in progress and the last 20 files received.
+
+### Changed
+- Android: a device with no live link right now (Rayfish `Idle`; desktop's "unknown") shows a green ring and "Idle", no longer a filled dot as if connected.
+
 ## [0.2.5] - 2026-12-10
 
 ### Added

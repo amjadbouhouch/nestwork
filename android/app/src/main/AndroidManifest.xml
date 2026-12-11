@@ -16,9 +16,10 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Nestwork">
 
-        <!-- Exported components (AGENTS.md): only the launcher and the tile (SystemUI only:
-             BIND_QUICK_SETTINGS_TILE). The VpnService is not exported; the system binds it
-             anyway (it holds BIND_VPN_SERVICE), as for Rayfish's app. -->
+        <!-- Exported components (AGENTS.md): the launcher, the share target and the tile
+             (SystemUI only: BIND_QUICK_SETTINGS_TILE). The VpnService and the FileProvider are
+             not exported; the system binds the VpnService anyway (it holds BIND_VPN_SERVICE),
+             as for Rayfish's app. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -28,6 +29,38 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Share sheet target (slice AF): any app may start it with a file to send. It reads
+             only content:// streams of other apps and sends nothing until the user picks a
+             device (ShareActivity, files/Share.kt shareableUri). -->
+        <activity
+            android:name=".ShareActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- Opens received files on Android 8-9 only (res/xml/file_paths.xml); a reader gets
+             one file's read grant from the intent that opens it. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <service
             android:name=".vpn.NestVpnService"

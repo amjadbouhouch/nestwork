@@ -15,6 +15,7 @@ import android.util.Log
 import dev.nestwork.android.core.Prefs
 import dev.nestwork.android.core.Ray
 import dev.nestwork.android.core.RayFailure
+import dev.nestwork.android.files.FileReceiver
 import java.net.Inet4Address
 import java.net.Inet6Address
 import kotlinx.coroutines.CancellationException
@@ -43,9 +44,27 @@ class NestVpnService : VpnService() {
     /** What the live interface was built with; a change of it (DNS found, IPv6 gained) rebuilds it. */
     private var plan: TunnelPlan? = null
 
+    /** Receives files while connected (slice AF); null while not. */
+    private var receiver: FileReceiver? = null
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCONNECT -> disconnect(startId)
+            // File notification actions. Never a reason to connect; while disconnected they
+            // have nothing to act on, and the service stops again unless it is running.
+            ACTION_ACCEPT_OFFER, ACTION_DECLINE_OFFER, ACTION_CANCEL_TRANSFER -> {
+                val id = intent.getLongExtra(EXTRA_ID, -1)
+                val r = receiver
+                if (r != null && id >= 0) {
+                    when (intent.action) {
+                        ACTION_ACCEPT_OFFER -> r.accept(id)
+                        ACTION_DECLINE_OFFER -> r.decline(id)
+                        else -> r.cancelTransfer(id)
+                    }
+                } else if (Tunnel.status.value.phase == Phase.Disconnected) {
+                    stopSelf(startId)
+                }
+            }
             // ACTION_CONNECT, the system's always-on start (SERVICE_INTERFACE), or a sticky
             // restart after the process died (null intent): connect if the user wants it.
             else -> if (intent != null || Prefs.wantConnected(this)) connect(startId) else stopSelf(startId)
@@ -73,6 +92,7 @@ class NestVpnService : VpnService() {
                     Tunnel.set(TunnelStatus(Phase.Connected))
                     goForeground(Phase.Connected)
                     watchNetworks()
+                    receiver = FileReceiver(this@NestVpnService).also { it.start() }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -135,6 +155,8 @@ class NestVpnService : VpnService() {
     /** Rayfish offline (Node.stop also closes the tunnel fd). Bounded; never throws. */
     private suspend fun takeDown() {
         unwatchNetworks()
+        receiver?.stop()
+        receiver = null
         plan = null
         try {
             Ray.call(this, Ray.STOP_TIMEOUT_MS) { it.stop() }
@@ -168,6 +190,8 @@ class NestVpnService : VpnService() {
 
     override fun onDestroy() {
         unwatchNetworks()
+        receiver?.stop()
+        receiver = null
         scope.cancel()
         super.onDestroy()
     }
@@ -265,6 +289,10 @@ class NestVpnService : VpnService() {
         private const val TAG = "NestVpn"
         const val ACTION_CONNECT = "dev.nestwork.android.CONNECT"
         const val ACTION_DISCONNECT = "dev.nestwork.android.DISCONNECT"
+        const val ACTION_ACCEPT_OFFER = "dev.nestwork.android.ACCEPT_OFFER"
+        const val ACTION_DECLINE_OFFER = "dev.nestwork.android.DECLINE_OFFER"
+        const val ACTION_CANCEL_TRANSFER = "dev.nestwork.android.CANCEL_TRANSFER"
+        const val EXTRA_ID = "id"
 
         /** Starts a connect. The caller has checked [VpnService.prepare] returned null. */
         fun connect(context: Context) {
