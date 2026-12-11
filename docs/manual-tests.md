@@ -1210,16 +1210,28 @@ first (`nestwork status`); 19.67 gives it back.
   Do: **Rename**, type `other`, press Esc. Expect: the field closes, the name is unchanged,
   focus is on **Rename**, nothing was sent (`ray status` unchanged). Same with **Cancel**.
   Do: **Rename**, type `!!!`. Expect: `Use letters a-z or digits.` in red and **Save** greyed;
-  Enter does nothing. Do: empty the field. Expect: **Save** greyed, no line. Do: type the current
-  name and Save. Expect: `This Mac is already named studio-mac.`
-- [ ] **19.65 A name another device has; one network refuses.**
+  Enter does nothing. Do: type `Localhost`. Expect: `localhost cannot be used. Pick another name.`
+  in red and **Save** greyed (also for `unknown` and `android`). Do: empty the field. Expect:
+  **Save** greyed, no line. Do: type the current name and Save. Expect: `This Mac is already named
+  studio-mac.`
+- [ ] **19.65 A name another device has.**
   Do: rename `mac` to `linux` (the name of the other device on `home`). Expect: on `home`
   (coordinated here) the name is `linux-1` at once: `Renamed to linux. On “home” it is linux-1:
   another device there is named linux.`; on `work` it is `linux` unless its coordinator corrects
-  it, which the window then shows within a minute.
-  Do: make a network refuse (e.g. make `~/.config/rayfish` read-only for root on a test machine,
-  or `ray leave work` in a second terminal just before Save). Expect: a red line `Renamed to … on
-  “home”. “work” kept …: Rayfish: …`; the field is closed.
+  it, which the window then shows within a minute. While `work` lists `linux` twice, `This Mac`
+  shows no `.ray` name there (no **Copy name** for `work`).
+  Not a manual step: a network that refuses the name, one Rayfish is still starting after a
+  restart, and Rayfish not answering in time cannot be brought about on purpose on a real machine
+  (Rayfish runs as root and saves its config itself). The automated tests cover them against the
+  fake Rayfish: `one_network_refusing_is_a_partial_rename`,
+  `a_network_rayfish_is_still_starting_keeps_its_name`,
+  `only_networks_still_starting_is_not_no_network` and `a_timeout_stops_the_rename`
+  (`crates/nest-core/tests/ray_rename.rs`); `one_network_refusing_exits_1_and_says_which` and
+  `a_network_rayfish_is_still_starting_exits_1_and_says_so` (`crates/nest-cli/tests/rename_cmds.rs`);
+  `run_partial_failure_says_which_network_kept_its_name`,
+  `run_names_a_network_rayfish_is_still_starting`, `result_line_is_short_and_names_what_kept_the_old_name`
+  (`crates/nest-ui/src/view/main_window/rename/tests.rs`) and `a_name_not_confirmed_shows_no_ray_name`
+  (`crates/nest-ui/src/view/main_window/tests.rs`).
 - [ ] **19.66 Without operator rights, or with Rayfish stopped.**
   Do: make another user the operator (`sudo ray set-operator <another user>`), then Rename and
   Save. Expect: the field stays open with `The name was not changed: Rayfish refused the request:
@@ -1232,6 +1244,8 @@ first (`nestwork status`); 19.67 gives it back.
   again: `home: studio-mac (unchanged)`, … (nothing sent). `nestwork rename lab-box --network
   work`: only `work: studio-mac -> lab-box`. `nestwork rename '!!!'`: exit 2,
   `"!!!" has no letters a-z or digits, so it cannot be a name; nothing was changed`.
+  `nestwork rename android`: exit 2, `"android" cannot be a name: Rayfish keeps it for devices
+  that have none; nothing was changed`.
   `nestwork rename --help` explains the rule. Give `mac` its old name back
   (`nestwork rename <old name>`).
 

@@ -26,6 +26,22 @@ fn preview_says_what_is_saved_only_when_it_differs() {
         ("", None, false),
         ("   ", None, false),
         ("\u{200B}", None, false),
+        (
+            "localhost",
+            Some("localhost cannot be used. Pick another name."),
+            false,
+        ),
+        (
+            "Android",
+            Some("android cannot be used. Pick another name."),
+            false,
+        ),
+        (
+            "unknown!",
+            Some("unknown cannot be used. Pick another name."),
+            false,
+        ),
+        ("android-2", None, true),
     ];
     for (typed, note, can_save) in cases {
         assert_eq!(
@@ -46,7 +62,7 @@ fn preview_says_what_is_saved_only_when_it_differs() {
     assert_eq!(
         preview(&too_long),
         RenamePreview {
-            note: Some("That name is too long.".into()),
+            note: Some(TOO_LONG.into()),
             can_save: false
         }
     );
@@ -61,10 +77,7 @@ fn line(network: &str, result: RenameResult) -> RenameLine {
 }
 
 fn renamed(name: &str) -> RenameResult {
-    RenameResult::Renamed {
-        name: name.into(),
-        message: String::new(),
-    }
+    RenameResult::Renamed { name: name.into() }
 }
 
 fn failed(reason: &str) -> RenameResult {
@@ -129,6 +142,26 @@ fn result_line_is_short_and_names_what_kept_the_old_name() {
             failed: true
         }
     );
+    // No answer in time: not "kept"; the ones after it were not tried.
+    assert_eq!(
+        view(&[
+            line("home", renamed("tower")),
+            line("work", RenameResult::NotConfirmed),
+            line("club", RenameResult::NotTried),
+        ]),
+        RenameView {
+            message: "Renamed to tower on “home”. On “work” the new name is not confirmed yet: \
+                      Rayfish did not answer within 30 s. Look again in a moment. “club” kept \
+                      laptop: not tried, Rayfish stopped answering."
+                .into(),
+            failed: true
+        }
+    );
+    assert_eq!(
+        view(&[line("home", RenameResult::NotConfirmed)]).message,
+        "On “home” the new name is not confirmed yet: Rayfish did not answer within 30 s. Look \
+         again in a moment."
+    );
     assert_eq!(
         view(&[line("home", failed("Rayfish: network 'home' not found"))]),
         RenameView {
@@ -138,20 +171,23 @@ fn result_line_is_short_and_names_what_kept_the_old_name() {
     );
 }
 
+fn roster() -> FakeStatus {
+    FakeStatus::new(1)
+        .network(network(
+            "home",
+            RayRole::Coordinator,
+            vec![peer(2, Some("desktop"), RayPeerState::Active)],
+        ))
+        .network(network("work", RayRole::Member, vec![]))
+}
+
 fn fake() -> FakeRay {
+    fake_with(roster())
+}
+
+fn fake_with(status: FakeStatus) -> FakeRay {
     let ray = FakeRay::start();
-    ray.on(
-        Kind::status(),
-        Reply::status(
-            FakeStatus::new(1)
-                .network(network(
-                    "home",
-                    RayRole::Coordinator,
-                    vec![peer(2, Some("desktop"), RayPeerState::Active)],
-                ))
-                .network(network("work", RayRole::Member, vec![])),
-        ),
-    );
+    ray.on(Kind::status(), Reply::status(status));
     ray
 }
 
@@ -172,11 +208,12 @@ fn renames(ray: &FakeRay) -> Vec<(String, String)> {
 #[tokio::test]
 async fn run_folds_then_renames_on_every_network() {
     let ray = fake();
-    let (view, lines) = run(&admin(ray.socket()), Platform::Mac, "Tower PC")
+    let done = run(&admin(ray.socket()), Platform::Mac, "Tower PC")
         .await
         .unwrap();
-    assert_eq!(view.message, "Renamed to tower-pc.");
-    assert_eq!(lines.len(), 2);
+    assert_eq!(done.view.message, "Renamed to tower-pc.");
+    assert_eq!(done.name, "tower-pc");
+    assert_eq!(done.lines.len(), 2);
     assert_eq!(
         renames(&ray),
         vec![
@@ -189,14 +226,24 @@ async fn run_folds_then_renames_on_every_network() {
 #[tokio::test]
 async fn run_sends_nothing_for_nothing_usable_or_the_same_name() {
     let ray = fake();
-    for bad in ["!!!", "", &"a".repeat(MAX_TYPED_LEN + 1)] {
-        assert!(run(&admin(ray.socket()), Platform::Mac, bad).await.is_err());
+    for (bad, err) in [
+        ("!!!", NO_NAME.to_owned()),
+        ("", NO_NAME.to_owned()),
+        (&"a".repeat(MAX_TYPED_LEN + 1), TOO_LONG.to_owned()),
+        ("Localhost", not_allowed("localhost")),
+    ] {
+        assert_eq!(
+            run(&admin(ray.socket()), Platform::Mac, bad)
+                .await
+                .unwrap_err(),
+            err
+        );
     }
     assert!(ray.take_requests().is_empty(), "nothing at all was sent");
-    let (view, _) = run(&admin(ray.socket()), Platform::Mac, "Laptop")
+    let done = run(&admin(ray.socket()), Platform::Mac, "Laptop")
         .await
         .unwrap();
-    assert_eq!(view.message, "This Mac is already named laptop.");
+    assert_eq!(done.view.message, "This Mac is already named laptop.");
     assert!(renames(&ray).is_empty());
 }
 
@@ -204,15 +251,55 @@ async fn run_sends_nothing_for_nothing_usable_or_the_same_name() {
 async fn run_partial_failure_says_which_network_kept_its_name() {
     let ray = fake();
     ray.fail_hostname_save("work");
-    let (view, _) = run(&admin(ray.socket()), Platform::Mac, "tower")
+    let view = run(&admin(ray.socket()), Platform::Mac, "tower")
         .await
-        .unwrap();
+        .unwrap()
+        .view;
     assert!(view.failed);
     assert_eq!(
         view.message,
         "Renamed to tower on “home”. “work” kept laptop: Rayfish: could not save hostname: fake \
          ray: disk full"
     );
+}
+
+/// A saved network Rayfish has not started yet gets nothing and is named.
+#[tokio::test]
+async fn run_names_a_network_rayfish_is_still_starting() {
+    let mut status = roster();
+    status.inactive_networks = vec![("school".into(), None)];
+    let ray = fake_with(status);
+    let view = run(&admin(ray.socket()), Platform::Mac, "tower")
+        .await
+        .unwrap()
+        .view;
+    assert!(view.failed);
+    assert_eq!(
+        view.message,
+        "Renamed to tower on “home”, “work”. “school” kept laptop: Rayfish is still starting \
+         it; rename again in a minute"
+    );
+    assert_eq!(
+        renames(&ray),
+        vec![
+            ("home".to_owned(), "tower".to_owned()),
+            ("work".to_owned(), "tower".to_owned())
+        ]
+    );
+
+    // Every network still starting: said so, not "not on a network".
+    let mut status = FakeStatus::new(1);
+    status.inactive_networks = vec![("home".into(), None)];
+    let ray = fake_with(status);
+    let view = run(&admin(ray.socket()), Platform::Mac, "tower")
+        .await
+        .unwrap()
+        .view;
+    assert_eq!(
+        view.message,
+        "“home” kept laptop: Rayfish is still starting it; rename again in a minute"
+    );
+    assert!(renames(&ray).is_empty());
 }
 
 #[tokio::test]

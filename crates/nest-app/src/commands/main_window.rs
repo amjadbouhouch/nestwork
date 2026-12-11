@@ -278,7 +278,7 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, input: &MenuInput) {
         pings.prune(input.engine.overview(), now);
         let files = lock(&mw.files);
         let mut view = MainView::build_with_files(input, &pings, &files, folder.as_deref(), now);
-        lock(&mw.renames).apply(&mut view, input.engine.overview(), now);
+        lock(&mw.renames).apply(&mut view, input.engine.overview(), input.platform, now);
         view
     };
     let (send, invite_live) = {
@@ -346,10 +346,10 @@ pub async fn main_rename<R: Runtime>(
         .try_state::<crate::tray::Shared<R>>()
         .map(|shared| shared.admin().clone())
         .ok_or_else(|| "Nestwork is still starting; try again.".to_owned())?;
-    let (view, lines) = rename::run(&admin, Platform::current(), &name).await?;
-    lock(&state.renames).done(&lines, Instant::now());
+    let done = rename::run(&admin, Platform::current(), &name).await?;
+    lock(&state.renames).done(&done.name, &done.lines, Instant::now());
     crate::tray::refresh(&app);
-    Ok(view)
+    Ok(done.view)
 }
 
 /// Refuse a call from any window but the main window.
@@ -1060,8 +1060,16 @@ mod tests {
         assert!(
             HTML.contains(r#"Name for the new device <span class="optional">(optional)</span>"#)
         );
-        // Rename (R-1) sends the typed text only: no device key.
+        // Rename (R-1) sends the typed text only: no device key. The field
+        // takes as much as Rust does.
         assert!(JS.contains("invoke('main_rename', { name: "), "{JS}");
+        assert!(
+            JS.contains(&format!(
+                "input.maxLength = {};",
+                nest_ui::view::main_window::rename::MAX_TYPED_LEN
+            )),
+            "{JS}"
+        );
         assert!(
             JS.contains("invoke('main_rename_preview', { name: "),
             "{JS}"

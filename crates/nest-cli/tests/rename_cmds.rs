@@ -43,19 +43,22 @@ fn stderr(o: &Output) -> String {
 /// Self = seed 1, `laptop` on both: coordinator of "home" (with
 /// `desktop`), member of "work".
 fn fake() -> FakeRay {
+    fake_with(roster())
+}
+
+fn roster() -> FakeStatus {
+    FakeStatus::new(1)
+        .network(network(
+            "home",
+            RayRole::Coordinator,
+            vec![peer(2, Some("desktop"), RayPeerState::Active)],
+        ))
+        .network(network("work", RayRole::Member, vec![]))
+}
+
+fn fake_with(status: FakeStatus) -> FakeRay {
     let ray = FakeRay::start();
-    ray.on(
-        Kind::status(),
-        Reply::status(
-            FakeStatus::new(1)
-                .network(network(
-                    "home",
-                    RayRole::Coordinator,
-                    vec![peer(2, Some("desktop"), RayPeerState::Active)],
-                ))
-                .network(network("work", RayRole::Member, vec![])),
-        ),
-    );
+    ray.on(Kind::status(), Reply::status(status));
     ray
 }
 
@@ -130,6 +133,64 @@ fn one_network_refusing_exits_1_and_says_which() {
     );
 }
 
+/// A saved network Rayfish has not started yet (`Status.inactive_networks`)
+/// gets nothing and is reported as keeping its name.
+#[test]
+fn a_network_rayfish_is_still_starting_exits_1_and_says_so() {
+    let mut status = roster();
+    status.inactive_networks = vec![("school".into(), None)];
+    let ray = fake_with(status);
+    let out = run_at(ray.socket(), &["rename", "tower"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout(&out),
+        "home: laptop -> tower\n\
+         work: laptop -> tower\n\
+         school: kept laptop: Rayfish is still starting it; rename again in a minute\n"
+    );
+    assert_eq!(
+        stderr(&out),
+        "nestwork: 1 of 3 networks kept the old name; run the command again to retry\n"
+    );
+    assert_eq!(
+        renames(&ray),
+        vec![pair("home", "tower"), pair("work", "tower")]
+    );
+}
+
+/// Only saved networks, none started: not "not on a network yet".
+#[test]
+fn only_networks_still_starting_is_not_no_network() {
+    let mut status = FakeStatus::new(1);
+    status.inactive_networks = vec![("home".into(), None)];
+    let ray = fake_with(status);
+    let out = run_at(ray.socket(), &["rename", "tower"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout(&out),
+        "home: kept laptop: Rayfish is still starting it; rename again in a minute\n"
+    );
+    assert!(
+        !stderr(&out).contains("not on a network"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(renames(&ray).is_empty());
+}
+
+#[test]
+fn a_placeholder_name_exits_2_and_sends_nothing() {
+    let ray = fake();
+    let out = run_at(ray.socket(), &["rename", "Localhost"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        stderr(&out),
+        "nestwork: \"localhost\" cannot be a name: Rayfish keeps it for devices that have \
+         none; nothing was changed\n"
+    );
+    assert!(ray.take_requests().is_empty());
+}
+
 #[test]
 fn the_same_name_sends_nothing() {
     let ray = fake();
@@ -188,4 +249,5 @@ fn help_explains_the_fold() {
     assert!(help.contains("Change this machine's name"), "{help}");
     assert!(help.contains("<name>.<network>.ray"), "{help}");
     assert!(help.contains("--network"), "{help}");
+    assert!(help.contains("localhost, unknown and android"), "{help}");
 }

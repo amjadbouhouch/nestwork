@@ -13,20 +13,31 @@
 //! Until the next reading shows the new name (the engine reads Rayfish every
 //! few seconds), [`Renames`] makes the view show it at once, for at most
 //! [`SHOW_FOR`]; a name Rayfish changed later (a coordinator's clash suffix)
-//! shows as Rayfish reports it.
+//! shows as Rayfish reports it. The view is rebuilt from the reading with
+//! the new name in it, so the `.ray` name follows the same rule as always
+//! (shown only when no other device on that network has the name). A name
+//! Rayfish did not confirm in time shows no `.ray` name meanwhile.
 
 use std::time::{Duration, Instant};
 
 use nest_core::NestError;
 use nest_core::ray::model::{Overview, clean_name, is_unsafe_char};
-use nest_core::ray::mutate::{RayAdmin, RenameLine, RenameResult, fold_hostname};
+use nest_core::ray::mutate::{
+    RENAME_TIMEOUT, RayAdmin, RenameLine, RenameResult, fold_hostname, is_placeholder_hostname,
+};
 use serde::Serialize;
 
 use super::{MAX_ERROR_CHARS, MainView};
-use crate::view::{Platform, clean_capped};
+use crate::view::{DnsNames, Platform, clean_capped};
 
-/// Longest text the page may send, in bytes (a name is at most 63).
+/// Longest text the page may send, in bytes (a name is at most 63). The
+/// page's field has the same number as its `maxLength` (main.js
+/// `startRename`), which counts UTF-16 units: the same for ASCII text;
+/// non-ASCII text longer than this in bytes gets [`TOO_LONG`].
 pub const MAX_TYPED_LEN: usize = 256;
+
+/// What [`preview`] and [`run`] say when the text is over [`MAX_TYPED_LEN`].
+pub const TOO_LONG: &str = "That name is too long.";
 
 /// How long the view shows a new name the reading does not show yet.
 pub const SHOW_FOR: Duration = Duration::from_secs(15);
@@ -44,22 +55,31 @@ pub struct RenamePreview {
 /// What [`preview`] says when nothing usable is left.
 pub const NO_NAME: &str = "Use letters a-z or digits.";
 
+/// What [`preview`] and [`run`] say for one of Rayfish's placeholder names
+/// (`localhost`, `unknown`, `android`; orchestrator decision R-1).
+pub fn not_allowed(name: &str) -> String {
+    format!("{name} cannot be used. Pick another name.")
+}
+
 /// The text the page sent, checked: at most [`MAX_TYPED_LEN`] bytes.
 /// Control and invisible characters are dropped by the fold, not refused.
 fn check_typed(typed: &str) -> Result<&str, String> {
     if typed.len() > MAX_TYPED_LEN {
-        return Err("That name is too long.".to_owned());
+        return Err(TOO_LONG.to_owned());
     }
     Ok(typed)
 }
 
 /// The line under the field for `typed`.
 pub fn preview(typed: &str) -> RenamePreview {
-    let Ok(typed) = check_typed(typed) else {
-        return RenamePreview {
-            note: Some("That name is too long.".to_owned()),
-            can_save: false,
-        };
+    let typed = match check_typed(typed) {
+        Ok(t) => t,
+        Err(note) => {
+            return RenamePreview {
+                note: Some(note),
+                can_save: false,
+            };
+        }
     };
     let name = fold_hostname(typed);
     if name.is_empty() {
@@ -68,6 +88,12 @@ pub fn preview(typed: &str) -> RenamePreview {
             .all(|c| c.is_whitespace() || is_unsafe_char(c));
         return RenamePreview {
             note: (!blank).then(|| NO_NAME.to_owned()),
+            can_save: false,
+        };
+    }
+    if is_placeholder_hostname(&name) {
+        return RenamePreview {
+            note: Some(not_allowed(&name)),
             can_save: false,
         };
     }
@@ -89,50 +115,62 @@ pub struct RenameView {
 /// computer this is).
 pub fn rename_view(platform: Platform, name: &str, lines: &[RenameLine]) -> RenameView {
     let this = platform.this_device();
-    let failed: Vec<&RenameLine> = lines
-        .iter()
-        .filter(|l| matches!(l.result, RenameResult::Failed { .. }))
-        .collect();
     let renamed: Vec<(&str, &str)> = lines
         .iter()
         .filter_map(|l| match &l.result {
-            RenameResult::Renamed { name, .. } => Some((l.network.as_str(), name.as_str())),
+            RenameResult::Renamed { name } => Some((l.network.as_str(), name.as_str())),
             _ => None,
         })
         .collect();
-    if failed.is_empty() && renamed.is_empty() {
+    let others: Vec<&RenameLine> = lines
+        .iter()
+        .filter(|l| {
+            !matches!(
+                l.result,
+                RenameResult::Unchanged | RenameResult::Renamed { .. }
+            )
+        })
+        .collect();
+    if others.is_empty() && renamed.is_empty() {
         return RenameView {
             message: format!("{this} is already named {name}."),
             failed: false,
         };
     }
     let mut parts = Vec::new();
-    // A coordinator gave another name (a clash): say where and why.
-    let clashes: Vec<String> = renamed
-        .iter()
-        .filter(|(_, applied)| *applied != name)
-        .map(|(network, applied)| {
-            format!("On “{network}” it is {applied}: another device there is named {name}.")
-        })
-        .collect();
     if !renamed.is_empty() {
-        parts.push(if failed.is_empty() {
+        parts.push(if others.is_empty() {
             format!("Renamed to {name}.")
         } else {
             let nets: Vec<String> = renamed.iter().map(|(n, _)| format!("“{n}”")).collect();
             format!("Renamed to {name} on {}.", nets.join(", "))
         });
     }
-    parts.extend(clashes);
-    for l in &failed {
-        if let RenameResult::Failed { reason } = &l.result {
-            let old = l.old.as_deref().unwrap_or("its old name");
-            parts.push(format!("“{}” kept {old}: {reason}", l.network));
-        }
+    // A coordinator gave another name (a clash): say where and why.
+    parts.extend(renamed.iter().filter(|(_, applied)| *applied != name).map(
+        |(network, applied)| {
+            format!("On “{network}” it is {applied}: another device there is named {name}.")
+        },
+    ));
+    for l in &others {
+        let network = &l.network;
+        let old = l.old.as_deref().unwrap_or("its old name");
+        parts.push(match &l.result {
+            RenameResult::NotConfirmed => format!(
+                "On “{network}” the new name is not confirmed yet: Rayfish did not answer \
+                 within {} s. Look again in a moment.",
+                RENAME_TIMEOUT.as_secs()
+            ),
+            RenameResult::NotTried => {
+                format!("“{network}” kept {old}: not tried, Rayfish stopped answering.")
+            }
+            RenameResult::Failed { reason } => format!("“{network}” kept {old}: {reason}"),
+            RenameResult::Unchanged | RenameResult::Renamed { .. } => continue,
+        });
     }
     RenameView {
         message: clean_capped(&parts.join(" "), MAX_ERROR_CHARS * 2),
-        failed: !failed.is_empty(),
+        failed: !others.is_empty(),
     }
 }
 
@@ -145,22 +183,35 @@ pub fn rename_error(e: &NestError) -> String {
     )
 }
 
+/// What [`run`] did: the reply for the page, and the name and lines for
+/// [`Renames::done`].
+#[derive(Debug)]
+pub struct RenameDone {
+    pub view: RenameView,
+    /// The folded name that was sent.
+    pub name: String,
+    pub lines: Vec<RenameLine>,
+}
+
 /// Fold `typed` and rename this computer on every network it is on. The
 /// error is one line for the page.
-pub async fn run(
-    admin: &RayAdmin,
-    platform: Platform,
-    typed: &str,
-) -> Result<(RenameView, Vec<RenameLine>), String> {
+pub async fn run(admin: &RayAdmin, platform: Platform, typed: &str) -> Result<RenameDone, String> {
     let name = fold_hostname(check_typed(typed)?);
     if name.is_empty() {
         return Err(NO_NAME.to_owned());
+    }
+    if is_placeholder_hostname(&name) {
+        return Err(not_allowed(&name));
     }
     let lines = admin
         .rename_self(&name, None)
         .await
         .map_err(|e| rename_error(&e))?;
-    Ok((rename_view(platform, &name, &lines), lines))
+    Ok(RenameDone {
+        view: rename_view(platform, &name, &lines),
+        name,
+        lines,
+    })
 }
 
 /// New names this computer got that the reading may not show yet.
@@ -171,25 +222,41 @@ pub struct Renames {
 
 #[derive(Debug)]
 struct Shown {
-    /// (network, old name, new name) of each network renamed.
-    networks: Vec<(String, Option<String>, String)>,
+    networks: Vec<NewName>,
     since: Instant,
 }
 
-impl Renames {
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// The new name on one network.
+#[derive(Debug)]
+struct NewName {
+    network: String,
+    /// The name the reading had before.
+    old: Option<String>,
+    /// The name Rayfish applied, or the one asked for when not confirmed.
+    new: String,
+    /// Rayfish answered ([`RenameResult::Renamed`]); else it did not answer
+    /// in time ([`RenameResult::NotConfirmed`]).
+    confirmed: bool,
+}
 
-    /// A rename ended at `now` with `lines`: show the networks it renamed.
-    pub fn done(&mut self, lines: &[RenameLine], now: Instant) {
-        let networks: Vec<_> = lines
+impl Renames {
+    /// A rename to `name` ended at `now` with `lines`: show the networks it
+    /// renamed, or may have renamed.
+    pub fn done(&mut self, name: &str, lines: &[RenameLine], now: Instant) {
+        let networks: Vec<NewName> = lines
             .iter()
-            .filter_map(|l| match &l.result {
-                RenameResult::Renamed { name, .. } => {
-                    Some((l.network.clone(), l.old.clone(), name.clone()))
-                }
-                _ => None,
+            .filter_map(|l| {
+                let (new, confirmed) = match &l.result {
+                    RenameResult::Renamed { name } => (name.clone(), true),
+                    RenameResult::NotConfirmed => (name.to_owned(), false),
+                    _ => return None,
+                };
+                Some(NewName {
+                    network: l.network.clone(),
+                    old: l.old.clone(),
+                    new,
+                    confirmed,
+                })
             })
             .collect();
         self.shown = (!networks.is_empty()).then_some(Shown {
@@ -198,10 +265,18 @@ impl Renames {
         });
     }
 
-    /// Show the new names in `view` (built from the reading `o`) where the
-    /// reading still has the old one; forget them once it has none of them
-    /// or after [`SHOW_FOR`].
-    pub fn apply(&mut self, view: &mut MainView, o: Option<&Overview>, now: Instant) {
+    /// Show the new names in `view` (built from the reading `o` for
+    /// `platform`) where the reading still has the old one: this computer's
+    /// entry is rebuilt from the reading with the new names in it. A name
+    /// not confirmed shows without a `.ray` name. Forget them once the
+    /// reading has none of the old names or after [`SHOW_FOR`].
+    pub fn apply(
+        &mut self,
+        view: &mut MainView,
+        o: Option<&Overview>,
+        platform: Platform,
+        now: Instant,
+    ) {
         let Some(shown) = &self.shown else {
             return;
         };
@@ -209,13 +284,13 @@ impl Renames {
             return;
         };
         // The networks whose reading still shows the old name.
-        let stale: Vec<&(String, Option<String>, String)> = shown
+        let stale: Vec<&NewName> = shown
             .networks
             .iter()
-            .filter(|(network, old, _)| {
+            .filter(|s| {
                 o.networks.iter().any(|n| {
-                    clean_name(&n.name) == *network
-                        && n.my_hostname.as_deref().map(clean_name) == *old
+                    clean_name(&n.name) == s.network
+                        && n.my_hostname.as_deref().map(clean_name) == s.old
                 })
             })
             .collect();
@@ -223,24 +298,24 @@ impl Renames {
             self.shown = None;
             return;
         }
-        let Some(d) = view.this_device.as_mut() else {
+        if view.this_device.is_none() {
             return;
-        };
-        for a in &mut d.addresses {
-            if let Some((_, _, new)) = stale.iter().find(|(n, _, _)| *n == a.network)
-                && a.ray_name.is_some()
-            {
-                a.ray_name = Some(format!("{new}.{}.ray", a.network));
+        }
+        let mut patched = o.clone();
+        for n in &mut patched.networks {
+            if let Some(s) = stale.iter().find(|s| clean_name(&n.name) == s.network) {
+                n.my_hostname = Some(s.new.clone());
             }
         }
-        // The name the list shows is the first network's.
-        let first = o.networks.first().map(|n| clean_name(&n.name));
-        if let Some((_, _, new)) = stale.iter().find(|(n, _, _)| Some(n) == first.as_ref()) {
-            d.name = new.clone();
-            d.rename = Some(new.clone());
+        let mut d = super::this_device(&patched, &DnsNames::of(&patched), platform);
+        for a in &mut d.addresses {
+            if stale.iter().any(|s| !s.confirmed && s.network == a.network) {
+                a.ray_name = None;
+            }
         }
         d.ray_name = d.addresses.first().and_then(|a| a.ray_name.clone());
         d.search = super::search_text(&d.name, &d.short_id, &d.addresses);
+        view.this_device = Some(d);
     }
 }
 

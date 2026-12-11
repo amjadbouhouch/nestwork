@@ -2771,10 +2771,15 @@ impl FakeStatus {
             inactive_networks: self
                 .inactive_networks
                 .iter()
+                // Rayfish reports the saved network with it
+                // (rf:src/daemon/mesh/diagnostics.rs:451-463, built by
+                // `saved_network_status`, :1446-1500: this machine's saved
+                // name, members offline); here as [`network`] makes it, no
+                // peers.
                 .map(|(name, reason)| InactiveNetwork {
                     name: name.clone(),
                     reason: reason.clone(),
-                    saved: None,
+                    saved: Some(network(name, NetworkRole::Member, Vec::new())),
                 })
                 .collect(),
             lan_peers: Vec::new(),

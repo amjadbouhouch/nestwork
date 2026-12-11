@@ -5,11 +5,14 @@
 use nest_core::NestError;
 use nest_core::ray::RayClient;
 use nest_core::ray::client::OPERATOR_FIX;
-use nest_core::ray::mutate::{RayAdmin, RenameLine, RenameResult, SocketOwner, fold_hostname};
+use nest_core::ray::mutate::{
+    RayAdmin, RenameLine, RenameResult, STILL_STARTING, SocketOwner, fold_hostname,
+};
 use nest_testkit::fake_ray::{
     Auth, FakeRay, FakeStatus, Kind, NOT_OPERATOR_MESSAGE, Reply, network, peer, stale_socket,
 };
 use ray_proto::ipc::{IpcMessage, NetworkRole, PeerState};
+use std::time::Duration;
 
 /// Self = seed 1, named `laptop` everywhere (the fake's default): coordinator
 /// of "home" (with `desktop`), member of "work" (with `server`).
@@ -69,11 +72,22 @@ fn line(network: &str, old: &str, result: RenameResult) -> RenameLine {
     }
 }
 
-fn renamed(name: &str, network: &str) -> RenameResult {
-    RenameResult::Renamed {
-        name: name.into(),
-        message: format!("hostname set to {name} ({name}.{network}.ray)"),
+fn renamed(name: &str) -> RenameResult {
+    RenameResult::Renamed { name: name.into() }
+}
+
+fn kept(reason: &str) -> RenameResult {
+    RenameResult::Failed {
+        reason: reason.into(),
     }
+}
+
+/// [`roster`] plus "school", saved but not started by Rayfish yet
+/// (`Status.inactive_networks`, its saved name `laptop`), with `reason`.
+fn with_school_starting(reason: Option<&str>) -> FakeStatus {
+    let mut status = roster();
+    status.inactive_networks = vec![("school".into(), reason.map(str::to_owned))];
+    status
 }
 
 #[tokio::test]
@@ -83,8 +97,8 @@ async fn renames_on_every_network_one_request_each() {
     assert_eq!(
         lines,
         vec![
-            line("home", "laptop", renamed("tower", "home")),
-            line("work", "laptop", renamed("tower", "work")),
+            line("home", "laptop", renamed("tower")),
+            line("work", "laptop", renamed("tower")),
         ]
     );
     assert_eq!(
@@ -109,8 +123,8 @@ async fn a_clash_on_a_coordinated_network_shows_the_applied_name() {
     assert_eq!(
         lines,
         vec![
-            line("home", "laptop", renamed("desktop-1", "home")),
-            line("work", "laptop", renamed("desktop", "work")),
+            line("home", "laptop", renamed("desktop-1")),
+            line("work", "laptop", renamed("desktop")),
         ]
     );
     assert_eq!(
@@ -134,7 +148,7 @@ async fn one_network_refusing_is_a_partial_rename() {
                     reason: "Rayfish: could not save hostname: fake ray: disk full".into()
                 }
             ),
-            line("work", "laptop", renamed("tower", "work")),
+            line("work", "laptop", renamed("tower")),
         ]
     );
     // Both were tried.
@@ -171,7 +185,7 @@ async fn only_networks_with_another_name_get_a_request() {
     assert_eq!(
         lines,
         vec![
-            line("home", "laptop", renamed("tower", "home")),
+            line("home", "laptop", renamed("tower")),
             line("work", "tower", RenameResult::Unchanged),
         ]
     );
@@ -185,10 +199,7 @@ async fn one_network_by_name() {
         .rename_self("tower", Some("work"))
         .await
         .unwrap();
-    assert_eq!(
-        lines,
-        vec![line("work", "laptop", renamed("tower", "work"))]
-    );
+    assert_eq!(lines, vec![line("work", "laptop", renamed("tower"))]);
     assert_eq!(changes(&ray), vec![sent("work", "tower")]);
 }
 
@@ -202,6 +213,21 @@ async fn an_unknown_network_is_refused_before_sending() {
     assert!(
         matches!(&err, NestError::UnknownNetwork { name, known }
             if name == "school" && known == &["home", "work"]),
+        "{err:?}"
+    );
+    assert_eq!(changes(&ray), Vec::<(String, String)>::new());
+}
+
+#[tokio::test]
+async fn an_unknown_network_lists_saved_ones_too() {
+    let ray = fake(with_school_starting(None));
+    let err = admin(&ray)
+        .rename_self("tower", Some("club"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, NestError::UnknownNetwork { name, known }
+            if name == "club" && known == &["home", "work", "school"]),
         "{err:?}"
     );
     assert_eq!(changes(&ray), Vec::<(String, String)>::new());
@@ -258,7 +284,7 @@ async fn a_refusal_for_all_after_a_rename_marks_the_rest() {
     );
     ray.once(kind, Reply::error(NOT_OPERATOR_MESSAGE));
     let lines = admin(&ray).rename_self("tower", None).await.unwrap();
-    assert_eq!(lines[0], line("home", "laptop", renamed("tower", "home")));
+    assert_eq!(lines[0], line("home", "laptop", renamed("tower")));
     for l in &lines[1..] {
         match &l.result {
             RenameResult::Failed { reason } => {
@@ -274,6 +300,123 @@ async fn a_refusal_for_all_after_a_rename_marks_the_rest() {
         changes(&ray),
         vec![sent("home", "tower"), sent("work", "tower")]
     );
+}
+
+/// A saved network Rayfish has not started yet gets no `SetHostname`
+/// (Rayfish would answer `network '…' not found`, rf:src/daemon/mod.rs:1196):
+/// it is reported as keeping its saved name, after the running ones.
+#[tokio::test]
+async fn a_network_rayfish_is_still_starting_keeps_its_name() {
+    let ray = fake(with_school_starting(None));
+    let lines = admin(&ray).rename_self("tower", None).await.unwrap();
+    assert_eq!(
+        lines,
+        vec![
+            line("home", "laptop", renamed("tower")),
+            line("work", "laptop", renamed("tower")),
+            line("school", "laptop", kept(STILL_STARTING)),
+        ]
+    );
+    assert_eq!(
+        STILL_STARTING,
+        "Rayfish is still starting it; rename again in a minute"
+    );
+    assert_eq!(
+        changes(&ray),
+        vec![sent("home", "tower"), sent("work", "tower")]
+    );
+}
+
+/// Rayfish's restore error for the network is the reason given.
+#[tokio::test]
+async fn a_network_rayfish_could_not_start_gives_its_reason() {
+    let ray = fake(with_school_starting(Some(
+        "join approval timed out; retry the join",
+    )));
+    let lines = admin(&ray)
+        .rename_self("tower", Some("school"))
+        .await
+        .unwrap();
+    assert_eq!(
+        lines,
+        vec![line(
+            "school",
+            "laptop",
+            kept(
+                "Rayfish has not started it (join approval timed out; retry the join); \
+                 rename again once it runs"
+            )
+        )]
+    );
+    assert_eq!(changes(&ray), Vec::<(String, String)>::new());
+}
+
+/// Every network saved but none running yet: not "not on a network".
+#[tokio::test]
+async fn only_networks_still_starting_is_not_no_network() {
+    let mut status = FakeStatus::new(1);
+    status.inactive_networks = vec![("home".into(), None), ("work".into(), None)];
+    let ray = fake(status);
+    let lines = admin(&ray).rename_self("tower", None).await.unwrap();
+    assert_eq!(
+        lines,
+        vec![
+            line("home", "laptop", kept(STILL_STARTING)),
+            line("work", "laptop", kept(STILL_STARTING)),
+        ]
+    );
+    // Its saved name already is the name: nothing to do there.
+    let lines = admin(&ray).rename_self("laptop", None).await.unwrap();
+    assert!(
+        lines.iter().all(|l| l.result == RenameResult::Unchanged),
+        "{lines:?}"
+    );
+    assert_eq!(changes(&ray), Vec::<(String, String)>::new());
+}
+
+/// Rayfish's placeholder names (rf:src/hostname.rs:11) are refused before
+/// anything is sent (orchestrator decision R-1).
+#[tokio::test]
+async fn a_placeholder_name_is_refused_before_anything_is_sent() {
+    let ray = fake(roster());
+    for name in ["localhost", "unknown", "android"] {
+        assert_eq!(fold_hostname(name), name);
+        let err = admin(&ray).rename_self(name, None).await.unwrap_err();
+        assert!(matches!(err, NestError::Usage(_)), "{name}: {err:?}");
+        assert_eq!(
+            err.to_string(),
+            format!("{name:?} cannot be a name: Rayfish keeps it for devices that have none")
+        );
+    }
+    assert!(ray.take_requests().is_empty());
+}
+
+/// No answer in time: Rayfish may have saved the name (it saves before it
+/// answers), so that network is "not confirmed", and nothing more is sent:
+/// the others are "not tried".
+#[tokio::test]
+async fn a_timeout_stops_the_rename() {
+    let mut status = with_school_starting(None);
+    status = status.network(network("club", NetworkRole::Member, vec![]));
+    let ray = fake(status);
+    ray.once(Kind::of(&set_hostname("x", "y")), Reply::hang());
+    let lines = admin(&ray)
+        .with_rename_timeout(Duration::from_millis(300))
+        .rename_self("tower", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        lines,
+        vec![
+            line("home", "laptop", RenameResult::NotConfirmed),
+            line("work", "laptop", RenameResult::NotTried),
+            line("club", "laptop", RenameResult::NotTried),
+            line("school", "laptop", kept(STILL_STARTING)),
+        ]
+    );
+    assert_eq!(changes(&ray), vec![sent("home", "tower")]);
+    assert!(!RenameResult::NotConfirmed.kept_old());
+    assert!(RenameResult::NotTried.kept_old());
 }
 
 #[tokio::test]

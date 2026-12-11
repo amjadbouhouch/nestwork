@@ -448,7 +448,10 @@
     const input = el('input', 'rename-input');
     input.type = 'text';
     input.value = d.rename;
-    input.maxLength = 128;
+    // = MAX_TYPED_LEN in nest-ui rename.rs (256). maxLength counts UTF-16
+    // units, Rust counts bytes: ASCII text fits both the same; longer
+    // non-ASCII text gets Rust's "That name is too long." under the field.
+    input.maxLength = 256;
     input.autocomplete = 'off';
     input.spellcheck = false;
     input.setAttribute('autocapitalize', 'off');

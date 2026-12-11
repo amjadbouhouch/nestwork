@@ -1206,10 +1206,7 @@ fn rename_line(network: &str, name: &str) -> nest_core::ray::mutate::RenameLine 
     nest_core::ray::mutate::RenameLine {
         network: network.into(),
         old: Some("mbp".into()),
-        result: nest_core::ray::mutate::RenameResult::Renamed {
-            name: name.into(),
-            message: String::new(),
-        },
+        result: nest_core::ray::mutate::RenameResult::Renamed { name: name.into() },
     }
 }
 
@@ -1217,8 +1214,9 @@ fn rename_line(network: &str, name: &str) -> nest_core::ray::mutate::RenameLine 
 fn a_new_name_shows_at_once_until_the_reading_has_it() {
     use super::rename::{Renames, SHOW_FOR};
     let t0 = Instant::now();
-    let mut renames = Renames::new();
+    let mut renames = Renames::default();
     renames.done(
+        "tower",
         &[rename_line("home", "tower-1"), rename_line("work", "tower")],
         t0,
     );
@@ -1226,7 +1224,12 @@ fn a_new_name_shows_at_once_until_the_reading_has_it() {
     // The reading still has the old name: the view shows the new one.
     let o = two_networks();
     let mut view = build(&reachable(o.clone()));
-    renames.apply(&mut view, Some(&o), t0 + Duration::from_secs(1));
+    renames.apply(
+        &mut view,
+        Some(&o),
+        Platform::Mac,
+        t0 + Duration::from_secs(1),
+    );
     let me = view.this_device.as_ref().unwrap();
     assert_eq!(me.name, "tower-1");
     assert_eq!(me.rename.as_deref(), Some("tower-1"));
@@ -1245,7 +1248,12 @@ fn a_new_name_shows_at_once_until_the_reading_has_it() {
     let mut o2 = two_networks();
     o2.networks[0].my_hostname = Some("tower-1".into());
     let mut view = build(&reachable(o2.clone()));
-    renames.apply(&mut view, Some(&o2), t0 + Duration::from_secs(2));
+    renames.apply(
+        &mut view,
+        Some(&o2),
+        Platform::Mac,
+        t0 + Duration::from_secs(2),
+    );
     let me = view.this_device.as_ref().unwrap();
     assert_eq!(me.name, "tower-1");
     assert_eq!(me.addresses[1].ray_name.as_deref(), Some("tower.work.ray"));
@@ -1254,19 +1262,29 @@ fn a_new_name_shows_at_once_until_the_reading_has_it() {
     o2.networks[1].my_hostname = Some("tower".into());
     let mut view = build(&reachable(o2.clone()));
     let before = view.clone();
-    renames.apply(&mut view, Some(&o2), t0 + Duration::from_secs(3));
+    renames.apply(
+        &mut view,
+        Some(&o2),
+        Platform::Mac,
+        t0 + Duration::from_secs(3),
+    );
     assert_eq!(view, before);
     let mut view = build(&reachable(o.clone()));
     let before = view.clone();
-    renames.apply(&mut view, Some(&o), t0 + Duration::from_secs(4));
+    renames.apply(
+        &mut view,
+        Some(&o),
+        Platform::Mac,
+        t0 + Duration::from_secs(4),
+    );
     assert_eq!(view, before, "forgotten: the old reading shows again");
 
     // A reading that never catches up: shown for SHOW_FOR at most.
-    let mut renames = Renames::new();
-    renames.done(&[rename_line("home", "tower")], t0);
+    let mut renames = Renames::default();
+    renames.done("tower", &[rename_line("home", "tower")], t0);
     let mut view = build(&reachable(o.clone()));
     let before = view.clone();
-    renames.apply(&mut view, Some(&o), t0 + SHOW_FOR);
+    renames.apply(&mut view, Some(&o), Platform::Mac, t0 + SHOW_FOR);
     assert_eq!(view, before);
 }
 
@@ -1275,8 +1293,9 @@ fn a_rename_that_changed_nothing_overrides_nothing() {
     use super::rename::Renames;
     use nest_core::ray::mutate::{RenameLine, RenameResult};
     let t0 = Instant::now();
-    let mut renames = Renames::new();
+    let mut renames = Renames::default();
     renames.done(
+        "tower",
         &[RenameLine {
             network: "home".into(),
             old: Some("mbp".into()),
@@ -1289,6 +1308,85 @@ fn a_rename_that_changed_nothing_overrides_nothing() {
     let o = two_networks();
     let mut view = build(&reachable(o.clone()));
     let before = view.clone();
-    renames.apply(&mut view, Some(&o), t0);
+    renames.apply(&mut view, Some(&o), Platform::Mac, t0);
+    assert_eq!(view, before);
+}
+
+/// The view shows a new `.ray` name by the same rule as a reading's: not
+/// when another device on that network has the name (it could answer for
+/// that device).
+#[test]
+fn a_new_name_another_device_has_gets_no_ray_name() {
+    use super::rename::Renames;
+    let t0 = Instant::now();
+    let mut renames = Renames::default();
+    // A member takes the name as asked; "work" already has a `tower`.
+    renames.done(
+        "tower",
+        &[rename_line("home", "tower"), rename_line("work", "tower")],
+        t0,
+    );
+    let o = overview(
+        vec![net(1, "home", "coordinator"), net(2, "work", "member")],
+        vec![machine(5, Some("tower"), &[(2, "work")], Online::Online)],
+    );
+    let mut view = build(&reachable(o.clone()));
+    renames.apply(&mut view, Some(&o), Platform::Mac, t0);
+    let me = view.this_device.as_ref().unwrap();
+    assert_eq!(me.name, "tower");
+    let names: Vec<_> = me.addresses.iter().map(|a| a.ray_name.clone()).collect();
+    assert_eq!(names, vec![Some("tower.home.ray".into()), None]);
+    let work = me
+        .addresses
+        .iter()
+        .position(|a| a.network == "work")
+        .unwrap();
+    assert!(
+        view.copy_text(&me.key, CopyKind::Name, work).is_err(),
+        "Copy name never gives the other device's address"
+    );
+}
+
+/// Rayfish did not answer in time: the name may or may not be the new one,
+/// so that network shows no `.ray` name (neither the old nor the new) until
+/// the reading tells.
+#[test]
+fn a_name_not_confirmed_shows_no_ray_name() {
+    use super::rename::Renames;
+    use nest_core::ray::mutate::{RenameLine, RenameResult};
+    let t0 = Instant::now();
+    let mut renames = Renames::default();
+    renames.done(
+        "tower",
+        &[
+            RenameLine {
+                network: "home".into(),
+                old: Some("mbp".into()),
+                result: RenameResult::NotConfirmed,
+            },
+            RenameLine {
+                network: "work".into(),
+                old: Some("mbp".into()),
+                result: RenameResult::NotTried,
+            },
+        ],
+        t0,
+    );
+    let o = two_networks();
+    let mut view = build(&reachable(o.clone()));
+    renames.apply(&mut view, Some(&o), Platform::Mac, t0);
+    let me = view.this_device.as_ref().unwrap();
+    assert_eq!(me.name, "tower");
+    assert_eq!(me.ray_name, None);
+    let names: Vec<_> = me.addresses.iter().map(|a| a.ray_name.clone()).collect();
+    // "work" was not tried: it keeps its name and its `.ray` name.
+    assert_eq!(names, vec![None, Some("mbp.work.ray".into())]);
+
+    // The reading has a name for "home" now (either one): it shows that.
+    let mut o2 = o.clone();
+    o2.networks[0].my_hostname = Some("tower".into());
+    let mut view = build(&reachable(o2.clone()));
+    let before = view.clone();
+    renames.apply(&mut view, Some(&o2), Platform::Mac, t0);
     assert_eq!(view, before);
 }
