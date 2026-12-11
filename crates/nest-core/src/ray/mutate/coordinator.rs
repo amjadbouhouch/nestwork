@@ -32,7 +32,7 @@
 //!
 //! A grant to a device that is offline waits in **this machine's** Rayfish
 //! config (`pending_admins`) and only this machine's retry loop delivers it
-//! (rf:src/daemon/mesh/admin.rs:8-9, 312-320): it arrives only while this
+//! (rf:src/daemon/mesh/admin.rs:8-9, 486-528): it arrives only while this
 //! machine is on too.
 
 use std::time::Duration;
@@ -60,7 +60,7 @@ pub enum GrantOutcome {
     Granted,
     /// The device is not connected: Rayfish keeps the grant and delivers it
     /// when it can (retries 30 s, then up to every 10 min;
-    /// rf:src/daemon/mesh/admin.rs:8-9, 312-320). [`RayAdmin::cancel_grant`]
+    /// rf:src/daemon/mesh/admin.rs:8-9, 486-528). [`RayAdmin::cancel_grant`]
     /// drops it before then.
     Queued,
     /// It is a coordinator there already (seen before sending, or Rayfish

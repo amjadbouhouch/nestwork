@@ -270,7 +270,8 @@ impl Grants {
                 self.note(
                     t,
                     format!(
-                        "{name} has the key of {net}, but Rayfish could not record it: {reason}"
+                        "{name} has the key of {net}; Rayfish has not finished updating the \
+                         network yet (it tries again): {reason}"
                     ),
                     true,
                     now,

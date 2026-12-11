@@ -154,7 +154,9 @@ pub fn render_grant(network: &str, grant: &Grant) -> (String, bool) {
             false,
         ),
         GrantOutcome::Unpublished { reason } => (
-            format!("{device} has the key of {network}, but Rayfish could not record it: {reason}"),
+            format!(
+                "{device} has the key of {network}, Rayfish has not finished updating the network yet (it tries again): {reason}"
+            ),
             true,
         ),
         GrantOutcome::NotConfirmed => (

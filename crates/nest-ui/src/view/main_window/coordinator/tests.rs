@@ -401,8 +401,8 @@ fn failures_are_lines_shown_as_errors() {
                 reason: "could not save the updated roster for 'home'".into(),
             })),
             format!(
-                "{phone} has the key of home, but Rayfish could not record it: could not save \
-                 the updated roster for 'home'"
+                "{phone} has the key of home; Rayfish has not finished updating the network yet \
+                 (it tries again): could not save the updated roster for 'home'"
             ),
         ),
     ] {
