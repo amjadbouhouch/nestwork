@@ -1249,6 +1249,59 @@ first (`nestwork status`); 19.67 gives it back.
   `nestwork rename --help` explains the rule. Give `mac` its old name back
   (`nestwork rename <old name>`).
 
+### More coordinators (`mac`, coordinator of `home`, member of `work`; C-1)
+
+A grant cannot be undone: use a throwaway network. On `mac`: `ray create --name c1test` (it coordinates
+`c1test`). Join it from `win2` and from a phone. The phone runs Rayfish's Android app
+(`xyz.rayfish.android`, menu **Invite to share**): Nestwork's Android app has no invite screen
+yet, so it can take the key but not show it. Only one VPN runs on a phone at a time, so
+disconnect Nestwork's first. `mac`'s user is a Rayfish operator. `ray nuke c1test --force` on every device
+afterwards (19.74).
+
+- [ ] **19.68 Only where this machine coordinates.**
+  Do: open the Nestwork window, select a device on `work` only (where `mac` is a member). Expect:
+  no **Make coordinator**. Select `This Mac`: `Coordinator` next to its name in the list and in
+  the header; no **Make coordinator**. `nestwork coordinator add work <that device>`: exit 1,
+  `this machine does not coordinate "work", so it cannot make another device a coordinator there;
+  run this on a coordinator of "work"`; nothing sent (`ray admin work list` unchanged on its
+  coordinator).
+- [ ] **19.69 The confirm dialog.**
+  Do: select `win2` (online). Expect: **Make coordinator** with a key icon (`Make coordinator of
+  c1test` when `win2` shares more than one network that `mac` coordinates). Click it. Expect: a
+  dialog `Make coordinator?`, `win2 will be able to add and remove devices on c1test. This cannot
+  be undone.`, focus on **Make coordinator**. Press Esc. Expect: the dialog closes, focus on the
+  action, nothing sent. Open it again and click **Cancel**: the same. In dark mode the dialog, its
+  text and both buttons are readable and the page behind it is dimmed. Tab moves between the two
+  buttons only.
+- [ ] **19.70 Grant to an online device.**
+  Do: open the dialog and press Enter. Expect: the button greys while it runs, then
+  `win2 is now a coordinator of c1test.` under the buttons and, within seconds, `Coordinator` on
+  `win2`'s row and page; **Make coordinator** is gone for it. On `win2`: `nestwork coordinator list
+  c1test` lists `mac` and `win2` as `coordinator`, `win2` as `coordinator (this machine)`.
+- [ ] **19.71 Grant to an offline phone, then cancel.**
+  Do: turn the phone's Rayfish off (or airplane mode); on `mac` select the phone, **Make
+  coordinator**, Enter. Expect: `Waiting for <phone> to come online` with **Cancel**. `nestwork
+  coordinator list c1test` shows it `waiting until it is online`. Click **Cancel**. Expect: the line
+  goes, `Canceled: <phone> will not get the key of c1test.`; the list no longer shows it. Turn the phone on: it does not get the key
+  (no `Coordinator` after a minute).
+- [ ] **19.72 Phone takes the key, the Mac is turned off, the phone invites.**
+  Do: with the phone offline, grant again (19.71), then turn the phone on and open Rayfish there.
+  Expect: within a minute of the phone being online and active, `Coordinator` on the phone's row
+  on `mac`, the waiting line gone. Turn `mac` off. On the phone: network `c1test` >
+  **Invite to share**. Expect: a code; a fourth device joins `c1test` with it, and `win2` lists it.
+  Then on `win2` (also a coordinator, 19.70): `Add a device`, network `c1test`, make an invite;
+  another device joins with it while `mac` is still off.
+- [ ] **19.73 Refused before any request; rights; Rayfish stopped.**
+  `nestwork coordinator add c1test nosuchdevice`, `nestwork coordinator add c1test <a device only on
+  work>`, `nestwork coordinator add c1test <this machine's name>`: each exit 2 with a reason, and
+  `ray admin c1test list` unchanged. `nestwork coordinator add c1test win2` again: `… is a
+  coordinator of "c1test" already; nothing changed.` Make another user the operator: **Make
+  coordinator** on a device shows `… This user is not a Rayfish operator. Run `sudo ray
+  set-operator $USER` …` in red, and the CLI says the same (exit 1); give it back. `sudo ray stop`:
+  the CLI exits 3 with `Rayfish is not running …`; `sudo ray start`.
+- [ ] **19.74 Clean up.** `ray nuke c1test --force` on every device that joined it (a coordinator cannot be
+  removed by another one).
+
 ## 20. Open networks (LAN access)
 
 Checks for [lan-access.md](lan-access.md). Machines: `mac`, `linux` and `win` (Windows 11, with
@@ -1655,6 +1708,14 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
   Administrator). Then `nestwork rename "Lab PC"` in PowerShell. Expect: as 19.67, and `mac`
   shows `lab-pc` within a minute. A new PC that joins with no name shows its own computer name
   (Settings > System > About), folded (`DESKTOP-AB12CD` → `desktop-ab12cd`).
+
+### More coordinators on Windows (`win2` coordinates `c1test`; C-1)
+
+- [ ] **22.29 Make coordinator from `This PC`'s window.**
+  Do: as 19.68-19.73 on `win2` (after 19.70 it coordinates `c1test`), making a device that is not
+  yet a coordinator one (the rights text says to run `ray set-operator <your Windows user name>`
+  in a terminal opened as Administrator). Then `nestwork coordinator list` in PowerShell. Expect:
+  as 19.70-19.73; `mac`, when on, shows the new coordinator within a minute.
 
 ## 23. Android app
 

@@ -26,6 +26,12 @@
 //!
 //! Rename (R-1, [`rename`]): this computer's row offers Rename
 //! ([`DeviceView::rename`]); the page sends the typed text only.
+//!
+//! Coordinators (C-1, [`coordinator`]): every device that holds a network's
+//! key says so ([`DeviceView::coordinator`]); on a network this computer
+//! coordinates, another device's page offers Make coordinator
+//! ([`DeviceView::coordinate`]); the page sends a device key and a network
+//! name this view shows.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -48,6 +54,9 @@ pub mod files;
 
 /// Rename this computer (R-1).
 pub mod rename;
+
+/// Make another device a coordinator (C-1).
+pub mod coordinator;
 
 /// The main window's label; its commands refuse every other window.
 pub const WINDOW_LABEL: &str = "main";
@@ -194,6 +203,15 @@ pub struct DeviceView {
     /// computer, and only when it is on a network; None for every other
     /// device (a device renames only itself).
     pub rename: Option<String>,
+    /// C-1: it holds the key of at least one of its networks (this computer
+    /// too): the list and its page say "Coordinator".
+    pub coordinator: bool,
+    /// C-1: Make coordinator, one per network this computer coordinates
+    /// and the device is on without the key ([`coordinator::Grants::apply`]
+    /// fills it). Empty for this computer.
+    pub coordinate: Vec<coordinator::CoordinateView>,
+    /// C-1: what the last coordinator change on it did.
+    pub coordinator_note: Option<coordinator::CoordinatorNote>,
 }
 
 /// Which OS icon a device shows ([`os_icon`]). The page draws `kind` as
@@ -589,6 +607,9 @@ fn this_device(o: &Overview, names: &DnsNames, platform: Platform) -> DeviceView
         system: system_line(Some(DeviceOs::current())),
         rename: (!o.networks.is_empty())
             .then(|| o.my_hostname().map(clean_name).unwrap_or_default()),
+        coordinator: o.networks.iter().any(|n| n.is_coordinator()),
+        coordinate: Vec::new(),
+        coordinator_note: None,
     }
 }
 
@@ -660,6 +681,9 @@ fn device(
         os_icon: os_icon(peer_os(input, &m.endpoint_id)),
         system: system_line(peer_os(input, &m.endpoint_id)),
         rename: None,
+        coordinator: m.is_coordinator,
+        coordinate: Vec::new(),
+        coordinator_note: None,
     }
 }
 

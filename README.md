@@ -144,6 +144,28 @@ and the window shows the name Rayfish reports. A network Rayfish is still starti
 restart) keeps its old name; Nestwork says so, and you rename again a minute later. Renaming
 needs Rayfish operator rights, like sending files. Only this device can be renamed here; another device renames itself.
 
+## More coordinators
+
+A coordinator holds its network's key: it can add devices (invites, join requests) and remove
+them. The device that created a network is its first coordinator. Make another device a
+coordinator too, a phone included, so the network keeps working when the first one is off: in the
+Nestwork window select the device and click **Make coordinator** (a key icon; `Make coordinator
+of <network>` when you share several networks with it), then confirm. Or run:
+
+```
+nestwork coordinator add <network> <device>      # give <device> the key of <network>
+nestwork coordinator list [<network>]            # every coordinator Rayfish lists
+nestwork coordinator cancel <network> <device>   # drop a grant still waiting for <device>
+```
+
+A device that is offline gets the key when it next comes online (a phone: when Rayfish is active
+on it); until then the window shows `Waiting for <device> to come online` with **Cancel**. Only a
+coordinator of the network can do this, and it needs Rayfish operator rights, like sending files.
+**This cannot be undone**: Rayfish has no way to take the key back, and a coordinator cannot be
+removed from the network; only the device itself can leave. Coordinators show `Coordinator` in
+the window's list and on their page. `nestwork coordinator list` shows them all; the ones this
+machine made wait there as `waiting until it is online` until they have the key.
+
 ## Install
 
 macOS and Linux, for your user (no sudo):

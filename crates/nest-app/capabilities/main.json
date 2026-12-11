@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "Main window (M-R2, F-1, M-R4, F-2, R-1): its own fifteen commands (live view through a channel, ping, copy a shown name or address, say which page it shows, the Connected switch (on/off only); send the files dropped on the window to a device by drop number and device key, clear a drop, accept or reject a waiting file by id, open the Downloads folder; cancel a send by transfer id, the Require approval switch (on/off only), select a received file in its folder by number; R-1: the line under the rename field for the typed text, and rename this computer to the typed text, folded in Rust), and for its Add a device page the invite commands (networks, list, create, QR, copy, revoke the shown or a listed invite) and the setup flow's commands for joining or creating a network when this computer is on none (view, check, the admin step on a click, create, join, engine retry, open Rayfish; never setup_close). No core, event, shell, fs, http, dialog or other plugin permissions.",
+  "description": "Main window (M-R2, F-1, M-R4, F-2, R-1, C-1): its own seventeen commands (live view through a channel, ping, copy a shown name or address, say which page it shows, the Connected switch (on/off only); send the files dropped on the window to a device by drop number and device key, clear a drop, accept or reject a waiting file by id, open the Downloads folder; cancel a send by transfer id, the Require approval switch (on/off only), select a received file in its folder by number; R-1: the line under the rename field for the typed text, and rename this computer to the typed text, folded in Rust; C-1: make a device a coordinator of a network, or cancel that while it waits, by device key and a network name the view shows), and for its Add a device page the invite commands (networks, list, create, QR, copy, revoke the shown or a listed invite) and the setup flow's commands for joining or creating a network when this computer is on none (view, check, the admin step on a click, create, join, engine retry, open Rayfish; never setup_close). No core, event, shell, fs, http, dialog or other plugin permissions.",
   "local": true,
   "windows": [
     "main"
@@ -22,6 +22,8 @@
     "allow-main-show-file",
     "allow-main-rename-preview",
     "allow-main-rename",
+    "allow-main-make-coordinator",
+    "allow-main-cancel-coordinator",
     "allow-invite-networks",
     "allow-invite-list",
     "allow-invite-create",

@@ -101,6 +101,15 @@ pub enum NestError {
     )]
     CoordinatorKick { machine: String, network: String },
 
+    /// Making a device a coordinator (or canceling that) needs this machine
+    /// to hold the network's key (slice C-1); it does not, so nothing was
+    /// sent. `network` is a quoted label only.
+    #[error(
+        "this machine does not coordinate {network:?}, so it cannot make another device a \
+         coordinator there; run this on a coordinator of {network:?}"
+    )]
+    NotCoordinator { network: String },
+
     /// A bad argument caught before anything was sent (e.g. `reusable` with
     /// `hostname`, a malformed id). The CLI exits 2.
     #[error("{0}")]
