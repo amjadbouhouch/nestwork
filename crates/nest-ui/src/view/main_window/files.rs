@@ -8,6 +8,12 @@
 //! are sent at once; on the receiving side the engine saves files into
 //! Downloads unless "Require approval" is on (`nest_core::ray::receive`).
 //!
+//! F-3: an offer the engine only holds for a free receive slot is no
+//! question: it is listed under Transfers as `Queued` with one Cancel
+//! (which rejects it), and not counted as waiting ([`waiting_count`]). A
+//! receive Rayfish lists as moving gets Cancel too, which stops it and
+//! drops its file (`nest_core::ray::receive::cancel_file`).
+//!
 //! Boundaries:
 //! - **Paths never come from the page.** Files dropped on the window arrive
 //!   through Tauri's native drag-and-drop event, in Rust; they are kept here
@@ -16,8 +22,9 @@
 //!   paths are taken from here ([`FileActions::take_staged`]).
 //! - **Accept and reject send only an id the last reading lists as
 //!   waiting** ([`waiting_target`]); Cancel only the id of a send from here
-//!   the last reading lists as offered or moving ([`cancel_target`]);
-//!   `RayAdmin` checks each again against a fresh `ListFiles`.
+//!   the last reading lists as offered or moving, or of a receive it lists
+//!   as moving ([`cancel_target`]); `RayAdmin` checks each again against a
+//!   fresh `ListFiles`. Cancel on a queued offer is a reject of that offer.
 //! - **"Show in folder"** takes a received file's number; the path comes
 //!   from the engine's view and is checked here ([`reveal_target`]): a
 //!   regular file, not a link, directly in the Downloads folder.
@@ -31,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nest_core::ray::model::{clean_message, clean_text_max};
-use nest_core::ray::receive::ReceiveView;
+use nest_core::ray::receive::{Canceled, FINISHED_FIRST, ReceiveCanceled, ReceiveView};
 use nest_core::ray::transfer::{
     Accepted, FileQueues, MAX_SHOWN_NAME_CHARS, SentFile, TransferState, format_size,
 };
@@ -129,6 +136,8 @@ impl SendState {
 pub enum Decision {
     Accept,
     Reject,
+    /// F-3: Cancel on a queued offer (a reject).
+    Cancel,
 }
 
 /// The window's file actions: the staged drop, the sends it started, the
@@ -144,7 +153,8 @@ pub struct FileActions {
     folder_shown: Option<Instant>,
     /// Cancels running, by transfer id.
     canceling: BTreeSet<u64>,
-    /// Transfers this window canceled (their `Failed` reads "Canceled").
+    /// Transfers this window canceled (their `Failed` reads "Canceled"):
+    /// sends, and (F-3) receives.
     canceled: BTreeSet<u64>,
     /// Of those, the ones canceled while the device was fetching. Rayfish
     /// only drops its own copy (rf:src/daemon/file_service.rs:1700-1732): a
@@ -351,16 +361,17 @@ impl FileActions {
         Ok(())
     }
 
-    /// A Cancel ended.
-    pub fn cancel_finished(&mut self, id: u64, result: Result<String, String>) {
+    /// A Cancel of transfer `id` (`name` as listed) ended.
+    pub fn cancel_finished(&mut self, id: u64, name: &str, result: Result<Canceled, String>) {
         self.canceling.remove(&id);
         match result {
-            Ok(_) => {
+            Ok(Canceled::Receive(done)) => self.receive_canceled(id, name, done),
+            Ok(Canceled::Send { moving, .. }) => {
                 self.canceled.insert(id);
-                if self
-                    .sends
-                    .iter()
-                    .any(|e| e.transfer == Some(id) && matches!(e.state, SendState::Moving { .. }))
+                if moving
+                    || self.sends.iter().any(|e| {
+                        e.transfer == Some(id) && matches!(e.state, SendState::Moving { .. })
+                    })
                 {
                     self.canceled_moving.insert(id);
                 }
@@ -370,6 +381,27 @@ impl FileActions {
             }
             Err(why) => self.push_result(format!("Could not cancel: {}", clean_message(&why))),
         }
+    }
+
+    /// F-3: what a Cancel of the receive `id` did.
+    fn receive_canceled(&mut self, id: u64, name: &str, done: ReceiveCanceled) {
+        let line = match done {
+            ReceiveCanceled::Rejected { .. } => format!("Canceled {name}; it was not saved."),
+            ReceiveCanceled::RejectFailed { why, .. } => format!(
+                "Canceled {name}, but Nestwork could not reject it: {}. It waits under Waiting for you.",
+                clean_message(&why)
+            ),
+            ReceiveCanceled::NotListed => {
+                format!("Canceled {name}. Rayfish did not list it again, so it was not rejected.")
+            }
+            ReceiveCanceled::FinishedFirst => {
+                self.push_result(format!("{name}: {FINISHED_FIRST}."));
+                return;
+            }
+            ReceiveCanceled::Unknown => format!("Canceled {name}."),
+        };
+        self.canceled.insert(id);
+        self.push_result(line);
     }
 
     /// Start an accept or reject of offer `id`: refused while one runs for
@@ -433,14 +465,32 @@ impl FileActions {
         self.push_result(line);
     }
 
-    /// A reject ended.
+    /// A reject (or, F-3, a Cancel of a queued offer) ended.
     pub fn reject_finished(&mut self, id: u64, name: &str, result: Result<String, String>) {
-        self.running.remove(&id);
+        let canceled = self.running.remove(&id) == Some(Decision::Cancel);
         let line = match result {
+            Ok(_) if canceled => format!("Canceled {name}; it was not fetched."),
             Ok(_) => format!("Rejected {name}; it was not fetched."),
+            Err(why) if canceled => format!("Could not cancel {name}: {}", clean_message(&why)),
             Err(why) => format!("Could not reject {name}: {}", clean_message(&why)),
         };
         self.push_result(line);
+    }
+
+    /// F-3: the Cancel of the queued offer `id` (a reject that marks it
+    /// first, `nest_core::ray::receive::cancel_queued`) ended.
+    pub fn offer_cancel_finished(
+        &mut self,
+        id: u64,
+        name: &str,
+        result: Result<ReceiveCanceled, String>,
+    ) {
+        let result = match result {
+            Ok(ReceiveCanceled::RejectFailed { why, .. }) => Err(why),
+            Ok(_) => Ok(String::new()),
+            Err(why) => Err(why),
+        };
+        self.reject_finished(id, name, result);
     }
 
     fn push_result(&mut self, line: String) {
@@ -614,9 +664,11 @@ impl FileActions {
                 "Rayfish listed more files than Nestwork shows; the rest are left out.".into(),
             );
         }
+        let queued = |id: u64| is_queued(engine, id);
         view.waiting = queues
             .waiting
             .iter()
+            .filter(|f| !queued(f.id))
             .map(|f| WaitingView {
                 id: f.id,
                 name: f.name.clone(),
@@ -625,6 +677,7 @@ impl FileActions {
                 busy: self.running.get(&f.id).map(|d| match d {
                     Decision::Accept => "Accepting…",
                     Decision::Reject => "Rejecting…",
+                    Decision::Cancel => "Canceling…",
                 }),
                 note: receive.and_then(|r| r.note(f.id)).map(str::to_owned),
             })
@@ -641,24 +694,59 @@ impl FileActions {
         view.transfers = queues
             .transfers
             .iter()
-            .map(|t| TransferView {
-                name: t.name.clone(),
-                line: format!(
-                    "{} {} · {} of {} · {}",
-                    if t.outgoing { "To" } else { "From" },
-                    t.peer.label(),
-                    format_size(t.transferred),
-                    format_size(t.size),
-                    t.state.label()
-                ),
-                percent: percent(t.transferred, t.size),
-                state: t.state,
-                error: t.error.clone(),
-                saved_to: t.saved_to.as_ref().map(|p| format!("Saved to {p}")),
-                cancel: t.can_cancel().then_some(t.id),
-                canceling: self.canceling.contains(&t.id),
+            .map(|t| {
+                // Canceled here: Rayfish lists it failed ("receive
+                // canceled" for a receive).
+                let canceled = t.state == TransferState::Failed && self.canceled.contains(&t.id);
+                let (state, label) = if canceled {
+                    ("canceled", "Canceled")
+                } else {
+                    (t.state.label(), t.state.label())
+                };
+                TransferView {
+                    name: t.name.clone(),
+                    line: format!(
+                        "{} {} · {} of {} · {label}",
+                        if t.outgoing { "To" } else { "From" },
+                        t.peer.label(),
+                        format_size(t.transferred),
+                        format_size(t.size),
+                    ),
+                    percent: percent(t.transferred, t.size),
+                    state,
+                    error: if canceled && self.canceled_moving.contains(&t.id) {
+                        Some(format!("{} may still get it", t.peer.label()))
+                    } else if canceled {
+                        None
+                    } else {
+                        t.error.clone()
+                    },
+                    saved_to: t.saved_to.as_ref().map(|p| format!("Saved to {p}")),
+                    cancel: t.can_cancel().then_some(t.id),
+                    reject: None,
+                    canceling: self.canceling.contains(&t.id),
+                }
             })
             .collect();
+        // F-3: offers the engine saves as soon as a slot is free.
+        view.transfers
+            .extend(
+                queues
+                    .waiting
+                    .iter()
+                    .filter(|f| queued(f.id))
+                    .map(|f| TransferView {
+                        name: f.name.clone(),
+                        line: format!("From {} · {} · Queued", f.from.label(), format_size(f.size)),
+                        percent: None,
+                        state: "queued",
+                        error: None,
+                        saved_to: None,
+                        cancel: None,
+                        reject: Some(f.id),
+                        canceling: self.running.contains_key(&f.id),
+                    }),
+            );
         if view.waiting.is_empty()
             && view.queued.is_empty()
             && view.transfers.is_empty()
@@ -698,6 +786,50 @@ impl FileActions {
                 .or_else(|| receive.and_then(|r| r.settings_error.clone())),
         }
     }
+}
+
+/// The engine's receiving view while it saves files on its own (F-3: its
+/// queued offers count only then).
+fn engine_receive(engine: &EngineState) -> Option<&ReceiveView> {
+    match engine {
+        EngineState::Reachable(v) => v.receive.as_deref(),
+        _ => None,
+    }
+}
+
+/// F-3: whether the engine holds offer `id` only for a free receive slot
+/// (listed as `Queued` under Transfers, not as a question).
+pub fn is_queued(engine: &EngineState, id: u64) -> bool {
+    queued_in(engine_receive(engine), id)
+}
+
+/// F-3: whether the engine's receiving `receive` (as the window last read
+/// it) holds offer `id` only for a free slot: [`is_queued`] on the view the
+/// app keeps.
+pub fn queued_in(receive: Option<&ReceiveView>, id: u64) -> bool {
+    receive.is_some_and(|r| !r.require_approval && r.is_queued(id))
+}
+
+/// F-3: what a click on offer `id` does: Reject on a queued offer is its
+/// Cancel (the page shows it under Transfers with Cancel, which reaches
+/// the app as a reject of the offer).
+pub fn decision_for(asked: Decision, receive: Option<&ReceiveView>, id: u64) -> Decision {
+    match asked {
+        Decision::Reject if queued_in(receive, id) => Decision::Cancel,
+        other => other,
+    }
+}
+
+/// Offers waiting for this computer's answer (0 unless read): what the
+/// `Files` badge and the menu count. F-3: offers the engine only queues
+/// are not counted.
+pub fn waiting_count(reading: &FilesReading, engine: &EngineState) -> usize {
+    reading.queues().map_or(0, |q| {
+        q.waiting
+            .iter()
+            .filter(|f| !is_queued(engine, f.id))
+            .count()
+    })
 }
 
 /// Whether files arrive on their own now, when not plainly so: the engine
@@ -741,16 +873,17 @@ pub fn waiting_target(reading: &FilesReading, id: u64) -> Result<String, String>
 }
 
 /// Transfer `id`, if the last reading lists it as a send from here that is
-/// offered or moving: what Cancel may name. Errors are fixed texts.
-pub fn cancel_target(reading: &FilesReading, id: u64) -> Result<(), String> {
+/// offered or moving, or (F-3) a receive that is moving: what Cancel may
+/// name. Returns its name as listed. Errors are fixed texts.
+pub fn cancel_target(reading: &FilesReading, id: u64) -> Result<String, String> {
     let q: &FileQueues = reading
         .queues()
         .ok_or_else(|| "Nestwork has no reading of Rayfish's file lists now.".to_owned())?;
-    if q.transfers.iter().any(|t| t.id == id && t.can_cancel()) {
-        Ok(())
-    } else {
-        Err("That file is not being sent (any more).".to_owned())
-    }
+    q.transfers
+        .iter()
+        .find(|t| t.id == id && t.can_cancel())
+        .map(|t| t.name.clone())
+        .ok_or_else(|| "That file is not being sent or received (any more).".to_owned())
 }
 
 /// The received file `seq` of the engine's view, checked for "Show in
@@ -930,12 +1063,18 @@ pub struct TransferView {
     pub line: String,
     /// Progress, when the size is known.
     pub percent: Option<u8>,
-    pub state: TransferState,
+    /// Rayfish's state ("offered", "transferring", "done", "failed"), or
+    /// "canceled" (canceled here), or (F-3) "queued" (an offer the engine
+    /// saves when a slot frees).
+    pub state: &'static str,
     pub error: Option<String>,
     /// "Saved to <path>", where Rayfish says it saved a received file.
     pub saved_to: Option<String>,
-    /// The id Cancel sends, for a send from here that is offered or moving.
+    /// The transfer id Cancel sends: a send from here that is offered or
+    /// moving, or (F-3) a receive that is moving.
     pub cancel: Option<u64>,
+    /// F-3: the offer id Cancel rejects, for a queued offer.
+    pub reject: Option<u64>,
     /// A Cancel runs.
     pub canceling: bool,
 }

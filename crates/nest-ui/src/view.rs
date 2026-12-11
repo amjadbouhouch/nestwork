@@ -396,7 +396,9 @@ impl FilesReading {
         }
     }
 
-    /// Files waiting for this computer to accept or reject (0 unless read).
+    /// Files Rayfish lists as waiting for this computer (0 unless read);
+    /// F-3: what the window and the menu count is
+    /// [`main_window::files::waiting_count`] (without queued offers).
     pub fn waiting(&self) -> usize {
         self.queues().map_or(0, |q| q.waiting.len())
     }
@@ -1417,7 +1419,7 @@ fn action_section(input: &MenuInput, overview: Option<&Overview>) -> Vec<Row> {
             Some(Action::Open(OpenKind::Approvals)),
         ));
     }
-    let files = input.files.waiting();
+    let files = main_window::files::waiting_count(&input.files, &input.engine);
     if files > 0 && input.platform.has_main_window() {
         rows.push(Row::item(
             "files",

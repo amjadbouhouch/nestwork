@@ -2416,3 +2416,38 @@ fn file_lists_are_read_only_with_a_rayfish_status_reading() {
         None
     );
 }
+
+/// F-3: offers the engine only queues for a free receive slot are no
+/// question: the menu does not count them (approval on: it does).
+#[test]
+fn queued_offers_are_not_counted_as_waiting() {
+    use nest_core::ray::receive::ReceiveView;
+    let mut i = reachable(home());
+    i.files = files_waiting(3);
+    let EngineState::Reachable(v) = &mut i.engine else {
+        unreachable!()
+    };
+    v.receive = Some(Box::new(ReceiveView {
+        queued: vec![1, 2],
+        ..ReceiveView::default()
+    }));
+    assert_eq!(
+        MenuModel::build(&i).find("files").unwrap().label,
+        "1 file waiting…"
+    );
+    if let EngineState::Reachable(v) = &mut i.engine
+        && let Some(r) = v.receive.as_mut()
+    {
+        r.queued = vec![0, 1, 2];
+    }
+    assert!(MenuModel::build(&i).find("files").is_none(), "badge 0");
+    if let EngineState::Reachable(v) = &mut i.engine
+        && let Some(r) = v.receive.as_mut()
+    {
+        r.require_approval = true;
+    }
+    assert_eq!(
+        MenuModel::build(&i).find("files").unwrap().label,
+        "3 files waiting…"
+    );
+}

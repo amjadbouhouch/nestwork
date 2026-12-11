@@ -1,9 +1,10 @@
 //! The fake's file sharing (slice F-1): `ListFiles`, the per-OS sends
 //! (`SendFileFd` on Unix, `SendFileBegin` + `SendFileChunk`s on Windows),
-//! `AcceptFile`, `RejectFile` and (F-2) `CancelTransfer`, checked and
-//! answered like Rayfish v0.5.21.
+//! `AcceptFile`, `RejectFile` and (F-2) `CancelTransfer` (F-3: also of a
+//! receive), checked and answered like Rayfish v0.5.21.
 //! Every rule cites its Rayfish source line; texts are Rayfish's.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ray_proto::ipc::{
@@ -73,15 +74,47 @@ pub(super) struct FakeTransfer {
     /// A receive answered after a delay: listed `Done` (all bytes, its
     /// destination) from then on, `Transferring` before.
     done_at: Option<(Instant, String)>,
+    /// Rayfish's reason for a failed one.
+    error: Option<String>,
+    /// F-3: a receive's offer (returned to the queue when it is canceled)
+    /// and, once canceled, when its task ends (its delayed accept reply
+    /// reads it).
+    receive: Option<(FakeIncoming, Ended)>,
 }
 
+/// F-3: when a canceled receive's task ends (None: not canceled).
+type Ended = Arc<Mutex<Option<Instant>>>;
+
 impl FakeTransfer {
-    /// The row as listed at `now`.
-    fn at(&self, now: Instant) -> (TransferFileState, u64, Option<String>) {
+    /// F-3: when this receive's canceled task ends, if it was canceled.
+    fn ends(&self) -> Option<Instant> {
+        self.receive.as_ref().and_then(|(_, e)| *e.lock().unwrap())
+    }
+
+    /// The row as listed at `now`: state, bytes, destination, error.
+    fn at(&self, now: Instant) -> (TransferFileState, u64, Option<String>, Option<String>) {
+        // F-3: a canceled receive stays moving until its task ends, then
+        // fails with "receive canceled" (the task's biased select ends,
+        // rf:src/daemon/file_service/receive.rs:279-287, then
+        // `finish.fail`, receive.rs:354-357, rf:src/daemon/transfers.rs:
+        // 374-378); it is never listed done after the cancel.
+        if let Some(end) = self.ends() {
+            return if now >= end {
+                let error = Some("receive canceled".to_owned());
+                (TransferFileState::Failed, self.transferred, None, error)
+            } else {
+                (
+                    TransferFileState::Transferring,
+                    self.transferred,
+                    None,
+                    None,
+                )
+            };
+        }
         if let Some((when, dest)) = &self.done_at
             && now >= *when
         {
-            return (TransferFileState::Done, self.size, Some(dest.clone()));
+            return (TransferFileState::Done, self.size, Some(dest.clone()), None);
         }
         // ray-proto's state is neither Clone nor Copy: rebuild it.
         #[allow(clippy::needless_match)]
@@ -91,7 +124,26 @@ impl FakeTransfer {
             TransferFileState::Done => TransferFileState::Done,
             TransferFileState::Failed => TransferFileState::Failed,
         };
-        (state, self.transferred, self.destination.clone())
+        (
+            state,
+            self.transferred,
+            self.destination.clone(),
+            self.error.clone(),
+        )
+    }
+
+    /// F-3: a receive whose task still runs at `now` (Rayfish keeps its
+    /// cancel token in `receives` until the task ends,
+    /// rf:src/daemon/file_service/receive.rs:261-265, 287; a canceled one
+    /// too, until then).
+    fn receiving(&self, now: Instant) -> bool {
+        if self.receive.is_none() || !matches!(self.state, TransferFileState::Transferring) {
+            return false;
+        }
+        match self.ends() {
+            Some(end) => now < end,
+            None => self.done_at.as_ref().is_some_and(|(when, _)| now < *when),
+        }
     }
 }
 
@@ -113,6 +165,14 @@ pub(super) struct FakeFiles {
     pub(super) accept_writes: bool,
     /// Every `CancelTransfer` id the fake answered.
     pub(super) cancels: Vec<u64>,
+    /// F-3: offers of canceled receives and when they are queued again.
+    pub(super) returning: Vec<(Instant, FakeIncoming)>,
+    /// F-3: how long after a receive's cancel its task ends: Rayfish
+    /// answers the cancel at once (rf:src/daemon/file_service.rs:
+    /// 1706-1712), the receive is listed moving until its task ends, then
+    /// failed, and its offer guard puts the offer back
+    /// (rf:src/daemon/file_service.rs:330-354), all at that end here.
+    pub(super) return_delay: Duration,
 }
 
 /// `format_size` (rf:src/cli/files.rs:521-523, humansize BINARY) for the
@@ -126,6 +186,17 @@ fn size_text(bytes: u64) -> String {
 }
 
 impl FakeFiles {
+    /// F-3: queue again the offers of canceled receives that are due (at
+    /// the end of the queue, rf:src/daemon/file_service.rs:346).
+    pub(super) fn settle(&mut self) {
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.returning)
+            .into_iter()
+            .partition(|(at, _)| *at <= now);
+        self.returning = later;
+        self.pending.extend(due.into_iter().map(|(_, f)| f));
+    }
+
     fn next(&mut self) -> u64 {
         self.next_id += 1;
         1000 + self.next_id
@@ -160,9 +231,9 @@ impl FakeFiles {
                 .transfers
                 .iter()
                 .map(|t| {
-                    let (state, transferred, destination) = t.at(Instant::now());
+                    let (state, transferred, destination, error) = t.at(Instant::now());
                     TransferFileInfo {
-                        error: None,
+                        error,
                         id: t.id,
                         outgoing: t.outgoing,
                         peer: t.peer.clone(),
@@ -216,6 +287,8 @@ impl FakeFiles {
             state: TransferFileState::Offered,
             destination: None,
             done_at: None,
+            error: None,
+            receive: None,
         });
         let message = if active {
             format!("sending {filename} ({}) to {peer}", size_text(size))
@@ -240,6 +313,7 @@ impl FakeFiles {
     /// `AcceptFile`, `RejectFile` and a stray `SendFileBegin`/`SendFileFd`
     /// on the wrong OS, after the caller check. `None`: not a file request.
     pub(super) fn answer(&mut self, req: &IpcMessage) -> Option<Reply> {
+        self.settle();
         match req {
             IpcMessage::ListFiles => {
                 let list = self.list();
@@ -294,6 +368,7 @@ impl FakeFiles {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| dest.clone());
                 let tid = self.next();
+                let ended: Ended = Arc::new(Mutex::new(None));
                 let (state, transferred, destination, done_at) = if self.accept_delay.is_zero() {
                     (TransferFileState::Done, file.size, Some(listed), None)
                 } else {
@@ -314,8 +389,31 @@ impl FakeFiles {
                     state,
                     destination,
                     done_at,
+                    error: None,
+                    receive: Some((file, ended.clone())),
                 });
-                Some(Reply::ok(format!("saved to {dest}")).delay(self.accept_delay))
+                // A canceled receive answers its accept with the error when
+                // its task ends (rf:src/daemon/file_service/receive.rs:
+                // 279-286, 354-358; file_service.rs:1087-1090).
+                let (id, saved) = (*id, format!("saved to {dest}"));
+                let ends = ended.clone();
+                Some(
+                    Reply::with(move || {
+                        if ended.lock().unwrap().is_some() {
+                            IpcMessage::Error {
+                                message: format!(
+                                    "receive canceled; retry with `ray files accept {id}`"
+                                ),
+                            }
+                        } else {
+                            IpcMessage::Ok {
+                                message: saved.clone(),
+                            }
+                        }
+                    })
+                    .delay(self.accept_delay)
+                    .ends_early(move || *ends.lock().unwrap()),
+                )
             }
             // rf:src/daemon/file_service.rs:1806-1853.
             IpcMessage::RejectFile { id } => {
@@ -329,12 +427,36 @@ impl FakeFiles {
                     short_hex(file.from_seed)
                 )))
             }
-            // rf:src/daemon/file_service.rs:1706-1736: a receive by that id
-            // first (the fake runs none past their reply), then an outgoing
-            // transfer that is offered or moving (transfers.rs:279-294),
-            // whose queued send leaves the outbox too.
+            // rf:src/daemon/file_service.rs:1706-1732: a receive whose task
+            // still runs, by that id, first (F-3: the cancel is answered at
+            // once; the receive stays listed moving until its task ends
+            // [`FakeFiles::return_delay`] later, then fails with "receive
+            // canceled" and its offer goes back in the queue with its id,
+            // file_service/receive.rs:279-287, 354-358, file_service.rs:
+            // 330-354; a second cancel before that end is answered the same
+            // and changes nothing), then an outgoing transfer that is
+            // offered or moving (transfers.rs:279-294), whose queued send
+            // leaves the outbox too.
             IpcMessage::CancelTransfer { id } => {
                 self.cancels.push(*id);
+                let now = Instant::now();
+                if let Some(t) = self
+                    .transfers
+                    .iter_mut()
+                    .find(|t| t.id == *id && t.receiving(now))
+                {
+                    if let Some((offer, ended)) = &t.receive {
+                        let mut ended = ended.lock().unwrap();
+                        if ended.is_none() {
+                            let end = now + self.return_delay;
+                            *ended = Some(end);
+                            self.returning.push((end, offer.clone()));
+                        }
+                    }
+                    return Some(Reply::ok(format!(
+                        "canceled file transfer {id}; the offer stays in `ray files`"
+                    )));
+                }
                 let Some(t) = self.transfers.iter_mut().find(|t| {
                     t.id == *id
                         && t.outgoing
@@ -396,6 +518,8 @@ impl FakeFiles {
             state,
             destination: None,
             done_at: None,
+            error: None,
+            receive: None,
         });
         id
     }
