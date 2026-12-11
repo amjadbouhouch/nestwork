@@ -1183,6 +1183,58 @@ the `Nestwork-Mesh-In` rule. `home` is closed on both (`nestwork close home`).
   `ray firewall show` (Rayfish keeps a network's rules) and `nestwork status` no longer names `lab`.
   Remove it with `ray firewall remove <index>`.
 
+### Device name (`mac`, coordinator of `home`, member of `work`; R-1)
+
+`mac` is on `home` (with `linux`) and `work`; its user is a Rayfish operator. Note its name
+first (`nestwork status`); 19.67 gives it back.
+
+- [ ] **19.62 A new device takes its own name.**
+  Do: on `mac`, `Add a device`, network `home`. Expect: the empty name field shows the grey text
+  `Its device name`; the label still reads `Name for the new device (optional)`. Do: create an
+  invite without a name and join with it from a computer named `Spare-Box` (System Settings >
+  General > About > Name on a Mac; Settings > System > About > Rename this PC on Windows).
+  Expect: it shows up as `spare-box` (`spare-box.home.ray`) on `mac`. From a phone, or a computer
+  whose name `home` already has: a random word instead (Rayfish's rule).
+- [ ] **19.63 Rename in the window.**
+  Do: open the Nestwork window, select `This Mac`. Expect: **Copy name** and **Rename** (a pencil
+  icon); no **Rename** on `linux` or any other device. Do: **Rename**. Expect: the name becomes a
+  text field with the whole name selected and focused; **Save** and **Cancel** replace the
+  buttons. Do: type `Studio Mac`. Expect: `Saved as studio-mac` under the field. Do: press Enter.
+  Expect: within a second the header and the list row say `studio-mac`, the row's address
+  `studio-mac.home.ray`, `Renamed to studio-mac.` under the buttons (gone after a few seconds),
+  focus back on **Rename**; `ray status` shows `studio-mac` on both networks, and `linux` shows
+  `studio-mac` within a minute (`ping6 studio-mac.home.ray` answers; the old name no longer
+  resolves). In dark mode (System Settings > Appearance > Dark) the field, its text and the line
+  under it are readable.
+- [ ] **19.64 Cancel, Esc, nothing usable, the same name.**
+  Do: **Rename**, type `other`, press Esc. Expect: the field closes, the name is unchanged,
+  focus is on **Rename**, nothing was sent (`ray status` unchanged). Same with **Cancel**.
+  Do: **Rename**, type `!!!`. Expect: `Use letters a-z or digits.` in red and **Save** greyed;
+  Enter does nothing. Do: empty the field. Expect: **Save** greyed, no line. Do: type the current
+  name and Save. Expect: `This Mac is already named studio-mac.`
+- [ ] **19.65 A name another device has; one network refuses.**
+  Do: rename `mac` to `linux` (the name of the other device on `home`). Expect: on `home`
+  (coordinated here) the name is `linux-1` at once: `Renamed to linux. On “home” it is linux-1:
+  another device there is named linux.`; on `work` it is `linux` unless its coordinator corrects
+  it, which the window then shows within a minute.
+  Do: make a network refuse (e.g. make `~/.config/rayfish` read-only for root on a test machine,
+  or `ray leave work` in a second terminal just before Save). Expect: a red line `Renamed to … on
+  “home”. “work” kept …: Rayfish: …`; the field is closed.
+- [ ] **19.66 Without operator rights, or with Rayfish stopped.**
+  Do: make another user the operator (`sudo ray set-operator <another user>`), then Rename and
+  Save. Expect: the field stays open with `The name was not changed: Rayfish refused the request:
+  permission denied. This user is not a Rayfish operator. Run `sudo ray set-operator $USER` …`
+  in red; the name is unchanged. Give the operator back. Do: `sudo ray stop`, Rename, Save.
+  Expect: `The name was not changed: Rayfish is not running …`; `sudo ray start` afterwards.
+- [ ] **19.67 `nestwork rename`.**
+  Do: `nestwork rename "Studio Mac"`. Expect: `Name: studio-mac (from "Studio Mac")`, then one
+  line per network: `home: <old> -> studio-mac`, `work: <old> -> studio-mac`; exit 0. Run it
+  again: `home: studio-mac (unchanged)`, … (nothing sent). `nestwork rename lab-box --network
+  work`: only `work: studio-mac -> lab-box`. `nestwork rename '!!!'`: exit 2,
+  `"!!!" has no letters a-z or digits, so it cannot be a name; nothing was changed`.
+  `nestwork rename --help` explains the rule. Give `mac` its old name back
+  (`nestwork rename <old name>`).
+
 ## 20. Open networks (LAN access)
 
 Checks for [lan-access.md](lan-access.md). Machines: `mac`, `linux` and `win` (Windows 11, with
@@ -1580,6 +1632,15 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
   appear. Fix it as docs/lan-access.md §6 (Windows) says for block rules (delete the block rule).
   Expect: `win2` shows `Windows` in `mac`'s window within 5 minutes. If no prompt shows: `win2`
   shows `Windows` in `mac`'s window within a minute of being `Connected`.
+
+### Device name on Windows (`win2` on `home` with `mac`; R-1)
+
+- [ ] **22.28 Rename `This PC`.**
+  Do: as 19.63-19.66 on `win2`, with `This PC` (`This PC is already named …` for the same name;
+  the rights text says to run `ray set-operator <your Windows user name>` in a terminal opened as
+  Administrator). Then `nestwork rename "Lab PC"` in PowerShell. Expect: as 19.67, and `mac`
+  shows `lab-pc` within a minute. A new PC that joins with no name shows its own computer name
+  (Settings > System > About), folded (`DESKTOP-AB12CD` → `desktop-ab12cd`).
 
 ## 23. Android app
 

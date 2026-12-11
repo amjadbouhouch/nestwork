@@ -37,6 +37,8 @@ const APP_COMMANDS: &[&str] = &[
     "main_cancel_transfer",
     "main_files_approval",
     "main_show_file",
+    "main_rename_preview",
+    "main_rename",
 ];
 
 fn main() {

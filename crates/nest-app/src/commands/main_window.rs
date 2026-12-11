@@ -52,6 +52,13 @@
 //! the file is checked (`files::reveal_target`: a regular file directly in
 //! Downloads) and selected in Finder / File Explorer, never opened or run.
 //! The "Require approval" switch sends on/off only.
+//!
+//! Rename (R-1): this computer only. The page sends the text typed in the
+//! field and nothing else (no device key: only this computer can be
+//! renamed); `nest_ui::view::main_window::rename` folds it, shows the line
+//! under the field, and renames this computer on every network it is on
+//! through the tray's `RayAdmin` (operator rights, one `SetHostname` per
+//! network), one rename at a time.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -65,12 +72,13 @@ use nest_core::ray::transfer::{Accepted, downloads_dir};
 use nest_ui::view::main_window::files::{
     Decision, FileActions, cancel_target, drop_point, reveal_target, transfer_floor, waiting_target,
 };
+use nest_ui::view::main_window::rename::{self, RenamePreview, RenameView, Renames};
 use nest_ui::view::main_window::{
     AddChange, AddPage, CopyKind, MainPush, MainView, PING_INTERVAL, PING_PROBES, Page,
     PingRefused, Pings, WINDOW_LABEL, WINDOW_TITLE, ping_error, ping_limit, ping_target,
     ping_timed_out, send_target,
 };
-use nest_ui::view::{EngineState, FilesReading, MenuInput, Platform};
+use nest_ui::view::{EngineState, FilesReading, InFlight, MenuInput, Platform};
 use tauri::ipc::Channel;
 use tauri::{
     AppHandle, DragDropEvent, Manager, Runtime, State, WebviewUrl, WebviewWindow,
@@ -96,6 +104,10 @@ pub struct MainWindow {
     /// forgotten when the window closes; sends, accepts and rejects that
     /// run on still report into the next window.
     files: Mutex<FileActions>,
+    /// R-1: one rename at a time.
+    renaming: InFlight,
+    /// R-1: new names the reading may not show yet.
+    renames: Mutex<Renames>,
 }
 
 #[derive(Default)]
@@ -265,7 +277,9 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, input: &MenuInput) {
         let mut pings = lock(&mw.pings);
         pings.prune(input.engine.overview(), now);
         let files = lock(&mw.files);
-        MainView::build_with_files(input, &pings, &files, folder.as_deref(), now)
+        let mut view = MainView::build_with_files(input, &pings, &files, folder.as_deref(), now);
+        lock(&mw.renames).apply(&mut view, input.engine.overview(), now);
+        view
     };
     let (send, invite_live) = {
         let mut inner = lock(&mw.inner);
@@ -300,6 +314,42 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, input: &MenuInput) {
             view: Box::new(view),
         });
     }
+}
+
+/// The line under the rename field for the text typed so far (R-1): the
+/// name that would be saved, when it differs. Sends nothing.
+#[tauri::command]
+pub fn main_rename_preview<R: Runtime>(
+    window: WebviewWindow<R>,
+    name: String,
+) -> Result<RenamePreview, String> {
+    check_window(window.label())?;
+    Ok(rename::preview(&name))
+}
+
+/// Rename this computer to `name` (folded in nest-ui) on every network it
+/// is on (R-1). A second call while one runs is refused. The view shows the
+/// new name at once; the reply says what happened, per network when one
+/// kept its old name.
+#[tauri::command]
+pub async fn main_rename<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, MainWindow>,
+    name: String,
+) -> Result<RenameView, String> {
+    check_window(window.label())?;
+    let Some(_slot) = state.renaming.try_start() else {
+        return Err("A rename is already running.".to_owned());
+    };
+    let admin = app
+        .try_state::<crate::tray::Shared<R>>()
+        .map(|shared| shared.admin().clone())
+        .ok_or_else(|| "Nestwork is still starting; try again.".to_owned())?;
+    let (view, lines) = rename::run(&admin, Platform::current(), &name).await?;
+    lock(&state.renames).done(&lines, Instant::now());
+    crate::tray::refresh(&app);
+    Ok(view)
 }
 
 /// Refuse a call from any window but the main window.
@@ -840,7 +890,7 @@ mod tests {
     const MOD_RS: &str = include_str!("mod.rs");
     const HTML: &str = include_str!("../../ui/main.html");
     const JS: &str = include_str!("../../ui/main.js");
-    const COMMANDS: [&str; 13] = [
+    const COMMANDS: [&str; 15] = [
         "main_subscribe",
         "main_ping",
         "main_copy",
@@ -854,6 +904,8 @@ mod tests {
         "main_cancel_transfer",
         "main_files_approval",
         "main_show_file",
+        "main_rename_preview",
+        "main_rename",
     ];
 
     /// The Add a device page's invite commands (`commands/invite.rs`).
@@ -894,7 +946,7 @@ mod tests {
         }
     }
 
-    /// The capability grants exactly our thirteen commands and the Add page's
+    /// The capability grants exactly our fifteen commands and the Add page's
     /// invite and setup-flow commands, to our window only; each is in
     /// `APP_COMMANDS` and the handler.
     #[test]
@@ -996,5 +1048,23 @@ mod tests {
         assert!(JS.contains("invoke('main_connect', { up: "), "{JS}");
         // So does the Require approval switch (F-2).
         assert!(JS.contains("invoke('main_files_approval', { on: "), "{JS}");
+        // R-1: an empty name for the new device means Rayfish's default,
+        // the device's own name (a random word when it has none, e.g. a
+        // phone); the label still says the field is optional.
+        assert!(
+            HTML.contains(
+                r#"id="inv-hostname" type="text" maxlength="63" placeholder="Its device name""#
+            ),
+            "{HTML}"
+        );
+        assert!(
+            HTML.contains(r#"Name for the new device <span class="optional">(optional)</span>"#)
+        );
+        // Rename (R-1) sends the typed text only: no device key.
+        assert!(JS.contains("invoke('main_rename', { name: "), "{JS}");
+        assert!(
+            JS.contains("invoke('main_rename_preview', { name: "),
+            "{JS}"
+        );
     }
 }

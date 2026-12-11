@@ -1,7 +1,7 @@
 //! Changes to the Rayfish network with operator rights: invites, join, join
 //! requests, mesh SSH grants, firewall port rules, kick (slice S2); create a
 //! network, up, down (slice S-M1); open and close a network to its machines
-//! (slice L1). **High review.**
+//! (slice L1); rename this machine (slice R-1). **High review.**
 //!
 //! Every change goes through [`RayAdmin`], which, before it sends anything:
 //! 1. checks arguments locally (invite code decode and length, `reusable` with
@@ -62,6 +62,15 @@ pub const CREATE_TIMEOUT: Duration = Duration::from_secs(30);
 /// routes and DNS up or down before it answers
 /// (rf:src/daemon/mesh/runtime.rs:1249-1510, 2167-2268).
 pub const UP_DOWN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Client-side timeout for one `SetHostname`: before it answers, the daemon
+/// tells each connected peer of the network in turn, opening a stream to
+/// each with no limit of its own (rf:src/daemon/mod.rs:1261-1262,
+/// 1299-1310), and a coordinator republishes the network's signed record
+/// (rf:src/daemon/mod.rs:1263-1274). Rayfish saves the new name first
+/// (rf:src/daemon/mod.rs:1219-1229), so a timeout may come after the rename
+/// happened.
+pub const RENAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Longest network name or hostname Rayfish takes (rf:src/hostname.rs:116-118).
 pub const MAX_RAY_LABEL_LEN: usize = 63;
@@ -261,6 +270,39 @@ pub struct CreatedNetwork {
     pub name: String,
     /// This machine's mesh address on it.
     pub my_ipv6: String,
+}
+
+/// What [`RayAdmin::rename_self`] did on one network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameLine {
+    /// The network (cleaned).
+    pub network: String,
+    /// This machine's name there before (cleaned); `None` when Rayfish
+    /// listed none.
+    pub old: Option<String>,
+    pub result: RenameResult,
+}
+
+/// The result of a rename on one network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameResult {
+    /// It already had that name: nothing was sent.
+    Unchanged,
+    /// Rayfish took the new name. `name` is the one it applied: on a
+    /// network this machine coordinates, a name another member has gets a
+    /// `-1`, `-2` … suffix at once (rf:src/daemon/mod.rs:1206-1212); on a
+    /// network it is a member of, the coordinator may still change it
+    /// later, and the next reading shows that. `message` is Rayfish's
+    /// (cleaned).
+    Renamed { name: String, message: String },
+    /// This network kept its old name; `reason` is one line (cleaned).
+    Failed { reason: String },
+}
+
+impl RenameResult {
+    pub fn is_renamed(&self) -> bool {
+        matches!(self, RenameResult::Renamed { .. })
+    }
 }
 
 /// One pending join request on a network.
@@ -572,6 +614,77 @@ pub fn check_ray_label(what: &str, s: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Fold a device name a person typed (`Laptop Pro`, `my_laptop`) into a
+/// Rayfish hostname (orchestrator decision R-1): ASCII letters lowercased,
+/// digits kept; spaces (any whitespace), `_`, `.` and `-` become `-`; every
+/// other character is dropped, accented letters too (no transliteration:
+/// `ÉCOLE` → `cole`); runs of `-` become one; no `-` at either end; at most
+/// [`MAX_RAY_LABEL_LEN`] characters, with no `-` left at the end after the
+/// cut. Empty when nothing usable is left (`!!!`): there is no name to send.
+/// A non-empty result always passes [`check_ray_label`].
+///
+/// Rayfish's own fold of the OS computer name (`mesh_form`,
+/// rf:src/hostname.rs:76-112) turns other characters into `-` and drops a
+/// possessive `'s`; the two agree on names made of letters, digits, spaces,
+/// `-`, `_` and `.`.
+pub fn fold_hostname(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_RAY_LABEL_LEN * 4));
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if (c.is_whitespace() || matches!(c, '_' | '.' | '-'))
+            && !out.is_empty()
+            && !out.ends_with('-')
+        {
+            out.push('-');
+        }
+        // A long paste: once past the limit nothing later can come back.
+        if out.len() > MAX_RAY_LABEL_LEN {
+            break;
+        }
+    }
+    out.truncate(MAX_RAY_LABEL_LEN);
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// The name Rayfish says it applied, from its `SetHostname` answer
+/// `hostname set to <name> (<name>.<network>.ray)` (rf:src/daemon/mod.rs:1276-1277);
+/// `asked` when the text has another shape or the name is not a valid label.
+fn applied_hostname(message: &str, asked: &str) -> String {
+    message
+        .strip_prefix("hostname set to ")
+        .and_then(|rest| rest.split(' ').next())
+        .filter(|name| check_ray_label("hostname", name).is_ok())
+        .unwrap_or(asked)
+        .to_owned()
+}
+
+/// An error that every later `SetHostname` would meet too: stop sending.
+fn stops_every_rename(e: &NestError) -> bool {
+    matches!(
+        e,
+        NestError::RayUnavailable { .. }
+            | NestError::RayPermission { .. }
+            | NestError::RaySocketUntrusted { .. }
+            | NestError::RayManagedByApp
+    )
+}
+
+/// One line for a rename that failed on a network.
+fn rename_reason(e: &NestError) -> String {
+    match e {
+        NestError::Timeout { .. } => format!(
+            "Rayfish did not answer within {} s; the new name may still have been saved, \
+             look again in a moment",
+            RENAME_TIMEOUT.as_secs()
+        ),
+        other => clean_message(&other.to_string()),
+    }
 }
 
 /// A local network name: what the user typed, cleaned for messages.
@@ -966,6 +1079,106 @@ impl RayAdmin {
             }
             Err(e) => Err(e),
         }
+    }
+
+    // -- rename this machine (slice R-1) ----------------------------------
+
+    /// Give this machine the name `hostname` on `network`, or on every
+    /// network it is active on (`None`): one `SetHostname { network,
+    /// hostname }` per network (rf:ray-proto/src/ipc.rs:232-235,
+    /// rf:src/daemon/ipc_dispatch.rs:666-668; a change request, so it needs
+    /// operator rights, rf:src/daemon/ipc_dispatch.rs:15-42, 52-60), as
+    /// `ray set-hostname` sends it (rf:src/cli/status.rs:1353-1358). The new
+    /// name also changes the machine's Magic DNS name
+    /// `<hostname>.<network>.ray`.
+    ///
+    /// Before anything is sent: `hostname` must pass [`check_ray_label`]
+    /// (callers fold what a person typed with [`fold_hostname`] first);
+    /// `Status` is read, `network` must be one of the active networks
+    /// ([`NestError::UnknownNetwork`]), and there must be at least one
+    /// ([`NestError::NoMatch`]). A network where this machine already has
+    /// the name gets nothing ([`RenameResult::Unchanged`]).
+    ///
+    /// Errors that every network would meet (Rayfish not running, no
+    /// operator rights, an untrusted socket, the Rayfish.app tunnel) end the
+    /// call: returned as the error when no network was renamed yet, else
+    /// recorded as [`RenameResult::Failed`] for this network and every one
+    /// after it, which get nothing. Any other refusal (e.g. Rayfish could not
+    /// save the name) is recorded for its network and the next one is tried.
+    /// Timeout per request: [`RENAME_TIMEOUT`].
+    pub async fn rename_self(
+        &self,
+        hostname: &str,
+        network: Option<&str>,
+    ) -> Result<Vec<RenameLine>> {
+        check_ray_label("hostname", hostname)?;
+        let status = match network {
+            Some(n) => self.status_with(n).await?,
+            None => self.client.status().await?,
+        };
+        let targets: Vec<&ray_proto::ipc::NetworkStatus> = status
+            .networks
+            .iter()
+            .filter(|n| network.is_none_or(|w| n.name == w))
+            .take(1_000)
+            .collect();
+        if targets.is_empty() {
+            return Err(NestError::NoMatch(
+                "this machine is not on a network yet, so it has no name to change".into(),
+            ));
+        }
+        let mut lines = Vec::with_capacity(targets.len());
+        let mut renamed_any = false;
+        let mut stopped: Option<String> = None;
+        for n in targets {
+            let old = n.my_hostname.as_deref();
+            let result = if old == Some(hostname) {
+                RenameResult::Unchanged
+            } else if let Some(reason) = &stopped {
+                RenameResult::Failed {
+                    reason: reason.clone(),
+                }
+            } else {
+                let msg = IpcMessage::SetHostname {
+                    network: n.name.clone(),
+                    hostname: hostname.to_owned(),
+                };
+                match self.mutate("set hostname", msg, RENAME_TIMEOUT).await {
+                    Ok(IpcMessage::Ok { message }) => {
+                        renamed_any = true;
+                        RenameResult::Renamed {
+                            name: applied_hostname(&message, hostname),
+                            message: clean_message(&message),
+                        }
+                    }
+                    Ok(_) => RenameResult::Failed {
+                        reason: unexpected("set hostname").to_string(),
+                    },
+                    Err(e) if stops_every_rename(&e) => {
+                        if !renamed_any {
+                            return Err(e);
+                        }
+                        let reason = rename_reason(&e);
+                        stopped = Some(reason.clone());
+                        RenameResult::Failed { reason }
+                    }
+                    Err(e) => RenameResult::Failed {
+                        reason: rename_reason(&e),
+                    },
+                }
+            };
+            lines.push(RenameLine {
+                network: clean_name(&n.name),
+                old: old.map(clean_name),
+                result,
+            });
+        }
+        tracing::debug!(
+            networks = lines.len(),
+            renamed = lines.iter().filter(|l| l.result.is_renamed()).count(),
+            "rename done"
+        );
+        Ok(lines)
     }
 
     // -- invites -----------------------------------------------------------
@@ -1822,6 +2035,69 @@ mod tests {
         assert!(check_ray_label("hostname", "build-01").is_ok());
         for bad in ["", "-a", "a-", "a.b", "a b", "Build-01", &"x".repeat(64)] {
             assert!(check_ray_label("hostname", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Orchestrator decision R-1's folding table.
+    #[test]
+    fn typed_names_fold_to_a_rayfish_hostname() {
+        let long = format!("{}-tail", "a".repeat(62));
+        let cases: &[(&str, &str)] = &[
+            ("Laptop-Pro-2", "laptop-pro-2"),
+            ("my laptop", "my-laptop"),
+            ("--a__b..c--", "a-b-c"),
+            // Accented letters are dropped, not transliterated.
+            ("ÉCOLE", "cole"),
+            ("Café Bar", "caf-bar"),
+            ("  spaced\tout\nname  ", "spaced-out-name"),
+            ("Alice's Laptop", "alices-laptop"),
+            ("a/b\\c:d", "abcd"),
+            ("a - _ . b", "a-b"),
+            ("desktop", "desktop"),
+            ("0", "0"),
+            // 62 × a, then `-`: cut at 63, the trailing `-` goes.
+            (long.as_str(), &"a".repeat(62)),
+            ("!!!", ""),
+            ("", ""),
+            ("---", ""),
+            ("ÉÀÜ", ""),
+            ("ｈome", "ome"),
+            ("a\u{200B}b\u{202E}c", "abc"),
+        ];
+        for (raw, want) in cases {
+            let got = fold_hostname(raw);
+            assert_eq!(&got, want, "{raw:?}");
+            if !got.is_empty() {
+                assert!(
+                    check_ray_label("hostname", &got).is_ok(),
+                    "{raw:?} → {got:?}"
+                );
+            }
+        }
+        // 64+ characters are cut to 63 with no trailing `-`.
+        assert_eq!(fold_hostname(&"x".repeat(200)), "x".repeat(63));
+        let cut = fold_hostname(&format!("{}-{}", "y".repeat(63), "z".repeat(5)));
+        assert_eq!(cut, "y".repeat(63));
+        let edge = fold_hostname(&format!("{} {}", "w".repeat(61), "v".repeat(5)));
+        assert_eq!(edge.len(), 63);
+        assert!(!edge.ends_with('-'), "{edge}");
+        assert_eq!(edge, format!("{}-v", "w".repeat(61)));
+    }
+
+    #[test]
+    fn applied_name_comes_from_rayfish_answer() {
+        assert_eq!(
+            applied_hostname("hostname set to desktop-1 (desktop-1.home.ray)", "desktop"),
+            "desktop-1"
+        );
+        for other in [
+            "",
+            "done",
+            "hostname set to ",
+            "hostname set to Bad_Name (x)",
+            "hostname set to \u{1b}[2J (x)",
+        ] {
+            assert_eq!(applied_hostname(other, "desktop"), "desktop", "{other:?}");
         }
     }
 
