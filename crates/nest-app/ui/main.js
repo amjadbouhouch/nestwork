@@ -29,7 +29,8 @@
 // Coordinators (C-1): a key holder shows "Coordinator" in the list and on its
 // page. On a network this computer coordinates, another device's page has
 // Make coordinator (one per network, from Rust). A click opens a dialog
-// (Enter confirms, Esc or Cancel closes); only then the page sends the
+// (the focus on Cancel: Enter or Esc closes it; the confirm button takes a
+// click or Tab, then Enter); only then the page sends the
 // device key and the network name the view shows ('main_make_coordinator').
 // A grant waiting for its device shows with Cancel ('main_cancel_coordinator').
 'use strict';
@@ -682,8 +683,9 @@
   }
 
   // The dialog: the device can add and remove devices there, and this
-  // cannot be undone. Enter (the focused button) confirms; Esc or Cancel
-  // closes; the focus goes back to the action.
+  // cannot be undone. The focus starts on Cancel, so Enter cancels; Esc
+  // too; the confirm button takes a click (or Tab, then Enter). The focus
+  // goes back to the action.
   const dialog = byId('confirm');
 
   function openConfirm(d, c) {
@@ -694,7 +696,9 @@
     } else {
       dialog.setAttribute('open', '');
     }
-    byId('confirm-ok').focus();
+    // Cancel has the focus: an Enter pressed once too often (a key that
+    // cannot be taken back) cancels; Make coordinator takes a click or Tab.
+    byId('confirm-cancel').focus();
   }
 
   function closeConfirm(ok) {

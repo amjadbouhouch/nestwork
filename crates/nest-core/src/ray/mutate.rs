@@ -120,7 +120,7 @@ const MAX_USERS: usize = 16;
 
 /// Make another device a coordinator (slice C-1).
 mod coordinator;
-pub use coordinator::{CoordinatorEntry, Coordinators, GRANT_TIMEOUT, GrantOutcome};
+pub use coordinator::{CoordinatorEntry, Coordinators, GRANT_TIMEOUT, Grant, GrantOutcome};
 
 // ---------------------------------------------------------------------------
 // Invite codes
@@ -2008,7 +2008,7 @@ impl RayAdmin {
         };
         let reply = match self.mutate("kick", msg, self.client.timeout()).await {
             // Status was stale: Rayfish says it is a coordinator
-            // (rf:src/daemon/mesh/runtime.rs:563-568).
+            // (rf:src/daemon/mesh/runtime.rs:565-569).
             Err(NestError::Ray { message }) if message.contains("is a coordinator") => {
                 return Err(coordinator_error());
             }

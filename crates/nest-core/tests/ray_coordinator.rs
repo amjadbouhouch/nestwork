@@ -7,7 +7,7 @@ use std::time::Duration;
 use nest_core::NestError;
 use nest_core::ray::RayClient;
 use nest_core::ray::client::OPERATOR_FIX;
-use nest_core::ray::mutate::{CoordinatorEntry, GrantOutcome, RayAdmin, SocketOwner};
+use nest_core::ray::mutate::{CoordinatorEntry, Grant, GrantOutcome, RayAdmin, SocketOwner};
 use nest_testkit::fake_ray::{
     Auth, FakeAdmins, FakeRay, FakeStatus, Kind, Reply, endpoint_hex, endpoint_id, ipv6, network,
     peer, short_hex, stale_socket,
@@ -63,6 +63,15 @@ fn cancel(network: &str, seed: u8) -> String {
     format!("cancel {network} {}", ipv6(1, seed))
 }
 
+/// How the reply names device `seed`.
+fn device(name: &str, seed: u8) -> String {
+    format!("{name:?} ({})", short_hex(seed))
+}
+
+fn outcome(g: Grant) -> GrantOutcome {
+    g.outcome
+}
+
 /// The admin requests as short strings ("add home fd00::1:2").
 fn sent(ray: &FakeRay) -> Vec<String> {
     changes(ray)
@@ -85,7 +94,13 @@ async fn grant_to_an_online_member_delivers_the_key() {
         .grant_coordinator("home", "desktop")
         .await
         .unwrap();
-    assert_eq!(out, GrantOutcome::Granted);
+    assert_eq!(
+        out,
+        Grant {
+            device: device("desktop", 2),
+            outcome: GrantOutcome::Granted
+        }
+    );
     // The device goes as its mesh address, never as a name.
     assert_eq!(sent(&ray), vec![add("home", 2)]);
     assert_eq!(
@@ -102,24 +117,18 @@ async fn grant_to_an_offline_member_waits_and_cancel_drops_it() {
     let ray = fake(roster());
     let a = admin(&ray);
     assert_eq!(
-        a.grant_coordinator("home", "phone").await.unwrap(),
+        outcome(a.grant_coordinator("home", "phone").await.unwrap()),
         GrantOutcome::Queued
     );
     assert_eq!(ray.admins("home").pending, vec![endpoint_hex(4)]);
     // Asked again: still waiting, not queued twice.
     assert_eq!(
-        a.grant_coordinator("home", &short_hex(4)).await.unwrap(),
+        outcome(a.grant_coordinator("home", &short_hex(4)).await.unwrap()),
         GrantOutcome::Queued
     );
     assert_eq!(ray.admins("home").pending, vec![endpoint_hex(4)]);
-    let message = a.cancel_grant("home", "phone").await.unwrap();
-    assert_eq!(
-        message,
-        format!(
-            "cancelled queued admin grant for phone ({}) on 'home'",
-            short_hex(4)
-        )
-    );
+    let canceled = a.cancel_grant("home", "phone").await.unwrap();
+    assert_eq!(canceled, device("phone", 4));
     assert_eq!(ray.admins("home"), FakeAdmins::default());
     assert_eq!(
         sent(&ray),
@@ -184,7 +193,7 @@ async fn a_coordinator_already_gets_nothing_and_cannot_be_canceled() {
     let ray = fake(roster());
     let a = admin(&ray);
     assert_eq!(
-        a.grant_coordinator("home", "tablet").await.unwrap(),
+        outcome(a.grant_coordinator("home", "tablet").await.unwrap()),
         GrantOutcome::Already
     );
     let err = a.cancel_grant("home", "tablet").await.unwrap_err();
@@ -222,7 +231,7 @@ async fn a_paired_primary_is_named_by_address_not_by_its_ambiguous_id() {
     ));
     let ray = fake(status);
     assert_eq!(
-        admin(&ray).grant_coordinator("home", "mac").await.unwrap(),
+        outcome(admin(&ray).grant_coordinator("home", "mac").await.unwrap()),
         GrantOutcome::Granted
     );
     assert_eq!(sent(&ray), vec![add("home", 2)]);
@@ -257,8 +266,35 @@ async fn a_member_named_after_the_address_is_refused() {
         .grant_coordinator("home", "desktop")
         .await
         .unwrap_err();
-    assert!(matches!(err, NestError::Protocol(_)), "{err:?}");
+    assert!(
+        matches!(&err, NestError::Protocol(m) if m.starts_with("a device on \"home\" uses that device's address as its name")),
+        "{err:?}"
+    );
     assert_eq!(sent(&ray), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn the_device_is_named_as_that_network_names_it() {
+    // `desktop` on "work" (listed first), `desktop-1` on "home" after a clash
+    // (rf:src/hostname.rs:127-158): the reply names the one on "home".
+    let status = FakeStatus::new(1)
+        .network(network(
+            "work",
+            NetworkRole::Member,
+            vec![peer(2, Some("desktop"), PeerState::Active)],
+        ))
+        .network(network(
+            "home",
+            NetworkRole::Coordinator,
+            vec![peer(2, Some("desktop-1"), PeerState::Active)],
+        ));
+    let ray = fake(status);
+    let g = admin(&ray)
+        .grant_coordinator("home", "desktop")
+        .await
+        .unwrap();
+    assert_eq!(g.device, device("desktop-1", 2));
+    assert_eq!(sent(&ray), vec![add("home", 2)]);
 }
 
 #[tokio::test]
@@ -269,7 +305,6 @@ async fn no_operator_rights_gets_the_rights_message() {
     for err in [
         a.grant_coordinator("home", "desktop").await.unwrap_err(),
         a.cancel_grant("home", "phone").await.unwrap_err(),
-        a.coordinators("home").await.unwrap_err(),
     ] {
         match err {
             NestError::RayPermission { hint } => assert_eq!(hint, OPERATOR_FIX),
@@ -277,6 +312,18 @@ async fn no_operator_rights_gets_the_rights_message() {
         }
     }
     assert_eq!(ray.admins("home"), FakeAdmins::default());
+    // The list still shows the roster's key holders and says why the
+    // waiting grants are missing.
+    let list = a.coordinators("home").await.unwrap();
+    assert_eq!(
+        list.entries,
+        vec![
+            holder("laptop", 1, true, false),
+            holder("tablet", 5, false, false)
+        ]
+    );
+    let why = list.waiting_unknown.unwrap();
+    assert!(why.contains("not a Rayfish operator"), "{why}");
 }
 
 #[tokio::test]
@@ -305,7 +352,8 @@ async fn no_answer_in_time_is_not_confirmed() {
         .grant_coordinator("home", "desktop")
         .await
         .unwrap();
-    assert_eq!(out, GrantOutcome::NotConfirmed);
+    assert_eq!(out.outcome, GrantOutcome::NotConfirmed);
+    assert_eq!(out.device, device("desktop", 2));
 }
 
 #[tokio::test]
@@ -323,13 +371,38 @@ async fn rayfish_replies_after_the_key_left_are_read_right() {
              timed out waiting for the signed network record",
         ),
     );
-    match admin(&ray)
-        .grant_coordinator("home", "desktop")
-        .await
-        .unwrap()
-    {
+    match outcome(
+        admin(&ray)
+            .grant_coordinator("home", "desktop")
+            .await
+            .unwrap(),
+    ) {
         GrantOutcome::Unpublished { reason } => {
             assert!(reason.starts_with("peer saved the network key"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // The grant recorded, its roster snapshot not saved
+    // (`unsaved_snapshot_error`, rf:src/daemon/mesh/admin.rs:443,
+    // rf:src/daemon/mesh/publish.rs:811-814): the device holds the key.
+    ray.once(
+        kind.clone(),
+        Reply::error(
+            "could not save the updated roster for 'home'; it is not published yet and will be \
+             retried",
+        ),
+    );
+    match outcome(
+        admin(&ray)
+            .grant_coordinator("home", "desktop")
+            .await
+            .unwrap(),
+    ) {
+        GrantOutcome::Unpublished { reason } => {
+            assert!(
+                reason.starts_with("could not save the updated roster"),
+                "{reason}"
+            )
         }
         other => panic!("{other:?}"),
     }
@@ -360,8 +433,11 @@ async fn list_shows_every_key_holder_and_the_waiting_grants() {
     let ray = fake(roster());
     ray.add_admin_grant("home", 2, false);
     ray.add_admin_grant("home", 4, true);
+    // Granted once, then it left: Rayfish still lists it; Nestwork does not.
+    ray.add_admin_grant("home", 9, false);
     let list = admin(&ray).coordinators("home").await.unwrap();
     assert!(list.this_coordinates);
+    assert_eq!(list.waiting_unknown, None);
     assert_eq!(
         list.entries,
         vec![

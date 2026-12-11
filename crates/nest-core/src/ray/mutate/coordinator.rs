@@ -6,7 +6,7 @@
 //! grantee holds the network key from then on: it can admit and remove
 //! devices, mint invites and publish the signed network record. **There is
 //! no way to take the key back**: Rayfish has no revoke message, and a kick
-//! of a key holder is refused (rf:src/daemon/mesh/runtime.rs:563-568). It
+//! of a key holder is refused (rf:src/daemon/mesh/runtime.rs:565-569). It
 //! stays a coordinator until it leaves or the network is destroyed.
 //!
 //! The three messages need operator rights: none of them is an open read
@@ -27,15 +27,20 @@
 //! device's id is ambiguous on a network where its paired devices are too.
 //! The address is derived from the device id (`derive_ipv6`,
 //! rf:src/membership.rs:494; Status reports it, rf:src/daemon/mesh/diagnostics.rs:636),
-//! so it names one device; a member using that text as its hostname is
-//! refused ([`refuse_id_spoof`]).
+//! so it names one device; a member using that text as its hostname (Rayfish
+//! tries hostnames first) is refused ([`refuse_address_as_name`]).
+//!
+//! A grant to a device that is offline waits in **this machine's** Rayfish
+//! config (`pending_admins`) and only this machine's retry loop delivers it
+//! (rf:src/daemon/mesh/admin.rs:8-9, 312-320): it arrives only while this
+//! machine is on too.
 
 use std::time::Duration;
 
 use ray_proto::ipc::{IpcMessage, NetworkRole, NodeStatus};
 use serde::{Deserialize, Serialize};
 
-use super::{MAX_LIST_ROWS, RayAdmin, check_network_arg, is_hex, machine_on, refuse_id_spoof};
+use super::{MAX_LIST_ROWS, RayAdmin, check_network_arg, is_hex, machine_on};
 use crate::error::{NestError, Result};
 use crate::ray::client::unexpected;
 use crate::ray::model::{Machine, Overview, clean_message, clean_name};
@@ -63,12 +68,22 @@ pub enum GrantOutcome {
     /// changed.
     Already,
     /// The device saved the key, but Rayfish could not record or publish it
-    /// (rf:src/daemon/mesh/admin.rs:431-444, 472-476): it coordinates
-    /// anyway. `reason` is Rayfish's text, cleaned.
+    /// (rf:src/daemon/mesh/admin.rs:431-444, 472-476; the roster snapshot
+    /// not saved, :443 with rf:src/daemon/mesh/publish.rs:811-814): it
+    /// coordinates anyway. `reason` is Rayfish's text, cleaned.
     Unpublished { reason: String },
     /// Rayfish did not answer within [`GRANT_TIMEOUT`]: the device may hold
     /// the key already, or get it later.
     NotConfirmed,
+}
+
+/// What [`RayAdmin::grant_coordinator`] did, and to which device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    /// The device as it was checked: its name on that network and its short
+    /// id, `"laptop" (1a2b3c4d5e)`.
+    pub device: String,
+    pub outcome: GrantOutcome,
 }
 
 /// One key holder of a network, or a grant waiting for its device.
@@ -96,13 +111,18 @@ pub struct Coordinators {
     pub this_coordinates: bool,
     /// Key holders first (this machine first among them), then waiting grants.
     pub entries: Vec<CoordinatorEntry>,
+    /// This machine coordinates the network but Rayfish's list of grants
+    /// could not be read (no operator rights, say): `entries` then holds the
+    /// roster's key holders only, and this says why (cleaned).
+    #[serde(default)]
+    pub waiting_unknown: Option<String>,
 }
 
 /// The device a grant or cancel is about, checked against `Status`.
 struct Target {
     /// What goes to Rayfish: the device's mesh IPv6 on the network.
     selector: String,
-    /// "desktop (a1b2c3d4e5)", for messages.
+    /// `"desktop" (a1b2c3d4e5)`: its name on the network and short id.
     label: String,
     already: bool,
 }
@@ -132,11 +152,33 @@ fn names_this_machine(status: &NodeStatus, peer: &str) -> bool {
         })
 }
 
-/// Whether `m` holds the key of `network` (the signed roster's flag).
-fn coordinates(m: &Machine, network: &str) -> bool {
-    m.networks
+/// Rayfish resolves an `AdminAdd` target by exact hostname before the mesh
+/// address (rf:src/daemon/mesh/admin.rs:112-192): refuse when a device on
+/// `network` (this one too) has `address` as its name, so the address can
+/// only name its own device.
+fn refuse_address_as_name(status: &NodeStatus, network: &str, address: &str) -> Result<()> {
+    let taken = status
+        .networks
         .iter()
-        .any(|n| n.name == network && n.is_coordinator)
+        .filter(|n| n.name == network)
+        .any(|n| {
+            n.my_hostname
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(address))
+                || n.peers.iter().any(|p| {
+                    p.hostname
+                        .as_deref()
+                        .is_some_and(|h| h.eq_ignore_ascii_case(address))
+                })
+        });
+    if taken {
+        return Err(NestError::Protocol(format!(
+            "a device on {:?} uses that device's address as its name, so Rayfish could pick the \
+             wrong device; nothing was sent",
+            clean_name(network)
+        )));
+    }
+    Ok(())
 }
 
 impl RayAdmin {
@@ -145,10 +187,6 @@ impl RayAdmin {
     pub fn with_grant_timeout(mut self, timeout: Duration) -> Self {
         self.grant_timeout = timeout;
         self
-    }
-
-    pub fn grant_timeout(&self) -> Duration {
-        self.grant_timeout
     }
 
     /// The checks every grant and cancel runs before sending (see the
@@ -176,11 +214,11 @@ impl RayAdmin {
             .map(|n| n.ipv6)
             .ok_or_else(|| unexpected("status"))?;
         let selector = ipv6.to_string();
-        refuse_id_spoof(&status, Some(network), &selector)?;
+        refuse_address_as_name(&status, network, &selector)?;
         Ok(Target {
             selector,
-            label: format!("{:?} ({})", machine.display_name(), machine.short_id),
-            already: coordinates(machine, network),
+            label: format!("{:?} ({})", machine.name_on(network), machine.short_id),
+            already: machine.coordinates(network),
         })
     }
 
@@ -194,16 +232,24 @@ impl RayAdmin {
     /// coordinate ([`NestError::NotCoordinator`]), this machine
     /// ([`NestError::Usage`]), a device that is unknown, ambiguous or not on
     /// that network. A device that coordinates there already gets nothing
-    /// ([`GrantOutcome::Already`]).
-    pub async fn grant_coordinator(&self, network: &str, peer: &str) -> Result<GrantOutcome> {
+    /// ([`GrantOutcome::Already`]). The reply names the device as checked
+    /// ([`Grant::device`]).
+    pub async fn grant_coordinator(&self, network: &str, peer: &str) -> Result<Grant> {
         check_network_arg(network)?;
         let target = self.coordinator_target(network, peer).await?;
-        if target.already {
-            return Ok(GrantOutcome::Already);
-        }
+        let device = target.label.clone();
+        let outcome = if target.already {
+            GrantOutcome::Already
+        } else {
+            self.send_grant(network, target.selector).await?
+        };
+        Ok(Grant { device, outcome })
+    }
+
+    async fn send_grant(&self, network: &str, selector: String) -> Result<GrantOutcome> {
         let msg = IpcMessage::AdminAdd {
             network: network.to_owned(),
-            identity: target.selector,
+            identity: selector,
         };
         let reply = self.mutate("admin add", msg, self.grant_timeout).await;
         tracing::debug!(ok = reply.is_ok(), "coordinator grant sent");
@@ -212,7 +258,9 @@ impl RayAdmin {
             Ok(_) => Err(unexpected("admin add")),
             Err(NestError::Timeout { .. }) => Ok(GrantOutcome::NotConfirmed),
             // The device saved the key; only the record failed.
-            Err(NestError::Ray { message }) if message.starts_with(KEY_SAVED_BUT) => {
+            Err(NestError::Ray { message })
+                if message.starts_with(KEY_SAVED_BUT) || message.starts_with(ROSTER_NOT_SAVED) =>
+            {
                 Ok(GrantOutcome::Unpublished {
                     reason: clean_message(&message),
                 })
@@ -233,6 +281,7 @@ impl RayAdmin {
     /// coordinates there already is refused ([`NestError::NoMatch`]: the key
     /// cannot be taken back). Rayfish's refusal when nothing waits, or the
     /// key was delivered meanwhile, comes back as [`NestError::NoMatch`].
+    /// Returns the device as checked (`"phone" (a1b2c3d4e5)`).
     pub async fn cancel_grant(&self, network: &str, peer: &str) -> Result<String> {
         check_network_arg(network)?;
         let target = self.coordinator_target(network, peer).await?;
@@ -251,7 +300,7 @@ impl RayAdmin {
             .mutate("admin cancel", msg, self.client.timeout())
             .await
         {
-            Ok(IpcMessage::Ok { message }) => Ok(clean_message(&message)),
+            Ok(IpcMessage::Ok { .. }) => Ok(target.label),
             Ok(_) => Err(unexpected("admin cancel")),
             // rf:src/daemon/mesh/admin.rs:389-395
             Err(NestError::Ray { message }) if message.contains("cannot be cancelled") => {
@@ -282,7 +331,12 @@ impl RayAdmin {
     /// too. Only a coordinator reads `AdminList` (operator rights): it lists
     /// itself, the devices it granted the key to, and the waiting grants
     /// (rf:src/daemon/mesh/admin.rs:751-809). A granted device the roster
-    /// does not mark yet (its record not published) counts as a key holder.
+    /// does not mark yet (its record not published) counts as a key holder;
+    /// one no longer on the roster is left out (Rayfish never drops granted
+    /// ids from its list: rf:src/daemon/mesh/admin.rs:421, 590,
+    /// rf:src/daemon/mesh/accept.rs:1126). When that list cannot be read the
+    /// roster's key holders still come back, with
+    /// [`Coordinators::waiting_unknown`].
     pub async fn coordinators(&self, network: &str) -> Result<Coordinators> {
         let status = self.status_with(network).await?;
         let overview = Overview::from_status(&status);
@@ -308,19 +362,23 @@ impl RayAdmin {
             .iter()
             .filter(|m| m.networks.iter().any(|n| n.name == network))
             .collect();
-        for m in on_network.iter().filter(|m| coordinates(m, network)) {
+        for m in on_network.iter().filter(|m| m.coordinates(network)) {
             entries.push(entry(m, false));
         }
+        let mut waiting_unknown = None;
         if this_coordinates {
             let msg = IpcMessage::AdminList {
                 network: network.to_owned(),
             };
-            let admins = match self
-                .mutate("admin list", msg, self.client.timeout())
-                .await?
-            {
-                IpcMessage::AdminListResponse { admins } => admins,
-                _ => return Err(unexpected("admin list")),
+            let admins = match self.mutate("admin list", msg, self.client.timeout()).await {
+                Ok(IpcMessage::AdminListResponse { admins }) => admins,
+                Ok(_) => return Err(unexpected("admin list")),
+                // Rayfish stopped meanwhile: as for the Status read.
+                Err(e @ NestError::RayUnavailable { .. }) => return Err(e),
+                Err(e) => {
+                    waiting_unknown = Some(clean_message(&e.to_string()));
+                    Vec::new()
+                }
             };
             let mut waiting = Vec::new();
             for a in admins.into_iter().take(MAX_LIST_ROWS) {
@@ -337,6 +395,8 @@ impl RayAdmin {
                     .collect();
                 let e = match found.as_slice() {
                     [m] => entry(m, a.pending),
+                    // Granted once, no longer on the roster: it left.
+                    [] if !a.pending => continue,
                     _ => CoordinatorEntry {
                         name: a
                             .hostname
@@ -362,6 +422,7 @@ impl RayAdmin {
             network: clean_name(network),
             this_coordinates,
             entries,
+            waiting_unknown,
         })
     }
 }
@@ -379,6 +440,12 @@ fn entry(m: &Machine, waiting: bool) -> CoordinatorEntry {
 /// Start of Rayfish's errors after the device saved the key
 /// (rf:src/daemon/mesh/admin.rs:432, 438, 474).
 const KEY_SAVED_BUT: &str = "peer saved the network key, but";
+
+/// Start of Rayfish's error when the device saved the key and the grant was
+/// recorded, but the roster snapshot could not be saved
+/// (`unsaved_snapshot_error`, rf:src/daemon/mesh/admin.rs:443,
+/// rf:src/daemon/mesh/publish.rs:811-814).
+const ROSTER_NOT_SAVED: &str = "could not save the updated roster for ";
 
 /// Start of Rayfish's refusal when this machine holds no key
 /// (rf:src/daemon/mesh/admin.rs:217, 329).

@@ -82,8 +82,11 @@ fn add_an_online_device() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "\"desktop\" is now a coordinator of \"home\": it can add and remove devices there.\n\
-         This cannot be undone.\n"
+        format!(
+            "\"desktop\" ({}) is now a coordinator of \"home\": it can add and remove devices \
+             there.\nThis cannot be undone.\n",
+            short_hex(2)
+        )
     );
     assert_eq!(admin_requests(&ray), vec!["add home fd00::1:2".to_owned()]);
     assert_eq!(ray.admins("home").granted, vec![endpoint_hex(2)]);
@@ -96,9 +99,13 @@ fn add_an_offline_device_waits_and_cancel_drops_it() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "\"phone\" is offline. It becomes a coordinator of \"home\" when it comes online \
-         (Rayfish tries again every 30 seconds to 10 minutes).\n\
-         To stop that before then: nestwork coordinator cancel NETWORK DEVICE\n"
+        format!(
+            "\"phone\" ({}) is offline. It becomes a coordinator of \"home\" when it comes online \
+             while this machine is on: the grant waits here, and Rayfish tries again every 30 \
+             seconds to 10 minutes. Keep this machine on until then.\n\
+             To stop that before then: nestwork coordinator cancel NETWORK DEVICE\n",
+            short_hex(4)
+        )
     );
     assert_eq!(ray.admins("home").pending, vec![endpoint_hex(4)]);
 
@@ -119,7 +126,10 @@ fn add_an_offline_device_waits_and_cancel_drops_it() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "Canceled: \"phone\" will not get the key of \"home\".\n"
+        format!(
+            "Canceled: \"phone\" ({}) will not get the key of \"home\".\n",
+            short_hex(4)
+        )
     );
     assert!(ray.admins("home").pending.is_empty());
     assert_eq!(
@@ -189,7 +199,10 @@ fn a_coordinator_already_changes_nothing() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "\"desktop\" is a coordinator of \"home\" already; nothing changed.\n"
+        format!(
+            "\"desktop\" ({}) is a coordinator of \"home\" already; nothing changed.\n",
+            short_hex(2)
+        )
     );
     assert!(admin_requests(&ray).is_empty());
 }
@@ -221,6 +234,35 @@ fn no_operator_rights_exits_1_with_the_fix() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains(OPERATOR_FIX), "{}", stderr(&out));
     assert!(ray.admins("home").granted.is_empty());
+}
+
+#[test]
+fn list_without_operator_rights_still_shows_the_roster() {
+    let ray = fake();
+    ray.add_admin_grant("home", 4, true);
+    ray.set_auth(Auth::NotOperator);
+    let out = run_at(ray.socket(), &["coordinator", "list"]);
+    // Not the whole list: exit 1, after every network is shown.
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.starts_with(&format!(
+            "NETWORK  DEVICE  ID          STATE\n\
+             home     laptop  {}  coordinator (this machine)\n\
+             work     server  {}  coordinator\n\
+             \"home\": the grants waiting for their device could not be read: ",
+            short_hex(1),
+            short_hex(3)
+        )),
+        "{text}"
+    );
+    assert!(text.contains(OPERATOR_FIX), "{text}");
+    assert!(
+        text.ends_with(
+            "This machine does not coordinate \"work\"; ask one of its coordinators to add devices there.\n"
+        ),
+        "{text}"
+    );
 }
 
 #[test]

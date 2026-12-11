@@ -7,7 +7,9 @@
 //! the device and this machine before it sends anything. Exit 0 when the
 //! device has the key, waits for it, or had it already; 1 when it is not
 //! confirmed or an error; 2 for this machine as the device or no network
-//! name; 3 when Rayfish is not running.
+//! name; 3 when Rayfish is not running. `list` goes on past a network it
+//! cannot read, and shows the roster's coordinators where it could not read
+//! the waiting grants (no operator rights); it then exits 1 at the end.
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -15,7 +17,7 @@ use std::process::ExitCode;
 use nest_core::NestError;
 use nest_core::ray::RayClient;
 use nest_core::ray::model::clean_name;
-use nest_core::ray::mutate::{Coordinators, GRANT_TIMEOUT, GrantOutcome, RayAdmin};
+use nest_core::ray::mutate::{Coordinators, GRANT_TIMEOUT, Grant, GrantOutcome, RayAdmin};
 
 use super::table;
 
@@ -27,8 +29,9 @@ use super::table;
 /// This cannot be undone: Rayfish has no way to take the key back. The
 /// device keeps it until it leaves the network or the network is deleted.
 ///
-/// A device that is offline gets the key when it comes online (Rayfish
-/// tries again every 30 seconds to 10 minutes); `cancel` drops it before
+/// A device that is offline gets the key when it comes online while this
+/// machine is on too: the grant waits in this machine's Rayfish, which
+/// tries again every 30 seconds to 10 minutes; `cancel` drops it before
 /// then. Needs operator rights on the Rayfish daemon (`sudo ray
 /// set-operator $USER` once per machine) on a coordinator of the network.
 #[derive(Debug, clap::Args)]
@@ -46,7 +49,8 @@ pub enum Action {
         /// The device: a name, short id or address `nestwork peers` shows
         device: String,
     },
-    /// Drop a grant that still waits for DEVICE to come online
+    /// Drop a grant that still waits for DEVICE to come online (it is
+    /// delivered only while this machine is on)
     Cancel {
         /// The network, as `nestwork status` names it
         network: String,
@@ -64,8 +68,8 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let admin = RayAdmin::from_env();
     match args.action {
         Action::Add { network, device } => {
-            let outcome = admin.grant_coordinator(&network, &device).await?;
-            let (text, failed) = render_grant(&network, &device, &outcome);
+            let grant = admin.grant_coordinator(&network, &device).await?;
+            let (text, failed) = render_grant(&network, &grant);
             match failed {
                 false => {
                     print!("{text}");
@@ -75,10 +79,9 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
             }
         }
         Action::Cancel { network, device } => {
-            admin.cancel_grant(&network, &device).await?;
+            let device = admin.cancel_grant(&network, &device).await?;
             println!(
-                "Canceled: {} will not get the key of {:?}.",
-                quoted(&device),
+                "Canceled: {device} will not get the key of {:?}.",
                 clean_name(&network)
             );
             Ok(ExitCode::SUCCESS)
@@ -98,24 +101,38 @@ pub async fn run(args: Args) -> anyhow::Result<ExitCode> {
                 }
             };
             let mut lists = Vec::with_capacity(names.len());
+            let mut failed = false;
             for n in &names {
-                lists.push(admin.coordinators(n).await?);
+                match admin.coordinators(n).await {
+                    Ok(list) => lists.push(list),
+                    // One network asked for, or Rayfish gone: as always.
+                    Err(e) if names.len() == 1 || matches!(e, NestError::RayUnavailable { .. }) => {
+                        return Err(e.into());
+                    }
+                    // The others are still listed.
+                    Err(e) => {
+                        eprintln!("error: {:?}: {e}", clean_name(n));
+                        failed = true;
+                    }
+                }
             }
             print!("{}", render_list(&lists));
-            Ok(ExitCode::SUCCESS)
+            // Waiting grants not read (no operator rights): not the whole list.
+            failed |= lists.iter().any(|l| l.waiting_unknown.is_some());
+            Ok(if failed {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
         }
     }
 }
 
-/// The device as the person typed it, cleaned and quoted.
-fn quoted(device: &str) -> String {
-    format!("{:?}", clean_name(device))
-}
-
-/// What `add` prints, and whether it is an error (exit 1).
-pub fn render_grant(network: &str, device: &str, outcome: &GrantOutcome) -> (String, bool) {
-    let (device, network) = (quoted(device), format!("{:?}", clean_name(network)));
-    match outcome {
+/// What `add` prints, and whether it is an error (exit 1). The device is
+/// named as it was checked: its name on that network and its short id.
+pub fn render_grant(network: &str, grant: &Grant) -> (String, bool) {
+    let (device, network) = (&grant.device, format!("{:?}", clean_name(network)));
+    match &grant.outcome {
         GrantOutcome::Granted => (
             format!(
                 "{device} is now a coordinator of {network}: it can add and remove devices there.\n\
@@ -126,7 +143,8 @@ pub fn render_grant(network: &str, device: &str, outcome: &GrantOutcome) -> (Str
         GrantOutcome::Queued => (
             format!(
                 "{device} is offline. It becomes a coordinator of {network} when it comes online \
-                 (Rayfish tries again every 30 seconds to 10 minutes).\n\
+                 while this machine is on: the grant waits here, and Rayfish tries again every \
+                 30 seconds to 10 minutes. Keep this machine on until then.\n\
                  To stop that before then: nestwork coordinator cancel NETWORK DEVICE\n"
             ),
             false,
@@ -169,6 +187,15 @@ pub fn render_list(lists: &[Coordinators]) -> String {
         }
     }
     let mut out = table(&["NETWORK", "DEVICE", "ID", "STATE"], &rows);
+    for l in lists {
+        if let Some(why) = &l.waiting_unknown {
+            let _ = writeln!(
+                out,
+                "{:?}: the grants waiting for their device could not be read: {why}",
+                l.network
+            );
+        }
+    }
     for l in lists.iter().filter(|l| l.entries.is_empty()) {
         let _ = writeln!(out, "{:?}: no coordinator is listed", l.network);
     }
@@ -197,21 +224,36 @@ mod tests {
         }
     }
 
+    fn grant(device: &str, outcome: GrantOutcome) -> Grant {
+        Grant {
+            device: device.into(),
+            outcome,
+        }
+    }
+
     #[test]
     fn grant_texts_say_it_cannot_be_undone_and_hint_has_no_peer_text() {
-        let (text, failed) = render_grant("home", "phone", &GrantOutcome::Granted);
+        let phone = "\"phone\" (a1b2c3d4e5)";
+        let (text, failed) = render_grant("home", &grant(phone, GrantOutcome::Granted));
         assert!(!failed);
-        assert!(text.contains("\"phone\" is now a coordinator of \"home\""));
+        assert!(text.contains("\"phone\" (a1b2c3d4e5) is now a coordinator of \"home\""));
         assert!(text.contains("cannot be undone"));
-        let (text, failed) = render_grant("ho;me", "ph`one", &GrantOutcome::Queued);
+        let (text, failed) = render_grant(
+            "ho;me",
+            &grant("\"ph`one\" (a1b2c3d4e5)", GrantOutcome::Queued),
+        );
         assert!(!failed);
+        assert!(text.contains("\"ph`one\" (a1b2c3d4e5) is offline"));
+        assert!(text.contains("while this machine is on"));
         let hint = text.lines().last().unwrap();
         assert_eq!(
             hint,
             "To stop that before then: nestwork coordinator cancel NETWORK DEVICE"
         );
-        assert!(render_grant("home", "phone", &GrantOutcome::NotConfirmed).1);
-        assert!(!render_grant("home", "phone", &GrantOutcome::Already).1);
+        let (text, failed) = render_grant("home", &grant(phone, GrantOutcome::NotConfirmed));
+        assert!(failed);
+        assert!(text.contains("\"phone\" (a1b2c3d4e5) may have the key"));
+        assert!(!render_grant("home", &grant(phone, GrantOutcome::Already)).1);
     }
 
     #[test]
@@ -221,11 +263,13 @@ mod tests {
                 network: "home".into(),
                 this_coordinates: true,
                 entries: vec![entry("laptop", true, false), entry("phone", false, true)],
+                waiting_unknown: None,
             },
             Coordinators {
                 network: "work".into(),
                 this_coordinates: false,
                 entries: vec![entry("server", false, false)],
+                waiting_unknown: None,
             },
         ]);
         assert_eq!(

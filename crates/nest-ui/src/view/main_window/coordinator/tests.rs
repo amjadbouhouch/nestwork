@@ -107,8 +107,20 @@ fn input(o: Overview) -> MenuInput {
 
 fn view(o: &Overview, grants: &mut Grants, now: Instant) -> MainView {
     let mut v = MainView::build(&input(o.clone()), &Pings::new(), now);
-    grants.apply(&mut v, Some(o), now);
+    grants.apply(&mut v, Some(o), Platform::Mac, now);
     v
+}
+
+/// "phone (0202020202)": how the dialog and lines name a device.
+fn named(name: &str, seed: u8) -> String {
+    format!("{name} ({})", &id(seed)[..10])
+}
+
+fn grant(outcome: GrantOutcome) -> Grant {
+    Grant {
+        device: "\"phone\" (0202020202)".into(),
+        outcome,
+    }
 }
 
 fn device(v: &MainView, seed: u8) -> &super::super::DeviceView {
@@ -135,7 +147,10 @@ fn the_action_shows_where_this_computer_coordinates_and_the_device_has_no_key() 
     );
     assert_eq!(
         phone.coordinate[0].confirm,
-        "phone will be able to add and remove devices on home. This cannot be undone."
+        format!(
+            "{} will be able to add and remove devices on home. This cannot be undone.",
+            named("phone", 2)
+        )
     );
     assert!(
         phone
@@ -199,7 +214,7 @@ fn the_page_arguments_are_checked_against_the_reading() {
         Target {
             network: "home".into(),
             key: id(2),
-            name: "phone".into(),
+            name: named("phone", 2),
             shown: "home".into(),
         }
     );
@@ -235,6 +250,43 @@ fn the_page_arguments_are_checked_against_the_reading() {
         );
     }
     assert!(g.target(None, &id(2), "home").is_err());
+    // Longer than any Rayfish network name: refused before any lookup.
+    assert_eq!(
+        g.target(Some(&o), &id(2), &"h".repeat(64)).unwrap_err(),
+        "This computer does not coordinate that network (any more)."
+    );
+}
+
+#[test]
+fn the_device_is_named_as_that_network_names_it() {
+    // `phone` on home, `phone-1` on lab after a clash: the dialog for lab
+    // says phone-1, with the short id, so look-alikes are told apart.
+    let mut o = reading();
+    o.machines[0].networks[1].hostname = Some("phone-1".into());
+    let v = view(&o, &mut Grants::new(), Instant::now());
+    let phone = device(&v, 2);
+    assert!(phone.coordinate[0].confirm.starts_with(&named("phone", 2)));
+    assert_eq!(
+        phone.coordinate[1].confirm,
+        format!(
+            "{} will be able to add and remove devices on lab. This cannot be undone.",
+            named("phone-1", 2)
+        )
+    );
+    let t = Grants::new().target(Some(&o), &id(2), "lab").unwrap();
+    assert_eq!(t.name, named("phone-1", 2));
+}
+
+#[test]
+fn the_waiting_line_says_to_keep_this_computer_on() {
+    assert_eq!(
+        waiting_text("phone (0202020202)", Platform::Mac),
+        "Waiting for phone (0202020202) to come online (keep this Mac on)"
+    );
+    assert_eq!(
+        waiting_text("phone (0202020202)", Platform::Windows),
+        "Waiting for phone (0202020202) to come online (keep this PC on)"
+    );
 }
 
 #[test]
@@ -259,17 +311,20 @@ fn a_queued_grant_waits_with_cancel_and_cancel_clears_it() {
     let v = view(&o, &mut g, now);
     assert_eq!(
         device(&v, 2).coordinate[0].busy.as_deref(),
-        Some("Making phone a coordinator…")
+        Some(format!("Making {} a coordinator…", named("phone", 2)).as_str())
     );
     // One change at a time.
     let other = g.target(Some(&o), &id(2), "lab").unwrap();
     assert!(g.start(other, Op::Grant).is_err());
-    g.grant_finished(&t, Ok(GrantOutcome::Queued), now);
+    g.grant_finished(&t, Ok(grant(GrantOutcome::Queued)), now);
     let v = view(&o, &mut g, now);
     let home = &device(&v, 2).coordinate[0];
     assert_eq!(
-        home.waiting.as_deref(),
-        Some("Waiting for phone to come online")
+        home.waiting,
+        Some(format!(
+            "Waiting for {} to come online (keep this Mac on)",
+            named("phone", 2)
+        ))
     );
     assert_eq!(home.busy, None);
     assert_eq!(device(&v, 2).coordinate[1].waiting, None);
@@ -286,7 +341,10 @@ fn a_queued_grant_waits_with_cancel_and_cancel_clears_it() {
     assert_eq!(
         device(&v, 2).coordinator_note,
         Some(CoordinatorNote {
-            text: "Canceled: phone will not get the key of home.".into(),
+            text: format!(
+                "Canceled: {} will not get the key of home.",
+                named("phone", 2)
+            ),
             failed: false,
         })
     );
@@ -299,13 +357,13 @@ fn granted_leaves_a_line_that_goes_after_a_minute() {
     let mut g = Grants::new();
     let t = g.target(Some(&o), &id(2), "home").unwrap();
     g.start(t.clone(), Op::Grant).unwrap();
-    g.grant_finished(&t, Ok(GrantOutcome::Granted), now);
+    g.grant_finished(&t, Ok(grant(GrantOutcome::Granted)), now);
     assert!(!g.is_running());
     let v = view(&o, &mut g, now);
     assert_eq!(
         device(&v, 2).coordinator_note,
         Some(CoordinatorNote {
-            text: "phone is now a coordinator of home.".into(),
+            text: format!("{} is now a coordinator of home.", named("phone", 2)),
             failed: false,
         })
     );
@@ -319,18 +377,33 @@ fn failures_are_lines_shown_as_errors() {
     let now = Instant::now();
     let mut g = Grants::new();
     let t = g.target(Some(&o), &id(2), "home").unwrap();
+    let phone = named("phone", 2);
     for (result, text) in [
         (
             Err(NestError::RayPermission {
                 hint: "Grant access with: sudo ray set-operator $USER".into(),
             }),
-            "phone was not made a coordinator: Rayfish refused the request: permission denied. \
-             Grant access with: sudo ray set-operator $USER",
+            format!(
+                "{phone} was not made a coordinator: Rayfish refused the request: permission \
+                 denied. Grant access with: sudo ray set-operator $USER"
+            ),
         ),
         (
-            Ok(GrantOutcome::NotConfirmed),
-            "Not confirmed: Rayfish did not answer within 90 s. phone may have the key \
-             already; look again in a moment.",
+            Ok(grant(GrantOutcome::NotConfirmed)),
+            format!(
+                "Not confirmed: Rayfish did not answer within 90 s. {phone} may have the key \
+                 already; look again in a moment."
+            ),
+        ),
+        (
+            // The key saved, the roster snapshot not (rf:src/daemon/mesh/admin.rs:443).
+            Ok(grant(GrantOutcome::Unpublished {
+                reason: "could not save the updated roster for 'home'".into(),
+            })),
+            format!(
+                "{phone} has the key of home, but Rayfish could not record it: could not save \
+                 the updated roster for 'home'"
+            ),
         ),
     ] {
         g.start(t.clone(), Op::Grant).unwrap();
@@ -338,10 +411,7 @@ fn failures_are_lines_shown_as_errors() {
         let v = view(&o, &mut g, now);
         assert_eq!(
             device(&v, 2).coordinator_note,
-            Some(CoordinatorNote {
-                text: text.into(),
-                failed: true,
-            })
+            Some(CoordinatorNote { text, failed: true })
         );
     }
 }
@@ -366,8 +436,16 @@ fn rayfish_list_says_which_grants_wait() {
             this_device: false,
             waiting,
         }],
+        waiting_unknown: None,
     };
     g.read_finished("lab", Ok(list(true)));
+    let v = view(&o, &mut g, now);
+    assert!(device(&v, 2).coordinate[1].waiting.is_some());
+    // Waiting grants not readable (no operator rights): what was known stays.
+    let mut unread = list(false);
+    unread.entries.clear();
+    unread.waiting_unknown = Some("permission denied".into());
+    g.read_finished("lab", Ok(unread));
     let v = view(&o, &mut g, now);
     assert!(device(&v, 2).coordinate[1].waiting.is_some());
     // A failed read keeps what was known.

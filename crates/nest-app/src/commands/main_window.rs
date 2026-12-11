@@ -299,7 +299,7 @@ pub fn publish<R: Runtime>(app: &AppHandle<R>, input: &MenuInput) {
         let files = lock(&mw.files);
         let mut view = MainView::build_with_files(input, &pings, &files, folder.as_deref(), now);
         lock(&mw.renames).apply(&mut view, input.engine.overview(), input.platform, now);
-        lock(&mw.grants).apply(&mut view, input.engine.overview(), now);
+        lock(&mw.grants).apply(&mut view, input.engine.overview(), input.platform, now);
         view
     };
     let (send, invite_live) = {
@@ -411,9 +411,6 @@ pub fn main_subscribe<R: Runtime>(
     Ok(())
 }
 
-/// Longest network name the page may send (Rayfish's are at most 63).
-const MAX_NETWORK_ARG: usize = 256;
-
 /// Make the device with this key a coordinator of `network` (C-1), in the
 /// background. The page has asked the person first. The outcome comes with
 /// the view; a second change while one runs is refused.
@@ -450,9 +447,6 @@ fn coordinator_change<R: Runtime>(
     op: Op,
 ) -> Result<(), String> {
     check_window(window.label())?;
-    if network.len() > MAX_NETWORK_ARG {
-        return Err("That is not a network of this computer.".to_owned());
-    }
     let overview = lock(&state.inner).overview.clone();
     let target = lock(&state.grants).target(overview.as_ref(), device, network)?;
     let admin = app
@@ -1206,5 +1200,8 @@ mod tests {
             r#"<button id="confirm-ok" class="primary" type="button">Make coordinator</button>"#
         ));
         assert!(JS.contains("'main_make_coordinator'") && JS.contains("'main_cancel_coordinator'"));
+        // The focus starts on Cancel: a stray Enter cannot hand over a key.
+        assert!(JS.contains("byId('confirm-cancel').focus();"), "{JS}");
+        assert!(!JS.contains("byId('confirm-ok').focus()"), "{JS}");
     }
 }

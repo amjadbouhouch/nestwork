@@ -12,8 +12,13 @@
 //! ([`Grants::target`]); what goes to Rayfish is the reading's own network
 //! name and endpoint id (`RayAdmin::grant_coordinator`, which checks again).
 //!
-//! A device that is offline gets the key when it comes online: the page
-//! shows "Waiting for … to come online" with Cancel
+//! The dialog names the device by its name on that network and its short id
+//! (Rayfish makes look-alikes such as `laptop-1`), as the CLI does.
+//!
+//! A device that is offline gets the key when it comes online, while this
+//! computer is on (the grant waits in this computer's Rayfish, and only it
+//! delivers it): the page shows "Waiting for … to come online (keep this
+//! Mac on)" with Cancel
 //! (`RayAdmin::cancel_grant`). Which grants wait is known from the grant's
 //! own reply and from Rayfish's list (`RayAdmin::coordinators`), read when
 //! the window opens or comes to the front and after each change
@@ -27,11 +32,13 @@ use std::time::{Duration, Instant};
 
 use nest_core::NestError;
 use nest_core::ray::model::{Machine, Overview, clean_name};
-use nest_core::ray::mutate::{Coordinators, GRANT_TIMEOUT, GrantOutcome, RayAdmin};
+use nest_core::ray::mutate::{
+    Coordinators, GRANT_TIMEOUT, Grant, GrantOutcome, MAX_RAY_LABEL_LEN, RayAdmin,
+};
 use serde::Serialize;
 
 use super::{MAX_ERROR_CHARS, MainView, check_device_key};
-use crate::view::clean_capped;
+use crate::view::{Platform, clean_capped};
 
 /// How long a finished change's line stays on its device.
 pub const NOTE_FOR: Duration = Duration::from_secs(60);
@@ -50,8 +57,9 @@ pub struct CoordinateView {
     pub label: String,
     /// The dialog's text ([`confirm_text`]).
     pub confirm: String,
-    /// A grant waits for the device: "Waiting for phone to come online"
-    /// (the page shows Cancel instead of the button).
+    /// A grant waits for the device: "Waiting for phone (a1b2c3d4e5) to come
+    /// online (keep this Mac on)" (the page shows Cancel instead of the
+    /// button).
     pub waiting: Option<String>,
     /// A change for this network runs: its line ("Making … a coordinator…",
     /// "Canceling…"); the buttons are disabled.
@@ -66,15 +74,26 @@ pub struct CoordinatorNote {
     pub failed: bool,
 }
 
-/// The dialog's text: what the device can do from then on, and that it
-/// cannot be undone (Rayfish has no way to take the key back).
+/// The device as the dialog and the lines name it: its name on the network
+/// and its short id, `laptop-1 (1a2b3c4d5e)` ([`Machine::name_on`]).
+pub fn device_label(m: &Machine, network: &str) -> String {
+    format!("{} ({})", m.name_on(network), m.short_id)
+}
+
+/// The dialog's text: which device ([`device_label`]), what it can do from
+/// then on, and that it cannot be undone (Rayfish has no way to take the
+/// key back).
 pub fn confirm_text(device: &str, network: &str) -> String {
     format!("{device} will be able to add and remove devices on {network}. This cannot be undone.")
 }
 
-/// The line for a grant waiting for its device.
-pub fn waiting_text(device: &str) -> String {
-    format!("Waiting for {device} to come online")
+/// The line for a grant waiting for its device: it arrives only while this
+/// computer is on (the grant waits in its Rayfish).
+pub fn waiting_text(device: &str, platform: Platform) -> String {
+    format!(
+        "Waiting for {device} to come online (keep {} on)",
+        platform.this_device_lower()
+    )
 }
 
 /// Which change.
@@ -91,7 +110,7 @@ pub struct Target {
     pub network: String,
     /// The device's full endpoint id.
     pub key: String,
-    /// The device's name, cleaned (for lines).
+    /// The device for lines: [`device_label`] on [`Target::network`].
     pub name: String,
     /// The network as shown.
     pub shown: String,
@@ -108,19 +127,16 @@ pub struct Grants {
     notes: HashMap<String, (CoordinatorNote, Instant)>,
 }
 
+/// The refusal for a network this computer does not coordinate (or no
+/// network of this reading at all).
+const NOT_COORDINATED: &str = "This computer does not coordinate that network (any more).";
+
 /// The networks this computer coordinates in `o`.
 fn coordinated(o: &Overview) -> impl Iterator<Item = &str> {
     o.networks
         .iter()
         .filter(|n| n.is_coordinator())
         .map(|n| n.name.as_str())
-}
-
-/// `m` holds the key of `network`.
-fn holds_key(m: &Machine, network: &str) -> bool {
-    m.networks
-        .iter()
-        .any(|n| n.name == network && n.is_coordinator)
 }
 
 impl Grants {
@@ -136,9 +152,12 @@ impl Grants {
     }
 
     /// Rayfish's list of `network` was read: its waiting grants replace the
-    /// ones known. A failed read changes nothing.
+    /// ones known. A failed read, or one whose waiting grants could not be
+    /// read (`Coordinators::waiting_unknown`), changes nothing.
     pub fn read_finished(&mut self, network: &str, read: Result<Coordinators, NestError>) {
-        if let Ok(list) = read {
+        if let Ok(list) = read.as_ref()
+            && list.waiting_unknown.is_none()
+        {
             let ids = list
                 .entries
                 .iter()
@@ -158,8 +177,13 @@ impl Grants {
     /// Check what the page sent: `key` a device of the reading `o` (not
     /// this computer), `shown` the name of a network this computer
     /// coordinates and the device is on, where it does not hold the key.
-    /// Errors are fixed texts (never the arguments).
+    /// Errors are fixed texts (never the arguments). A network name longer
+    /// than Rayfish allows (63, `MAX_RAY_LABEL_LEN`, rf:src/hostname.rs:116-118;
+    /// shown uncut, as `clean_name` keeps 63 characters) is refused first.
     pub fn target(&self, o: Option<&Overview>, key: &str, shown: &str) -> Result<Target, String> {
+        if shown.len() > MAX_RAY_LABEL_LEN {
+            return Err(NOT_COORDINATED.to_owned());
+        }
         let key = check_device_key(key)?;
         let o =
             o.ok_or_else(|| "No reading of Rayfish's status; nothing was changed.".to_owned())?;
@@ -173,18 +197,18 @@ impl Grants {
             .ok_or_else(|| "That device is not in the list (any more).".to_owned())?;
         let named: Vec<&str> = coordinated(o).filter(|n| clean_name(n) == shown).collect();
         let [network] = named.as_slice() else {
-            return Err("This computer does not coordinate that network (any more).".to_owned());
+            return Err(NOT_COORDINATED.to_owned());
         };
         if !m.networks.iter().any(|n| n.name == *network) {
             return Err("That device is not on that network (any more).".to_owned());
         }
-        if holds_key(m, network) {
+        if m.coordinates(network) {
             return Err("That device is a coordinator there already.".to_owned());
         }
         Ok(Target {
             network: (*network).to_owned(),
             key: m.endpoint_id.clone(),
-            name: m.display_name(),
+            name: device_label(m, network),
             shown: shown.to_owned(),
         })
     }
@@ -218,15 +242,10 @@ impl Grants {
     }
 
     /// The grant of `t` ended with `result`.
-    pub fn grant_finished(
-        &mut self,
-        t: &Target,
-        result: Result<GrantOutcome, NestError>,
-        now: Instant,
-    ) {
+    pub fn grant_finished(&mut self, t: &Target, result: Result<Grant, NestError>, now: Instant) {
         self.running = None;
         let (name, net) = (&t.name, &t.shown);
-        match result {
+        match result.map(|g| g.outcome) {
             Ok(GrantOutcome::Granted) => {
                 self.set_waiting(t, false);
                 self.note(
@@ -301,8 +320,15 @@ impl Grants {
     }
 
     /// Fill each device's coordinator actions and line in `view` (built
-    /// from the reading `o`) at `now`; drop lines older than [`NOTE_FOR`].
-    pub fn apply(&mut self, view: &mut MainView, o: Option<&Overview>, now: Instant) {
+    /// from the reading `o` for `platform`) at `now`; drop lines older than
+    /// [`NOTE_FOR`].
+    pub fn apply(
+        &mut self,
+        view: &mut MainView,
+        o: Option<&Overview>,
+        platform: Platform,
+        now: Instant,
+    ) {
         self.notes
             .retain(|_, (_, at)| now.saturating_duration_since(*at) < NOTE_FOR);
         let Some(o) = o else {
@@ -317,16 +343,17 @@ impl Grants {
             let nets: Vec<&str> = mine
                 .iter()
                 .copied()
-                .filter(|n| m.networks.iter().any(|x| x.name == *n) && !holds_key(m, n))
+                .filter(|n| m.networks.iter().any(|x| x.name == *n) && !m.coordinates(n))
                 .collect();
             let several = nets.len() > 1;
             d.coordinate = nets
                 .into_iter()
                 .map(|n| {
                     let shown = clean_name(n);
+                    let label = device_label(m, n);
                     let busy = self.running.as_ref().and_then(|(t, op)| {
                         (t.key == d.key && t.network == n).then(|| match op {
-                            Op::Grant => format!("Making {} a coordinator…", d.name),
+                            Op::Grant => format!("Making {label} a coordinator…"),
                             Op::Cancel => "Canceling…".to_owned(),
                         })
                     });
@@ -336,8 +363,10 @@ impl Grants {
                         } else {
                             CONFIRM_BUTTON.to_owned()
                         },
-                        confirm: confirm_text(&d.name, &shown),
-                        waiting: self.is_waiting(n, &d.key).then(|| waiting_text(&d.name)),
+                        confirm: confirm_text(&label, &shown),
+                        waiting: self
+                            .is_waiting(n, &d.key)
+                            .then(|| waiting_text(&label, platform)),
                         busy,
                         network: shown,
                     }
@@ -358,7 +387,7 @@ pub async fn run(admin: &RayAdmin, t: &Target, op: Op) -> Done {
 /// What [`run`] got back, for [`Grants::finished`].
 #[derive(Debug)]
 pub enum Done {
-    Grant(Result<GrantOutcome, NestError>),
+    Grant(Result<Grant, NestError>),
     Cancel(Result<String, NestError>),
 }
 

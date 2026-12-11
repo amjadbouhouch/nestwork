@@ -11,7 +11,7 @@ A change to any of these is reviewed as High, whatever the slice tier.
 | Path | Why |
 |---|---|
 | `crates/nest-core/src/ray/mutate.rs` | sends invites, SSH grants and firewall changes with operator rights |
-| `crates/nest-core/src/ray/mutate/coordinator.rs` | gives another device the network key (Rayfish `AdminAdd`), which cannot be undone; picks the device by its mesh address (C-1) |
+| `crates/nest-core/src/ray/mutate/**` | gives another device the network key (Rayfish `AdminAdd`), which cannot be undone; picks the device by its mesh address (C-1) |
 | `crates/nest-core/src/ssh/**` | host-key trust and SSH auth |
 | `crates/nest-core/src/term.rs` | remote shell = full control of a machine |
 | `crates/nest-core/src/forward.rs` | opens local listeners into remote services |
