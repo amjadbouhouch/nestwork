@@ -1,12 +1,11 @@
 # Nestwork manual tests
 
-Hand checks on real machines. They prove what the automated tests cannot (plan §7):
-the real Rayfish daemon, real mesh SSH, the real `sftp-server`, real clipboards,
-real terminals and real networks. The automated end-to-end test
-(`crates/nest-cli/tests/e2e.rs`) covers the same flow against fakes.
+Hand checks on real machines, for what the automated tests cannot cover (plan §7): the real
+Rayfish daemon, mesh SSH, `sftp-server`, clipboards, terminals and networks. The end-to-end test
+`crates/nest-cli/tests/e2e.rs` runs the same flow against fakes.
 
-Run them after [§9 step 0](rayfish-test-guide.md) showed Rayfish v0.5.21 works on
-your machines. Tick each box. Write down anything that differs in section 21.
+Run them once [§9 step 0](rayfish-test-guide.md) has shown that Rayfish v0.5.21 works on your
+machines. Tick each box. Write anything that differs in section 21.
 
 ## 0. Setup
 
@@ -20,19 +19,19 @@ Machines:
 
 Both machines:
 
-1. Build: `cargo build --release -p nest-cli` in this repo (by package: a release build of the whole
-   workspace is refused, because it would include test-only code). Put `target/release/nestwork` on
-   your `PATH`.
+1. Build: `cargo build --release -p nest-cli` in this repo. Build by package: a release build of
+   the whole workspace is refused because it would include test-only code. Put
+   `target/release/nestwork` on your `PATH`.
 2. Check: `ray --version` prints 0.5.21; `nestwork --version` prints a version.
 3. Use the same user name on both machines, unless section 6.3 says otherwise.
-4. Network name in this file: `home`. Machine names: the hostnames `ray status` shows (`mac`, `linux`).
+4. Network name: `home`. Machine names: the hostnames `ray status` shows (`mac`, `linux`).
 
 Rules:
 
 - `nestwork` never needs `sudo`. These steps do: `ray set-operator`, `ray stop`, `ray start`,
   the host-key swap in 7.2 and the `ip6tables` rule in 15.5.
 - Exit status: run `echo $?` right after a command.
-- Each check: **Do** = commands, **Expect** = what you must see.
+- In each check, Do gives the commands and Expect what you must see.
 
 ## 1. First run touches nothing
 
@@ -45,8 +44,8 @@ Rules:
 
 ## 2. Status, peers, ping on every Rayfish mode
 
-Setup: `mac` and `linux` on network `home` (from step 0). Do each check three
-times: `mac` in app mode, `mac` with the CLI daemon, and `linux`.
+Setup: `mac` and `linux` on network `home` (step 0). Do each check three times: `mac` in app
+mode, `mac` with the CLI daemon, and `linux`.
 
 - [ ] **2.1 status.**
   Do: `nestwork status`
@@ -72,7 +71,7 @@ times: `mac` in app mode, `mac` with the CLI daemon, and `linux`.
 Setup: the CLI daemon (not app mode) on `linux` and on `mac`.
 
 - [ ] **3.1 Without operator: clear hint.**
-  Do: as your user, before any `set-operator`: `nestwork invite create home`
+  Do as your user, before any `set-operator`: `nestwork invite create home`
   Expect: `Rayfish refused the request: permission denied. This user is not a Rayfish operator.
   Run `sudo ray set-operator $USER` once on this machine, then try again.` Exit 1. No code printed.
 - [ ] **3.2 Reads still work without operator.**
@@ -95,8 +94,8 @@ Setup: the CLI daemon (not app mode) on `linux` and on `mac`.
 - [ ] **4.1 Invite and join.**
   Do on a coordinator: `nestwork invite create home --expires 30m`. On a new machine (or after
   `ray leave home` on `linux`): `nestwork join`, paste the code when asked.
-  Expect: the code is never in `ps` output or shell history; the join succeeds or says it waits
-  for approval.
+  Expect: the code never shows in `ps` output or shell history; the join succeeds or says it
+  waits for approval.
 - [ ] **4.2 Code from a pipe.**
   Do: `pbpaste | nestwork join` (Mac) or `xclip -o | nestwork join` (Linux).
   Expect: same as 4.1.
@@ -116,9 +115,8 @@ Setup: the CLI daemon (not app mode) on `linux` and on `mac`.
 
 ## 5. Coordinators (decision §11.10, option A)
 
-Two trusted machines hold the network key. Every other machine is a plain member.
-Rayfish cannot take a key back. Nestwork has no command to make coordinators or kick;
-use `ray`.
+Two trusted machines hold the network key; every other machine is a plain member. Rayfish
+cannot take a key back. Nestwork has no command to make coordinators or kick; use `ray`.
 
 - [ ] **5.1 Two coordinators.**
   Do on the first coordinator (`mac`): `ray admin home add linux`, then `ray admin home list`.
@@ -137,15 +135,15 @@ use `ray`.
   Do on `mac`: `ray kick home linux`.
   Expect: Rayfish refuses or `linux` stays a key-holder (`ray admin home list`).
   Write down Rayfish's exact message in section 21.
-- [ ] **5.5 Recovery = re-create.** Practise it on throwaway networks; `home` stays for the
-  rest of this file.
+- [ ] **5.5 Recovery = re-create.** Practise on throwaway networks; keep `home` for the rest of
+  this file.
   Setup: on `mac`, `ray create --name spare`, `nestwork invite create spare`; on `linux`,
-  `nestwork join` (paste); on `mac`, `ray admin spare add linux`. `spare` now plays a network
-  whose coordinator was lost.
+  `nestwork join` (paste); on `mac`, `ray admin spare add linux`. `spare` stands for a network
+  that lost its coordinator.
   Do: on `mac`, `ray create --name fresh`, `nestwork invite create fresh`; on `linux`,
   `nestwork join` (paste). Then `ray nuke spare --force` on `linux` and on `mac`.
-  Expect: `nestwork status` on both lists `fresh` (and `home`), not `spare`. On a real
-  recovery, grants (section 6) and shares (section 13) must be made again on the new network.
+  Expect: `nestwork status` on both lists `fresh` (and `home`), not `spare`. In a real recovery,
+  grants (section 6) and shares (section 13) must be made again on the new network.
   Remove `fresh` in section 18.
 
 ## 6. Mesh SSH setup
@@ -183,7 +181,7 @@ Setup on `linux` (the machine you log in to): `ray ssh on`.
 - [ ] **6.5 macOS app mode SSH helper.**
   Setup: `mac` in app mode, `ray ssh on` there, grant `linux`.
   Do on `linux`: `nestwork exec mac -- uname`.
-  Expect: works once the SSH helper is allowed in System Settings → Login Items; before that, it
+  Expect: works once the SSH helper is allowed in System Settings → Login Items; until then it
   fails with a clear connect error.
 
 ## 7. Host keys
@@ -193,8 +191,8 @@ Setup on `linux` (the machine you log in to): `ray ssh on`.
   Expect: stderr shows `new host key SHA256:… for "linux" (<endpoint id>) (pinned)` once.
   The next run shows nothing.
 - [ ] **7.2 Mismatch.**
-  Rayfish's mesh SSH reuses the system sshd ed25519 key, so this changes `linux`'s sshd key too.
-  Back it up first, and restore it in 7.4.
+  Rayfish's mesh SSH uses the system sshd ed25519 key, so this changes `linux`'s sshd key too.
+  Back it up first; 7.4 restores it.
   Do on `linux`:
   ```sh
   sudo cp -p /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key.nwbak
@@ -288,8 +286,8 @@ Do every check from `mac` to `linux` and from `linux` to `mac`.
 Windows peers run PowerShell instead: checks in [windows-peer-test.md](windows-peer-test.md)
 section B2, background in [exec-windows.md](exec-windows.md).
 
-Repeat 10.2–10.4 with the login shell on the peer set to each of bash, zsh, fish and tcsh
-(`chsh -s $(which fish)` etc. on `linux`; log out of nothing, the next exec uses it).
+Repeat 10.2-10.4 with each login shell on the peer: bash, zsh, fish and tcsh
+(`chsh -s $(which fish)` etc. on `linux`; no need to log out, the next exec uses it).
 
 - [ ] **10.1 Output and status.**
   Do: `nestwork exec linux -- sh -c 'echo out; echo err >&2; exit 7'; echo $?`
@@ -368,21 +366,21 @@ Setup: on both machines, a terminal running `nestwork daemon`.
   Expect: `forgot host key …` and `forgot engine key …; the next link pins the key it offers;
   a key that is not on your approved list stays pending until `nestwork approve``.
   Do on `mac`: `nestwork clip push linux`.
-  Expect: works (`linux` kept its approvals file, so it still approves `mac`). Note: a manual
-  push goes to the newly pinned engine key even before `mac` approves it (push needs only the
-  receiver's approval); `clip pull` and `services` wait for the approval below.
+  Expect: works (`linux` kept its approvals file, so it still approves `mac`). A push needs only
+  the receiver's approval, so it goes to the newly pinned key before `mac` approves it;
+  `clip pull` and `services` wait for the approval below.
   Do on `mac`: `nestwork services linux`, then `nestwork pending`.
   Expect: refused, `not approved here`; `pending` lists `linux`'s new fingerprint (compare with
   `nestwork engine status` on `linux`). After `nestwork approve --yes <that fingerprint>`,
   `nestwork services linux` works.
-  Repeat with `nestwork daemon` stopped on `mac`: first change `linux`'s key again (on `linux`:
-  stop the daemon, `mv ~/.nestwork/identity.key /tmp/identity.key.2`, start the daemon), so there
-  is a new key to find. Then on `mac`: stop `nestwork daemon`, run the trust-reset, start the
-  daemon again, and do the push, services, pending and approve steps above. Same results.
-  To go back to the original key afterwards: on `linux`, stop the daemon,
-  `mv /tmp/identity.key ~/.nestwork/identity.key` (the key moved first; `/tmp/identity.key.2` is
-  the one from the repeat), start the daemon; on `mac`, the trust-reset again. The original key
-  was approved in 11.5, so nothing needs approving.
+  Repeat with `nestwork daemon` stopped on `mac`. First give `linux` a new key again (on `linux`:
+  stop the daemon, `mv ~/.nestwork/identity.key /tmp/identity.key.2`, start the daemon). Then on
+  `mac`: stop `nestwork daemon`, run the trust-reset, start the daemon, and do the push,
+  services, pending and approve steps. Same results.
+  To go back to the original key: on `linux`, stop the daemon,
+  `mv /tmp/identity.key ~/.nestwork/identity.key` (the first key; `/tmp/identity.key.2` is from
+  the repeat), start the daemon; on `mac`, run the trust-reset again. 11.5 approved the original
+  key, so nothing needs approving.
 - [ ] **11.9 Files are private.**
   Do: `ls -l ~/.nestwork/identity.key ~/.nestwork/approvals.toml ~/.nestwork/known_peers.toml`
   Expect: all `-rw-------`.
@@ -401,8 +399,8 @@ Setup: both engines running and approved on each other (11.5 both ways).
 - [ ] **12.3 Push Linux → Mac and pull Linux ← Mac.**
   Expect: same as 12.1/12.2 the other way (pull from `mac` works with auto off on `mac`).
 - [ ] **12.4 Auto mode.**
-  A copy is sent once it has sat unchanged for 500 ms, so copies by hand usually all go out.
-  Script them.
+  Auto mode sends a copy once it has been unchanged for 500 ms, so copies made by hand usually
+  all go out. Script them.
   Do on `mac`: `nestwork clip auto on`, then
   `for t in one two three; do printf %s "$t" | pbcopy; sleep 0.1; done`; wait 2 s.
   Expect: `linux`'s clipboard holds `three`, and `one`/`two` never arrived (`nestwork clip status`
@@ -427,8 +425,8 @@ Setup: both engines running and approved on each other (11.5 both ways).
 - [ ] **12.8 X11 and Wayland.**
   Do 12.1 and 12.2 on `linux` once in an X11 session and once in a Wayland session
   (GNOME or KDE). Paste into a native Wayland app (e.g. GNOME Text Editor) and an X11 app.
-  Expect: both work. Note: the build uses arboard without its `wayland-data-control` feature,
-  so on Wayland it goes through XWayland; write down what fails.
+  Expect: both work. The build uses arboard without its `wayland-data-control` feature, so on
+  Wayland it goes through XWayland; write down what fails.
 - [ ] **12.9 Size cap.**
   Do: copy 300 KB of text; `nestwork clip push linux`.
   Expect: refused (over 262144 bytes), nothing sent.
@@ -441,8 +439,7 @@ Setup: both engines running and approved on each other (11.5 both ways).
 ## 13. Services and share
 
 Run this section on a closed network: `nestwork close home` on `linux` first (`nestwork join`
-opens the network it joins; [lan-access.md](lan-access.md)). Open it again afterwards with
-`nestwork open home`.
+opens the network it joins; [lan-access.md](lan-access.md)). Afterwards, `nestwork open home`.
 
 - [ ] **13.1 Local table.**
   Setup on `linux`: `python3 -m http.server 3000 --bind 0.0.0.0 &` and `python3 -m http.server 3001 --bind 127.0.0.1 &`.
@@ -459,15 +456,16 @@ opens the network it joins; [lan-access.md](lan-access.md)). Open it again after
   Expect: `already open …; nothing changed.` `ray firewall show` has one rule for 3000.
 - [ ] **13.4 Share one peer.**
   Do: `nestwork unshare 3000`, then `nestwork share 3000 --peer mac`.
-  Expect: works from `mac`, not from `mac2`. The output notes the rule applies to every device of that Rayfish user:
-  if `mac2` is paired with `mac` (same Rayfish user, `your device` in `nestwork peers`), `mac2` gets in too.
-  For this check, use a `mac2` that is not one of your paired devices.
+  Expect: works from `mac`, not from `mac2`. The output says the rule covers every device of that
+  Rayfish user, so a `mac2` paired with `mac` (same Rayfish user, `your device` in
+  `nestwork peers`) gets in too. Use a `mac2` that is not one of your paired devices.
 - [ ] **13.5 Loopback refused.**
   Do: `nestwork share 3001; echo $?`
   Expect: refused (loopback only), suggests `nestwork forward`, nothing sent.
 - [ ] **13.6 Deny rule kept unless asked.**
   Do: `ray firewall add in deny -p tcp -P 3000 --network home`, then `nestwork share 3000`.
-  Expect: refused, naming the deny rule and `--replace-deny`. With `nestwork share 3000 --replace-deny`: works and says unshare will not bring the deny back.
+  Expect: refused, naming the deny rule and `--replace-deny`. `nestwork share 3000 --replace-deny`
+  works and says unshare will not bring the deny back.
 - [ ] **13.7 Unshare.**
   Do: `nestwork unshare 3000`, then `nestwork unshare 3000` again.
   Expect: first removes the rule; second says there is no matching rule. `curl` from `mac` fails.
@@ -476,11 +474,11 @@ opens the network it joins; [lan-access.md](lan-access.md)). Open it again after
   or `ray firewall auto-accept home on`).
   Do on the coordinator: `ray firewall suggest home --subject linux --allow tcp:3000`.
   On `linux`: `nestwork unshare 3000`.
-  Expect: the suggested rule is not removed; the output says it comes from the coordinator and to run
+  Expect: the suggested rule stays; the output says it comes from the coordinator and to run
   `ray firewall auto-accept <network> off`, then `ray firewall remove <rule>`.
-  Do that; then `ray firewall pending home` lists the suggestion and it is not installed again.
+  Do that. Expect: `ray firewall pending home` lists the suggestion, and it is not installed again.
 - [ ] **13.9 Network named `any`.**
-  Setup: a network named `any` (`ray create --name any`), only that network on the machine, or pass it.
+  Setup: a network named `any` (`ray create --name any`), the only network on the machine, or pass it.
   Do: `nestwork share 3000 --network any; echo $?`
   Expect: refused: `a network named "any" cannot be shared …`; exit 2; nothing changed.
 - [ ] **13.10 services of a peer.**
@@ -533,7 +531,7 @@ or any service bound to 127.0.0.1).
 - [ ] **15.3 Relay.**
   Do: put `mac` on a phone hotspot. `nestwork peers` (LINK column), then `nestwork shell linux`,
   `nestwork cat linux:nw-test/bin.dat --binary > /dev/null`, `nestwork clip push linux`.
-  Expect: LINK `relay` (or `direct` if hole punching worked); all work; write down the RTT and
+  Expect: LINK `relay` (or `direct` if hole punching worked); all work. Write down the RTT and
   whether typing in the shell feels usable.
 - [ ] **15.4 Rayfish stopped mid-use.**
   Do: `sudo ray stop` on `mac` while `nestwork daemon` runs; `nestwork clip push linux; echo $?`; `sudo ray start`.
@@ -557,7 +555,7 @@ or any service bound to 127.0.0.1).
   and, if `mac` has linked to `linux`'s engine, `forgot engine key nest:… of "linux" (<endpoint id>); …`;
   second prints `no pinned host key or engine key for "nosuch" (in …/known_peers.toml and …/approvals.toml)`, exit 1.
   After the first, `nestwork services linux` works at once if `linux`'s engine key did not
-  change (approvals are kept by key). Only a changed key shows as pending on `mac` until you approve it.
+  change (approvals are kept by key). Only a changed key is pending on `mac` until you approve it.
 
 ## 17. Known limits (check they are still true, and documented)
 
@@ -577,9 +575,9 @@ or any service bound to 127.0.0.1).
 
 ## 19. Menu bar app
 
-What only a person can check: the real menu, the macOS password dialog, open at login, the
-windows, the clipboard and Gatekeeper. Build and install by [app-install.md](app-install.md).
-Texts in backticks are exactly what the code shows (`…` stands for a value).
+Checks for the real menu, the macOS password dialog, open at login, the windows, the clipboard
+and Gatekeeper. Build and install as [app-install.md](app-install.md) says. Text in backticks is
+exactly what the app shows (`…` stands for a value).
 
 Machines:
 
@@ -590,11 +588,11 @@ Machines:
 | `linux` | as in section 0, on `home` | v0.5.21 CLI daemon |
 | `appmac` (optional) | a Mac with `/Applications/Rayfish.app` | the Rayfish app, connected |
 
-Rayfish is one system daemon per Mac with **one** operator account (`operator_uid`,
-rf:src/config/schema.rs:743-749). A second user account on `mac` therefore is not a fresh
-machine: it sees `mac`'s networks, and **Grant access** there moves the operator to that account
-(your own account then needs **Grant access** again). Use `fresh` for 19.10-19.17; 19.18 covers the
-second account on purpose.
+Rayfish runs one system daemon per Mac with one operator account (`operator_uid`,
+rf:src/config/schema.rs:743-749). So a second user account on `mac` is not a fresh machine: it
+sees `mac`'s networks, and **Grant access** there moves the operator to that account (your own
+account then needs **Grant access** again). Use `fresh` for 19.10-19.17; 19.18 tests the second
+account.
 
 Setup on `mac`: stop any terminal `nestwork daemon` (Ctrl-C) so the app's engine LaunchAgent is
 the engine. Open `/Applications/Nestwork.app`.
@@ -602,8 +600,8 @@ the engine. Open `/Applications/Nestwork.app`.
 ### Menu on `mac`
 
 - [ ] **19.1 Icon, one copy.**
-  Expect on the first open: one menu bar icon (three joined dots, dark/light follows the menu
-  bar) and the Nestwork window (M-R3; 19.44 covers the Dock icon). Close the window.
+  Expect on the first open: one menu bar icon (three joined dots, dark or light as the menu bar
+  is) and the Nestwork window (M-R3; 19.44 covers the Dock icon). Close the window.
   Do: open the app a second time (`open -n /Applications/Nestwork.app`).
   Expect: the running app opens its Nestwork window; the second start exits; still one icon.
 - [ ] **19.2 Engine first start.**
@@ -618,8 +616,8 @@ the engine. Open `/Applications/Nestwork.app`.
   and a switch on the right, turned on; a line; `This Mac: <host>.home.ray`; a line; the devices
   under `Devices on <network>`; `Add a device…`; `Open Nestwork…`; `Open at login`; `Nestwork <version> · Rayfish 0.5.21`;
   `Quit Nestwork`. Hover the icon: tooltip `Nestwork — connected`.
-  Write down if the first row shows as a plain `✓ Nestwork — Connected` row instead of the switch
-  (the switch view was not attached) and whether it changes after closing and opening the menu.
+  If the first row is a plain `✓ Nestwork — Connected` row instead of the switch (the switch view
+  was not attached), write it down, and whether reopening the menu changes it.
 - [ ] **19.4 Device rows.**
   Expect: `linux` as a green dot and `linux — linux.home.ray — Connected`; its submenu starts with
   `Direct link, <n> ms round trip` (or `Relayed link, …`), greyed. A device that is off shows a
@@ -631,21 +629,21 @@ the engine. Open `/Applications/Nestwork.app`.
   Prepare: a device Rayfish lists as idle (`ray status` on `mac` shows it without a link; wait a
   few minutes after the last traffic to it). Close the menu.
   Do: open the menu.
-  Expect: its row shows a grey ring and `<name> — <name>.home.ray — Checking…` (write down if it
-  shows `Not checked` for a moment first: the check then started from the tray click, which Tauri
-  delivers after the menu opened, not from the start of menu tracking), then within 8 s a
+  Expect: its row shows a grey ring and `<name> — <name>.home.ray — Checking…`, then within 8 s a
   green dot and `Connected` (submenu `Answered a ping`) if the device is up, or a grey dot and
-  `Not connected` (submenu `No answer to a ping`) if it is off. The menu never freezes while it
-  checks. Close and open the menu again within a minute: no new `Checking…` (one check per
-  device per minute). Keep the menu open for more than a minute after the answer: the row turns
-  to a grey ring and `Not checked` (unless Rayfish now reports a link).
-  With more than 4 idle devices: all show `Checking…`, and every one gets its answer (at most 4
-  are pinged at the same time, the others wait their turn; the limit is unit-tested in nest-ui).
+  `Not connected` (submenu `No answer to a ping`) if it is off. If it shows `Not checked` for a
+  moment first, write it down: the check then started from the tray click, which Tauri delivers
+  after the menu opened, not at the start of menu tracking. The menu never freezes while it
+  checks. Reopen the menu within a minute: no new `Checking…` (one check per device per minute).
+  Keep the menu open for over a minute after the answer: the row turns to a grey ring and
+  `Not checked` (unless Rayfish now reports a link).
+  With more than 4 idle devices: all show `Checking…` and every one gets its answer (at most 4
+  pings run at once, the others wait; nest-ui unit-tests the limit).
 - [ ] **19.4b Top three and All devices.**
   With more than 3 devices on `home`: 3 device rows under `Devices on home`, `Connected` ones
-  first, then by name; then `All devices (<n>)` with every device listed under `home` (a device
-  on several networks is listed under the first one only), each with its own submenu; `<n>` is
-  exactly the number of rows in it. With 3 or fewer, no `All devices` row. With more than 100
+  first, then by name; then `All devices (<n>)` listing every device under `home` (a device on
+  several networks appears under the first one only), each with its own submenu; `<n>` is exactly
+  the number of rows in it. With 3 or fewer: no `All devices` row. With more than 100
   devices on one network: `All devices (100)` and under it `<n> more devices — run `nestwork peers``.
 - [ ] **19.5 Copy name / Copy IPv6 address.**
   Do: `linux` row → **Copy name**, then in Terminal: `pbpaste; echo '|'`.
@@ -653,20 +651,20 @@ the engine. Open `/Applications/Nestwork.app`.
   `ping6 -c1 linux.home.ray` answers (the shown name resolves).
   Do: **Copy IPv6 address**, `pbpaste; echo '|'`.
   Expect: exactly `linux`'s address as `ray status` shows it, then `|`.
-  Same for the `This Mac: …` row (this Mac's name and address); `This Mac: <name>` is exactly
-  the copied name.
+  Same for the `This Mac: …` row (this Mac's name and address); the `<name>` in
+  `This Mac: <name>` is exactly the copied name.
 - [ ] **19.6 Connected switch.**
   Do: click the switch.
   Expect: the switch greys out at once, then the line says `Disconnecting…` (switch off, grey),
   then `Disconnected` with the switch off and clickable, and
   `Standby: mesh traffic off; peers still see this Mac`; tooltip
   `Nestwork — standby (mesh traffic off; peers still see this Mac)`. The menu may close when
-  the `Standby` line comes (a new row rebuilds the menu). On `linux`: `ray status` still lists
+  the `Standby` line appears (a new row rebuilds the menu). On `linux`: `ray status` still lists
   `mac`; `ping6 -c2 <mac's mesh address>` gets no reply. No password dialog.
   Do: click the switch again.
   Expect: `Connecting…`, then `Connected` with the switch on; `ping6` from `linux` works again.
   Do: click the switch twice quickly. Expect: one change only (the second click finds it busy).
-  Do: with VoiceOver on (Cmd-F5), move to the switch. Expect: it is read as
+  Do: with VoiceOver on (Cmd-F5), move to the switch. Expect: VoiceOver reads
   `Nestwork connection`, switch, on/off.
 - [ ] **19.7 Engine stopped.**
   Do: `launchctl bootout gui/$(id -u)/app.nestwork.Nestwork.engine`
@@ -688,22 +686,22 @@ the engine. Open `/Applications/Nestwork.app`.
 
 ### Setup on `fresh`
 
-Install the app there by app-install.md (copy the bundle: section 6 of that file, Gatekeeper).
+Install the app there as app-install.md section 6 says (copy the bundle; Gatekeeper).
 
 - [ ] **19.10 Gatekeeper and translocation.**
   Do: copy `Nestwork.app` to `fresh` through a browser download or AirDrop (quarantined) and open
   it from Downloads.
-  Expect: macOS refuses it until right-click → Open (or System Settings → Open Anyway). Opened
-  from Downloads, the engine step (or **Restart engine**) fails with
+  Expect: macOS refuses it until right-click → Open (or System Settings → Open Anyway). Run from
+  Downloads, the engine step (or **Restart engine**) fails with
   `Move Nestwork to Applications first, then open it again from there.`
-  Move it to `/Applications` and continue from there.
+  Move it to `/Applications` and go on from there.
 - [ ] **19.11 Before setup.**
   Expect: menu `Rayfish is not installed`, **Set up Rayfish…**, `Connected` greyed; tooltip
   `Nestwork — Rayfish not installed`.
 - [ ] **19.12 Cancel the password dialog.**
   Do: **Set up Rayfish…**. Window `Set up Nestwork`, heading `Install Rayfish`, button
   **Install Rayfish…**. Click it.
-  Expect: `Waiting for the administrator password…` and exactly **one** macOS dialog whose text is
+  Expect: `Waiting for the administrator password…` and exactly one macOS dialog whose text is
   `Nestwork wants to install Rayfish 0.5.21, the network service it uses, and let your account control it.`
   Do: **Cancel**.
   Expect: `Nothing was changed.` No `/usr/local/bin/ray`, no
@@ -722,7 +720,7 @@ Install the app there by app-install.md (copy the bundle: section 6 of that file
   Do: **Install Rayfish…**, password.
   Expect: one dialog; `Rayfish is installed.`; then the network step (`Create a network` /
   `Join with a code`). `ray --version` → 0.5.21; `ls -l /usr/local/bin/ray` → `root wheel`,
-  `-rwxr-xr-x`; `ray status` works **without** sudo (operator set).
+  `-rwxr-xr-x`; `ray status` works without sudo (operator set).
   Do: `Create a network`, name `home` (prefilled), **Create network**.
   Expect: `Creating the network…`, `Starting the Nestwork engine…`, then `All set` and
   `Created the network “home”; this Mac (<ipv6>) coordinates it. Add devices with “Add a device…” in the menu.`
@@ -756,13 +754,13 @@ Install the app there by app-install.md (copy the bundle: section 6 of that file
   Expect: the menu shows `mac`'s networks (one Rayfish daemon per Mac). `Connected` → the error
   `Could not change: …` (not authorized). The Setup window offers `Allow access` /
   **Grant access…**; dialog `Nestwork wants to let your account control Rayfish, the network service it uses.`
-  Only if you accept that your main account loses operator access: grant, then back in your main
-  account use **Grant access…** once to take it back.
+  Grant only if you accept that your main account loses operator access; then, in your main
+  account, use **Grant access…** once to take it back.
 
 ### Add a device page: invite (`mac`, coordinator of `home`; M-R4)
 
-The menu's **Add a device…** opens the Nestwork window on its `Add a device` page (19.35), which
-holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…** means that menu row.
+The menu's **Add a device…** opens the Nestwork window on its `Add a device` page (19.35), where
+the invite flow lives; no other window opens. In 19.19-19.24, **Add a device…** means that menu row.
 
 - [ ] **19.19 Create.**
   Do: **Add a device…**; the `Network` picker lists only networks this Mac coordinates; network
@@ -774,8 +772,8 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   listed, without `shown above`, with **Revoke**.
   Do: click the (i) next to `Create an invite, then enter its code on the new device.`, then press
   Esc. Expect: `On the new device, choose Join a network… in Nestwork's menu and paste the code, or run “nestwork join” there. A code works once and expires in 24 hours. Share it only with the person setting up that device; it shows only while this page is open.`
-  appears under the line, and goes away on Esc or a second click (Tab reaches the (i) with a
-  visible focus ring).
+  appears under the line and goes away on Esc or a second click. Tab reaches the (i) with a
+  visible focus ring.
 - [ ] **19.19a Only unused invites (M-R7).**
   Setup: on `home`, besides an unused invite, one used (19.16), one revoked (19.23) and one
   expired (`ray invite create --expires 1m`, wait 2 minutes); `nestwork invite list home` lists
@@ -797,21 +795,21 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
 - [ ] **19.22 Leaving the page or closing the window drops the code.**
   Do: with a code shown, choose **Add a device…** in the menu, then click the Dock icon (19.44),
   then open Nestwork.app again from Finder. Expect: each time the window comes to the front,
-  still on `Add a device`, and the code stays (the page was already shown).
+  still on `Add a device`, and the code stays (the page was already open).
   Do: click `Devices` in the sidebar, then `Add a device`.
   Expect: no code and no QR on screen; under `Unused invites` the invite with
   `expires in …` and a **Revoke** button (no `shown above` tag).
   Do: create a code, close the window, then **Add a device…** again. Expect: the same.
-  Do: create a code, then reload the page (right-click in the window → **Reload**, where the
-  webview offers it). Expect: no code and no QR; the invite listed without `shown above`. Rust
-  dropped the code too: Copy and QR now fail with `There is no invite code to copy.` /
-  `There is no invite code to show.` (the page offers neither button without a code; the
+  Do: create a code, then reload the page (right-click in the window → **Reload**, if the webview
+  offers it). Expect: no code and no QR; the invite listed without `shown above`. Rust dropped the
+  code too: Copy and QR now fail with `There is no invite code to copy.` /
+  `There is no invite code to show.` (the page shows neither button without a code; the
   `add_page_secrets_follow_the_page` and invite service tests check this).
   `grep -r <first 6 characters of the code> ~/Library/Logs/Nestwork` finds nothing.
 - [ ] **19.23 Revoke.**
   Do: **Revoke** on that row.
-  Expect: `Invite revoked.`; the row leaves the list (the heading too when it was the last). Joining
-  with that code (19.16 steps) fails. Revoke on the current invite (**Revoke** next to the code) works the same.
+  Expect: `Invite revoked.`; the row leaves the list (the heading too if it was the last). Joining
+  with that code (19.16 steps) fails. **Revoke** next to the current code works the same.
 - [ ] **19.24 Not a coordinator.**
   Do on `fresh` (after 19.16 it is a member of `mac`'s `home`, not a coordinator): **Add a device…**.
   Expect: `This Mac is not a coordinator of “home”; ask a coordinator (<mac's Rayfish id>) for an invite.`
@@ -840,8 +838,9 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   Expect: `Join request <id> on “home” was already handled; the list was refreshed.`
 - [ ] **19.28 Engine approvals.**
   Setup: give `linux` an engine key `mac` has not approved: on `linux`, stop the daemon,
-  `mv ~/.nestwork/identity.key /tmp/identity.key.app`, start it (as in 11.8; move the key back afterwards).
-  On `mac`: `nestwork trust-reset <linux endpoint id>` so the new key is pinned, not refused.
+  `mv ~/.nestwork/identity.key /tmp/identity.key.app`, start it (as in 11.8; move the key back
+  afterwards). On `mac`: `nestwork trust-reset <linux endpoint id>` so the new key is pinned, not
+  refused.
   Do on `linux`: `nestwork services mac`.
   Expect on `mac`: menu `1 waiting for approval…`; window section `Nestwork engines` lists the full
   fingerprint `nest:…`, `claims to be “linux”`, `claims Rayfish id …`, `first seen …`.
@@ -858,14 +857,14 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
 
 ### Deferred from reviews
 
-- [ ] **19.30 Invite code dropped on window close.** Covered by 19.22; also close with ⌘W and with
-  the red button, and quit the app with the `Add a device` page open: reopening never shows the
-  old code.
+- [ ] **19.30 Invite code dropped on window close.** As 19.22; also close with ⌘W and with the
+  red button, and quit the app with the `Add a device` page open: reopening never shows the old
+  code.
 - [ ] **19.31 Window focus from the menu.**
   Do: open the Setup (or Approvals, Nestwork) window, click a Terminal window so it covers it, then
   choose the same menu row again.
-  Expect: the existing window comes to the front with keyboard focus; no second window. Write down
-  any case where it stays behind other apps.
+  Expect: the open window comes to the front with keyboard focus; no second window. Write down any
+  case where it stays behind other apps.
 
 ### Nestwork window (`mac` on `home` with `linux`; M-R2)
 
@@ -874,10 +873,10 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   Expect: one window titled `Nestwork`: a sidebar with `Devices` (selected), `Files` and `Add a device`,
   and at its bottom a switch, on (green), with `Connected`; a search box; first `mbp`-style row for this Mac with
   `This Mac`; then `DEVICES ON HOME` with `linux`, its `.ray` name (or its IPv6 address when the menu
-  shows no `.ray` name for it) and the same state word as its menu row. Choose **Open Nestwork…**
-  again with the window behind Terminal: the same window comes to the front, no second one. In a
-  network with more than three devices, **All devices (N)** ends with a line and `Open Nestwork…`,
-  which does the same.
+  shows no `.ray` name for it) and the same state word as its menu row. With the window behind
+  Terminal, choose **Open Nestwork…** again: the same window comes to the front, no second one. In
+  a network with more than three devices, **All devices (N)** ends with a line and
+  `Open Nestwork…`, which does the same.
 - [ ] **19.33 Same words as the menu, live.**
   Do: compare each device's dot and state word with its menu row; then on `linux` run `ray down`
   (or stop its daemon) and wait (the engine polls every 5 s).
@@ -886,14 +885,14 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   An idle device shows `Checking…` when the window opens or comes back to the front (click another
   app, then the window), as when the menu opens: at most once a minute per device.
   A device can show `Not checked` next to a finished ping result beside its **Ping** button: the
-  window's Ping does not change the state word (same word as the menu).
+  window's Ping does not change the state word, which stays the menu's.
 - [ ] **19.34 Detail, Copy, Ping.**
   Do: click `linux`. Expect (M-R7): its name, dot and state word; the buttons **Ping** and
   **Copy name** (each with an icon; **Copy name** only when the menu shows a `.ray` name) and no
   hint text; a closed `Details`. Do: open `Details`. Expect: `ADDRESSES` with `Name`
   (`linux.home.ray`) and `IPv6`, each with **Copy**; `LINK` with the menu's link line; `NETWORKS`
-  with `home` and `Rayfish id` (10 hex). Select another device: `Details` stays open; it stays so
-  until the window closes.
+  with `home` and `Rayfish id` (10 hex). Select another device: `Details` stays open until the
+  window closes.
   Do: **Copy name**, then each **Copy**, then `pbpaste` after each. Expect: `Copied` for a moment;
   `pbpaste` prints exactly that name / address. Do: **Ping**, then click it again at once.
   Expect: the button reads `Pinging…` and stays disabled; then one result beside it, the average
@@ -919,25 +918,25 @@ holds the invite flow; no other window opens. In 19.19-19.24, **Add a device…*
   `Connecting…` to on with `Connected` without a click in the window. Click the window's switch
   twice quickly: one change only (the second click finds it busy).
   Do: as the second account of 19.18, click the window's switch.
-  Expect: `Could not change: …` under the window's switch, and the same line under the menu's
-  switch. In app mode (19.29) or with Rayfish stopped, the window's switch is greyed as the menu's.
+  Expect: `Could not change: …` under the window's switch and under the menu's. In app mode
+  (19.29) or with Rayfish stopped, the window's switch is greyed like the menu's.
 - [ ] **19.36 Search.**
   Do: type part of a name, a `.ray` name, an IPv6 address part and part of a short id (the 10 hex
   shown as `Rayfish id`; the full endpoint id is not searched).
-  Expect: only matching devices stay, group titles of empty groups disappear; `No device matches.`
+  Expect: only matching devices stay, and empty groups lose their titles; `No device matches.`
   when none does; clearing the box brings the full list back.
 - [ ] **19.37 Down states.**
   Do: `launchctl bootout gui/$(id -u)/app.nestwork.Nestwork.engine` with the window open.
-  Expect within ~5 s: `Nestwork engine is not running` above the list; the list stays (the app's own
-  Rayfish reading). Then **Restart engine** in the menu: the line goes away. Stop Rayfish
+  Expect within ~5 s: `Nestwork engine is not running` above the list; the list stays (the app
+  reads Rayfish itself). Then **Restart engine** in the menu: the line goes away. Stop Rayfish
   (`sudo launchctl bootout system/<rayfish label>`): `Rayfish is not running`,
   `No reading of Rayfish's status, so no devices are listed`; the `Add a device` button is disabled.
   Start both again afterwards.
 
 ### Send files (`mac` ↔ `win2`, both on `home`; F-1, F-2)
 
-Use small test files you made for this (`printf 'nestwork\n' > ~/f1.txt`); never a file you care
-about. On `win2` the same checks are 22.22-22.25 and 22.27. 19.38-19.42 need **Require approval**
+Use small test files made for this (`printf 'nestwork\n' > ~/f1.txt`), never a file you care
+about. 22.22-22.25 and 22.27 are the same checks on `win2`. 19.38-19.42 need **Require approval**
 on at the receiving end (`nestwork files approval on`); 19.55-19.61 test it off (the default).
 
 - [ ] **19.38 CLI send and accept.**
@@ -957,14 +956,14 @@ on at the receiving end (`nestwork files approval on`); 19.55-19.61 test it off 
 - [ ] **19.39 Reject, offline queue, list.**
   Do: send `f1.txt` again; on `win2` `nestwork.exe files reject <id>`.
   Expect: `Rejected file <id>. Rayfish: declined f1.txt from <10 hex>`; the file is not in
-  `win2`'s Downloads. Do: take `win2` off the mesh (`ray down` there), send from `mac`. Expect: `Queued f1.txt (9 B) for
-  win2: Rayfish offers it when win2 comes online.`; `nestwork files` on `mac` lists it under
-  `Queued until the machine is online:`. `ray up` on `win2`: once Rayfish delivers it, it appears
-  under `win2`'s `Waiting for you:` and leaves `mac`'s queue.
-  Auto-accept: on `win2`, `ray files auto-accept add <mac's endpoint id>`, then send again from `mac`. Expect: the same
-  `Offered …` line on `mac`; nothing under `win2`'s `Waiting for you:`; Rayfish saves the file on
-  `win2` by itself (its `Transfers:` row ends `done` with `File … was saved to …`). Then
-  `ray files auto-accept remove <mac's endpoint id>`.
+  `win2`'s Downloads. Do: take `win2` off the mesh (`ray down` there), send from `mac`. Expect:
+  `Queued f1.txt (9 B) for win2: Rayfish offers it when win2 comes online.`; `nestwork files` on
+  `mac` lists it under `Queued until the machine is online:`. `ray up` on `win2`: once Rayfish
+  delivers it, it appears under `win2`'s `Waiting for you:` and leaves `mac`'s queue.
+  Do: on `win2`, `ray files auto-accept add <mac's endpoint id>`, then send again from `mac`.
+  Expect: the same `Offered …` line on `mac`; nothing under `win2`'s `Waiting for you:`; Rayfish
+  saves the file on `win2` by itself (its `Transfers:` row ends `done` with
+  `File … was saved to …`). Then `ray files auto-accept remove <mac's endpoint id>`.
 - [ ] **19.40 Send from the window.**
   Do: on `win2`, approval on (19.38). Open the Nestwork window on `Devices`, select `win2`.
   Expect: `SEND FILES` is a dashed drop zone with an upload icon and `Drop files here`, and no
@@ -983,7 +982,7 @@ on at the receiving end (`nestwork files approval on`); 19.55-19.61 test it off 
   Do: drop a folder on `win2`. Expect: `Not sent: … is not a regular file (folders and devices are
   not sent)` in red. Drop 60 files on `This Mac`: `10 more files were dropped; Nestwork sends at
   most 50 at once.`; **Clear** drops them without sending. Lines break only between words (a long
-  file name may break inside).
+  file name may break inside itself).
   Do: `ray down` on `win2`, drop `f1.txt` on `win2`. Expect: `Queued: win2 is offline` with
   **Cancel**; **Cancel**: `Canceled`, and `nestwork files` on `mac` no longer lists it under
   `Queued until the machine is online:`. `ray up` on `win2` afterwards.
@@ -1005,18 +1004,20 @@ on at the receiving end (`nestwork files approval on`); 19.55-19.61 test it off 
 - [ ] **19.42 Progress and a slow accept.**
   Do: `mkfile 2g ~/big.bin` on `mac`; send it to `win2` (window or CLI); on `win2` accept it.
   Expect on both sides' `Files` page: `TRANSFERS` with `To win2 · … of 2.0 GiB · transferring`
-  (`From mac · …` on `win2`) and a progress bar that grows (the window reads Rayfish's lists every
-  second while open); `nestwork files` shows the same row under `Transfers:` (`WAY` `to`/`from`).
+  (`From mac · …` on `win2`) and a growing progress bar (an open window reads Rayfish's lists
+  every second); `nestwork files` shows the same row under `Transfers:` (`WAY` `to`/`from`).
   If the accept takes over 30 s: `Rayfish took big.bin and is still receiving it into …; see
   Transfers.`, and the transfer ends with `Saved to …`. Delete `big.bin` on both after.
 - [ ] **19.43 Peer text is cleaned.**
   Do: on `mac`, `printf x > ~/$'evil\e[31mred.txt'` and send it to `win2`.
-  Expect: wherever `win2` shows the name (`nestwork.exe files`, the Files page, the Transfers
-  rows on both sides) it reads `evil?[31mred.txt`, never coloured text. Delete the file after.
+  Expect: wherever the name shows (`nestwork.exe files` and the Files page on `win2`, the
+  Transfers rows on both sides) it reads `evil?[31mred.txt`, never coloured text. Delete the file
+  after.
 
 ### Receive without approval (`mac` ← `win2`; F-2)
 
-Require approval off on `mac` (`nestwork files approval off`; the default). The app's engine runs.
+Setup on `mac`: Require approval off (`nestwork files approval off`; the default); the app's
+engine runs.
 
 - [ ] **19.55 Saved as it arrives, marked.**
   Do: on `win2`, send `f1.txt` to `mac` (window or CLI).
@@ -1034,11 +1035,11 @@ Require approval off on `mac` (`nestwork files approval off`; the default). The 
   Expect on `mac`'s `Files`: two `From win2 · … · transferring` rows at a time; the third under
   `TRANSFERS` as `From win2 · 1.0 GiB · Queued` with **Cancel** (not under `WAITING FOR YOU`, no
   **Accept**/**Reject**, the `Files` badge and the menu show no waiting file); `nestwork files`
-  lists it under `Queued (saved on its own when a receive ends):`. When one is done it is saved
-  on its own, with no click. Do it again and click **Cancel** on the queued row: `Canceled <name>;
-  it was not fetched.`, the row goes, nothing in Downloads. With **Require approval** on, the same
-  drop waits under `WAITING FOR YOU` with **Accept**/**Reject** as before. Delete them on both
-  after.
+  lists it under `Queued (saved on its own when a receive ends):`. When one finishes, the third
+  is saved on its own, with no click. Do it again and click **Cancel** on the queued row:
+  `Canceled <name>; it was not fetched.`, the row goes, nothing in Downloads. With
+  **Require approval** on, the same drop waits under `WAITING FOR YOU` with
+  **Accept**/**Reject** as before. Delete them on both after.
 - [ ] **19.68 Cancel on the receiving device stops the file.**
   Do: on `win2`, make a 2 GiB file and send it to `mac` (approval off). On `mac`'s `Files`, click
   **Cancel** on its `From win2 · … · transferring` row while it moves.
@@ -1055,13 +1056,13 @@ Require approval off on `mac` (`nestwork files approval off`; the default). The 
   `win2`. Expect: the first is canceled as above; the second waits under `WAITING FOR YOU` with
   `Like a file you canceled` (not saved on its own); **Accept** saves it by hand.
   Expect after each cancel: no `~/.nestwork/files-canceled.toml` is left once the file was
-  rejected (a failed reject and the engine restart after it are covered by
-  `crates/nest-core/tests/receive.rs`).
+  rejected (`crates/nest-core/tests/receive.rs` covers a failed reject and the engine restart
+  after it).
   Compare: **Cancel** on `win2` (the sender) while `mac` fetches: `Canceled. mac may still get
   it`, and the file still arrives on `mac`. Delete the files after.
 - [ ] **19.57 Not enough free space.**
-  Do: on `mac`, fill the disk until under ~3.5 GiB is free, send a 1 GiB file from `win2` (it
-  needs twice its size plus 2 GiB: 4 GiB).
+  Do: on `mac`, fill the disk until under ~3.5 GiB is free, then send a 1 GiB file from `win2`
+  (it needs twice its size plus 2 GiB: 4 GiB).
   Expect: it stays under `WAITING FOR YOU` with `Not enough free space` in red; **Accept** still
   works by hand. Free the space: it is saved on its own within ~3 s. Do: with ~25 GiB free, send
   two 10 GiB files from `win2` in one drop. Expect: the first is saved on its own, the second
@@ -1078,14 +1079,15 @@ Require approval off on `mac` (`nestwork files approval off`; the default). The 
   them: the Nestwork engine does not answer.` Restart the engine; set it off again.
 - [ ] **19.59 Settings file, standby, restart.**
   Do: `chmod 644 ~/.nestwork/files.toml`. Expect: `nestwork files` shows `Settings: …` with the
-  reason and nothing is saved on its own (counts as on); `nestwork files approval off` writes a
+  reason, and nothing is saved on its own (counts as on); `nestwork files approval off` writes a
   private file again. Do: write `not = [toml` into it (keeping 0600). Expect: `Settings: … is not
   valid TOML settings.`, files are saved on their own (counts as off), one warning in the engine
-  log. Put Rayfish on standby (the switch off): a file sent from `win2` is queued there, nothing is
-  accepted, the Files page says `Not saving files on their own now: Rayfish is on standby.`, and the
-  engine log has no error line per check. Stop Rayfish: one `Rayfish does not answer` line, not
-  one per check. Start it again; with approval on, send a file, quit the engine, set approval off
-  with the file, start the engine: the waiting file is saved once.
+  log. Do: put Rayfish on standby (the switch off). Expect: a file sent from `win2` is queued
+  there, nothing is accepted, the Files page says
+  `Not saving files on their own now: Rayfish is on standby.`, and the engine log has no error
+  line per check. Do: stop Rayfish. Expect: one `Rayfish does not answer` line, not one per
+  check. Do: start it again; with approval on, send a file, quit the engine, set approval off
+  with the file, start the engine. Expect: the waiting file is saved once.
 - [ ] **19.60 Names that need your OK, and a flood.**
   Do: on `win2`, `Set-Content $HOME\a.url '[InternetShortcut]'` and send `a.url`, then a file whose
   name has a right-to-left mark (`Set-Content ("$HOME\inv" + [char]0x202E + "fdp.exe") x`).
@@ -1095,8 +1097,8 @@ Require approval off on `mac` (`nestwork files approval off`; the default). The 
   saved on their own; the last waits with `Too many files from <win2's name> this hour`.
   Delete the files after.
 - [ ] **19.61 A slow receive is still marked.**
-  Do: on `win2`, make a 3 GiB file and send it to `mac` over a slow link (so it takes over 30 s);
-  separately, `nestwork files approval on`, send it again and on `mac` run
+  Do: on `win2`, make a 3 GiB file and send it to `mac` over a slow link (so it takes over 30 s).
+  Then `nestwork files approval on`, send it again and on `mac` run
   `nestwork files accept <id> --into ~/picked`.
   Expect: both end with `xattr -p com.apple.quarantine` set on the saved file (`~/Downloads/…`
   and `~/picked/…`) within ~3 s of `nestwork files` listing the transfer `done`; the second
@@ -1113,9 +1115,9 @@ Use the bundle from `scripts/bundle-app.sh` in `/Applications` (a Dock icon need
   Expect: the Nestwork window opens; a Nestwork Dock icon (the app's icon) and a `Nestwork` entry
   in Cmd-Tab; the menu bar shows the app menu `Nestwork`, `Edit`, `Window`. With a join request
   waiting (19.25), open the Approvals window too (`1 waiting for approval…`), then close the
-  Nestwork window: the Dock icon stays. Close the Approvals window: the Dock icon and the
-  Cmd-Tab entry go; the menu bar icon
-  stays; the app still runs (`pgrep -x Nestwork`). Menu **Open Nestwork…**: the Dock icon is back.
+  Nestwork window: the Dock icon stays. Close the Approvals window: the Dock icon and the Cmd-Tab
+  entry go; the menu bar icon stays; the app still runs (`pgrep -x Nestwork`). Menu
+  **Open Nestwork…**: the Dock icon is back.
 - [ ] **19.45 Keep in Dock, pinned click.**
   Do: with the window open, right-click the Dock icon → Options → **Keep in Dock**; close the
   window. Expect: the pinned icon stays (no running dot). Do: click it. Expect: the Nestwork window
@@ -1125,11 +1127,11 @@ Use the bundle from `scripts/bundle-app.sh` in `/Applications` (a Dock icon need
 - [ ] **19.46 Login start opens nothing.**
   Do: turn on `Open at login` (19.8), log out and in.
   Expect: the menu bar icon only: no window, no Dock icon (also with Nestwork kept in the Dock).
-  Then, with an `app.nestwork.Nestwork.app.plist` written by Nestwork 0.2.3 (no `--autostart` in
-  `ProgramArguments`; put one back with an editor and `plutil -lint`), log out and in.
+  Do: put back an `app.nestwork.Nestwork.app.plist` as Nestwork 0.2.3 wrote it (no `--autostart`
+  in `ProgramArguments`; use an editor and `plutil -lint`), log out and in.
   Expect: still no window; after the login the plist ends with `--autostart` again.
-  Then, with macOS's **Reopen windows when logging back in** ticked and the Nestwork window open,
-  log out and in. Note whether the window opens (macOS may restart the app as a start by hand).
+  Do: tick macOS's **Reopen windows when logging back in**, leave the Nestwork window open, log
+  out and in. Note whether the window opens (macOS may restart the app as a start by hand).
 - [ ] **19.47 App menu.**
   Do: with the window open, Nestwork menu → **About Nestwork**. Expect: a panel with `Nestwork` and
   the version. **Hide Nestwork** (Cmd-H) hides the window; clicking the Dock icon shows it.
@@ -1143,14 +1145,14 @@ Use the bundle from `scripts/bundle-app.sh` in `/Applications` (a Dock icon need
 
 ### Device OS (`mac` ↔ `win2`, both on `home`; M-R5, M-R6)
 
-The OS comes from each device's Nestwork engine, on its mesh addresses, TCP port 47318
+Each device's Nestwork engine tells its OS on the device's mesh addresses, TCP port 47318
 (README "Each device's operating system"). Each engine adds the Rayfish rule
-`in allow tcp 47318 any <network>` for each network it is on (docs/lan-access.md §4, "The system
-info port rule"). Both run this build's engine, both users are Rayfish operators, and `win2` has
-the `Nestwork-Mesh-In` rule. `home` is closed on both (`nestwork close home`).
+`in allow tcp 47318 any <network>` for every network it is on (docs/lan-access.md §4, "The
+system info port rule"). Setup: both run this build's engine, both users are Rayfish operators,
+`win2` has the `Nestwork-Mesh-In` rule, and `home` is closed on both (`nestwork close home`).
 
 - [ ] **19.49 Mac sees the PC's OS on a closed network.**
-  Do: make sure `win2` shows `Connected` in `mac`'s window (Ping it once if it is `Not checked`),
+  Do: make sure `win2` shows `Connected` in `mac`'s window (Ping it once if it is `Not checked`);
   wait up to a minute.
   Expect: `ray firewall show` on each machine lists `in allow tcp 47318 any home` once, and
   `nestwork status` there has `System info port (TCP 47318): open to "home".`; the ACCESS column
@@ -1164,10 +1166,11 @@ the `Nestwork-Mesh-In` rule. `home` is closed on both (`nestwork close home`).
   Do: on `win2`, `ray firewall show`, then `ray firewall remove <index>` for the
   `in allow tcp 47318 any home` rule. Expect: within a minute, `ray firewall show` lists it again.
   Do: remove it again. Expect: it stays gone (check after 3 minutes); `win2`'s engine log has one
-  line saying the rule was removed again and is left out until the engine restarts; `mac`'s window
-  shows `win2` with the plain computer icon and no `System:` line within 5 minutes once `mac`'s
-  engine restarted or `win2` reconnected. Restart `win2`'s app (Quit, start it). Expect: the rule
-  is back within a minute and `win2` shows the Windows icon in `mac`'s window within 5 minutes.
+  line saying the rule was removed again and stays out until the engine restarts; once `mac`'s
+  engine restarted or `win2` reconnected, `mac`'s window shows `win2` with the plain computer
+  icon and no `System:` line within 5 minutes. Do: restart `win2`'s app (Quit, start it). Expect:
+  the rule is back within a minute, and `win2` shows the Windows icon in `mac`'s window within 5
+  minutes.
 - [ ] **19.51 Plain computer on standby, rule untouched.**
   Do: on `mac`, `ray down`; reopen the window. Expect: every device shows the plain computer icon
   (only `This Mac` keeps the apple); `ray firewall show` is unchanged. `ray up`: once `win2` is
@@ -1175,9 +1178,9 @@ the `Nestwork-Mesh-In` rule. `home` is closed on both (`nestwork close home`).
   Do: `ray down` on `win2`. Expect: once `mac` shows `win2` `Not connected`, its icon becomes the
   plain computer; back after `ray up` there and a reconnect (within a minute or so).
 - [ ] **19.52 Plain computer without Nestwork, without operator rights, or with the port blocked.**
-  Do: a device on `home` that runs Rayfish but no Nestwork engine (or an older one). Expect: it
-  shows the plain computer icon (hover: `Unknown system`) and no `System:` line, also when
-  `Connected`, also when its name contains `mac` or `windows`.
+  Do: use a device on `home` that runs Rayfish but no Nestwork engine (or an older one). Expect:
+  the plain computer icon (hover: `Unknown system`) and no `System:` line, even when it is
+  `Connected` and when its name contains `mac` or `windows`.
   Do: on `mac`, remove the rule (`ray firewall remove <index>`) and the operator
   (make another user the operator: `sudo ray set-operator <another user>`), restart the engine
   (`launchctl kickstart -k gui/$(id -u)/app.nestwork.Nestwork.engine`). Expect: the engine log
@@ -1186,11 +1189,11 @@ the `Nestwork-Mesh-In` rule. `home` is closed on both (`nestwork close home`).
   plain computer for `mac`. Give the operator back (`sudo ray set-operator $USER`); restart the
   engine. Expect: the rule is there within a minute.
   Do: on `mac`, `ray firewall add in deny --protocol tcp --port 47318 --network home`. Expect: the
-  engine adds no allow rule for `home` (the deny stays, check after 2 minutes; one log line); remove
-  the deny afterwards.
-  Expect the plain computer for `win2` too while its Windows Firewall blocks the port (the
-  `Nestwork-Mesh-In` rule removed, docs/lan-access.md §6), and within 5 minutes of the rule being
-  added back, the Windows icon again.
+  engine adds no allow rule for `home` (the deny stays; check after 2 minutes; one log line).
+  Remove the deny afterwards.
+  Expect also: the plain computer for `win2` while its Windows Firewall blocks the port (the
+  `Nestwork-Mesh-In` rule removed, docs/lan-access.md §6), and the Windows icon again within 5
+  minutes of adding the rule back.
 - [ ] **19.53 The rule is not a share.**
   Do: on `mac`, `nestwork share 47318`, `nestwork unshare 47318`, `nestwork unshare 47318 --network
   home`. Expect: each says `port 47318 is Nestwork's own: …`, exit 2, and `ray firewall show` is
@@ -1205,22 +1208,22 @@ the `Nestwork-Mesh-In` rule. `home` is closed on both (`nestwork close home`).
 - [ ] **19.54 A network joined while the engine runs.**
   Do: on `mac`, join a second network `lab` (invite from another of its machines). Expect: within a
   minute `ray firewall show` lists `in allow tcp 47318 any lab`, and `nestwork status` names both
-  networks after `open to`. Leave `lab` (`ray leave lab`). Expect: the `lab` rule stays in
-  `ray firewall show` (Rayfish keeps a network's rules) and `nestwork status` no longer names `lab`.
-  Remove it with `ray firewall remove <index>`.
+  networks after `open to`. Do: `ray leave lab`. Expect: the `lab` rule stays in
+  `ray firewall show` (Rayfish keeps a network's rules); `nestwork status` no longer names `lab`.
+  Remove the rule with `ray firewall remove <index>`.
 
 ### Device name (`mac`, coordinator of `home`, member of `work`; R-1)
 
-`mac` is on `home` (with `linux`) and `work`; its user is a Rayfish operator. Note its name
-first (`nestwork status`); 19.67 gives it back.
+`mac` is on `home` (with `linux`) and `work`; its user is a Rayfish operator. Note its name first
+(`nestwork status`); 19.67 gives it back.
 
 - [ ] **19.62 A new device takes its own name.**
   Do: on `mac`, `Add a device`, network `home`. Expect: the empty name field shows the grey text
   `Its device name`; the label still reads `Name for the new device (optional)`. Do: create an
   invite without a name and join with it from a computer named `Spare-Box` (System Settings >
   General > About > Name on a Mac; Settings > System > About > Rename this PC on Windows).
-  Expect: it shows up as `spare-box` (`spare-box.home.ray`) on `mac`. From a phone, or a computer
-  whose name `home` already has: a random word instead (Rayfish's rule).
+  Expect: it shows up on `mac` as `spare-box` (`spare-box.home.ray`). A phone, or a computer whose
+  name `home` already has, gets a random word instead (Rayfish's rule).
 - [ ] **19.63 Rename in the window.**
   Do: open the Nestwork window, select `This Mac`. Expect: **Copy name** and **Rename** (a pencil
   icon); no **Rename** on `linux` or any other device. Do: **Rename**. Expect: the name becomes a
@@ -1246,10 +1249,10 @@ first (`nestwork status`); 19.67 gives it back.
   another device there is named linux.`; on `work` it is `linux` unless its coordinator corrects
   it, which the window then shows within a minute. (If `linux` is also on `work`: while `work`
   lists `linux` twice, `This Mac` shows no `.ray` name there and no **Copy name** for `work`.)
-  Not a manual step: a network that refuses the name, one Rayfish is still starting after a
-  restart, and Rayfish not answering in time cannot be brought about on purpose on a real machine
-  (Rayfish runs as root and saves its config itself). The automated tests cover them against the
-  fake Rayfish: `one_network_refusing_is_a_partial_rename`,
+  Not tested by hand: a network that refuses the name, a network Rayfish is still starting after a
+  restart, and Rayfish not answering in time cannot be caused on purpose on a real machine
+  (Rayfish runs as root and saves its config itself). Automated tests cover them against the fake
+  Rayfish: `one_network_refusing_is_a_partial_rename`,
   `a_network_rayfish_is_still_starting_keeps_its_name`,
   `only_networks_still_starting_is_not_no_network` and `a_timeout_stops_the_rename`
   (`crates/nest-core/tests/ray_rename.rs`); `one_network_refusing_exits_1_and_says_which` and
@@ -1277,12 +1280,12 @@ first (`nestwork status`); 19.67 gives it back.
 
 ### More coordinators (`mac`, coordinator of `home`, member of `work`; C-1)
 
-A grant cannot be undone: use a throwaway network. On `mac`: `ray create --name c1test` (it
-coordinates `c1test`). Join it from `win2` and from a phone. The phone runs Rayfish's Android app
-(`xyz.rayfish.android`, menu **Invite to share**): Nestwork's Android app has no invite screen
-yet, so it can take the key but not show it. Only one VPN runs on a phone at a time, so
-disconnect Nestwork's first. `mac`'s user is a Rayfish operator. `ray nuke c1test --force` on
-every device afterwards (19.75). Note each device's short id (`nestwork peers`).
+A grant cannot be undone, so use a throwaway network. On `mac`: `ray create --name c1test`
+(`mac` coordinates it). Join it from `win2` and from a phone running Rayfish's Android app
+(`xyz.rayfish.android`, menu **Invite to share**). Nestwork's Android app has no invite screen
+yet: it can take the key but not show it. A phone runs one VPN at a time, so disconnect
+Nestwork's first. `mac`'s user is a Rayfish operator. Note each device's short id
+(`nestwork peers`). Afterwards, `ray nuke c1test --force` on every device (19.75).
 
 - [ ] **19.69 Only where this machine coordinates.**
   Do: open the Nestwork window, select a device on `work` only (where `mac` is a member). Expect:
@@ -1296,9 +1299,9 @@ every device afterwards (19.75). Note each device's short id (`nestwork peers`).
   c1test` when `win2` shares more than one network that `mac` coordinates). Click it. Expect: a
   dialog `Make coordinator?`, `win2 (<win2's short id>) will be able to add and remove devices on
   c1test. This cannot be undone.` (its name on `c1test`: when `c1test` calls it `win2-1`, the
-  dialog says `win2-1`), focus on **Cancel**. Press Enter. Expect: the dialog closes, focus on
-  the action, nothing sent. Open it again and press Esc, then again and click **Cancel**: the
-  same. In dark mode the dialog, its text and both buttons are readable and the page behind it is
+  dialog says `win2-1`), focus on **Cancel**. Press Enter. Expect: the dialog closes, focus goes
+  back to the action, nothing sent. Open it again and press Esc, then again and click **Cancel**:
+  the same. In dark mode the dialog, its text and both buttons are readable and the page behind it is
   dimmed. Tab moves between the two buttons only.
 - [ ] **19.71 Grant to an online device.**
   Do: open the dialog, Tab to **Make coordinator**, press Enter (or click it). Expect: the button
@@ -1316,14 +1319,14 @@ every device afterwards (19.75). Note each device's short id (`nestwork peers`).
 - [ ] **19.73 Phone takes the key, the Mac is turned off, the phone invites.**
   Do: with the phone offline, grant again (19.72) and leave `mac` on; then turn the phone on and
   open Rayfish there. Expect: within a minute of the phone being online and active, `Coordinator`
-  on the phone's row on `mac`, the waiting line gone. (With `mac` off when the phone comes online,
-  nothing arrives: the grant waits in `mac`'s Rayfish; it arrives once both are on.) Turn `mac`
+  on the phone's row on `mac`, the waiting line gone. (If `mac` is off when the phone comes
+  online, nothing arrives: the grant waits in `mac`'s Rayfish until both are on.) Turn `mac`
   off. On the phone: network `c1test` > **Invite to share**. Expect: a code; a fourth device joins
   `c1test` with it, and `win2` lists it. Then on `win2` (also a coordinator, 19.71): `Add a
   device`, network `c1test`, make an invite; another device joins with it while `mac` is still
   off.
 - [ ] **19.74 Refused before any request; rights; Rayfish stopped.**
-  `nestwork coordinator add c1test nosuchdevice` and `nestwork coordinator add c1test <a device
+  Do: `nestwork coordinator add c1test nosuchdevice` and `nestwork coordinator add c1test <a device
   only on work>`: each exit 1 with a reason (`no machine named …`, `… is not on network
   "c1test"`); `nestwork coordinator add c1test <this machine's name>`: exit 2, `… is this machine;
   it coordinates "c1test" already`; `ray admin c1test list` unchanged. `nestwork coordinator add
@@ -1339,14 +1342,14 @@ every device afterwards (19.75). Note each device's short id (`nestwork peers`).
 ## 20. Open networks (LAN access)
 
 Checks for [lan-access.md](lan-access.md). Machines: `mac`, `linux` and `win` (Windows 11, with
-the Rayfish service, and two accounts: one administrator, one standard user). All three run this
-build of `nestwork` and are Rayfish operators. Network: `home`. A second network: `lab`.
+the Rayfish service and two accounts: one administrator, one standard user). All three run this
+build of `nestwork` and are Rayfish operators. Networks: `home`, and a second one, `lab`.
 
 On `win`, build with `cargo build --release -p nest-cli` and put `target\release` on `PATH`. Run
 `nestwork` in PowerShell or Windows Terminal. Exit status on Windows: `$LASTEXITCODE`.
 
-Each machine's mesh address: run `nestwork status` on that machine and read the ADDRESS column of
-`home`. Each machine's name: NAME in `nestwork peers`.
+A machine's mesh address is the ADDRESS of `home` in `nestwork status` on that machine. Its name
+is NAME in `nestwork peers`.
 
 - [ ] **20.1 Join opens.**
   Setup: `win` is not on `home` (else run `nestwork close home`, then `ray leave home` there
@@ -1359,15 +1362,15 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
   `Windows file sharing and Remote Desktop, if they are turned on, are reachable too (they ask for a password unless that was turned off).`
   Exit 0. `nestwork status` on `win`: ACCESS of `home` is `open`.
 - [ ] **20.2 Windows Firewall hint appears.**
-  Setup on `win`: Windows Firewall is on for public networks. The `Nestwork-Mesh-In` rule is not
-  there (if it is, run the removal script from lan-access.md §6 in PowerShell opened as
+  Setup on `win`: Windows Firewall is on for public networks, and the `Nestwork-Mesh-In` rule is
+  not there (if it is, run the removal script from lan-access.md §6 in PowerShell opened as
   Administrator).
   Do on `win` (administrator account, normal PowerShell, not elevated): `nestwork status`.
   Expect: under the table, `Windows Firewall may block your machines: …`, then
   `To add the rule, run this once in PowerShell opened as Administrator:` and the script, the same
   as in lan-access.md §6, indented by four spaces.
 - [ ] **20.3 The script adds the rule, and the hint goes away.**
-  Do: copy the script from the output of 20.2. Paste it into PowerShell opened as Administrator.
+  Do: copy the script from the output of 20.2 and paste it into PowerShell opened as Administrator.
   Expect: no error.
   Do: in that PowerShell, `Get-NetFirewallRule -Name 'Nestwork-Mesh-In' | Format-List Name,Group,Enabled,Direction,Action`
   Expect: Group is `Nestwork`, Enabled is `True`, Direction is `Inbound`, Action is `Allow`.
@@ -1379,11 +1382,11 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
   Do: sign in to `win` with the standard (non-admin) account. Run `nestwork status` with the rule
   there (after 20.3). Then, as Administrator, remove the rule (lan-access.md §6). Run
   `nestwork status` again as the standard user.
-  Expect: with the rule, no hint. Without the rule, the hint of 20.2. If the hint does not show
-  without the rule, the check could not tell: write it down in section 21. Optional, from this
-  repo: `cargo test -p nest-cli real_host_firewall_check -- --ignored --nocapture` prints what the
-  check found (expect `rule: Missing, public_on: Some(true)` without the rule). Add the rule
-  again (20.3) before 20.5.
+  Expect: with the rule, no hint; without it, the hint of 20.2. If the hint does not show without
+  the rule, the check could not tell: write it down in section 21. Optional, from this repo:
+  `cargo test -p nest-cli real_host_firewall_check -- --ignored --nocapture` prints what the
+  check found (without the rule: `rule: Missing, public_on: Some(true)`). Add the rule again
+  (20.3) before 20.5.
 - [ ] **20.5 Mac to Windows.**
   Setup on `win`: `python -m http.server 8000 --bind ::` in a second terminal. If Windows asks
   whether Python may use networks, write down that it asked and what you chose.
@@ -1392,10 +1395,10 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
   Expect: both print a directory listing (HTML). Stop the server with Ctrl-C.
 - [ ] **20.6 Windows: IPv4-only services are passed on by the engine (NW-60).**
   Setup on `win`: `home` is open (20.1); the Nestwork app runs (or `nestwork daemon` in a second
-  terminal). `python -m http.server 8001 --bind 0.0.0.0` in another terminal. If Windows asks
-  whether Python or Nestwork may use networks, write down that it asked and what you chose
-  (choose **Allow** for both; if a block rule for Python covers the Private profile, 8001 reads
-  `no (Windows Firewall blocks this program)`, see 20.6d).
+  terminal); `python -m http.server 8001 --bind 0.0.0.0` in another terminal. If Windows asks
+  whether Python or Nestwork may use networks, choose **Allow** for both and write down that it
+  asked. (If a block rule for Python covers the Private profile, 8001 reads
+  `no (Windows Firewall blocks this program)`; see 20.6d.)
   Do on `win`, after up to 30 s (up to 90 s right after the engine starts):
   `nestwork services`.
   Expect: MESH `yes (bridged by Nestwork)` for 8001, and no IPv4 line under the table. The
@@ -1422,7 +1425,7 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
   lines; within 30 s the `curl` works again.
   Do: stop the server; wait 30 s; `python -m http.server 8001 --bind ::`.
   Expect: the `curl` on `mac` works; `nestwork services` shows `yes (open to "home")` for 8001
-  (the program reaches the mesh itself; the engine stops passing the port on). Stop the server.
+  (the program reaches the mesh itself, so the engine stops passing the port on). Stop the server.
 - [ ] **20.6c High port.**
   Do on `win`: `python -m http.server 40000 --bind 0.0.0.0`.
   Expect: `nestwork services` shows `no (IPv4 only)` for 40000 and the line
@@ -1447,7 +1450,7 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
 - [ ] **20.8 Linux with ufw on.**
   Setup on `linux`, at the machine itself (`sudo ufw enable` can cut an SSH session): `home` is
   open there (`nestwork open home`). `sudo ufw status` says `inactive`; `nestwork status` shows no
-  ufw lines. Then `sudo ufw enable`, and check that `systemctl is-active ufw` says `active`. Start
+  ufw lines. Then `sudo ufw enable`; `systemctl is-active ufw` must say `active`. Start
   `python3 -m http.server 8000 --bind ::` in a second terminal.
   Do on `linux`: `nestwork status`.
   Expect: `The ufw service is active on this computer and may block your machines (Nestwork can't read firewall rules without root).`,
@@ -1505,23 +1508,23 @@ Each machine's mesh address: run `nestwork status` on that machine and read the 
 
 ## 22. Windows tray app
 
-What only a person can check: the real notification-area icon and menu, sign-in, Task Manager
-and WebView2. Texts in backticks are exactly what the code shows (`…` stands for a value).
-Machine: `win` (Windows 11, the Rayfish service set up, your account its operator, on `home`
-with `mac` or `linux`). Windows 10 too if you have one.
+Checks for the real notification-area icon and menu, sign-in, Task Manager and WebView2. Text in
+backticks is exactly what the app shows (`…` stands for a value). Machine: `win` (Windows 11,
+Rayfish service set up, your account its operator, on `home` with `mac` or `linux`); also
+Windows 10 if you have one.
 
 Setup on `win`, in PowerShell from this repo:
 
 1. Build: `cargo build --release -p nest-cli -p nest-app` (by package, as in section 0).
    The app is `target\release\nestwork-app.exe`, the CLI `target\release\nestwork.exe`.
-2. Stop any terminal `nestwork daemon` (Ctrl-C), so the app's own engine is the engine.
+2. Stop any terminal `nestwork daemon` (Ctrl-C) so the app's own engine is the engine.
 3. `$app = (Resolve-Path target\release\nestwork-app.exe).Path`, then `& $app`.
 
 - [ ] **22.1 Icon, one copy.**
   Expect: an icon in the notification area (a white three-dot mesh on a teal square; it may sit
   under the `^` overflow arrow), the Nestwork window (M-R3: a start by hand opens it), no console
-  window. Close the window. Run `& $app` again: the running app opens its window (within a
-  second); still one icon, and the second `nestwork-app.exe` is gone from Task Manager.
+  window. Close the window. Run `& $app` again: the running app opens its window within a
+  second; still one icon, and the second `nestwork-app.exe` is gone from Task Manager.
   `& $app --autostart` while it runs: nothing opens.
   Hover: tooltip `Nestwork — connected` (or `Nestwork` for the first second).
 - [ ] **22.2 The app starts the engine.**
@@ -1552,8 +1555,8 @@ Setup on `win`, in PowerShell from this repo:
 - [ ] **22.7 A killed engine is started again.**
   Do: Task Manager → Details → the `nestwork-app.exe` with `--engine` → End task. Open the menu.
   Expect: `Nestwork engine does not answer` and `Restart engine` for a few seconds at most, then
-  they go away by themselves (write down how long; it must be under 60 s, normally under 10 s);
-  tooltip ends in `; engine not answering` meanwhile. `engine.log` has a new
+  they go away by themselves (write down how long: it must be under 60 s, normally under 10 s);
+  meanwhile the tooltip ends in `; engine not answering`. `engine.log` has a new
   `Nestwork engine running …` line.
 - [ ] **22.8 Restart engine.**
   Do: end the engine as in 22.7 and at once click `Restart engine`.
@@ -1563,7 +1566,7 @@ Setup on `win`, in PowerShell from this repo:
   Do: `Quit Nestwork`.
   Expect: the icon goes; `nestwork.exe engine status` still says `running`. Start `& $app`
   again: Task Manager still shows one `nestwork-app.exe --engine` (the app found it running).
-  Also close the PowerShell window that started the app: the engine keeps running.
+  Close the PowerShell window that started the app: the engine keeps running.
 - [ ] **22.10 Open at login.**
   Do: click `Open at login`.
   Expect: it gets a check mark; `reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Nestwork`
@@ -1578,7 +1581,7 @@ Setup on `win`, in PowerShell from this repo:
 - [ ] **22.11a App log.**
   Do: `Get-Content $env:LOCALAPPDATA\Nestwork\Logs\app.log`.
   Expect: a line `Nestwork: Open at login now starts <the copy's path>`; every line starts with
-  `Nestwork: ` and names no invite code, key or clipboard text. (The file exists only once the
+  `Nestwork: ` and holds no invite code, key or clipboard text. (The file exists only after the
   app has reported something.)
 - [ ] **22.12 A Run value Nestwork did not write is left alone.**
   Do: `Open at login` off; `reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Nestwork /d "C:\Windows\notepad.exe" /f`;
@@ -1588,10 +1591,10 @@ Setup on `win`, in PowerShell from this repo:
   notepad. Clean up:
   `reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Nestwork /f`.
 - [ ] **22.13 Windows.**
-  Do: `Add a device…`. Expect the Nestwork window on its `Add a device` page with the invite part
-  (22.21), as in section 19's invite checks. With a join
-  request waiting on a network this PC coordinates: `1 waiting for approval…` opens the Approvals
-  window. Not on any network: `Join a network…` opens the same page with the join part.
+  Do: `Add a device…`. Expect: the Nestwork window on its `Add a device` page with the invite part
+  (22.21), as in section 19's invite checks. With a join request waiting on a network this PC
+  coordinates, `1 waiting for approval…` opens the Approvals window. On no network,
+  `Join a network…` opens the same page with the join part.
 - [ ] **22.14 Rayfish not answering (optional, needs an Administrator PowerShell).**
   Do as Administrator: `Stop-Service rayfish`. Open the menu.
   Expect: `Nestwork — Disconnected` (greyed), `Rayfish does not answer`,
@@ -1600,15 +1603,14 @@ Setup on `win`, in PowerShell from this repo:
   comes back within ~5 s.
 - [ ] **22.15 No WebView2 runtime (optional: a Windows 10 or Windows Sandbox without it).**
   Expect: the tray works (toggle, copy, quit); `Add a device…` / `Join a network…` and
-  `Open Nestwork…` are greyed and `WebView2 runtime needed to open Nestwork's windows` is shown
-  under `Add a device…`. The app looks for the
-  runtime once, when it starts: after installing WebView2, quit and start the app again.
+  `Open Nestwork…` are greyed, with `WebView2 runtime needed to open Nestwork's windows` under
+  `Add a device…`. The app looks for the runtime once, at start: after installing WebView2, quit
+  and start the app again.
 - [ ] **22.16 `--engine`, `--help`, `--version` from PowerShell.**
   `& $app --version | Write-Output` prints `Nestwork <version>`; without the pipe nothing shows
   (a Windows app has no console of its own). With the app quit and no engine running,
   `& $app --engine` returns at once and an engine runs (Task Manager shows it; `nestwork.exe engine
   status` says `running`); end it in Task Manager.
-
 - [ ] **22.16a Second start and taskbar pin (M-R3).**
   Do: open the Nestwork window, right-click its taskbar button → **Pin to taskbar**; close the
   window. Click the pinned button. Expect: the Nestwork window opens in front (or its taskbar
@@ -1640,9 +1642,9 @@ above.
 - [ ] **22.19 Copy.**
   Do: select another device; **Copy name**, then open `Details` and each **Copy** in `ADDRESSES`;
   after each, paste into Notepad.
-  Expect: `Copied` for a moment; Notepad gets exactly that `.ray` name / IPv6 address, the text
-  the window shows. (These are plain copies, like the menu's `Copy name`: with clipboard history
-  on, Win+V lists them.)
+  Expect: `Copied` for a moment; Notepad gets exactly the `.ray` name / IPv6 address the window
+  shows. These are plain copies, like the menu's `Copy name`: with clipboard history on, Win+V
+  lists them.
 - [ ] **22.20 Ping.**
   Do: **Ping** on a connected device, then click it again at once.
   Expect, as 19.34: `Pinging…`, disabled; then one result beside the button (`9 ms`); under
@@ -1657,8 +1659,7 @@ above.
   `Create an invite, then enter its code on the new device.` and an (i) button
   and the invite part: create, **Show QR code**, **Copy** (Notepad gets the code; Win+V does not
   list it), **Revoke**, as 19.19-19.23; `Devices` then `Add a device` again drops the code (19.22).
-  On a PC on no network:
-  `This PC is not on a network yet.` with `Join with a code` and
+  On a PC on no network: `This PC is not on a network yet.` with `Join with a code` and
   `Create a network`; joining with a code from `mac` works as 19.16.
 - [ ] **22.21a Connected switch in the window (M-R4).**
   Do: click the switch at the bottom of the window's sidebar; then the menu's
@@ -1680,9 +1681,9 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
 - [ ] **22.23 Window: drop, send, receive.**
   Do: select `mac`, drag `f1.txt` from Explorer onto its details (at 100 % and 150 % display
   scale: a drop on `mac`'s row in the list goes to `mac`, on `This PC`'s row is kept).
-  Expect as 19.40. Then, with approval on (`nestwork.exe files approval on`), send a file from
-  `mac` to `win2`. Expect as 19.41: the tray menu's
-  `1 file waiting…` opens the window on `Files`; the folder line names
+  Expect: as 19.40. Then, with approval on (`nestwork.exe files approval on`), send a file from
+  `mac` to `win2`. Expect, as 19.41: the tray menu's `1 file waiting…` opens the window on
+  `Files`; the folder line names
   `C:\Users\<you>\Downloads`; **Accept** gives `Saved f1.txt to C:\Users\<you>\Downloads\f1.txt`;
   **Show Downloads folder** opens Explorer on that folder; **Reject** leaves nothing in Downloads.
   `Get-Content C:\Users\<you>\Downloads\f1.txt -Stream Zone.Identifier` prints `[ZoneTransfer]`
@@ -1702,8 +1703,7 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
   computer" note; the tray menu's `Received f.ps1` opens `Files`, where **Show in folder** selects
   the file in Explorer without opening it. `%LOCALAPPDATA%\Nestwork\Logs\engine.log` names offer
   ids, never the files' text. From `mac`, send `a.lnk` (`printf x > ~/a.lnk`): it waits on
-  `win2` with `Needs your OK`. Then as 19.58 with the tray app's engine. Delete the files
-  after.
+  `win2` with `Needs your OK`. Then do 19.58 with the tray app's engine. Delete the files after.
 
 ### Device OS on Windows (`win2` with `mac`, both on `home`; M-R5, M-R6)
 
@@ -1713,10 +1713,10 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
   closed on both machines. Expect: within a minute `ray firewall show` lists
   `in allow tcp 47318 any home`, and `nestwork.exe status` has
   `System info port (TCP 47318): open to "home".`. Note whether Windows shows its "allow access"
-  prompt for `nestwork-app.exe` and record it in the results (section 21).
-  If it shows: choose **Cancel**. Expect: `mac`'s window shows the plain computer for `win2` (wait
-  5 minutes with `win2` `Connected`), and in `wf.msc` an inbound block rule for `nestwork-app.exe`
-  may appear. Fix it as docs/lan-access.md §6 (Windows) says for block rules (delete the block
+  prompt for `nestwork-app.exe` and record it in section 21.
+  If it shows, choose **Cancel**. Expect: `mac`'s window shows the plain computer for `win2` (wait
+  5 minutes with `win2` `Connected`), and an inbound block rule for `nestwork-app.exe` may appear
+  in `wf.msc`. Fix it as docs/lan-access.md §6 (Windows) says for block rules (delete the block
   rule). Expect: `win2` shows the Windows icon in `mac`'s window within 5 minutes. If no prompt
   shows: `win2` shows the Windows icon in `mac`'s window within a minute of being `Connected`.
   Do: remove the `Nestwork-Mesh-In` rule (the removal script in docs/lan-access.md §6). Expect:
@@ -1727,10 +1727,10 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
 - [ ] **22.26 Windows Firewall prompt at the engine's first start.**
   Do: on `win2`, after a fresh install with `install.ps1` (or after deleting every Windows Firewall
   rule for `nestwork-app.exe` in `wf.msc`), sign in or start the app. Note whether Windows shows
-  its "allow access" prompt for `nestwork-app.exe` and record it in the results (section 21).
-  If it shows: choose **Cancel**. Expect: `mac`'s window shows no OS for `win2` (wait 5 minutes
-  with `win2` `Connected`), and in `wf.msc` an inbound block rule for `nestwork-app.exe` may
-  appear. Fix it as docs/lan-access.md §6 (Windows) says for block rules (delete the block rule).
+  its "allow access" prompt for `nestwork-app.exe` and record it in section 21.
+  If it shows, choose **Cancel**. Expect: `mac`'s window shows no OS for `win2` (wait 5 minutes
+  with `win2` `Connected`), and an inbound block rule for `nestwork-app.exe` may appear in
+  `wf.msc`. Fix it as docs/lan-access.md §6 (Windows) says for block rules (delete the block rule).
   Expect: `win2` shows `Windows` in `mac`'s window within 5 minutes. If no prompt shows: `win2`
   shows `Windows` in `mac`'s window within a minute of being `Connected`.
 
@@ -1746,7 +1746,7 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
 ### More coordinators on Windows (`win2` coordinates `c1test`; C-1)
 
 - [ ] **22.29 Make coordinator from `This PC`'s window.**
-  Do: as 19.69-19.74 on `win2` (after 19.71 it coordinates `c1test`), making a device that is not
+  Do: as 19.69-19.74 on `win2` (after 19.71 it coordinates `c1test`): make a device that is not
   yet a coordinator one (the rights text says to run `ray set-operator <your Windows user name>`
   in a terminal opened as Administrator). Then `nestwork coordinator list` in PowerShell. Expect:
   as 19.71-19.74, the waiting line ending `(keep this PC on)`; `mac`, when on, shows the new
@@ -1754,7 +1754,7 @@ The same as 19.38-19.43 seen from `win2`; use small test files (`Set-Content $HO
 
 ## 23. Android app
 
-Needs: an Android phone (Android 8 or newer, arm64) with USB debugging on, or the arm64 emulator
+Needs an Android phone (Android 8 or newer, arm64) with USB debugging on, or the arm64 emulator
 on an Apple silicon Mac. Build: `android/build-rust.sh`, then `cd android && ./gradlew
 assembleDebug`; install: `adb install -r android/app/build/outputs/apk/debug/app-debug.apk`
 (or the `nestwork-android-debug` artifact of the `android` CI job). The debug app is
@@ -1762,10 +1762,10 @@ assembleDebug`; install: `adb install -r android/app/build/outputs/apk/debug/app
 
 - [ ] **23.1 First connect (A1).** Do: open Nestwork. Expect: `Not connected`, `Connect to reach
   your other devices.` and **Connect**. Tap **Connect**. Expect (Android 13+, first time only):
-  the notification question; either answer goes on. Expect: Android's `Connection request` for
-  a VPN; tap **OK**. Expect: the switch on, `Connected`, a key icon in the status bar, and
+  the notification question; either answer goes on. Then Android's `Connection request` for a
+  VPN; tap **OK**. Expect: the switch on, `Connected`, a key icon in the status bar, and
   `Join a network` with this phone's mesh address (it starts with `2` or `3`, in `200::/7`).
-  With Tailscale connected before: Tailscale shows disconnected (one VPN at a time).
+  If Tailscale was connected, it now shows disconnected (one VPN at a time).
 - [ ] **23.2 VPN refused (A1).** Do: disconnect, then in Settings > Network > VPN remove Nestwork's
   permission if listed, open Nestwork, **Connect**, then **Cancel** in `Connection request`.
   Expect: `Not connected` and `Nestwork needs your OK to set up a VPN before it can connect.`
@@ -1792,8 +1792,8 @@ assembleDebug`; install: `adb install -r android/app/build/outputs/apk/debug/app
   Expect: within about 30 s the devices answer again (23.5 works), with no reconnect by hand.
 - [ ] **23.10 App killed (A1).** Connected: in Settings > Apps > Nestwork, **Force stop**. Expect:
   the VPN key icon goes; opening Nestwork shows `Not connected`. Android does not restart it on
-  its own; for that, turn on Settings > Network > VPN > Nestwork > **Always-on VPN**, and repeat:
-  Android reconnects Nestwork by itself.
+  its own. Turn on Settings > Network > VPN > Nestwork > **Always-on VPN** and repeat: Android
+  reconnects Nestwork by itself.
 - [ ] **23.11 Devices (A2).** Connected and joined, with `mac` and `win` on the network. Expect: each
   network as a heading, `<phone> (this device)`, then the devices, online ones first, a green dot
   for online and grey for offline, each with its mesh address. Type part of a name in `Search`:
