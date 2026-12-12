@@ -1,13 +1,12 @@
 # Windows peer setup (for the agent on the Windows machine)
 
-You are setting up **one Windows machine** as a Rayfish peer, so a Mac can test
-`nestwork` against it. `nestwork` itself does **not** run on Windows (out of scope for v1);
-this machine only needs **Rayfish v0.5.21**, its mesh SSH server and the OpenSSH SFTP helper.
+> Past record (2026-12-07). It says Nestwork does not run on Windows; today it does: `install.ps1` installs the command and engine (v0.2.0) and the tray app (v0.2.3), and `install.ps1 -WithRayfish` installs Rayfish ([install.md §9](install.md#9-windows-installps1)).
 
-Do only the steps below, in order. After each step, keep its output for the report (step 8).
-If a step fails, stop and report the exact error. Do not try other installers, versions or workarounds.
+This sets up one Windows machine as a Rayfish v0.5.21 peer, with its mesh SSH server and the OpenSSH SFTP helper, so a Mac can test `nestwork` against it.
 
-Values you get from the Mac user (ask for them if not given):
+Do the steps in order and keep each output for the report (step 8). If a step fails, stop and report the exact error. Do not try other installers, versions or workarounds.
+
+Ask the Mac user for:
 
 | Value | Example | Used in |
 |---|---|---|
@@ -17,9 +16,9 @@ Values you get from the Mac user (ask for them if not given):
 | Mac's name on the network | `mac` | step 6 |
 
 Rules:
-- All commands are **PowerShell**, run **as Administrator**.
-- The invite code is a secret: use it once in step 5, do not write it into files or the report.
-- Do not stop, start or reconfigure the Windows `sshd` service. The user may use it to reach this machine.
+- Run every command in PowerShell as Administrator.
+- The invite code is a secret. Use it once in step 5. Never write it into a file or the report.
+- Do not stop, start or reconfigure the Windows `sshd` service. The user may need it to reach this machine.
 
 ## 1. Check the shell
 
@@ -30,12 +29,9 @@ whoami
 [Environment]::OSVersion.VersionString
 ```
 
-Expect: `True`; `AMD64` or `ARM64`; `whoami` prints `<computer>\<user>`.
-If the first line is `False`, also run `net localgroup Administrators` and report it, then stop.
-The user must restart this session elevated: from the desktop, "Run as administrator";
-over OpenSSH, log in as a member of Administrators (Windows OpenSSH gives those an elevated session).
-If `whoami` starts with a domain or `AzureAD\`, report it: Rayfish mesh SSH supports **local accounts only**.
-Note the `<user>` part: it is `WINDOWS_USER` below.
+Expect `True`, then `AMD64` or `ARM64`, then `<computer>\<user>`. The `<user>` part is `WINDOWS_USER` below.
+If the first line is `False`, run `net localgroup Administrators`, report it and stop. The user must restart the session elevated ("Run as administrator" on the desktop; over OpenSSH, log in as a member of Administrators).
+If `whoami` starts with a domain or `AzureAD\`, report it: Rayfish mesh SSH supports local accounts only.
 
 ## 2. Install Rayfish v0.5.21 (pinned; not "latest")
 
@@ -44,10 +40,9 @@ $env:RAY_VERSION = 'v0.5.21'
 irm https://rayfish.xyz/install.ps1 | iex
 ```
 
-- AMD64: the script runs the MSI; it registers and starts the Rayfish service and adds `ray` to PATH.
-- ARM64: the script only places `ray.exe`; then run `ray install` to register and start the service.
+On AMD64 the script runs the MSI, which registers and starts the Rayfish service and adds `ray` to PATH. On ARM64 it only places `ray.exe`; run `ray install` to register and start the service.
 
-Open a **new** Administrator PowerShell (to pick up PATH), then:
+In a new Administrator PowerShell (for the new PATH):
 
 ```powershell
 ray --version
@@ -55,11 +50,11 @@ ray status
 Get-Service *rayfish* | Format-Table Name, Status, StartType
 ```
 
-Expect: version `0.5.21`; `ray status` answers (no networks yet is fine); the service is `Running`.
+Expect version `0.5.21`, an answer from `ray status` (no networks yet is fine), and the service `Running`.
 
 ## 3. Install the OpenSSH SFTP helper (file browsing from the Mac)
 
-Rayfish looks for `C:\Windows\System32\OpenSSH\sftp-server.exe`. It ships with the OpenSSH Server capability.
+Rayfish looks for `C:\Windows\System32\OpenSSH\sftp-server.exe`, which comes with the OpenSSH Server capability.
 
 ```powershell
 Test-Path "$env:windir\System32\OpenSSH\sftp-server.exe"
@@ -72,12 +67,11 @@ Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
 Test-Path "$env:windir\System32\OpenSSH\sftp-server.exe"
 ```
 
-Expect: `True`. Do not start the `sshd` service for this; Rayfish runs its own SSH server.
+Expect `True`. Do not start `sshd`: Rayfish runs its own SSH server.
 
 ## 4. Wait for the invite code
 
-Tell the Mac user: "Rayfish 0.5.21 installed, ready for the invite code for `<HOSTNAME>`."
-Continue when you have the code.
+Tell the Mac user: "Rayfish 0.5.21 installed, ready for the invite code for `<HOSTNAME>`." Go on when you have it.
 
 ## 5. Join the network
 
@@ -86,14 +80,13 @@ ray join --hostname <HOSTNAME> <invite-code>
 ray status
 ```
 
-Expect: `ray status` lists network `home`, this machine named `<HOSTNAME>`, and the Mac (`mac`) as a peer.
-Then check the Mac is reachable:
+Expect network `home`, this machine as `<HOSTNAME>`, and `mac` as a peer. Then:
 
 ```powershell
 ping -6 -n 3 mac.home.ray
 ```
 
-Expect: replies (a timeout on the first one is fine). Report the mesh IPv6 address `ray status` shows for this machine.
+Expect replies (a first timeout is fine). Report this machine's mesh IPv6 from `ray status`.
 
 ## 6. Turn on mesh SSH and let the Mac log in
 
@@ -103,9 +96,7 @@ ray ssh allow home mac -u <WINDOWS_USER>
 ray ssh show
 ```
 
-Expect: `ray ssh show` says the server is on and lists `mac` allowed as `<WINDOWS_USER>` on `home`.
-If `<WINDOWS_USER>` is an administrator, naming it with `-u` is correct (only the `*` wildcard has special admin rules).
-Do **not** use `-u '*'`.
+Expect the server on, with `mac` allowed as `<WINDOWS_USER>` on `home`. Naming an administrator with `-u` is correct; only the `*` wildcard has special admin rules. Do not use `-u '*'`.
 
 ## 7. Prepare one test file
 
@@ -116,7 +107,7 @@ $HOME
 
 ## 8. Report back to the Mac user
 
-Send this block, filled in (no invite code):
+Fill in and send this block (no invite code):
 
 ```
 HOSTNAME:            <win1 / win2>
